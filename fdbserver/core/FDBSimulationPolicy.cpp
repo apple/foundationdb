@@ -86,7 +86,7 @@ void restoreRestartedRegionConfiguration(FDBSimulationPolicyState& state,
 	// ordering and satellite settings, and capture it only once before a workload changes the configuration.
 	Optional<ValueRef> storedRegions = configuration.get("regions"_sr.withPrefix(configKeysPrefix));
 	ASSERT(storedRegions.present());
-	StatusObject regions = BinaryReader::fromStringRef<StatusObject>(storedRegions.get(), IncludeVersion());
+	auto regions = BinaryReader::fromStringRef<StatusObject>(storedRegions.get(), IncludeVersion());
 	state.setRegionConfiguration(regions.at("regions").get_array(),
 	                             configuration.regions[0].dcId.toString(),
 	                             configuration.regions[1].dcId.toString());
@@ -506,7 +506,7 @@ void checkRegionCommand(std::string const& command, StatusArray const& expected)
 	ASSERT(buildConfiguration(command + " repopulate_anti_quorum=1", options) == ConfigurationResult::SUCCESS);
 	ASSERT_EQ(options.size(), 2);
 	ASSERT_EQ(options.at(configKeysPrefix.toString() + "repopulate_anti_quorum"), "1");
-	StatusObject decoded = BinaryReader::fromStringRef<StatusObject>(
+	auto decoded = BinaryReader::fromStringRef<StatusObject>(
 	    StringRef(options.at(configKeysPrefix.toString() + "regions")), IncludeVersion());
 	ASSERT_EQ(regionConfigurationString(decoded.at("regions").get_array()), regionConfigurationString(expected));
 }
