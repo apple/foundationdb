@@ -342,7 +342,7 @@ public:
 		return lastBegin != invalidVersion && lastEnd > end;
 	}
 
-	// Returns the end version such that [begin, end] is continuous.
+	// Returns the end version such that [begin, end] is continuous, or 0 if there is no such end version > begin.
 	// "logs" should be already sorted.
 	static Version getPartitionedLogsContinuousEndVersion(const std::vector<LogFile>& logs, Version begin) {
 		Version end = 0;
@@ -900,8 +900,8 @@ public:
 				// Find the continuousLogEnd after snapshotEndVersion and set it as
 				// maxRestorableVersion.
 				if (desc.mutationLogType == MutationLogType::PARTITIONED_LOG) {
-					// TO DO: Yet to implement similar function findContinuousLogEnd for partitioned logs.
-					desc.maxRestorableVersion = s.endVersion;
+					Version maxContinuousLogEnd = getPartitionedLogsContinuousEndVersion(logs, s.endVersion);
+					desc.maxRestorableVersion = std::max(s.endVersion, maxContinuousLogEnd);
 				} else {
 					Version maxContinuousLogEnd = findContinuousLogEnd(logs, s.endVersion);
 					desc.maxRestorableVersion =
@@ -2858,6 +2858,164 @@ ACTOR Future<Void> testBackupContinuousLogEndVer(std::string url, Optional<std::
 TEST_CASE("/backup/containers/localdir/continuousLogEndVersion") {
 	wait(testBackupContinuousLogEndVer(format("file://%s/fdb_backups/%llx", params.getDataDir().c_str(), timer_int()),
 	                                   {}));
+	return Void();
+}
+
+// Writes tagRanges[t] as the [begin, end) partitioned log files of tag t out of tagRanges.size() tags, and one
+// snapshot per entry of snapshotVersions made of range files at those versions. Then checks describeBackup()'s
+// restorable range and getRestoreSet() at min, max, a version in between, max + 1 and extraRestoreChecks.
+ACTOR Future<Void> testPartitionedLogsRestorability(
+    std::string url,
+    std::vector<std::vector<std::pair<Version, Version>>> tagRanges,
+    std::vector<std::vector<Version>> snapshotVersions,
+    Version expectedMinRestorable,
+    Version expectedMaxRestorable,
+    std::vector<std::pair<Version, bool>> extraRestoreChecks = std::vector<std::pair<Version, bool>>()) {
+	state FlowLock lock(100e6);
+	printf("BackupContainerTest URL %s\n", url.c_str());
+	state Reference<IBackupContainer> c = IBackupContainer::openContainer(url, {}, {}, 0);
+	try {
+		wait(c->deleteContainer());
+	} catch (Error& e) {
+		if (e.code() != error_code_backup_invalid_url && e.code() != error_code_backup_does_not_exist)
+			throw;
+	}
+	wait(c->create());
+
+	state int blockSize = 1024;
+	state Key begin = randomKeyBetween(normalKeys);
+	state Key end = randomKeyBetween(KeyRangeRef(begin, normalKeys.end));
+	state std::vector<Future<Void>> writes;
+	state int numLogFiles = 0;
+	state int tagId = 0;
+	state int i = 0;
+	for (tagId = 0; tagId < tagRanges.size(); tagId++) {
+		for (i = 0; i < tagRanges[tagId].size(); i++) {
+			Reference<IBackupFile> log = wait(c->writeTaggedLogFile(
+			    tagRanges[tagId][i].first, tagRanges[tagId][i].second, blockSize, tagId, tagRanges.size()));
+			writes.push_back(writeAndVerifyFile(c, log, 100, &lock));
+			++numLogFiles;
+		}
+	}
+	state int snapshot = 0;
+	for (snapshot = 0; snapshot < snapshotVersions.size(); snapshot++) {
+		state std::vector<Version> versions = snapshotVersions[snapshot];
+		state std::vector<std::string> rangeFileNames;
+		state std::vector<std::pair<Key, Key>> snapshotBeginEndKeys;
+		for (i = 0; i < versions.size(); i++) {
+			Reference<IBackupFile> range = wait(c->writeRangeFile(versions.front(), i, versions[i], blockSize));
+			writes.push_back(writeAndVerifyFile(c, range, 100, &lock));
+			rangeFileNames.push_back(range->getFileName());
+			snapshotBeginEndKeys.emplace_back(begin, end);
+		}
+		writes.push_back(
+		    c->writeKeyspaceSnapshotFile(rangeFileNames, snapshotBeginEndKeys, 100, IncludeKeyRangeMap(BUGGIFY)));
+	}
+	wait(waitForAll(writes));
+
+	state BackupFileList listing = wait(c->dumpFileList());
+	printFileList(listing);
+	ASSERT_EQ(listing.logs.size(), numLogFiles);
+	ASSERT_EQ(listing.snapshots.size(), snapshotVersions.size());
+
+	state BackupDescription desc = wait(c->describeBackup());
+	printf("\n%s\n", desc.toString().c_str());
+	ASSERT(desc.mutationLogType == MutationLogType::PARTITIONED_LOG);
+	ASSERT_EQ(desc.minRestorableVersion, expectedMinRestorable);
+	ASSERT_EQ(desc.maxRestorableVersion, expectedMaxRestorable);
+
+	// This describe starts from the log begin/end metadata saved by the first one.
+	state BackupDescription desc2 = wait(c->describeBackup());
+	printf("\n%s\n", desc2.toString().c_str());
+	ASSERT_EQ(desc2.minRestorableVersion, expectedMinRestorable);
+	ASSERT_EQ(desc2.maxRestorableVersion, expectedMaxRestorable);
+
+	state std::vector<std::pair<Version, bool>> restoreChecks = {
+		{ expectedMinRestorable, true },
+		{ (expectedMinRestorable + expectedMaxRestorable) / 2, true },
+		{ expectedMaxRestorable, true },
+		{ expectedMaxRestorable + 1, false },
+	};
+	restoreChecks.insert(restoreChecks.end(), extraRestoreChecks.begin(), extraRestoreChecks.end());
+	for (i = 0; i < restoreChecks.size(); i++) {
+		Optional<RestorableFileSet> rest = wait(c->getRestoreSet(restoreChecks[i].first));
+		fmt::print("getRestoreSet({}) present={} expected={}\n",
+		           restoreChecks[i].first,
+		           rest.present(),
+		           restoreChecks[i].second);
+		ASSERT_EQ(rest.present(), restoreChecks[i].second);
+	}
+
+	wait(c->deleteContainer());
+	printf("BackupContainerTest URL=%s PASSED.\n", url.c_str());
+	return Void();
+}
+
+// All tags: [0, 100), gap, [200, 400).
+TEST_CASE("/backup/containers/localdir/partitionedLogs/restorableAfterGap") {
+	std::vector<std::pair<Version, Version>> logs = { { 0, 100 }, { 200, 300 }, { 300, 400 } };
+	wait(
+	    testPartitionedLogsRestorability(format("file://%s/fdb_backups/%llx", params.getDataDir().c_str(), timer_int()),
+	                                     { logs, logs },
+	                                     { { 10, 50 }, { 250, 280 } },
+	                                     280,
+	                                     399,
+	                                     { { 50, true }, { 99, true }, { 100, false } }));
+	return Void();
+}
+
+// All tags: [0, 100), gap, [200, 500), except that tag 1 is missing [350, 400).
+TEST_CASE("/backup/containers/localdir/partitionedLogs/restorableAfterGap/singleTagGap") {
+	std::vector<std::pair<Version, Version>> logs = { { 0, 100 }, { 200, 300 }, { 300, 400 }, { 400, 500 } };
+	std::vector<std::pair<Version, Version>> tag1Logs = { { 0, 100 }, { 200, 300 }, { 300, 350 }, { 400, 500 } };
+	wait(
+	    testPartitionedLogsRestorability(format("file://%s/fdb_backups/%llx", params.getDataDir().c_str(), timer_int()),
+	                                     { logs, tag1Logs, logs },
+	                                     { { 10, 50 }, { 250, 280 } },
+	                                     280,
+	                                     349,
+	                                     { { 450, false } }));
+	return Void();
+}
+
+// All tags: [0, 100), gap, [200, 300), ending right after the last snapshot.
+TEST_CASE("/backup/containers/localdir/partitionedLogs/restorableAfterGap/noLogsAfterSnapshot") {
+	std::vector<std::pair<Version, Version>> logs = { { 0, 100 }, { 200, 300 } };
+	wait(
+	    testPartitionedLogsRestorability(format("file://%s/fdb_backups/%llx", params.getDataDir().c_str(), timer_int()),
+	                                     { logs, logs },
+	                                     { { 10, 50 }, { 250, 299 } },
+	                                     299,
+	                                     299));
+	return Void();
+}
+
+// All tags: [0, 100), gap, [200, 700), except that tag 1 is missing [400, 500).
+TEST_CASE("/backup/containers/localdir/partitionedLogs/restorableAfterGap/multipleSnapshots") {
+	std::vector<std::pair<Version, Version>> logs = { { 0, 100 },   { 200, 300 }, { 300, 400 },
+		                                              { 400, 500 }, { 500, 600 }, { 600, 700 } };
+	std::vector<std::pair<Version, Version>> tag1Logs = {
+		{ 0, 100 }, { 200, 300 }, { 300, 400 }, { 500, 600 }, { 600, 700 }
+	};
+	wait(testPartitionedLogsRestorability(
+	    format("file://%s/fdb_backups/%llx", params.getDataDir().c_str(), timer_int()),
+	    { logs, tag1Logs },
+	    { { 10, 50 }, { 250, 280 }, { 550, 580 } },
+	    580,
+	    699,
+	    { { 50, true }, { 99, true }, { 100, false }, { 280, true }, { 399, true }, { 400, false }, { 450, false } }));
+	return Void();
+}
+
+// All tags: [0, 100), gap, [200, 400), with a single-version snapshot after the gap.
+TEST_CASE("/backup/containers/localdir/partitionedLogs/restorableAfterGap/singleVersionSnapshot") {
+	std::vector<std::pair<Version, Version>> logs = { { 0, 100 }, { 200, 300 }, { 300, 400 } };
+	wait(
+	    testPartitionedLogsRestorability(format("file://%s/fdb_backups/%llx", params.getDataDir().c_str(), timer_int()),
+	                                     { logs, logs },
+	                                     { { 10, 50 }, { 250 } },
+	                                     250,
+	                                     399));
 	return Void();
 }
 
