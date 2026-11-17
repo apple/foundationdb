@@ -266,6 +266,20 @@ Key FileBackupAgent::getPauseKey() {
 	return backupAgent.taskBucket->getPauseKey();
 }
 
+Future<bool> FileBackupAgent::isBackupUnderBulkLoadJob(Reference<ReadYourWritesTransaction> tr,
+                                                       MutationLogType mutationLogType,
+                                                       Standalone<VectorRef<KeyRangeRef>> ranges) {
+	if (mutationLogType != MutationLogType::DEFAULT) {
+		co_return co_await isRangeUnderBulkLoadJob(tr, normalKeys);
+	}
+	for (const auto& range : ranges) {
+		if (co_await isRangeUnderBulkLoadJob(tr, range)) {
+			co_return true;
+		}
+	}
+	co_return false;
+}
+
 Future<std::vector<KeyBackedTag>> TagUidMap::getAll_impl(TagUidMap* tagsMap,
                                                          Reference<ReadYourWritesTransaction> tr,
                                                          Snapshot snapshot) {
@@ -7134,6 +7148,12 @@ public:
 			if (backupRange.value()) {
 				normalizedRanges.push_back(KeyRange(KeyRangeRef(backupRange.range().begin, backupRange.range().end)));
 			}
+		}
+
+		// A load commits no mutations, so a backup starting under it would never log the loaded data.
+		if (co_await FileBackupAgent::isBackupUnderBulkLoadJob(tr, mutationLogType, backupRanges)) {
+			TraceEvent(SevWarnAlways, "FBA_SubmitBackupBulkLoadRunning").detail("TagName", tagName);
+			throw backup_range_under_bulkload();
 		}
 
 		config.clear(tr);

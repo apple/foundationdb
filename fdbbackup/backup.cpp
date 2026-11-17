@@ -1925,6 +1925,14 @@ Future<Void> submitBackup(Database db,
 				}
 			}
 
+			bool underBulkLoad = co_await runRYWTransaction(db, [=](Reference<ReadYourWritesTransaction> tr) {
+				tr->setOption(FDBTransactionOptions::READ_SYSTEM_KEYS);
+				return FileBackupAgent::isBackupUnderBulkLoadJob(tr, mutationLogType, backupRanges);
+			});
+			if (underBulkLoad) {
+				throw backup_range_under_bulkload();
+			}
+
 			if (waitForCompletion) {
 				printf("Submitted and now waiting for the backup on tag `%s' to complete. (DRY RUN)\n",
 				       printable(StringRef(tagName)).c_str());

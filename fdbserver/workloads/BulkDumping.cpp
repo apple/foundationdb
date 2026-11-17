@@ -593,22 +593,19 @@ struct BulkDumping : TestWorkload {
 		}
 	}
 
-	Future<Void> expectLoadRejected(Database cx, BulkDumpState bulkDumpJob, std::string phase) {
-		BulkLoadJobState job = createBulkLoadJob(
-		    bulkDumpJob.getJobId(), bulkDumpJob.getJobRange(), bulkDumpJob.getJobRoot(), bulkLoadTransportMethod);
+	static Future<Void> expectRejected(Future<Void> attempt, int errorCode, std::string phase) {
 		bool rejected = false;
 		try {
-			co_await timeoutError(submitBulkLoadJob(cx, job), jobSubmitTimeout);
+			co_await attempt;
 		} catch (Error& e) {
-			if (e.code() != error_code_bulkload_range_under_backup) {
+			if (e.code() != errorCode) {
 				throw;
 			}
 			rejected = true;
 		}
 		if (!rejected) {
-			TraceEvent(SevError, "BulkDumpingWorkLoadBackupGuardMissed")
-			    .detail("Phase", phase)
-			    .detail("Job", job.toString());
+			TraceEvent(SevError, "BulkDumpingWorkLoadBackupGuardMissed").detail("Phase", phase);
+			throw operation_failed();
 		}
 		TraceEvent("BulkDumpingWorkLoad")
 		    .detail("Phase", "Backup Guard Checked")
@@ -621,12 +618,14 @@ struct BulkDumping : TestWorkload {
 	// again. Conversely, while a job is live, submitBackup must fail with backup_range_under_bulkload.
 	Future<Void> checkBackupBlocksLoad(Database cx, BulkDumpState bulkDumpJob) {
 		FileBackupAgent backupAgent;
-		const std::string tag = "bulkload_backup_guard";
-		Standalone<VectorRef<KeyRangeRef>> backupRanges;
-		backupRanges.push_back_deep(backupRanges.arena(), normalKeys);
+		BulkLoadJobState job = createBulkLoadJob(
+		    bulkDumpJob.getJobId(), bulkDumpJob.getJobRange(), bulkDumpJob.getJobRoot(), bulkLoadTransportMethod);
 		// Only the backup's mutation-log registration matters here: keep the snapshot slow and the backup running
 		// (StopWhenDone::False) so the log range stays registered until it is aborted below.
 		constexpr int slowSnapshotSeconds = 100000;
+		const std::string tag = "bulkload_backup_guard";
+		Standalone<VectorRef<KeyRangeRef>> backupRanges;
+		backupRanges.push_back_deep(backupRanges.arena(), normalKeys);
 		auto submitBackup = [&]() {
 			return backupAgent.submitBackup(cx,
 			                                "file://simfdb/backups/"_sr,
@@ -637,41 +636,25 @@ struct BulkDumping : TestWorkload {
 			                                backupRanges,
 			                                StopWhenDone::False);
 		};
+		auto submitLoad = [&]() { return timeoutError(submitBulkLoadJob(cx, job), jobSubmitTimeout); };
 
 		// Paused agents leave the start task unrun: the backup is submitted but has registered no log range.
 		co_await backupAgent.changePause(cx, true);
 		co_await submitBackup();
-		co_await expectLoadRejected(cx, bulkDumpJob, "SubmittedNotStarted");
+		co_await expectRejected(submitLoad(), error_code_bulkload_range_under_backup, "SubmittedNotStarted");
 		co_await backupAgent.abortBackup(cx, tag);
 		co_await backupAgent.changePause(cx, false);
 
 		co_await submitBackup();
 		// The mutation-log range is registered by the backup's first task, not by submitBackup.
 		co_await waitForLogRanges(cx, true);
-		co_await expectLoadRejected(cx, bulkDumpJob, "LogRangeRegistered");
+		co_await expectRejected(submitLoad(), error_code_bulkload_range_under_backup, "LogRangeRegistered");
 		co_await backupAgent.abortBackup(cx, tag);
 		co_await waitForLogRanges(cx, false);
 
 		// The bulkload mode is still off, so DD does not dispatch the job and it stays live.
-		BulkLoadJobState job = createBulkLoadJob(
-		    bulkDumpJob.getJobId(), bulkDumpJob.getJobRange(), bulkDumpJob.getJobRoot(), bulkLoadTransportMethod);
-		co_await timeoutError(submitBulkLoadJob(cx, job), jobSubmitTimeout);
-		bool backupRejected = false;
-		try {
-			co_await submitBackup();
-		} catch (Error& e) {
-			if (e.code() != error_code_backup_range_under_bulkload) {
-				throw;
-			}
-			backupRejected = true;
-		}
-		if (!backupRejected) {
-			TraceEvent(SevError, "BulkDumpingWorkLoadBackupGuardMissed").detail("Phase", "BackupDuringLoad");
-		}
-		TraceEvent("BulkDumpingWorkLoad")
-		    .detail("Phase", "Backup Guard Checked")
-		    .detail("Check", "BackupDuringLoad")
-		    .detail("Rejected", backupRejected);
+		co_await submitLoad();
+		co_await expectRejected(submitBackup(), error_code_backup_range_under_bulkload, "BackupDuringLoad");
 		co_await cancelBulkLoadJob(cx, job.getJobId());
 	}
 
