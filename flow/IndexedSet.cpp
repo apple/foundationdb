@@ -152,6 +152,22 @@ TEST_CASE("/flow/IndexedSet/erase 400k of 1M") {
 	return Void();
 }
 
+TEST_CASE("/flow/IndexedSet/eraseAsync frees at its priority") {
+	IndexedSet<int, int> is;
+	for (int n = 0; n < 100000; n++)
+		is.insert(n, 3);
+
+	Future<Void> freed = is.eraseAsync(is.begin(), is.lower_bound(90000), TaskPriority::UpdateStorage);
+	// Queued after the free started, so it only runs first if the free is below its priority from the start
+	Future<Void> higher = delay(0, TaskPriority::DefaultEndpoint);
+	ASSERT_EQ(is.sumTo(is.end()), 10000 * 3);
+	co_await higher;
+	ASSERT(!freed.isReady());
+	co_await freed;
+	is.testonly_assertBalanced();
+	ASSERT_EQ(is.sumTo(is.end()), 10000 * 3);
+}
+
 TEST_CASE("/flow/IndexedSet/random ops") {
 	for (int t = 0; t < 100; t++) {
 		IndexedSet<int, int> is;
