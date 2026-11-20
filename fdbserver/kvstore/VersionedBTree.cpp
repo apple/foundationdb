@@ -5103,6 +5103,9 @@ public:
 		int const yieldInterval = SERVER_KNOBS->REDWOOD_LAZY_CLEAR_YIELD_INTERVAL > 0
 		                              ? SERVER_KNOBS->REDWOOD_LAZY_CLEAR_YIELD_INTERVAL
 		                              : std::numeric_limits<int>::max();
+		double const maxPagesPerSecond = SERVER_KNOBS->REDWOOD_LAZY_CLEAR_MAX_PAGES_PER_SECOND;
+		ASSERT(maxPagesPerSecond >= 0);
+		double const startTime = now();
 
 		while (true) {
 			int toPop = SERVER_KNOBS->REDWOOD_LAZY_CLEAR_BATCH_SIZE_PAGES;
@@ -5180,9 +5183,16 @@ public:
 				metrics.lazyClearFree += 1;
 				metrics.lazyClearFreeExt += entry.pageID.size() - 1;
 
-				// Freeing or queueing the hundreds of children of each internal page can cause slow tasks if not
-				// broken up
-				if (++yieldCount >= yieldInterval) {
+				// delay(0) only requeues behind ready tasks, so unpaced lazy clear holds off picking up requests and IO
+				// completions; sleep off any lead over the pace, unless a commit is waiting on this batch
+				double const ahead = maxPagesPerSecond > 0 ? freedPages / maxPagesPerSecond - (now() - startTime) : 0;
+				if (ahead > 0 && !self->m_lazyClearStop) {
+					CODE_PROBE(true, "Redwood lazy clear paced to its max pages per second");
+					yieldCount = 0;
+					co_await delay(ahead, priority);
+				} else if (++yieldCount >= yieldInterval) {
+					// Freeing or queueing the hundreds of children of each internal page can cause slow tasks if not
+					// broken up
 					yieldCount = 0;
 					co_await delay(0, priority);
 				}
