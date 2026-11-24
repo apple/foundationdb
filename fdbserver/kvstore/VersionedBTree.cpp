@@ -5094,6 +5094,7 @@ public:
 	static Future<int> incrementalLazyClear(VersionedBTree* self) {
 		ASSERT(self->m_lazyClearActor.isReady());
 		self->m_lazyClearStop = false;
+		self->m_lazyClearStopSignal = Promise<Void>();
 
 		// TODO: Is it contractually okay to always to read at the latest version?
 		Reference<IPagerSnapshot> snapshot = self->m_pager->getReadSnapshot(self->m_pager->getLastCommittedVersion());
@@ -5103,8 +5104,7 @@ public:
 		int const yieldInterval = SERVER_KNOBS->REDWOOD_LAZY_CLEAR_YIELD_INTERVAL > 0
 		                              ? SERVER_KNOBS->REDWOOD_LAZY_CLEAR_YIELD_INTERVAL
 		                              : std::numeric_limits<int>::max();
-		double const maxPagesPerSecond = SERVER_KNOBS->REDWOOD_LAZY_CLEAR_MAX_PAGES_PER_SECOND;
-		ASSERT(maxPagesPerSecond >= 0);
+		int const maxPagesPerSecond = SERVER_KNOBS->REDWOOD_LAZY_CLEAR_MAX_PAGES_PER_SECOND;
 		double const startTime = now();
 
 		while (true) {
@@ -5185,11 +5185,13 @@ public:
 
 				// delay(0) only requeues behind ready tasks, so unpaced lazy clear holds off picking up requests and IO
 				// completions; sleep off any lead over the pace, unless a commit is waiting on this batch
-				double const ahead = maxPagesPerSecond > 0 ? freedPages / maxPagesPerSecond - (now() - startTime) : 0;
+				double const ahead =
+				    maxPagesPerSecond > 0 ? static_cast<double>(freedPages) / maxPagesPerSecond - (now() - startTime) : 0;
 				if (ahead > 0 && !self->m_lazyClearStop) {
 					CODE_PROBE(true, "Redwood lazy clear paced to its max pages per second");
 					yieldCount = 0;
-					co_await delay(ahead, priority);
+					auto const woke = co_await race(delay(ahead, priority), self->m_lazyClearStopSignal.getFuture());
+					CODE_PROBE(woke.index() == 1, "Redwood paced lazy clear woken early by a commit");
 				} else if (++yieldCount >= yieldInterval) {
 					// Freeing or queueing the hundreds of children of each internal page can cause slow tasks if not
 					// broken up
@@ -5603,6 +5605,8 @@ private:
 	LazyClearQueueT m_lazyClearQueue;
 	Future<int> m_lazyClearActor;
 	bool m_lazyClearStop;
+	// Fired with m_lazyClearStop so a paced lazy clear wakes from its sleep instead of holding up the commit
+	Promise<Void> m_lazyClearStopSignal;
 
 	// Describes a range of a vector of records that should be built into a single BTreePage
 	struct PageToBuild {
@@ -7410,6 +7414,9 @@ private:
 		self->m_header.root = commitState->rootNodeLink;
 
 		self->m_lazyClearStop = true;
+		if (!self->m_lazyClearStopSignal.isSet()) {
+			self->m_lazyClearStopSignal.send(Void());
+		}
 		co_await self->m_lazyClearActor;
 		debug_printf("Lazy delete freed %u pages\n", self->m_lazyClearActor.get());
 
