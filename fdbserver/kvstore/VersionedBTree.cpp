@@ -5185,8 +5185,9 @@ public:
 
 				// delay(0) only requeues behind ready tasks, so unpaced lazy clear holds off picking up requests and IO
 				// completions; sleep off any lead over the pace, unless a commit is waiting on this batch
-				double const ahead =
-				    maxPagesPerSecond > 0 ? static_cast<double>(freedPages) / maxPagesPerSecond - (now() - startTime) : 0;
+				double const ahead = maxPagesPerSecond > 0
+				                         ? static_cast<double>(freedPages) / maxPagesPerSecond - (now() - startTime)
+				                         : 0;
 				if (ahead > 0 && !self->m_lazyClearStop) {
 					CODE_PROBE(true, "Redwood lazy clear paced to its max pages per second");
 					yieldCount = 0;
