@@ -34,6 +34,7 @@
 
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -175,15 +176,26 @@ struct IngestSSTOptions {
 	bool lastLevelOnly = false;
 };
 
-// Adds SST files to the database: either all of them are added, or none. On success, the files are moved into the
-// database folder, so they are gone from their old paths. On failure, they stay where they were. The files should be
-// sorted by key and their key ranges should not overlap; if they overlap, RocksDB can't put them all in the last level.
-// If `lastLevelOnly` is set and a file can't go to the last level, nothing is added and the status is TryAgain. If
-// `paths` is empty, does nothing. Ingesting takes disk time, so use it on the RocksDB writer thread.
+// Adds SST files to the database. Either all of them are added, or none.
+//   - On success, the files are moved into the database folder, so they are gone from their old paths.
+//   - On failure, the files stay where they were.
+//   - If `lastLevelOnly` is set and a file can't go to the last level, nothing is added and the status is TryAgain.
+//   - If `paths` is empty, it does nothing.
+// The files should be sorted by key and not overlap each other. If they overlap, RocksDB can't put them all in the last
+// level. Ingesting takes disk time, so use it on the RocksDB writer thread.
 rocksdb::Status ingestSSTFiles(rocksdb::DB* db,
                                rocksdb::ColumnFamilyHandle* cf,
                                const std::vector<std::string>& paths,
                                const IngestSSTOptions& options);
+
+// Finds the last-level file to split, so that files covering `range` can go into the last level.
+// Returns:
+//   - The file's name, if a last-level file starts before `range` and ends after it.
+//   - Nothing, if no last-level file overlaps `range`.
+//   - Nothing, if a file in any level starts or ends inside `range`. A split can't help then.
+std::optional<std::string> findLastLevelFileToSplit(rocksdb::DB* db,
+                                                    rocksdb::ColumnFamilyHandle* cf,
+                                                    KeyRangeRef range);
 
 } // namespace RocksDBRangeTransfer
 
