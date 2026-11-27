@@ -191,6 +191,32 @@ rocksdb::Status ingestSSTFiles(rocksdb::DB* db,
 	return db->IngestExternalFile(cf, paths, ingestOptions);
 }
 
+std::optional<std::string> findLastLevelFileToSplit(rocksdb::DB* db,
+                                                    rocksdb::ColumnFamilyHandle* cf,
+                                                    KeyRangeRef range) {
+	rocksdb::ColumnFamilyMetaData metaData;
+	db->GetColumnFamilyMetaData(cf, &metaData);
+	if (metaData.levels.empty()) {
+		return {};
+	}
+	const int lastLevel = metaData.levels.back().level;
+	// Levels are in order L0, L1, ..., so all upper levels are checked before the last level.
+	for (const rocksdb::LevelMetaData& level : metaData.levels) {
+		for (const rocksdb::SstFileMetaData& file : level.files) {
+			const KeyRef smallest(file.smallestkey);
+			const KeyRef largest(file.largestkey);
+			// The file has a key inside the range, which a split can't move out.
+			if (range.contains(smallest) || range.contains(largest)) {
+				return {};
+			}
+			if (level.level == lastLevel && smallest < range.begin && largest >= range.end) {
+				return file.relative_filename;
+			}
+		}
+	}
+	return {};
+}
+
 } // namespace RocksDBRangeTransfer
 
 #endif // WITH_ROCKSDB
