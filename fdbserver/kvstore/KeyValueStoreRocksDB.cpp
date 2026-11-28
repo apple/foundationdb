@@ -122,6 +122,7 @@ private:
 
 	bool closing;
 	std::shared_ptr<rocksdb::Cache> blockCache;
+	std::shared_ptr<RocksDBRangeTransfer::IngestSSTPartitionerFactory> ingestPartitionerFactory;
 	rocksdb::DBOptions dbOptions;
 	rocksdb::ColumnFamilyOptions cfOptions;
 	rocksdb::ReadOptions readOptions;
@@ -129,10 +130,15 @@ private:
 	std::atomic<double> lastFlushTime_;
 };
 
-// BlockCache should be initialized before DBOptions and CFOptions, because they both need reference to the cache.
+// BlockCache and the ingest partitioner factory should be initialized before DBOptions and CFOptions, because the
+// options need references to them.
 SharedRocksDBState::SharedRocksDBState(UID id)
-  : id(id), closing(false), blockCache(initialBlockCache()), dbOptions(initialDbOptions()),
-    cfOptions(initialCfOptions()), readOptions(initialReadOptions()), flushOptions(initialFlushOptions()) {}
+  : id(id), closing(false), blockCache(initialBlockCache()),
+    ingestPartitionerFactory(SERVER_KNOBS->ROCKSDB_INGEST_SST_PARTITIONER
+                                 ? std::make_shared<RocksDBRangeTransfer::IngestSSTPartitionerFactory>()
+                                 : nullptr),
+    dbOptions(initialDbOptions()), cfOptions(initialCfOptions()), readOptions(initialReadOptions()),
+    flushOptions(initialFlushOptions()) {}
 
 std::shared_ptr<rocksdb::Cache> SharedRocksDBState::initialBlockCache() {
 	if (SERVER_KNOBS->ROCKSDB_BLOCK_CACHE_SIZE <= 0) {
@@ -276,6 +282,7 @@ rocksdb::ColumnFamilyOptions SharedRocksDBState::initialCfOptions() {
 	options.table_factory.reset(rocksdb::NewBlockBasedTableFactory(bbOpts));
 
 	options.compaction_pri = getCompactionPriority();
+	options.sst_partitioner_factory = ingestPartitionerFactory;
 
 	return options;
 }
