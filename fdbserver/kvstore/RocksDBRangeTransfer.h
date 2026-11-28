@@ -197,6 +197,11 @@ std::optional<std::string> findLastLevelFileToSplit(rocksdb::DB* db,
                                                     rocksdb::ColumnFamilyHandle* cf,
                                                     KeyRangeRef range);
 
+// Rewrites the last-level file `fileName` back into the last level, using CompactFiles.
+//   - Returns an error if RocksDB is already compacting the file.
+//   - It waits until the rewrite is done, so don't call it on the RocksDB writer thread.
+rocksdb::Status rewriteLastLevelFile(rocksdb::DB* db, rocksdb::ColumnFamilyHandle* cf, const std::string& fileName);
+
 } // namespace RocksDBRangeTransfer
 
 #endif // WITH_ROCKSDB
