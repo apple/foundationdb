@@ -217,6 +217,13 @@ std::optional<std::string> findLastLevelFileToSplit(rocksdb::DB* db,
 	return {};
 }
 
+rocksdb::Status rewriteLastLevelFile(rocksdb::DB* db, rocksdb::ColumnFamilyHandle* cf, const std::string& fileName) {
+	rocksdb::CompactionOptions options;
+	// Use the column family's compression settings.
+	options.compression = rocksdb::kDisableCompressionOption;
+	return db->CompactFiles(options, cf, { fileName }, db->NumberLevels(cf) - 1);
+}
+
 } // namespace RocksDBRangeTransfer
 
 #endif // WITH_ROCKSDB
