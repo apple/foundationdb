@@ -235,6 +235,63 @@ function cleanup_validation_prefix {
   log "Validation prefix data cleaned up"
 }
 
+# Abort a BulkLoad restore while its job is running. The restore's tasks are cancelled, so the abort has to
+# cancel the job itself or the job and its exclusive range lock outlive the restore and block writes.
+# A job that never existed would pass vacuously, so a cancelled job in the history is required as proof one did.
+# $1 build directory, $2 scratch directory, $3 backup url, $4 tag, $5 blob credentials file
+function test_bulkload_restore_abort {
+  local local_build_dir="${1}"
+  local local_scratch_dir="${2}"
+  local local_url="${3}"
+  local abort_tag="${4}_abort"
+  local credentials="${5}"
+
+  local fdbcli="${local_build_dir}/bin/fdbcli"
+  local cluster_file="${local_scratch_dir}/loopback_cluster/fdb.cluster"
+  local delay
+  for delay in 3 2 4 1; do
+    clear_data "${local_build_dir}" "${local_scratch_dir}" || return 1
+    local cancelled_before
+    cancelled_before=$("${fdbcli}" -C "${cluster_file}" --exec "bulkload history" 2>&1 | grep -c "exited with status Cancelled" || true)
+
+    local cmd_args=("-t" "${abort_tag}" "-r" "${local_url}")
+    add_base_args cmd_args "${cluster_file}" "${local_scratch_dir}"
+    add_common_optional_args cmd_args "${credentials}" "bulkload" ""
+    if ! "${local_build_dir}"/bin/fdbrestore start "${cmd_args[@]}"; then
+      err "Start fdbrestore for the abort test failed"
+      return 1
+    fi
+    sleep "${delay}"
+    if ! "${local_build_dir}"/bin/fdbrestore abort -t "${abort_tag}" --dest-cluster-file "${cluster_file}" \
+      --log --logdir="${local_scratch_dir}"; then
+      err "fdbrestore abort failed"
+      return 1
+    fi
+
+    local history locks status
+    history=$("${fdbcli}" -C "${cluster_file}" --exec "bulkload history" 2>&1)
+    locks=$("${fdbcli}" -C "${cluster_file}" --exec "bulkload printlock" 2>&1)
+    status=$("${fdbcli}" -C "${cluster_file}" --exec "bulkload status" 2>&1)
+    local cancelled_after
+    cancelled_after=$(grep -c "exited with status Cancelled" <<<"${history}" || true)
+
+    if output_contains "${locks}" "Total 0 locked ranges" && output_contains "${status}" "No bulk loading job is running"; then
+      if (( cancelled_after > cancelled_before )); then
+        log "Abort ${delay}s into the restore cancelled its bulkload job and released the range lock"
+        return 0
+      fi
+      log "No bulkload job existed ${delay}s into the restore; trying another delay"
+      continue
+    fi
+    err "Abort ${delay}s into the restore left the bulkload job or its range lock behind"
+    log "bulkload status: ${status}"
+    log "bulkload printlock: ${locks}"
+    return 1
+  done
+  err "Never caught a running bulkload job to abort"
+  return 1
+}
+
 # Run simple BulkDump backup and BulkLoad restore test.
 # $1 The url to use
 # $2 the scratch directory
@@ -337,6 +394,12 @@ function test_bulkdump_bulkload {
     return 1
   fi
   log "BulkLoad restore verification PASSED"
+
+  if [[ -z "${local_encryption_key_file}" ]]; then
+    if ! test_bulkload_restore_abort "${local_build_dir}" "${local_scratch_dir}" "${local_url}" "${TAG}" "${credentials}"; then
+      return 1
+    fi
+  fi
   
   # Test encryption mismatches (using shared function)
   log "Testing encryption mismatches"

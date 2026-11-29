@@ -7274,8 +7274,51 @@ Future<ERestoreState> abortRestore(Reference<ReadYourWritesTransaction> tr, Key 
 	co_return ERestoreState::ABORTED;
 }
 
+// Aborting cancels the restore's tasks, so nothing is left to finish or clean up the bulkload job the restore
+// submitted: the job and its exclusive range lock on the restore range would outlive the restore. Must run after the
+// abort commits, which releases the database lock; cancelBulkLoadJob is not lock-aware.
+Future<Void> cancelBulkLoadOfRestore(Database cx, UID restoreUid) {
+	RestoreConfig restore(restoreUid);
+	auto tr = makeReference<ReadYourWritesTransaction>(cx);
+	bool useRangeFileRestore = true;
+	std::string bulkDumpJobId;
+	int originalBulkLoadMode = 0;
+	while (true) {
+		Error err;
+		try {
+			tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+			tr->setOption(FDBTransactionOptions::LOCK_AWARE);
+			useRangeFileRestore = co_await restore.useRangeFileRestore().getD(tr, Snapshot::False, true);
+			bulkDumpJobId = co_await restore.bulkDumpJobId().getD(tr, Snapshot::False, "");
+			originalBulkLoadMode = co_await restore.originalBulkLoadMode().getD(tr, Snapshot::False, 0);
+			break;
+		} catch (Error& e) {
+			err = e;
+		}
+		co_await tr->onError(err);
+	}
+	if (useRangeFileRestore || bulkDumpJobId.empty()) {
+		co_return;
+	}
+
+	Error cancelError;
+	try {
+		co_await cancelBulkLoadJob(cx, UID::fromString(bulkDumpJobId));
+	} catch (Error& e) {
+		cancelError = e;
+	}
+	// bulkload_task_outdated means the job now running is another one, which is not ours to cancel.
+	if (cancelError.isValid() && cancelError.code() != error_code_bulkload_task_outdated) {
+		throw cancelError;
+	}
+	if (originalBulkLoadMode != 1) {
+		co_await setBulkLoadMode(cx, originalBulkLoadMode);
+	}
+}
+
 Future<ERestoreState> abortRestore(Database cx, Key tagName) {
 	auto tr = makeReference<ReadYourWritesTransaction>(cx);
+	UID restoreUid;
 
 	while (true) {
 		Error err;
@@ -7284,6 +7327,8 @@ Future<ERestoreState> abortRestore(Database cx, Key tagName) {
 			if (estate != ERestoreState::ABORTED) {
 				co_return estate;
 			}
+			Optional<UidAndAbortedFlagT> current = co_await makeRestoreTag(tagName.toString()).get(tr);
+			restoreUid = current.get().first;
 			co_await tr->commit();
 			break;
 		} catch (Error& e) {
@@ -7291,6 +7336,8 @@ Future<ERestoreState> abortRestore(Database cx, Key tagName) {
 		}
 		co_await tr->onError(err);
 	}
+
+	co_await cancelBulkLoadOfRestore(cx, restoreUid);
 
 	tr = makeReference<ReadYourWritesTransaction>(cx);
 
