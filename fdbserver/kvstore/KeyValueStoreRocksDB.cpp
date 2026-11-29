@@ -1379,6 +1379,68 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 			a.done.send(Void());
 		}
 
+		struct AddToPendingSSTFilesAction : TypedAction<Writer, AddToPendingSSTFilesAction> {
+			AddToPendingSSTFilesAction(std::string pathPrefix, Standalone<VectorRef<KeyValueRef>> kvs)
+			  : pathPrefix(std::move(pathPrefix)), kvs(std::move(kvs)) {}
+
+			double getTimeEstimate() const override { return SERVER_KNOBS->COMMIT_TIME_ESTIMATE; }
+
+			const std::string pathPrefix;
+			const Standalone<VectorRef<KeyValueRef>> kvs; // One block of key-values.
+			ThreadReturnPromise<Void> done;
+		};
+
+		void action(AddToPendingSSTFilesAction& a) {
+			auto it = pendingSSTFiles.find(a.pathPrefix);
+			if (it == pendingSSTFiles.end()) {
+				// First block for this prefix: create an empty builder for it.
+				it = pendingSSTFiles
+				         .try_emplace(a.pathPrefix,
+				                      sharedState->getOptions(),
+				                      cf,
+				                      a.pathPrefix,
+				                      sharedState->getCfOptions().target_file_size_base)
+				         .first;
+			}
+			// Write the block into this prefix's current file. If that file is already the target size, the builder
+			// finishes it and starts the next one.
+			rocksdb::Status s = it->second.add(a.kvs);
+			if (!s.ok()) {
+				logRocksDBError(id, s, "AddToPendingSSTFiles");
+				a.done.sendError(statusToError(s));
+				return;
+			}
+			a.done.send(Void());
+		}
+
+		struct AbortPendingSSTFilesAction : TypedAction<Writer, AbortPendingSSTFilesAction> {
+			explicit AbortPendingSSTFilesAction(std::string pathPrefix) : pathPrefix(std::move(pathPrefix)) {}
+
+			double getTimeEstimate() const override { return SERVER_KNOBS->COMMIT_TIME_ESTIMATE; }
+
+			const std::string pathPrefix;
+			ThreadReturnPromise<Void> done;
+		};
+
+		void action(AbortPendingSSTFilesAction& a) {
+			deletePendingSSTFiles(a.pathPrefix);
+			a.done.send(Void());
+		}
+
+		// Deletes the pending SST files under `pathPrefix`, if any, and removes them from pendingSSTFiles. A file that
+		// can't be deleted is only logged.
+		void deletePendingSSTFiles(std::string pathPrefix) {
+			auto it = pendingSSTFiles.find(pathPrefix);
+			if (it == pendingSSTFiles.end()) {
+				return;
+			}
+			rocksdb::Status s = it->second.abort();
+			pendingSSTFiles.erase(it);
+			if (!s.ok()) {
+				logRocksDBError(id, s, "DeletePendingSSTFiles", SevWarnAlways);
+			}
+		}
+
 		struct OpenAction : TypedAction<Writer, OpenAction> {
 			std::string path;
 			ThreadReturnPromise<Void> done;
@@ -1614,6 +1676,9 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 		};
 		void action(CloseAction& a) {
 			readIterPool.reset();
+			while (!pendingSSTFiles.empty()) {
+				deletePendingSSTFiles(pendingSSTFiles.begin()->first);
+			}
 			if (db == nullptr) {
 				a.done.send(Void());
 				return;
@@ -1660,6 +1725,8 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 		std::shared_ptr<ReadIteratorPool> readIterPool;
 		std::shared_ptr<PerfContextMetrics> perfContextMetrics;
 		int threadIndex;
+		// Pending SST files by path prefix. Only used on the writer thread.
+		std::unordered_map<std::string, RocksDBRangeTransfer::IngestSSTFileSetBuilder> pendingSSTFiles;
 
 		// ThreadReturnPromiseStream pair.first stores the histogram name and
 		// pair.second stores the corresponding measured latency (seconds)
@@ -2616,6 +2683,20 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 
 	Future<Void> deleteFilesInRange(KeyRangeRef range) override {
 		auto a = new Writer::DeleteFilesInRangeAction(range);
+		auto res = a->done.getFuture();
+		writeThread->post(a);
+		return res;
+	}
+
+	Future<Void> addToPendingSSTFiles(std::string pathPrefix, Standalone<VectorRef<KeyValueRef>> kvs) override {
+		auto a = new Writer::AddToPendingSSTFilesAction(std::move(pathPrefix), std::move(kvs));
+		auto res = a->done.getFuture();
+		writeThread->post(a);
+		return res;
+	}
+
+	Future<Void> abortPendingSSTFiles(std::string pathPrefix) override {
+		auto a = new Writer::AbortPendingSSTFilesAction(std::move(pathPrefix));
 		auto res = a->done.getFuture();
 		writeThread->post(a);
 		return res;

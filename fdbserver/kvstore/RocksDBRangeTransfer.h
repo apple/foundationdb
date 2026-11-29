@@ -128,8 +128,8 @@ private:
 // Builds several SST files from key-values given in increasing key order. Before each block, it checks the current
 // file: if it is already `targetFileBytes` or bigger, it finishes that file and starts a new one. So a file can be at
 // most about one block bigger than `targetFileBytes`.
-// Files are named "<basePath>.0", "<basePath>.1", and so on. Like IngestSSTFileBuilder, use it on the RocksDB writer
-// thread.
+// Files are named "<pathPrefix>.0", "<pathPrefix>.1", and so on. Like IngestSSTFileBuilder, use it on the RocksDB
+// writer thread.
 class IngestSSTFileSetBuilder {
 public:
 	struct FileInfo {
@@ -143,9 +143,9 @@ public:
 	// A targetFileBytes of 0 means: put everything in one file.
 	IngestSSTFileSetBuilder(const rocksdb::Options& options,
 	                        rocksdb::ColumnFamilyHandle* cf,
-	                        std::string basePath,
+	                        std::string pathPrefix,
 	                        uint64_t targetFileBytes)
-	  : options(options), cf(cf), basePath(std::move(basePath)), targetFileBytes(targetFileBytes) {}
+	  : options(options), cf(cf), pathPrefix(std::move(pathPrefix)), targetFileBytes(targetFileBytes) {}
 
 	// Adds a block of key-values. Keys must be strictly increasing, within the block and across calls.
 	rocksdb::Status add(VectorRef<KeyValueRef> kvs);
@@ -165,7 +165,7 @@ private:
 
 	const rocksdb::Options options;
 	rocksdb::ColumnFamilyHandle* const cf;
-	const std::string basePath;
+	const std::string pathPrefix;
 	const uint64_t targetFileBytes;
 	std::unique_ptr<IngestSSTFileBuilder> current; // The file being written now, if any.
 	std::vector<FileInfo> files; // Finished files.
