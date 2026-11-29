@@ -4611,9 +4611,12 @@ struct BulkLoadRestoreTaskFunc : RestoreTaskFuncBase {
 
 				// Verify BulkDump dataset completeness before proceeding
 				bool datasetComplete = co_await verifyBulkDumpDatasetCompleteness(bcRef, bulkDumpJobId);
+				if (g_network->isSimulated() && CLIENT_KNOBS->BULKLOAD_RESTORE_SIM_INCOMPLETE_DATASET) {
+					datasetComplete = false;
+				}
 				if (!datasetComplete) {
 					// Dataset is incomplete - abort the restore permanently
-					TraceEvent(SevError, "BulkLoadRestoreDatasetIncomplete")
+					TraceEvent(SevWarnAlways, "BulkLoadRestoreDatasetIncomplete")
 					    .detail("RestoreUID", restore.getUid())
 					    .detail("BulkDumpJobId", bulkDumpJobId)
 					    .detail("BackupUrl", backupUrl)
