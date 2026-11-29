@@ -4618,17 +4618,10 @@ struct BulkLoadRestoreTaskFunc : RestoreTaskFuncBase {
 					    .detail("BulkDumpJobId", bulkDumpJobId)
 					    .detail("BackupUrl", backupUrl)
 					    .detail("Action", "Aborting restore - bulkdump dataset is incomplete");
-					co_await restore.logError(
+					co_await abortBulkLoadRestore(
 					    cx,
-					    restore_missing_data(),
-					    "BulkLoad restore failed: bulkdump dataset incomplete; retry with --mode rangefile",
-					    nullptr);
-					// Abort the restore by setting state to ABORTED
-					auto abortTr = makeReference<ReadYourWritesTransaction>(cx);
-					abortTr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-					abortTr->setOption(FDBTransactionOptions::LOCK_AWARE);
-					restore.stateEnum().set(abortTr, ERestoreState::ABORTED);
-					co_await abortTr->commit();
+					    restore,
+					    "BulkLoad restore failed: bulkdump dataset incomplete; retry with --mode rangefile");
 					throw restore_missing_data();
 				}
 				TraceEvent("BulkLoadRestoreDatasetVerified")
