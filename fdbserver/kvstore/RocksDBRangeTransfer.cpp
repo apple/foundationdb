@@ -132,7 +132,7 @@ rocksdb::Status IngestSSTFileSetBuilder::add(VectorRef<KeyValueRef> kvs) {
 		}
 	}
 	if (!current) {
-		current = std::make_unique<IngestSSTFileBuilder>(options, cf, basePath + "." + std::to_string(files.size()));
+		current = std::make_unique<IngestSSTFileBuilder>(options, cf, pathPrefix + "." + std::to_string(files.size()));
 	}
 	return current->add(kvs);
 }
@@ -157,6 +157,7 @@ rocksdb::Status IngestSSTFileSetBuilder::finishCurrentFile() {
 
 rocksdb::Status IngestSSTFileSetBuilder::abort() {
 	std::vector<std::string> paths;
+	paths.reserve(files.size() + 1); // The finished files, plus the current one.
 	for (const FileInfo& file : files) {
 		paths.push_back(file.path);
 	}
