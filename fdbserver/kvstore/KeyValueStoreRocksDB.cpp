@@ -1733,6 +1733,43 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 		ThreadReturnPromiseStream<std::pair<std::string, double>>* metricPromiseStream;
 	};
 
+	// Runs compactions that FDB starts itself, using RocksDB::CompactFiles. For example, splitting a last-level file so
+	// that SST files can be ingested into the last level.
+	struct CompactionWorker : IThreadPoolReceiver {
+		CompactionWorker(DB& db, CF& cf, UID id) : db(db), cf(cf), id(id) {}
+
+		void init() override {}
+
+		struct SplitForIngestAction : TypedAction<CompactionWorker, SplitForIngestAction> {
+			explicit SplitForIngestAction(KeyRangeRef range) : range(range) {}
+			double getTimeEstimate() const override { return SERVER_KNOBS->COMMIT_TIME_ESTIMATE; }
+			const KeyRange range; // Copied, so the action owns it.
+			ThreadReturnPromise<bool> done; // Whether a last-level file was rewritten.
+		};
+
+		void action(SplitForIngestAction& a) {
+			std::optional<std::string> fileName = RocksDBRangeTransfer::findLastLevelFileToSplit(db, cf, a.range);
+			if (!fileName.has_value()) {
+				// Nothing to split: no last-level file covers the range, or a file has a key inside the range.
+				a.done.send(false);
+				return;
+			}
+			rocksdb::Status s = RocksDBRangeTransfer::rewriteLastLevelFile(db, cf, *fileName);
+			if (!s.ok()) {
+				// The file wasn't split. Expected sometimes, for example when RocksDB is already compacting the file.
+				// The caller then ingests without the split, at whatever level RocksDB picks (the fallback).
+				logRocksDBError(id, s, "RewriteLastLevelFile", SevWarn);
+				a.done.send(false);
+				return;
+			}
+			a.done.send(true);
+		}
+
+		DB& db;
+		CF& cf;
+		UID id;
+	};
+
 	struct Reader : IThreadPoolReceiver {
 		UID id;
 		DB& db;
@@ -2113,9 +2150,12 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 		if (g_network->isSimulated()) {
 			writeThread = CoroThreadPool::createThreadPool();
 			readThreads = CoroThreadPool::createThreadPool();
+			compactionThread = CoroThreadPool::createThreadPool();
 		} else {
 			writeThread = createGenericThreadPool(/*stackSize=*/0, SERVER_KNOBS->ROCKSDB_WRITER_THREAD_PRIORITY);
 			readThreads = createGenericThreadPool(/*stackSize=*/0, SERVER_KNOBS->ROCKSDB_READER_THREAD_PRIORITY);
+			compactionThread =
+			    createGenericThreadPool(/*stackSize=*/0, SERVER_KNOBS->ROCKSDB_COMPACTION_THREAD_PRIORITY);
 		}
 		if (SERVER_KNOBS->ROCKSDB_HISTOGRAMS_SAMPLE_RATE > 0) {
 			collection = actorCollection(addActor.getFuture());
@@ -2154,6 +2194,7 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 			               SERVER_KNOBS->ROCKSDB_HISTOGRAMS_SAMPLE_RATE > 0 ? metricPromiseStreams[i].get() : nullptr),
 			    "fdb-rocksdb-re");
 		}
+		compactionThread->addThread(new CompactionWorker(db, defaultFdbCF, id), "fdb-rocksdb-sp");
 	}
 
 	Future<Void> updateHistogram(ThreadFutureStream<std::pair<std::string, double>> metricFutureStream) {
@@ -2254,6 +2295,7 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 		self->metrics.reset();
 
 		co_await self->readThreads->stop();
+		co_await self->compactionThread->stop();
 		self->readIterPool.reset();
 		auto a = new Writer::CloseAction(self->path, deleteOnClose);
 		auto f = a->done.getFuture();
@@ -2411,6 +2453,46 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 				++deleteRangesPerCommit;
 			}
 		}
+	}
+
+	// Clears `range` only if it has a key that exists in this batch, in the commit running now, or in RocksDB.
+	// Why not just call clear(): even if none of those three places has any key in the range, clear() can still write
+	// a range tombstone. The tombstone sits in the memtable, so before ingesting, RocksDB flushes it to an L0 file.
+	// L0 then has something in the range, so RocksDB puts the ingested files (the new data) in L0, above it, instead of
+	// the last level.
+	bool clearIfNotEmpty(KeyRangeRef range) override {
+		// keysSet and previousCommitKeysSet only track writes when this knob is on. Without them, we can't tell whether
+		// this batch or the commit running now has a key in the range (those keys haven't reached RocksDB yet), so we
+		// always clear.
+		if (!SERVER_KNOBS->ROCKSDB_SINGLEKEY_DELETES_ON_CLEARRANGE) {
+			clear(range, nullptr);
+			return true;
+		}
+		auto hasKeyIn = [&](const std::set<Key>& keys) {
+			auto it = keys.lower_bound(range.begin);
+			return it != keys.end() && *it < range.end;
+		};
+		// Keys written in this batch, or in the commit running now, haven't reached RocksDB yet.
+		bool hasKeys = hasKeyIn(keysSet) || hasKeyIn(previousCommitKeysSet);
+		if (!hasKeys) {
+			// Check whether RocksDB has a key in the range.
+			rocksdb::ReadOptions readOptions = sharedState->getReadOptions();
+			readOptions.fill_cache = false;
+			auto beginSlice = toSlice(range.begin);
+			auto endSlice = toSlice(range.end);
+			readOptions.iterate_lower_bound = &beginSlice;
+			readOptions.iterate_upper_bound = &endSlice;
+			auto cursor = std::unique_ptr<rocksdb::Iterator>(db->NewIterator(readOptions, defaultFdbCF));
+			cursor->Seek(beginSlice);
+			// A read error counts as having keys, so we clear to be safe.
+			hasKeys = cursor->Valid() || !cursor->status().ok();
+		}
+		if (!hasKeys) {
+			// No key in the range anywhere, so there's nothing to clear.
+			return false;
+		}
+		clear(range, nullptr);
+		return true;
 	}
 
 	static bool overloaded(const uint64_t estPendCompactBytes, const uint64_t numImmutableMemtables) {
@@ -2702,6 +2784,16 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 		return res;
 	}
 
+	// Splits the last-level file that covers `range`, if any, on our fdb-rocksdb-sp thread (compactionThread).
+	// Returns whether a file was split. The caller must add the ingest begin key to the partitioner factory before
+	// calling this; without it, RocksDB::CompactFiles rewrites the file but doesn't split it.
+	Future<bool> splitForIngest(KeyRangeRef range) {
+		auto a = new CompactionWorker::SplitForIngestAction(range);
+		auto res = a->done.getFuture();
+		compactionThread->post(a);
+		return res;
+	}
+
 	DB db = nullptr;
 	std::shared_ptr<SharedRocksDBState> sharedState;
 	std::shared_ptr<PerfContextMetrics> perfContextMetrics;
@@ -2710,6 +2802,7 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 	UID id;
 	Reference<IThreadPool> writeThread;
 	Reference<IThreadPool> readThreads;
+	Reference<IThreadPool> compactionThread;
 	std::shared_ptr<RocksDBErrorListener> errorListener;
 	std::shared_ptr<RocksDBEventListener> eventListener;
 	Future<Void> errorFuture;
