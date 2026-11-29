@@ -170,6 +170,12 @@ public:
 	// still running, the data it writes is deleted too.
 	virtual Future<Void> abortPendingSSTFiles(std::string pathPrefix) { throw not_implemented(); }
 
+	// Clears `range` like clear(). Returns whether it wrote a clear.
+	virtual bool clearIfNotEmpty(KeyRangeRef range) {
+		clear(range);
+		return true;
+	}
+
 	/*
 	Concurrency contract
 	    Causal consistency:
