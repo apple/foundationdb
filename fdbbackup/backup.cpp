@@ -2641,6 +2641,22 @@ std::pair<Version, Version> getMaxMinRestorableVersions(const BackupDescription&
 	return std::make_pair(maxRestorableVersion, minRestorableVersion);
 }
 
+// A bulkdump snapshot is not a range file snapshot, so only ask for one when there is no range file set to restore
+// from.
+Future<Optional<RestorableFileSet>> getRestoreSetForQuery(Reference<IBackupContainer> bc,
+                                                          Version targetVersion,
+                                                          VectorRef<KeyRangeRef> keyRangesFilter,
+                                                          bool logsOnly = false,
+                                                          Version beginVersion = -1) {
+	Optional<RestorableFileSet> fileSet =
+	    co_await bc->getRestoreSet(targetVersion, keyRangesFilter, logsOnly, beginVersion);
+	if (!fileSet.present()) {
+		fileSet =
+		    co_await bc->getRestoreSet(targetVersion, keyRangesFilter, logsOnly, beginVersion, /*useBulkDump=*/true);
+	}
+	co_return fileSet;
+}
+
 // If restoreVersion is invalidVersion or latestVersion, use the maximum or minimum restorable version respectively for
 // selected key ranges. If restoreTimestamp is specified, any specified restoreVersion will be overridden to the version
 // resolved to that timestamp.
@@ -2730,7 +2746,7 @@ Future<int> queryBackup(const char* name,
 		if (snapshotVersion != invalidVersion) {
 			// When a snapshot version is specified, we will first get a restore set using the latest snapshot file to
 			// restore to the snapshot version. After snapshot version, we will only use mutation logs to restore.
-			fileSet = co_await bc->getRestoreSet(snapshotVersion, keyRangesFilter);
+			fileSet = co_await getRestoreSetForQuery(bc, snapshotVersion, keyRangesFilter);
 			if (fileSet.present()) {
 				result["snapshot_version"] = fileSet.get().targetVersion;
 				for (const auto& rangeFile : fileSet.get().ranges) {
@@ -2775,14 +2791,18 @@ Future<int> queryBackup(const char* name,
 			}
 
 			// We only need to know all the mutation logs from `snapshotVersion` to `restoreVersion`.
-			fileSet = co_await bc->getRestoreSet(restoreVersion, keyRangesFilter, /*logsOnly=*/true, snapshotVersion);
+			fileSet =
+			    co_await getRestoreSetForQuery(bc, restoreVersion, keyRangesFilter, /*logsOnly=*/true, snapshotVersion);
 		} else {
 			// When a snapshot version is not specified, we use the latest snapshot to restore to the `restoreVersion`.
-			fileSet = co_await bc->getRestoreSet(restoreVersion, keyRangesFilter);
+			fileSet = co_await getRestoreSetForQuery(bc, restoreVersion, keyRangesFilter);
 		}
 
 		if (fileSet.present()) {
 			result["restore_version"] = fileSet.get().targetVersion;
+			if (!fileSet.get().bulkDumpJobId.empty()) {
+				result["bulkdump_job_id"] = fileSet.get().bulkDumpJobId;
+			}
 			for (const auto& rangeFile : fileSet.get().ranges) {
 				JsonBuilderObject object;
 				object["file_name"] = rangeFile.fileName;

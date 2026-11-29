@@ -951,6 +951,8 @@ public:
 				if (job.empty()) {
 					continue;
 				}
+				// A plain bulkdump snapshot's file name carries no type, so only its manifest says what it is.
+				s.snapshotType = "bulkdump";
 				auto batches = co_await BackupContainerFileSystem::readBulkDumpRanges(bc, job);
 				auto bounds = std::minmax_element(
 				    batches.begin(), batches.end(), [](const auto& a, const auto& b) { return a.version < b.version; });
