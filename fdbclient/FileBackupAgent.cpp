@@ -4218,8 +4218,14 @@ struct BulkDumpTaskFunc : BackupTaskFuncBase {
 
 		// Set bulkDumpSnapshotEndVersion to track that BulkDump data is available
 		// This is used by getLatestRestorableVersion() for mode=BOTH to ensure both
-		// rangefile and bulkdump data exist before marking backup as restorable
-		config.bulkDumpSnapshotEndVersion().set(tr, snapshotVersion);
+		// rangefile and bulkdump data exist before marking backup as restorable.
+		// Only the first snapshot sets it, as firstSnapshotEndVersion is on the rangefile path: it is the point
+		// the logs must pass for the backup to be restorable, and a later snapshot moving it forward would make
+		// a restorable backup report that it is not until the logs catch up.
+		Optional<Version> bulkDumpSnapshotEnd = co_await config.bulkDumpSnapshotEndVersion().get(tr);
+		if (!bulkDumpSnapshotEnd.present()) {
+			config.bulkDumpSnapshotEndVersion().set(tr, snapshotVersion);
+		}
 
 		// CRITICAL: Set bulkDumpJobId on the backup CONFIG so that status checks
 		// and restore operations can find it. Without this, the backup status shows

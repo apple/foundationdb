@@ -454,6 +454,33 @@ struct BackupS3BlobCorrectnessWorkload : TestWorkload {
 
 	// Retargets whichever bulkdump snapshot is in flight and checks the job really carries the new target end. A job
 	// that ends before it can be read back says nothing, so it waits for the next one.
+	// A later snapshot must not move the version the logs have to pass before the backup is restorable: it is the
+	// end of the first snapshot, as on the rangefile path. Moving it makes a restorable backup report that it is not.
+	static Future<Void> verifyRestorablePointKept(Database cx, std::string tag) {
+		auto tr = makeReference<ReadYourWritesTransaction>(cx);
+		while (true) {
+			Error err;
+			try {
+				tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+				tr->setOption(FDBTransactionOptions::LOCK_AWARE);
+				Optional<UidAndAbortedFlagT> uidAndAbortedFlag = co_await makeBackupTag(tag).get(tr);
+				ASSERT(uidAndAbortedFlag.present());
+				BackupConfig config(uidAndAbortedFlag.get().first);
+				Optional<Version> first = co_await config.firstSnapshotEndVersion().get(tr);
+				Optional<Version> bulkDump = co_await config.bulkDumpSnapshotEndVersion().get(tr);
+				if (!first.present() || !bulkDump.present() || first.get() != bulkDump.get()) {
+					TraceEvent(SevError, "BS3BCW_RestorablePointMoved")
+					    .detail("FirstSnapshotEnd", first.orDefault(-1))
+					    .detail("BulkDumpSnapshotEnd", bulkDump.orDefault(-1));
+				}
+				co_return;
+			} catch (Error& e) {
+				err = e;
+			}
+			co_await tr->onError(err);
+		}
+	}
+
 	static Future<Void> verifyActiveIntervalRetarget(Database cx,
 	                                                 FileBackupAgent* backupAgent,
 	                                                 std::string tag,
@@ -830,6 +857,10 @@ struct BackupS3BlobCorrectnessWorkload : TestWorkload {
 				co_await delay(5.0);
 			}
 			co_await retargetCheck;
+			// In mode 2 firstSnapshotEndVersion belongs to the rangefile snapshot, so only mode 1 can compare the two.
+			if (snapshotMode == 1 && minBulkDumpSnapshots > 1) {
+				co_await verifyRestorablePointKept(cx, tag.toString());
+			}
 			TraceEvent("BS3BCW_DoBackupStopDifferential", randomID).detail("Tag", printable(tag));
 			// A discontinued backup stops at the version its log copy has reached, so let it catch up first.
 			co_await validation.waitForBackupToCover(cx, backupAgent, tag.toString());
