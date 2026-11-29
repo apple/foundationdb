@@ -150,24 +150,25 @@ public:
 	virtual Future<Void> deleteFilesInRange(KeyRangeRef range) { return Void(); }
 
 	// Pending SST file APIs: SST files are written outside the store, then added to the store in one step.
-	// Returns true if the store implements the pending SST file calls below.
+	// `pathPrefix` names one set of pending files: the store writes them at "<pathPrefix>.0", "<pathPrefix>.1", and so
+	// on. Returns true if the store implements the pending SST file calls below.
 	virtual bool supportsPendingSSTIngestion() const { return false; }
 
-	// Writes key-values into the pending SST files under `basePath`, creating them as needed. Keys must be strictly
-	// increasing, within one call and across calls for the same `basePath`. Reads from the store don't return these
+	// Writes key-values into the pending SST files under `pathPrefix`, creating them as needed. Keys must be strictly
+	// increasing, within one call and across calls for the same `pathPrefix`. Reads from the store don't return these
 	// key-values until ingestPendingSSTFiles() adds them.
-	virtual Future<Void> addToPendingSSTFiles(std::string basePath, Standalone<VectorRef<KeyValueRef>> kvs) {
+	virtual Future<Void> addToPendingSSTFiles(std::string pathPrefix, Standalone<VectorRef<KeyValueRef>> kvs) {
 		throw not_implemented();
 	}
 
-	// Adds all the data in the pending SST files under `basePath` to the store in one step, and removes those files.
+	// Adds all the data in the pending SST files under `pathPrefix` to the store in one step, and removes those files.
 	// Commit any earlier writes to the same keys first, such as a clear: writes that aren't committed yet are applied
 	// after this, so they would hide the ingested data.
-	virtual Future<Void> ingestPendingSSTFiles(std::string basePath) { throw not_implemented(); }
+	virtual Future<Void> ingestPendingSSTFiles(std::string pathPrefix) { throw not_implemented(); }
 
-	// Deletes the pending SST files under `basePath`, if any. If an addToPendingSSTFiles() call for `basePath` is
+	// Deletes the pending SST files under `pathPrefix`, if any. If an addToPendingSSTFiles() call for `pathPrefix` is
 	// still running, the data it writes is deleted too.
-	virtual Future<Void> abortPendingSSTFiles(std::string basePath) { throw not_implemented(); }
+	virtual Future<Void> abortPendingSSTFiles(std::string pathPrefix) { throw not_implemented(); }
 
 	/*
 	Concurrency contract
