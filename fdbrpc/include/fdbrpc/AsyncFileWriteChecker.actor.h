@@ -76,9 +76,10 @@ public:
 	Future<Void> truncate(int64_t size) override {
 		auto self = Reference<AsyncFileWriteChecker>::addRef(this);
 		return map(m_f->truncate(size), [self, size](Void r) {
+			// pages start at 1, so maxFullPage is the last full page still in the file; remove only the pages after it
 			int maxFullPage = size / checksumHistoryPageSize;
 			int oldSize = self->lru.size();
-			self->lru.truncate(maxFullPage);
+			self->lru.truncate(maxFullPage + 1);
 			checksumHistoryBudget.get() += oldSize - self->lru.size();
 			return r;
 		});
@@ -135,11 +136,12 @@ public:
 
 		void truncate(uint32_t page) {
 			auto it = keyToStep.lower_bound(page);
-			// iterate through keyToStep, to find corresponding entries in stepToKey
+			// iterate through keyToStep, and remove each page from all three maps
 			while (it != keyToStep.end()) {
 				uint64_t step = it->second;
 				auto next = it;
 				next++;
+				pageContents.erase(it->first);
 				keyToStep.erase(it);
 				stepToKey.erase(step);
 				it = next;
