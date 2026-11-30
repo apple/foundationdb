@@ -199,6 +199,8 @@ public:
 		pageBuffer = allocateFast4kAligned(checksumHistoryPageSize);
 		totalCheckedSucceed = 0;
 		totalCheckedFail = 0;
+		// nothing has been synced yet, so no page can be checked until the first sync
+		syncedTime = 0;
 		lru = LRU(m_f->getFilename());
 		checksumWorker = AsyncFileWriteChecker::sweep(this);
 		checksumLogger = runChecksumLogger(this);
@@ -207,6 +209,16 @@ public:
 	~AsyncFileWriteChecker() override {
 		checksumHistoryBudget.get() += lru.size();
 		freeFast4kAligned(checksumHistoryPageSize, pageBuffer);
+	}
+
+	// for tests
+	uint64_t getTotalCheckedFail() const { return totalCheckedFail; }
+	uint64_t getTotalCheckedSucceed() const { return totalCheckedSucceed; }
+	// for tests: unit tests run with PAGE_WRITE_CHECKSUM_HISTORY = 0, so make room to track some pages
+	static void ensureChecksumHistoryBudgetForTest(int pages) {
+		if (!checksumHistoryBudget.present() || checksumHistoryBudget.get() < pages) {
+			checksumHistoryBudget = pages;
+		}
 	}
 
 private:
@@ -301,6 +313,14 @@ private:
 		}
 	}
 
+	// stop tracking a page and give its budget unit back
+	void forgetPage(uint32_t page) {
+		if (lru.exist(page)) {
+			lru.remove(page);
+			checksumHistoryBudget.get() += 1;
+		}
+	}
+
 	// Update or check checksum(s) in history for any full pages covered by this operation
 	// return the updated pages when updateChecksum is true
 	std::vector<uint32_t> updateChecksumHistory(bool updateChecksum, int64_t offset, int len, uint8_t* buf) {
@@ -317,6 +337,21 @@ private:
 		}
 		uint32_t startPage = page;
 		uint32_t pageEnd = (offset + len) / checksumHistoryPageSize + 1; // Last page plus 1 (pages start at 1)
+		if (updateChecksum && len > 0) {
+			// If a write changes only part of a page, the checksum saved for that page still describes the old
+			// content. It can't be updated here, because the write doesn't have the rest of the page (that part is
+			// only on disk). Checking the old checksum later would report a lost write that never happened, so stop
+			// tracking the first page when the write starts in the middle of it, and the last page when the write
+			// ends in the middle of it. The page is tracked again the next time a write covers all of it.
+			// For example, SQLite's WAL file has a 32-byte header and 4120-byte frames, which don't line up with
+			// 4 KB pages.
+			if (slack != 0) {
+				forgetPage(offset / checksumHistoryPageSize + 1);
+			}
+			if ((offset + len) % checksumHistoryPageSize != 0) {
+				forgetPage((offset + len - 1) / checksumHistoryPageSize + 1);
+			}
+		}
 		while (page < pageEnd) {
 			uint32_t checksum = crc32c_append(0xab12fd93, start, checksumHistoryPageSize);
 #if VALGRIND
