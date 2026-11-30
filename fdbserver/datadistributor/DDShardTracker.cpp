@@ -430,8 +430,7 @@ void executeShardSplit(DataDistributionTracker* self,
 	auto s = describeSplit(keys, splitKeys);
 	TraceEvent(SevInfo, "ExecutingShardSplit").suppressFor(0.5).detail("Splitting", s).detail("NumShards", numShards);
 
-	// The queue can't deal with RelocateShard requests which split an existing shard into three pieces, so
-	// we have to send the unskipped ranges in this order (nibbling in from the edges of the old range)
+	// Work in from the edges so each request leaves at most one remainder of the old range.
 	for (int i = 0; i < skipRange; i++)
 		restartShardTrackers(self, KeyRangeRef(splitKeys[i], splitKeys[i + 1]));
 	restartShardTrackers(self, KeyRangeRef(splitKeys[skipRange], splitKeys[skipRange + 1]));
