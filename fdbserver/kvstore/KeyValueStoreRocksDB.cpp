@@ -1441,6 +1441,67 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 			}
 		}
 
+		struct IngestAttemptResult {
+			bool ingested = false;
+			KeyRange range; // The keys the pending files cover. Set only when not ingested.
+		};
+
+		struct IngestPendingSSTFilesAction : TypedAction<Writer, IngestPendingSSTFilesAction> {
+			IngestPendingSSTFilesAction(std::string pathPrefix, bool lastLevelOnly)
+			  : pathPrefix(std::move(pathPrefix)), lastLevelOnly(lastLevelOnly) {}
+
+			double getTimeEstimate() const override { return SERVER_KNOBS->COMMIT_TIME_ESTIMATE; }
+
+			const std::string pathPrefix;
+			const bool lastLevelOnly;
+			ThreadReturnPromise<IngestAttemptResult> done;
+		};
+
+		void action(IngestPendingSSTFilesAction& a) {
+			auto it = pendingSSTFiles.find(a.pathPrefix);
+			if (it == pendingSSTFiles.end()) {
+				// Nothing was written for this prefix, so there's nothing to ingest.
+				a.done.send(IngestAttemptResult{ true, KeyRange() });
+				return;
+			}
+			RocksDBRangeTransfer::IngestSSTFileSetBuilder& builder = it->second;
+			rocksdb::Status s = builder.finish();
+			if (!s.ok()) {
+				logRocksDBError(id, s, "FinishPendingSSTFiles");
+				deletePendingSSTFiles(a.pathPrefix);
+				a.done.sendError(statusToError(s));
+				return;
+			}
+			std::vector<std::string> paths;
+			paths.reserve(builder.getFiles().size());
+			for (const auto& file : builder.getFiles()) {
+				paths.push_back(file.path);
+			}
+			RocksDBRangeTransfer::IngestSSTOptions options;
+			options.verifyChecksums = false; // The files were just written on this server.
+			options.lastLevelOnly = a.lastLevelOnly;
+			s = RocksDBRangeTransfer::ingestSSTFiles(db, cf, paths, options);
+			if (a.lastLevelOnly && s.IsTryAgain()) {
+				// RocksDB adds none of the files when at least one of them doesn't fit in the last level. The files
+				// stay pending, so the caller can split and try again.
+				const auto& files = builder.getFiles();
+				a.done.send(IngestAttemptResult{
+				    false, KeyRangeRef(StringRef(files.front().firstKey), keyAfter(StringRef(files.back().lastKey))) });
+				return;
+			}
+			if (!s.ok()) {
+				logRocksDBError(id, s, "IngestPendingSSTFiles");
+				deletePendingSSTFiles(a.pathPrefix);
+				a.done.sendError(statusToError(s));
+				return;
+			}
+			// The files are now part of the database.
+			pendingSSTFiles.erase(it);
+			// Pooled iterators hold snapshots taken before the files were ingested.
+			readIterPool->update();
+			a.done.send(IngestAttemptResult{ true, KeyRange() });
+		}
+
 		struct OpenAction : TypedAction<Writer, OpenAction> {
 			std::string path;
 			ThreadReturnPromise<Void> done;
@@ -2791,6 +2852,14 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 		auto a = new CompactionWorker::SplitForIngestAction(range);
 		auto res = a->done.getFuture();
 		compactionThread->post(a);
+		return res;
+	}
+
+	// Makes one attempt to ingest the pending SST files under `pathPrefix`, on the writer thread.
+	Future<Writer::IngestAttemptResult> ingestPendingSSTFilesAttempt(std::string pathPrefix, bool lastLevelOnly) {
+		auto a = new Writer::IngestPendingSSTFilesAction(std::move(pathPrefix), lastLevelOnly);
+		auto res = a->done.getFuture();
+		writeThread->post(a);
 		return res;
 	}
 
