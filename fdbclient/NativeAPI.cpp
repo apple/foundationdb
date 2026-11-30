@@ -5888,7 +5888,59 @@ double ClientTagThrottleData::throttleDuration() const {
 		return std::max(0.0, expiration - now());
 	}
 
-	return std::min(expiration - now(), capacity / tpsRate);
+	return std::min(expiration - now(), (1.0 - capacity) / tpsRate);
+}
+
+TEST_CASE("/fdbclient/NativeAPI/ClientTagThrottleData/throttleDuration") {
+	auto near = [](double a, double b) { return std::abs(a - b) < 1e-9; };
+	const double window = CLIENT_KNOBS->TAG_THROTTLE_SMOOTHING_WINDOW;
+	const double expiration = now() + 100.0;
+
+	{
+		const double tpsRate = 20.0 / window;
+		ClientTagThrottleData data(ClientTagThrottleLimits(tpsRate, expiration));
+		ASSERT_EQ(data.throttleDuration(), 0.0);
+
+		data.addReleased(18);
+		ASSERT_EQ(data.throttleDuration(), 0.0);
+
+		data.addReleased(2);
+		ASSERT(near(data.throttleDuration(), 1.0 / tpsRate));
+
+		data.addReleased(5);
+		ASSERT(near(data.throttleDuration(), 6.0 / tpsRate));
+	}
+
+	{
+		const double highCapRate = 20.6 / window;
+		ClientTagThrottleData highCap(ClientTagThrottleLimits(highCapRate, expiration));
+		highCap.addReleased(20);
+		ASSERT(near(highCap.throttleDuration(), 0.4 / highCapRate));
+
+		const double lowCapRate = 20.2 / window;
+		ClientTagThrottleData lowCap(ClientTagThrottleLimits(lowCapRate, expiration));
+		lowCap.addReleased(20);
+		ASSERT(near(lowCap.throttleDuration(), 0.8 / lowCapRate));
+		ASSERT_GT(lowCap.throttleDuration(), highCap.throttleDuration());
+	}
+
+	{
+		ClientTagThrottleData data(ClientTagThrottleLimits(50.0 / window, expiration));
+		data.addReleased(50);
+		data.update(ClientTagThrottleLimits(10.0 / window, now() + 1.0));
+		ASSERT(near(data.throttleDuration(), 1.0));
+	}
+
+	{
+		ClientTagThrottleData zeroRate(ClientTagThrottleLimits(0.0, now() + 5.0));
+		ASSERT(near(zeroRate.throttleDuration(), 5.0));
+
+		ClientTagThrottleData expired(ClientTagThrottleLimits(10.0 / window, now()));
+		expired.addReleased(20);
+		ASSERT_EQ(expired.throttleDuration(), 0.0);
+	}
+
+	return Void();
 }
 
 uint32_t Transaction::getSize() {
