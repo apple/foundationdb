@@ -285,6 +285,12 @@ private:
 			// it has already been verified succesfully and removed by checksumWorker
 			return true;
 		}
+		// A write to this page is still in flight, so the data just read may be older than the saved checksum
+		// (for example, the sweep's read started just before the write). Don't compare now; the page is checked
+		// later, after the write finishes.
+		if (writing.find(page) != writing.end()) {
+			return false;
+		}
 		WriteInfo history = lru.find(page);
 		// only verify checksum for pages have been synced
 		if (history.timestamp < syncedTime) {
