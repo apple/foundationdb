@@ -3419,7 +3419,7 @@ Future<Key> findKey(StorageServer* data,
                     KeySelectorRef sel,
                     Version version,
                     KeyRange range,
-                    int* pOffset,
+                    int64_t* pOffset,
                     SpanContext parentSpan,
                     Optional<ReadOptions> options)
 // Attempts to find the key indicated by sel in the data at version, within range.
@@ -3440,7 +3440,8 @@ Future<Key> findKey(StorageServer* data,
 	bool forward = sel.offset > 0; // If forward, result >= sel.getKey(); else result <= sel.getKey()
 	int sign = forward ? +1 : -1;
 	bool skipEqualKey = sel.orEqual == forward;
-	int distance = forward ? sel.offset : 1 - sel.offset;
+	// A backward INT_MIN selector can leave a residual below INT_MIN on an empty shard.
+	int64_t distance = forward ? int64_t(sel.offset) : 1 - int64_t(sel.offset);
 	Span span("SS.findKey"_loc, parentSpan);
 
 	// Don't limit the number of bytes if this is a trivial key selector (there will be at most two items returned from
@@ -3455,11 +3456,12 @@ Future<Key> findKey(StorageServer* data,
 		               : SERVER_KNOBS->STORAGE_LIMIT_BYTES;
 	}
 
+	int rowLimit = static_cast<int>(std::min<int64_t>(distance + skipEqualKey, std::numeric_limits<int>::max()));
 	GetKeyValuesReply rep = co_await readRange(data,
 	                                           version,
 	                                           forward ? KeyRangeRef(sel.getKey(), range.end)
 	                                                   : KeyRangeRef(range.begin, keyAfter(sel.getKey())),
-	                                           (distance + skipEqualKey) * sign,
+	                                           rowLimit * sign,
 	                                           &maxBytes,
 	                                           span.context,
 	                                           options);
@@ -3477,7 +3479,7 @@ Future<Key> findKey(StorageServer* data,
 		ASSERT(rep.data.size() == 2 || !more);
 	}
 
-	int index = distance - 1;
+	int64_t index = distance - 1;
 	if (skipEqualKey && !rep.data.empty() && rep.data[0].key == sel.getKey())
 		++index;
 
@@ -3698,8 +3700,8 @@ Future<Void> getKeyValuesQ(StorageServer* data, GetKeyValuesRequest req)
 			throw wrong_shard_server();
 		}
 
-		int offset1 = 0;
-		int offset2{ 0 };
+		int64_t offset1 = 0;
+		int64_t offset2{ 0 };
 		Future<Key> fBegin = req.begin.isFirstGreaterOrEqual()
 		                         ? Future<Key>(req.begin.getKey())
 		                         : findKey(data, req.begin, version, shard, &offset1, span.context, req.options);
@@ -6280,8 +6282,8 @@ Future<Void> getMappedKeyValuesQ(StorageServer* data, GetMappedKeyValuesRequest 
 			throw wrong_shard_server();
 		}
 
-		int offset1 = 0;
-		int offset2{ 0 };
+		int64_t offset1 = 0;
+		int64_t offset2{ 0 };
 		Future<Key> fBegin = req.begin.isFirstGreaterOrEqual()
 		                         ? Future<Key>(req.begin.getKey())
 		                         : findKey(data, req.begin, version, shard, &offset1, span.context, req.options);
@@ -6465,8 +6467,8 @@ Future<Void> getKeyValuesStreamQ(StorageServer* data, GetKeyValuesStreamRequest 
 			throw wrong_shard_server();
 		}
 
-		int offset1 = 0;
-		int offset2{ 0 };
+		int64_t offset1 = 0;
+		int64_t offset2{ 0 };
 		Future<Key> fBegin = req.begin.isFirstGreaterOrEqual()
 		                         ? Future<Key>(req.begin.getKey())
 		                         : findKey(data, req.begin, version, shard, &offset1, span.context, req.options);
@@ -6645,7 +6647,7 @@ Future<Void> getKeyQ(StorageServer* data, GetKeyRequest req) {
 
 		KeyRange shard = getShardKeyRange(data, req.sel);
 
-		int offset{ 0 };
+		int64_t offset{ 0 };
 		Key absoluteKey = co_await findKey(data, req.sel, version, shard, &offset, req.spanContext, req.options);
 
 		data->checkChangeCounter(changeCounter,
@@ -6655,12 +6657,11 @@ Future<Void> getKeyQ(StorageServer* data, GetKeyRequest req) {
 		KeyRef k = absoluteKey;
 		KeySelector updated;
 		if (offset < 0) {
-			updated = firstGreaterOrEqual(k) +
-			          offset; // first thing on this shard OR (large offset case) smallest key retrieved in range read
+			ASSERT(offset + 1 >= std::numeric_limits<int>::min());
+			updated = KeySelectorRef(k, false, static_cast<int>(offset + 1));
 		} else if (offset > 0) {
-			updated =
-			    firstGreaterOrEqual(k) + offset -
-			    1; // first thing on next shard OR (large offset case) keyAfter largest key retrieved in range read
+			ASSERT(offset <= std::numeric_limits<int>::max());
+			updated = KeySelectorRef(k, false, static_cast<int>(offset));
 		} else {
 			updated = KeySelectorRef(k, true, 0); // found
 		}

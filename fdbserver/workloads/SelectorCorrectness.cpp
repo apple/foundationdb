@@ -22,6 +22,7 @@
 #include "fdbserver/core/TesterInterface.h"
 #include "fdbclient/ReadYourWrites.h"
 #include "fdbserver/tester/workloads.h"
+#include <limits>
 
 struct SelectorCorrectnessWorkload : TestWorkload {
 	static constexpr auto NAME = "SelectorCorrectness";
@@ -61,6 +62,31 @@ struct SelectorCorrectnessWorkload : TestWorkload {
 		m.push_back(retries.getMetric());
 	}
 
+	Future<Void> checkExtremeOffsets(Database cx) {
+		Transaction tr(cx);
+		while (true) {
+			Error err;
+			try {
+				for (int offset : { std::numeric_limits<int>::min(),
+				                    std::numeric_limits<int>::min() + 1,
+				                    std::numeric_limits<int>::min() + 2,
+				                    std::numeric_limits<int>::max() - 1,
+				                    std::numeric_limits<int>::max() }) {
+					for (bool orEqual : { false, true }) {
+						for (KeyRef key : { "0000000000"_sr, "0000000001"_sr, "z"_sr }) {
+							Key result = co_await tr.getKey(KeySelectorRef(key, orEqual, offset));
+							ASSERT(result == (offset < 0 ? allKeys.begin : allKeys.end));
+						}
+					}
+				}
+				co_return;
+			} catch (Error& e) {
+				err = e;
+			}
+			co_await tr.onError(err);
+		}
+	}
+
 	Future<Void> SelectorCorrectnessSetup(Database cx, SelectorCorrectnessWorkload* self) {
 		Value myValue = StringRef(format("%010d", deterministicRandom()->randomInt(0, 10000000)));
 		Transaction tr(cx);
@@ -96,6 +122,9 @@ struct SelectorCorrectnessWorkload : TestWorkload {
 				}
 				co_await tr.onError(err);
 			}
+		}
+		if (self->clientId == 0) {
+			co_await self->checkExtremeOffsets(cx);
 		}
 	}
 
