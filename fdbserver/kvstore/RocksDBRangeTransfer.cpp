@@ -194,7 +194,9 @@ rocksdb::Status ingestSSTFiles(rocksdb::DB* db,
 
 std::optional<std::string> findLastLevelFileToSplit(rocksdb::DB* db,
                                                     rocksdb::ColumnFamilyHandle* cf,
-                                                    KeyRangeRef range) {
+                                                    KeyRangeRef range,
+                                                    bool* blocked) {
+	*blocked = false;
 	rocksdb::ColumnFamilyMetaData metaData;
 	db->GetColumnFamilyMetaData(cf, &metaData);
 	if (metaData.levels.empty()) {
@@ -208,6 +210,7 @@ std::optional<std::string> findLastLevelFileToSplit(rocksdb::DB* db,
 			const KeyRef largest(file.largestkey);
 			// The file has a key inside the range, which a split can't move out.
 			if (range.contains(smallest) || range.contains(largest)) {
+				*blocked = true;
 				return {};
 			}
 			if (level.level == lastLevel && smallest < range.begin && largest >= range.end) {
