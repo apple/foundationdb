@@ -2393,6 +2393,7 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 
 	KeyValueStoreType getType() const override { return KeyValueStoreType(KeyValueStoreType::SSD_ROCKSDB_V1); }
 	bool supportsSstIngestion() const override { return true; }
+	bool supportsPendingSSTIngestion() const override { return true; }
 
 	Future<Void> init() override {
 		if (openFuture.isValid()) {
@@ -2883,6 +2884,12 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 
 	// Waits between last-level retries start at this and double each time.
 	static constexpr double kLastLevelRetryFirstDelay = 1.0;
+	// How many fallback ingests can run at the same time on one store. See fallbackIngestLock for why it's one.
+	static constexpr int kFallbackIngestParallelism = 1;
+	// Most files one fallback ingest adds to level 0: a 512 MB group in about 64 MB files.
+	static constexpr int kMaxLevelZeroFilesPerIngest = 8;
+	// Longest wait for level 0 to have room before a fallback ingest.
+	static constexpr double kLevelZeroMaxWaitSeconds = 300.0;
 
 	// The store is deleted soon after it starts closing. Then stop, with the error a stopped thread gives its callers.
 	static void throwIfClosing(const std::shared_ptr<SharedRocksDBState>& sharedState) {
@@ -2915,6 +2922,27 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 		co_return result;
 	}
 
+	// Waits while level 0 has too many files for a fallback ingest to stay below RocksDB's write slowdown, for at most
+	// kLevelZeroMaxWaitSeconds.
+	static Future<Void> waitForLevelZeroRoom(std::shared_ptr<SharedRocksDBState> sharedState,
+	                                         DB db,
+	                                         rocksdb::ColumnFamilyHandle* cf) {
+		const int limit = SERVER_KNOBS->ROCKSDB_LEVEL0_SLOWDOWN_WRITES_TRIGGER - kMaxLevelZeroFilesPerIngest;
+		const double start = now();
+		while (now() - start < kLevelZeroMaxWaitSeconds) {
+			// The store isn't closing, so `db` and `cf` stay valid until the next wait.
+			throwIfClosing(sharedState);
+			std::string value;
+			const int count = db->GetProperty(cf, rocksdb::DB::Properties::kNumFilesAtLevelPrefix + "0", &value)
+			                      ? std::atoi(value.c_str())
+			                      : 0;
+			if (count < limit) {
+				co_return;
+			}
+			co_await delay(0.1);
+		}
+	}
+
 	// Ingests the pending SST files under `pathPrefix`. The goal is to ingest the files directly into the last level,
 	// so that they don't have to go through compaction. RocksDB returns TryAgain when the files don't fit in the last
 	// level, so this goes step by step and stops as soon as the files are ingested:
@@ -2928,12 +2956,18 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 	//      That leaves a gap in the last level for the files to be ingested into.
 	//   3. Try the last level again: at once after a split, then after waiting 1, 2, 4, ... seconds, for up to
 	//      ROCKSDB_INGEST_LAST_LEVEL_RETRY_SECONDS, so a running compaction can finish. Done if a try works.
-	//   4. Fallback: remove the begin key, and ingest the files at whatever level RocksDB picks, often level 0. This
-	//      always works, but compaction rewrites those files later.
+	//   4. Fallback. Only one fallback runs at a time per store, and it first waits until level 0 has room: the files
+	//      may land there, and too many level-0 files slow down all writes. Compactions ran meanwhile, so it then tries
+	//      the last level once more, unless a key in the range blocks it. Done if that works.
+	//   5. Remove the begin key, and ingest the files at whatever level RocksDB picks, often level 0. This always
+	//      works, but compaction rewrites those files later.
 	// The store can be closed and deleted while this waits, so this uses only its arguments, not the store.
 	static Future<Void> ingestPendingSSTFilesImpl(std::shared_ptr<SharedRocksDBState> sharedState,
+	                                              DB db,
+	                                              rocksdb::ColumnFamilyHandle* cf,
 	                                              Reference<IThreadPool> writeThread,
 	                                              Reference<IThreadPool> compactionThread,
+	                                              Reference<FlowLock> fallbackLock,
 	                                              std::string pathPrefix) {
 		// Step 1.
 		Writer::IngestAttemptResult result =
@@ -2944,32 +2978,55 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 		}
 
 		const auto factory = sharedState->getIngestPartitionerFactory();
-		if (factory) {
-			// Step 2.
-			const std::string beginKey = result.range.begin.toString();
-			factory->addIngestBeginKey(beginKey);
-			try {
-				CompactionWorker::SplitResult split = co_await splitForIngest(compactionThread, result.range);
+		// Without the partitioner nothing can be split, so the last level isn't tried again.
+		CompactionWorker::SplitResult split = CompactionWorker::SplitResult::Blocked;
+		std::optional<std::string> beginKey; // Set while the key is in the factory.
+		try {
+			if (factory) {
+				// Step 2.
+				beginKey = result.range.begin.toString();
+				factory->addIngestBeginKey(*beginKey);
+				split = co_await splitForIngest(compactionThread, result.range);
 				throwIfClosing(sharedState);
 				if (split != CompactionWorker::SplitResult::Blocked) {
 					// Step 3.
 					result = co_await retryLastLevel(sharedState, writeThread, pathPrefix, split);
 				}
-			} catch (Error& e) {
-				factory->removeIngestBeginKey(beginKey);
-				throw;
 			}
-			factory->removeIngestBeginKey(beginKey);
+			if (!result.ingested) {
+				// Step 4.
+				co_await fallbackLock->take();
+				FlowLock::Releaser releaser(*fallbackLock);
+				throwIfClosing(sharedState);
+				co_await waitForLevelZeroRoom(sharedState, db, cf);
+				throwIfClosing(sharedState);
+				if (split != CompactionWorker::SplitResult::Blocked) {
+					result = co_await ingestPendingSSTFilesAttempt(writeThread, pathPrefix, /*lastLevelOnly=*/true);
+					throwIfClosing(sharedState);
+				}
+				if (!result.ingested) {
+					// Step 5.
+					if (beginKey) {
+						factory->removeIngestBeginKey(*beginKey);
+						beginKey.reset();
+					}
+					co_await ingestPendingSSTFilesAttempt(writeThread, pathPrefix, /*lastLevelOnly=*/false);
+				}
+			}
+		} catch (Error& e) {
+			if (beginKey) {
+				factory->removeIngestBeginKey(*beginKey);
+			}
+			throw;
 		}
-
-		if (!result.ingested) {
-			// Step 4.
-			co_await ingestPendingSSTFilesAttempt(writeThread, pathPrefix, /*lastLevelOnly=*/false);
+		if (beginKey) {
+			factory->removeIngestBeginKey(*beginKey);
 		}
 	}
 
 	Future<Void> ingestPendingSSTFiles(std::string pathPrefix) override {
-		return ingestPendingSSTFilesImpl(sharedState, writeThread, compactionThread, std::move(pathPrefix));
+		return ingestPendingSSTFilesImpl(
+		    sharedState, db, defaultFdbCF, writeThread, compactionThread, fallbackIngestLock, std::move(pathPrefix));
 	}
 
 	DB db = nullptr;
@@ -2981,6 +3038,11 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 	Reference<IThreadPool> writeThread;
 	Reference<IThreadPool> readThreads;
 	Reference<IThreadPool> compactionThread;
+	// Lets only one fallback ingest run at a time on this store. Each fallback waits for level 0 to have room, then may
+	// add up to kMaxLevelZeroFilesPerIngest files there. If two ran at once and their files landed in level 0, both
+	// could see room and ingest together, pushing level 0 past RocksDB's write slowdown
+	// (ROCKSDB_LEVEL0_SLOWDOWN_WRITES_TRIGGER files, 20 by default), which slows every write on the store.
+	Reference<FlowLock> fallbackIngestLock = makeReference<FlowLock>(kFallbackIngestParallelism);
 	std::shared_ptr<RocksDBErrorListener> errorListener;
 	std::shared_ptr<RocksDBEventListener> eventListener;
 	Future<Void> errorFuture;
