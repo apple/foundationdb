@@ -346,6 +346,33 @@ struct SelectorCorrectnessWorkload : TestWorkload {
 		}
 	}
 
+	static Future<Void> checkColdCacheExtremeReverseRead(Database cx, std::vector<Key> keys) {
+		if (keys.size() < 2)
+			co_return;
+		ReadYourWritesTransaction tr(cx);
+		while (true) {
+			Error err;
+			try {
+				// A previous read can normalize the extreme selector before request planning sees it.
+				tr.reset();
+				tr.clear(keys.front());
+				RangeResult result = co_await tr.getRange(
+				    KeySelectorRef(normalKeys.begin, false, std::numeric_limits<int>::min()),
+				    firstGreaterOrEqual(normalKeys.end),
+				    GetRangeLimits(1, 4096),
+				    Snapshot::False,
+				    Reverse::True);
+				ASSERT_EQ(result.size(), 1);
+				ASSERT_EQ(result[0].key, keys.back());
+				TraceEvent("SelectorExtremeOffsetColdCacheReverseChecked").detail("Keys", keys.size());
+				co_return;
+			} catch (Error& e) {
+				err = e;
+			}
+			co_await tr.onError(err);
+		}
+	}
+
 	Future<Void> checkExtremeOffsets(Database cx) {
 		// Data distribution splits shards some time after the data is written; the check is only meant to cross shard
 		// boundaries once it has.
@@ -361,6 +388,7 @@ struct SelectorCorrectnessWorkload : TestWorkload {
 		}
 		TraceEvent("SelectorExtremeOffsetsShards").detail("Shards", shards);
 		std::vector<Key> keys = co_await readAllKeys(cx);
+		co_await checkColdCacheExtremeReverseRead(cx, keys);
 		co_await checkExtremeOffsetsWith<Transaction>(cx, keys, LocalWriteMode::None);
 		co_await checkExtremeOffsetsWith<ReadYourWritesTransaction>(cx, keys, LocalWriteMode::None);
 		co_await checkExtremeOffsetsWith<ReadYourWritesTransaction>(cx, keys, LocalWriteMode::Random);
