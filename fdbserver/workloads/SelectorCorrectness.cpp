@@ -262,10 +262,13 @@ struct SelectorCorrectnessWorkload : TestWorkload {
 		std::vector<Key> exhaustiveAnchors = { anchors[0], anchors[anchors.size() > 3 ? 3 : 0] };
 		std::vector<KeySelectorRef> sels;
 		if (n <= 50) {
-			for (Key const& anchor : exhaustiveAnchors)
-				for (bool orEqual : { false, true })
-					for (int offset : offsets)
+			for (Key const& anchor : exhaustiveAnchors) {
+				for (bool orEqual : { false, true }) {
+					for (int offset : offsets) {
 						sels.push_back(KeySelectorRef(anchor, orEqual, offset));
+					}
+				}
+			}
 		}
 		const int64_t S = sels.size();
 		const int64_t caseCount = S > 0 ? S * S * 4 : 3000;
@@ -356,12 +359,12 @@ struct SelectorCorrectnessWorkload : TestWorkload {
 				// A previous read can normalize the extreme selector before request planning sees it.
 				tr.reset();
 				tr.clear(keys.front());
-				RangeResult result = co_await tr.getRange(
-				    KeySelectorRef(normalKeys.begin, false, std::numeric_limits<int>::min()),
-				    firstGreaterOrEqual(normalKeys.end),
-				    GetRangeLimits(1, 4096),
-				    Snapshot::False,
-				    Reverse::True);
+				RangeResult result =
+				    co_await tr.getRange(KeySelectorRef(normalKeys.begin, false, std::numeric_limits<int>::min()),
+				                         firstGreaterOrEqual(normalKeys.end),
+				                         GetRangeLimits(1, 4096),
+				                         Snapshot::False,
+				                         Reverse::True);
 				ASSERT_EQ(result.size(), 1);
 				ASSERT_EQ(result[0].key, keys.back());
 				TraceEvent("SelectorExtremeOffsetColdCacheReverseChecked").detail("Keys", keys.size());

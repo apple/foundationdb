@@ -6755,7 +6755,7 @@ TEST_CASE("/fdbserver/storageserver/findKeyResidualResolvesSameKey") {
 
 		int checked = 0;
 		int partial = 0;
-		for (KeyRange range : { KeyRange(allKeys), KeyRange(KeyRangeRef("d"_sr, "l"_sr)) }) {
+		for (KeyRange const& range : { KeyRange(allKeys), KeyRange(KeyRangeRef("d"_sr, "l"_sr)) }) {
 			for (auto anchor : { ""_sr, "a"_sr, "b"_sr, "e"_sr, "f"_sr, "k"_sr, "l"_sr, "z"_sr }) {
 				for (bool orEqual : { false, true }) {
 					for (int offset : { std::numeric_limits<int>::min(),
