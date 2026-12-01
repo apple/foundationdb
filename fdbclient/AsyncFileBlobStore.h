@@ -160,6 +160,21 @@ public:
 		if (m_parts.size() == 1) {
 			Reference<Part> part = m_parts.back();
 			part->finalizeChecksum();
+			try {
+				co_await m_bstore->writeEntireFileFromBuffer(
+				    m_bucket, m_object, &part->content, part->length, part->checksumString);
+				co_return;
+			} catch (Error& e) {
+				// The store rejects replacing an existing object with different content. Only a file that is rewritten
+				// in place is deleted and written again. For any other file a rewrite is expected to produce identical
+				// content, so the rejection is reported as the error.
+				if (e.code() != error_code_http_precondition_failed || !m_allowOverwriteViaDelete) {
+					throw;
+				}
+			}
+
+			TraceEvent("BlobStoreOverwriteViaDelete").detail("Bucket", m_bucket).detail("Object", m_object);
+			co_await m_bstore->deleteObject(m_bucket, m_object);
 			co_await m_bstore->writeEntireFileFromBuffer(
 			    m_bucket, m_object, &part->content, part->length, part->checksumString);
 			co_return;
@@ -182,8 +197,29 @@ public:
 
 		// No need to wait for the upload ID here because the above loop waited for all the parts and each part required
 		// the upload ID so it is ready
-		Optional<std::string> checksumSHA256 =
-		    co_await m_bstore->finishMultiPartUpload(m_bucket, m_object, m_upload_id.get(), partSet, totalSize);
+		Optional<std::string> checksumSHA256;
+		bool overwriteRejected = false;
+		try {
+			checksumSHA256 =
+			    co_await m_bstore->finishMultiPartUpload(m_bucket, m_object, m_upload_id.get(), partSet, totalSize);
+		} catch (Error& e) {
+			// As for a single-part write, only a file that is rewritten in place is deleted and completed again.
+			if (e.code() != error_code_http_precondition_failed || !m_allowOverwriteViaDelete) {
+				throw;
+			}
+			overwriteRejected = true;
+		}
+
+		// The rejected completion leaves the uploaded parts in place, so completing again does not resend them.
+		if (overwriteRejected) {
+			TraceEvent("BlobStoreOverwriteViaDelete")
+			    .detail("Bucket", m_bucket)
+			    .detail("Object", m_object)
+			    .detail("Multipart", true);
+			co_await m_bstore->deleteObject(m_bucket, m_object);
+			checksumSHA256 =
+			    co_await m_bstore->finishMultiPartUpload(m_bucket, m_object, m_upload_id.get(), partSet, totalSize);
+		}
 
 		// Log the checksum if present - this is just a hash of the multipart structure, not the object content
 		if (checksumSHA256.present()) {
@@ -237,6 +273,7 @@ private:
 	Reference<IBlobStoreEndpoint> m_bstore;
 	std::string m_bucket;
 	std::string m_object;
+	bool m_allowOverwriteViaDelete;
 
 	int64_t m_cursor;
 
@@ -274,9 +311,12 @@ private:
 	}
 
 public:
-	AsyncFileBlobStoreWrite(Reference<IBlobStoreEndpoint> bstore, std::string bucket, std::string object)
-	  : m_bstore(bstore), m_bucket(bucket), m_object(object), m_cursor(0),
-	    m_concurrentUploads(bstore->knobs.concurrent_writes_per_file) {
+	AsyncFileBlobStoreWrite(Reference<IBlobStoreEndpoint> bstore,
+	                        std::string bucket,
+	                        std::string object,
+	                        bool allowOverwriteViaDelete = false)
+	  : m_bstore(bstore), m_bucket(bucket), m_object(object), m_allowOverwriteViaDelete(allowOverwriteViaDelete),
+	    m_cursor(0), m_concurrentUploads(bstore->knobs.concurrent_writes_per_file) {
 
 		// Add first part
 		m_parts.push_back(makeReference<Part>(
