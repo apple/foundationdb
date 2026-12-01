@@ -27,6 +27,7 @@
 #include "flow/IConnection.h"
 #include "flow/Trace.h"
 #include "flow/CoroUtils.h"
+#include "flow/UnitTest.h"
 #include "flow/genericactors.h"
 
 #include "md5/md5.h"
@@ -35,8 +36,10 @@
 
 #include <boost/algorithm/string.hpp>
 #include <boost/url/parse_query.hpp>
+#include <algorithm>
 #include <climits>
 #include <limits>
+#include <unordered_map>
 
 IBlobStoreEndpoint::ConnectionPoolData::~ConnectionPoolData() {
 	// In simulation, explicitly close all pooled connections before destruction.
@@ -106,6 +109,7 @@ BlobKnobs::BlobKnobs() {
 	global_connection_pool = CLIENT_KNOBS->BLOBSTORE_GLOBAL_CONNECTION_POOL;
 	aws_v4_header = CLIENT_KNOBS->HTTP_REQUEST_AWS_V4_HEADER;
 	overwrite_via_delete = 0;
+	round_robin_connect = 0;
 }
 
 bool BlobKnobs::set(StringRef name, int value) {
@@ -151,6 +155,7 @@ bool BlobKnobs::set(StringRef name, int value) {
 	TRY_PARAM(global_connection_pool, gcp);
 	TRY_PARAM(aws_v4_header, v4);
 	TRY_PARAM(overwrite_via_delete, ovd);
+	TRY_PARAM(round_robin_connect, rrc);
 #undef TRY_PARAM
 	return false;
 }
@@ -194,6 +199,7 @@ std::string BlobKnobs::getURLParameters() const {
 	_CHECK_PARAM(max_delay_connection_failed, dcf);
 	_CHECK_PARAM(aws_v4_header, v4);
 	_CHECK_PARAM(overwrite_via_delete, ovd);
+	_CHECK_PARAM(round_robin_connect, rrc);
 #undef _CHECK_PARAM
 	return r;
 }
@@ -726,6 +732,149 @@ Future<Void> IBlobStoreEndpoint::writeEntireFile(std::string const& bucket,
 	return writeEntireFile_impl(Reference<IBlobStoreEndpoint>::addRef(this), bucket, object, content);
 }
 
+// Picks the next of the resolved addresses for host:service in rotation, as an alternative to
+// INetworkConnections::pickOneAddress, which picks uniformly at random. With few long-lived connections to a name that
+// resolves to one address per backend, random choice can leave a backend with no connection at all.
+//
+// Uses the same address family preference as pickOneAddress. Addresses are sorted because a resolver may return the
+// same records in a different order each time, which would otherwise break the rotation. The counter is kept per
+// host:service and starts at a random offset so separate processes don't all begin on the same backend.
+//
+// Precondition: resolved is not empty. Runs on the network thread, which serializes access to the counters.
+static NetworkAddress pickRoundRobinAddress(const std::string& host,
+                                            const std::string& service,
+                                            const std::vector<NetworkAddress>& resolved) {
+	ASSERT(!resolved.empty());
+	std::vector<NetworkAddress> v4, v6;
+	for (const NetworkAddress& a : resolved) {
+		(a.isV6() ? v6 : v4).push_back(a);
+	}
+	std::vector<NetworkAddress>& candidates =
+	    (!v4.empty() && FLOW_KNOBS->RESOLVE_PREFER_IPV4_ADDR) ? v4 : (!v6.empty() ? v6 : v4);
+	std::sort(candidates.begin(), candidates.end());
+
+	// The position of the next pick. It is reduced modulo the candidate count on use because the count can change
+	// between resolutions.
+	static std::unordered_map<std::string, size_t> nextIndex;
+	const std::string key = host + ":" + service;
+	auto it = nextIndex.find(key);
+	if (it == nextIndex.end()) {
+		it = nextIndex.emplace(key, deterministicRandom()->randomInt(0, (int)candidates.size())).first;
+	}
+	const size_t index = it->second % candidates.size();
+	it->second = (index + 1) % candidates.size();
+	return candidates[index];
+}
+
+// Consecutive picks visit every address once per round and then repeat the same sequence.
+TEST_CASE("/backup/blobstore/roundRobin/cyclesThroughAllAddresses") {
+	std::vector<NetworkAddress> resolved;
+	for (int i = 1; i <= 3; ++i) {
+		resolved.push_back(NetworkAddress::parse("10.0.0." + std::to_string(i) + ":443"));
+	}
+	const std::string host = "cycles.test.invalid";
+
+	std::vector<NetworkAddress> firstRound;
+	firstRound.reserve(resolved.size());
+	for (size_t i = 0; i < resolved.size(); ++i) {
+		firstRound.push_back(pickRoundRobinAddress(host, "443", resolved));
+	}
+	// Each address was chosen exactly once, whatever the random starting offset was.
+	std::vector<NetworkAddress> sorted = firstRound;
+	std::sort(sorted.begin(), sorted.end());
+	ASSERT(sorted == resolved);
+
+	for (int round = 0; round < 3; ++round) {
+		for (size_t i = 0; i < resolved.size(); ++i) {
+			ASSERT(pickRoundRobinAddress(host, "443", resolved) == firstRound[i]);
+		}
+	}
+	return Void();
+}
+
+// The resolver may return the records in any order. The rotation must not depend on it.
+TEST_CASE("/backup/blobstore/roundRobin/independentOfResolutionOrder") {
+	std::vector<NetworkAddress> resolved;
+	for (int i = 1; i <= 4; ++i) {
+		resolved.push_back(NetworkAddress::parse("10.0.1." + std::to_string(i) + ":443"));
+	}
+	const std::string host = "order.test.invalid";
+
+	std::vector<NetworkAddress> expected;
+	expected.reserve(resolved.size());
+	for (size_t i = 0; i < resolved.size(); ++i) {
+		expected.push_back(pickRoundRobinAddress(host, "443", resolved));
+	}
+	for (int round = 0; round < 10; ++round) {
+		std::vector<NetworkAddress> shuffled = resolved;
+		deterministicRandom()->randomShuffle(shuffled);
+		for (size_t i = 0; i < shuffled.size(); ++i) {
+			ASSERT(pickRoundRobinAddress(host, "443", shuffled) == expected[i]);
+		}
+	}
+	return Void();
+}
+
+// A single address is always chosen, and picking for one name doesn't advance the rotation of another.
+TEST_CASE("/backup/blobstore/roundRobin/singleAddressAndIndependentCounters") {
+	const NetworkAddress only = NetworkAddress::parse("10.0.2.1:443");
+	for (int i = 0; i < 5; ++i) {
+		ASSERT(pickRoundRobinAddress("single.test.invalid", "443", { only }) == only);
+	}
+
+	std::vector<NetworkAddress> resolved = { NetworkAddress::parse("10.0.3.1:443"),
+		                                     NetworkAddress::parse("10.0.3.2:443") };
+	NetworkAddress first = pickRoundRobinAddress("a.test.invalid", "443", resolved);
+	for (int i = 0; i < 7; ++i) {
+		pickRoundRobinAddress("b.test.invalid", "443", resolved);
+	}
+	ASSERT(pickRoundRobinAddress("a.test.invalid", "443", resolved) != first);
+	return Void();
+}
+
+// Same family preference as pickOneAddress: IPv6 unless RESOLVE_PREFER_IPV4_ADDR, and never a mix.
+TEST_CASE("/backup/blobstore/roundRobin/addressFamilyPreference") {
+	std::vector<NetworkAddress> mixed = { NetworkAddress::parse("10.0.4.1:443"),
+		                                  NetworkAddress::parse("10.0.4.2:443"),
+		                                  NetworkAddress::parse("[2001:db8::1]:443"),
+		                                  NetworkAddress::parse("[2001:db8::2]:443") };
+	for (int i = 0; i < 8; ++i) {
+		ASSERT_EQ(pickRoundRobinAddress("family.test.invalid", "443", mixed).isV6(),
+		          !FLOW_KNOBS->RESOLVE_PREFER_IPV4_ADDR);
+	}
+
+	// Without an address of the preferred family, the other family is used.
+	std::vector<NetworkAddress> onlyV4 = { NetworkAddress::parse("10.0.5.1:443"),
+		                                   NetworkAddress::parse("10.0.5.2:443") };
+	std::vector<NetworkAddress> onlyV6 = { NetworkAddress::parse("[2001:db8::3]:443"),
+		                                   NetworkAddress::parse("[2001:db8::4]:443") };
+	ASSERT(!pickRoundRobinAddress("familyv4.test.invalid", "443", onlyV4).isV6());
+	ASSERT(pickRoundRobinAddress("familyv6.test.invalid", "443", onlyV6).isV6());
+	return Void();
+}
+
+// Opens a connection to host:service using pickRoundRobinAddress. DNS is still resolved for every new connection, so
+// backends that come and go are picked up.
+static Future<Reference<IConnection>> connectRoundRobin(std::string host, std::string service, bool isTLS) {
+	std::vector<NetworkAddress> resolved = co_await INetworkConnections::net()->resolveTCPEndpoint(host, service);
+	NetworkAddress addr = pickRoundRobinAddress(host, service, resolved);
+	addr.fromHostname = true;
+	if (isTLS) {
+		addr.flags = NetworkAddress::FLAG_TLS;
+	}
+	TraceEvent("BlobStoreRoundRobinConnect")
+	    .suppressFor(60)
+	    .detail("Host", host)
+	    .detail("Address", addr)
+	    .detail("Resolved", resolved.size());
+
+	// Send the hostname for SNI on TLS, as INetworkConnections::connect does.
+	if (addr.isTLS()) {
+		co_return co_await INetworkConnections::net()->connectExternalWithHostname(addr, host);
+	}
+	co_return co_await INetworkConnections::net()->connectExternal(addr);
+}
+
 Future<IBlobStoreEndpoint::ReusableConnection> connect_impl(Reference<IBlobStoreEndpoint> b, bool* reusingConn) {
 	// First try to get a connection from the pool
 	*reusingConn = false;
@@ -771,6 +920,8 @@ Future<IBlobStoreEndpoint::ReusableConnection> connect_impl(Reference<IBlobStore
 			service = b->proxyPort.get();
 			conn = co_await INetworkConnections::net()->connect(host, service, false);
 		}
+	} else if (b->knobs.round_robin_connect) {
+		conn = co_await connectRoundRobin(host, service, isTLS);
 	} else {
 		conn = co_await INetworkConnections::net()->connect(host, service, isTLS);
 	}
