@@ -1983,6 +1983,27 @@ TEST_CASE("/backup/s3/proxy/defaultsToPassedProxy") {
 	return Void();
 }
 
+TEST_CASE("/backup/s3/roundRobinConnect/defaultsOff") {
+	Reference<S3BlobStoreEndpoint> s3 = openTestEndpoint("");
+	ASSERT_EQ(s3->knobs.round_robin_connect, 0);
+	// A default value is not written back into the resource URL.
+	ASSERT(s3->knobs.getURLParameters().find("rrc") == std::string::npos);
+	return Void();
+}
+
+TEST_CASE("/backup/s3/roundRobinConnect/urlParameter") {
+	Reference<S3BlobStoreEndpoint> s3 = openTestEndpoint("&rrc=1");
+	ASSERT_EQ(s3->knobs.round_robin_connect, 1);
+	ASSERT(s3->knobs.getURLParameters().find("rrc=1") != std::string::npos);
+
+	// The long name is accepted too, and the setting survives a round trip through the resource URL.
+	s3 = openTestEndpoint("&round_robin_connect=1");
+	ASSERT_EQ(s3->knobs.round_robin_connect, 1);
+	std::string url = s3->getResourceURL("resource_name", "bucket=bucket_name");
+	ASSERT(url.find("rrc=1") != std::string::npos);
+	return Void();
+}
+
 TEST_CASE("/backup/s3/proxy/urlOverridesPassedProxy") {
 	Reference<S3BlobStoreEndpoint> s3 =
 	    openTestEndpoint("&proxy=url-proxy.example.com:3128", std::string("agent-proxy.example.com:3128"));
