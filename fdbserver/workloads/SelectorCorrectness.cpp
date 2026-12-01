@@ -21,13 +21,18 @@
 #include "fdbclient/NativeAPI.h"
 #include "fdbserver/core/TesterInterface.h"
 #include "fdbclient/ReadYourWrites.h"
+#include "fdbclient/SystemData.h"
 #include "fdbserver/tester/workloads.h"
+#include <algorithm>
 #include <limits>
+#include <set>
+#include <vector>
 
 struct SelectorCorrectnessWorkload : TestWorkload {
 	static constexpr auto NAME = "SelectorCorrectness";
 
 	int minOperationsPerTransaction, maxOperationsPerTransaction, maxKeySpace, maxOffset;
+	int minShards;
 	bool testReadYourWrites;
 	double testDuration;
 
@@ -43,12 +48,16 @@ struct SelectorCorrectnessWorkload : TestWorkload {
 		maxOffset = getOption(options, "maxOffset"_sr, 20);
 		testReadYourWrites = getOption(options, "testReadYourWrites"_sr, true);
 		testDuration = getOption(options, "testDuration"_sr, 10.0);
+		minShards = getOption(options, "minShards"_sr, 0);
 	}
 
 	Future<Void> setup(Database const& cx) override { return SelectorCorrectnessSetup(cx->clone(), this); }
 
 	Future<Void> start(Database const& cx) override {
 		clients.push_back(timeout(SelectorCorrectnessClient(cx->clone(), this), testDuration, Void()));
+		if (clientId == 0) {
+			return waitForAll(std::vector<Future<Void>>{ delay(testDuration), checkExtremeOffsets(cx->clone()) });
+		}
 		return delay(testDuration);
 	}
 
@@ -62,29 +71,301 @@ struct SelectorCorrectnessWorkload : TestWorkload {
 		m.push_back(retries.getMetric());
 	}
 
-	Future<Void> checkExtremeOffsets(Database cx) {
+	// Resolves a selector against the sorted key list `keys` using 64-bit arithmetic, so that extreme offsets cannot
+	// overflow the model itself. Returns the index of the selected key; -1 or keys.size() when it falls off an end.
+	static int64_t resolveIndex(std::vector<Key> const& keys, KeySelectorRef const& sel) {
+		auto it = sel.orEqual ? std::upper_bound(keys.begin(), keys.end(), sel.getKey())
+		                      : std::lower_bound(keys.begin(), keys.end(), sel.getKey());
+		return int64_t(it - keys.begin()) + int64_t(sel.offset) - 1;
+	}
+
+	static std::vector<int> extremeOffsets(int n) {
+		constexpr int kMin = std::numeric_limits<int>::min();
+		constexpr int kMax = std::numeric_limits<int>::max();
+		std::set<int> offsets = { kMin, kMin + 1, kMin + 2, kMin / 2, -1,     0,     1, kMax / 2, kMax - 2, kMax - 1,
+			                      kMax, -n - 2,   -n - 1,   -n,       -n + 1, n - 1, n, n + 1,    n + 2,    n / 2 };
+		return std::vector<int>(offsets.begin(), offsets.end());
+	}
+
+	// Reads every normal key. The data is static while start() runs, because the random clients never commit.
+	static Future<std::vector<Key>> readAllKeys(Database cx) {
 		Transaction tr(cx);
+		std::vector<Key> keys;
+		Key begin = normalKeys.begin;
 		while (true) {
 			Error err;
 			try {
-				for (int offset : { std::numeric_limits<int>::min(),
-				                    std::numeric_limits<int>::min() + 1,
-				                    std::numeric_limits<int>::min() + 2,
-				                    std::numeric_limits<int>::max() - 1,
-				                    std::numeric_limits<int>::max() }) {
-					for (bool orEqual : { false, true }) {
-						for (KeyRef key : { "0000000000"_sr, "0000000001"_sr, "z"_sr }) {
-							Key result = co_await tr.getKey(KeySelectorRef(key, orEqual, offset));
-							ASSERT(result == (offset < 0 ? allKeys.begin : allKeys.end));
-						}
-					}
-				}
-				co_return;
+				RangeResult r = co_await tr.getRange(KeyRangeRef(begin, normalKeys.end), 10000);
+				for (auto& kv : r)
+					keys.push_back(Key(kv.key));
+				if (!r.more)
+					co_return keys;
+				begin = keyAfter(r.back().key);
+				continue;
 			} catch (Error& e) {
 				err = e;
 			}
 			co_await tr.onError(err);
 		}
+	}
+
+	// A write made locally in the transaction under test and never committed. Sets and clears are idempotent, so
+	// they can be reapplied before every attempt: onError resets the transaction and drops them.
+	enum class LocalWriteMode { None, Random, ClearEachKey };
+
+	struct LocalWrite {
+		bool isSet;
+		Key begin;
+		Key end; // exclusive; unused for sets
+	};
+
+	template <class Tr>
+	static void applyLocalWrites(Tr* tr, std::vector<LocalWrite> const& writes) {
+		for (auto const& w : writes) {
+			if (w.isSet)
+				tr->set(w.begin, "v"_sr);
+			else
+				tr->clear(KeyRangeRef(w.begin, w.end));
+		}
+	}
+
+	// Each operation retries on its own: the whole check takes much longer than the 5 s transaction lifetime.
+	template <class Tr>
+	static Future<Key> getKeyRetry(Tr* tr, KeySelectorRef sel, std::vector<LocalWrite> const* writes) {
+		while (true) {
+			Error err;
+			try {
+				applyLocalWrites(tr, *writes);
+				Key k = co_await tr->getKey(sel);
+				co_return k;
+			} catch (Error& e) {
+				err = e;
+			}
+			co_await tr->onError(err);
+		}
+	}
+
+	// Returns the normal keys in [begin, end), in the requested direction. Pages to the end of the range, or with
+	// !page returns the answer to a single limited request.
+	template <class Tr>
+	static Future<std::vector<Key>> getRangeRetry(Tr* tr,
+	                                              KeySelectorRef begin,
+	                                              KeySelectorRef end,
+	                                              Reverse reverse,
+	                                              int limit,
+	                                              bool page,
+	                                              std::vector<LocalWrite> const* writes) {
+		std::vector<Key> got;
+		KeySelector cursorBegin = begin, cursorEnd = end;
+		while (true) {
+			Error err;
+			try {
+				applyLocalWrites(tr, *writes);
+				RangeResult r = co_await tr->getRange(cursorBegin, cursorEnd, limit, Snapshot::False, reverse);
+				for (auto& kv : r)
+					if (kv.key < normalKeys.end)
+						got.push_back(Key(kv.key));
+				if (!r.more || !page)
+					co_return got;
+				if (reverse)
+					cursorEnd = firstGreaterOrEqual(r.back().key);
+				else
+					cursorBegin = firstGreaterThan(r.back().key);
+				continue;
+			} catch (Error& e) {
+				err = e;
+			}
+			got.clear();
+			cursorBegin = begin;
+			cursorEnd = end;
+			co_await tr->onError(err);
+		}
+	}
+
+	// Compares getKey and getRange results for selectors with offsets near INT_MIN/INT_MAX and near the number of
+	// keys against a model of the normal keys. The storage server must not overflow on these, and the residual
+	// selector it hands back (when the answer spans shards) must stay exact. A selector that runs past the last
+	// normal key ends up in the system keyspace, which the model does not track: only its being >= \xff is checked.
+	//
+	// With `localWrites`, the transaction first sets and clears keys locally (never committed), so that reads have to
+	// merge the storage server's answer with the transaction's own writes.
+	template <class Tr>
+	Future<Void> checkExtremeOffsetsWith(Database cx, std::vector<Key> keys, LocalWriteMode mode) {
+		std::vector<Key> anchors = { Key(), Key("z"_sr) };
+		if (!keys.empty()) {
+			anchors.push_back(keys.front());
+			anchors.push_back(keys[keys.size() / 2]);
+			anchors.push_back(keys[keys.size() / 2].withSuffix("\x00"_sr));
+			anchors.push_back(keys.back());
+		}
+
+		std::vector<LocalWrite> writes;
+		if (mode == LocalWriteMode::ClearEachKey) {
+			// Many adjacent single-key clears: the read has to skip them, and a skip count added to an offset near
+			// INT_MIN/INT_MAX must not overflow it.
+			for (auto const& k : keys)
+				writes.push_back({ false, k, keyAfter(k) });
+			keys.clear();
+		} else if (mode == LocalWriteMode::Random && !keys.empty()) {
+			int64_t count = keys.size();
+			for (int i = 0; i < 5; i++)
+				writes.push_back(
+				    { true, keys[deterministicRandom()->randomInt64(0, count)].withSuffix("\x01"_sr), Key() });
+			for (int i = 0; i < std::min<int64_t>(count / 4, 50); i++) {
+				Key const& k = keys[deterministicRandom()->randomInt64(0, count)];
+				writes.push_back({ false, k, keyAfter(k) });
+			}
+			for (int i = 0; i < 2 && count > 1; i++) {
+				int64_t from = deterministicRandom()->randomInt64(0, count - 1);
+				int64_t to = from + deterministicRandom()->randomInt64(1, std::min<int64_t>(1000, count - from) + 1);
+				writes.push_back({ false, keys[from], to < count ? keys[to] : keyAfter(keys.back()) });
+			}
+			std::set<Key> model(keys.begin(), keys.end());
+			for (auto const& w : writes) {
+				if (w.isSet) {
+					model.insert(w.begin);
+				} else {
+					model.erase(model.lower_bound(w.begin), model.lower_bound(w.end));
+				}
+			}
+			keys.assign(model.begin(), model.end());
+		}
+		int64_t n = keys.size();
+		std::vector<int> offsets = extremeOffsets(static_cast<int>(n));
+		Tr tr(cx);
+		int64_t checks = 0;
+
+		for (int offset : offsets) {
+			for (bool orEqual : { false, true }) {
+				for (Key const& anchor : anchors) {
+					KeySelectorRef sel(anchor, orEqual, offset);
+					int64_t idx = resolveIndex(keys, sel);
+					Key result = co_await getKeyRetry(&tr, sel, &writes);
+					bool ok = idx < 0   ? result == allKeys.begin
+					          : idx < n ? result == keys[idx]
+					                    : result >= normalKeys.end;
+					if (!ok) {
+						TraceEvent(SevError, "SelectorExtremeOffsetGetKeyMismatch")
+						    .detail("Anchor", anchor)
+						    .detail("OrEqual", orEqual)
+						    .detail("Offset", offset)
+						    .detail("Keys", n)
+						    .detail("Result", result);
+					}
+					++checks;
+				}
+			}
+		}
+
+		// Pairs of selectors for getRange, in both directions and with small and large row limits. Every combination
+		// of a few anchors and offsets when the database is small enough, a random sample otherwise.
+		std::vector<Key> exhaustiveAnchors = { anchors[0], anchors[anchors.size() > 3 ? 3 : 0] };
+		std::vector<KeySelectorRef> sels;
+		if (n <= 50) {
+			for (Key const& anchor : exhaustiveAnchors)
+				for (bool orEqual : { false, true })
+					for (int offset : offsets)
+						sels.push_back(KeySelectorRef(anchor, orEqual, offset));
+		}
+		const int64_t S = sels.size();
+		const int64_t caseCount = S > 0 ? S * S * 4 : 3000;
+		for (int64_t i = 0; i < caseCount; i++) {
+			KeySelectorRef begin, end;
+			Reverse reverse = Reverse::False;
+			int limit;
+			if (S > 0) {
+				begin = sels[i % S];
+				end = sels[(i / S) % S];
+				reverse = Reverse((i / (S * S)) % 2 == 1);
+				limit = (i / (S * S * 2)) % 2 == 1 ? std::numeric_limits<int>::max() : 1;
+			} else {
+				auto pick = [&]() {
+					return KeySelectorRef(deterministicRandom()->randomChoice(anchors),
+					                      deterministicRandom()->coinflip(),
+					                      deterministicRandom()->randomChoice(offsets));
+				};
+				begin = pick();
+				end = pick();
+				reverse = Reverse(deterministicRandom()->coinflip());
+				limit = deterministicRandom()->randomChoice(std::vector<int>{
+				    1, 2, 3, 7, 10000, std::numeric_limits<int>::max() - 1, std::numeric_limits<int>::max() });
+			}
+			int64_t b = std::clamp<int64_t>(resolveIndex(keys, begin), 0, n);
+			int64_t e = std::clamp<int64_t>(resolveIndex(keys, end), 0, n);
+			std::vector<Key> expected;
+			for (int64_t k = b; k < e; k++)
+				expected.push_back(keys[k]);
+			if (reverse)
+				std::reverse(expected.begin(), expected.end());
+
+			// A small limit is only checked when the range stays within the normal keys: in reverse, a range reaching
+			// into the system keyspace would spend the limit on keys the model does not track.
+			if (resolveIndex(keys, end) > n)
+				limit = 10000;
+			bool page = limit == 10000;
+			if (!page && expected.size() > limit)
+				expected.resize(limit);
+			std::vector<Key> got = co_await getRangeRetry(&tr, begin, end, reverse, limit, page, &writes);
+			if (got != expected) {
+				TraceEvent(SevError, "SelectorExtremeOffsetGetRangeMismatch")
+				    .detail("BeginKey", begin.getKey())
+				    .detail("BeginOrEqual", begin.orEqual)
+				    .detail("BeginOffset", begin.offset)
+				    .detail("EndKey", end.getKey())
+				    .detail("EndOrEqual", end.orEqual)
+				    .detail("EndOffset", end.offset)
+				    .detail("Reverse", reverse)
+				    .detail("Keys", n)
+				    .detail("Got", got.size())
+				    .detail("Expected", expected.size());
+			}
+			++checks;
+		}
+		TraceEvent("SelectorExtremeOffsetsChecked")
+		    .detail("Keys", n)
+		    .detail("Checks", checks)
+		    .detail("ReadYourWrites", std::is_same_v<Tr, ReadYourWritesTransaction>)
+		    .detail("LocalWrites", writes.size());
+	}
+
+	// Number of shards the normal keyspace is currently split into.
+	static Future<int64_t> countShards(Database cx) {
+		Transaction tr(cx);
+		while (true) {
+			Error err;
+			try {
+				tr.setOption(FDBTransactionOptions::READ_SYSTEM_KEYS);
+				RangeResult r =
+				    co_await tr.getRange(KeyRangeRef(keyServersKey(normalKeys.begin), keyServersKey(normalKeys.end)),
+				                         CLIENT_KNOBS->TOO_MANY);
+				co_return r.size();
+			} catch (Error& e) {
+				err = e;
+			}
+			co_await tr.onError(err);
+		}
+	}
+
+	Future<Void> checkExtremeOffsets(Database cx) {
+		// Data distribution splits shards some time after the data is written; the check is only meant to cross shard
+		// boundaries once it has.
+		int64_t shards = co_await countShards(cx);
+		for (int i = 0; i < 120 && shards < minShards; i++) {
+			co_await delay(5.0);
+			shards = co_await countShards(cx);
+		}
+		if (shards < minShards) {
+			TraceEvent(SevError, "SelectorExtremeOffsetsTooFewShards")
+			    .detail("Shards", shards)
+			    .detail("MinShards", minShards);
+		}
+		TraceEvent("SelectorExtremeOffsetsShards").detail("Shards", shards);
+		std::vector<Key> keys = co_await readAllKeys(cx);
+		co_await checkExtremeOffsetsWith<Transaction>(cx, keys, LocalWriteMode::None);
+		co_await checkExtremeOffsetsWith<ReadYourWritesTransaction>(cx, keys, LocalWriteMode::None);
+		co_await checkExtremeOffsetsWith<ReadYourWritesTransaction>(cx, keys, LocalWriteMode::Random);
+		if (keys.size() <= 50)
+			co_await checkExtremeOffsetsWith<ReadYourWritesTransaction>(cx, keys, LocalWriteMode::ClearEachKey);
 	}
 
 	Future<Void> SelectorCorrectnessSetup(Database cx, SelectorCorrectnessWorkload* self) {
@@ -122,9 +403,6 @@ struct SelectorCorrectnessWorkload : TestWorkload {
 				}
 				co_await tr.onError(err);
 			}
-		}
-		if (self->clientId == 0) {
-			co_await self->checkExtremeOffsets(cx);
 		}
 	}
 

@@ -6616,11 +6616,13 @@ Future<Void> getKeyValuesStreamQ(StorageServer* data, GetKeyValuesStreamRequest 
 	data->transactionTagCounter.addRequest(req.tags, resultSize);
 }
 
-KeySelectorRef keySelectorAfterFindKey(KeyRef key, int64_t offset) {
+// Encodes the (key, residual offset) pair findKey returns as the selector the caller continues from. The residual
+// must be in [INT_MIN - 1, INT_MAX]: an empty backward shard leaves INT_MIN - 1 unresolved rows, which the
+// firstGreaterOrEqual-relative encoding (offset + 1) brings back to INT_MIN.
+static KeySelectorRef keySelectorAfterFindKey(KeyRef key, int64_t offset) {
 	if (offset == 0) {
 		return KeySelectorRef(key, true, 0);
 	}
-	// An empty backward shard can leave INT_MIN - 1 unresolved rows.
 	int64_t selectorOffset = offset < 0 ? offset + 1 : offset;
 	ASSERT(selectorOffset >= std::numeric_limits<int>::min() && selectorOffset <= std::numeric_limits<int>::max());
 	return KeySelectorRef(key, false, static_cast<int>(selectorOffset));
@@ -6689,6 +6691,105 @@ TEST_CASE("/fdbserver/storageserver/findKeyOffsetBounds") {
 				}
 			}
 		}
+	}
+	store.reset();
+	co_await closed;
+}
+
+TEST_CASE("/fdbserver/storageserver/keySelectorAfterFindKeyBounds") {
+	constexpr int64_t kMin = std::numeric_limits<int>::min();
+	constexpr int64_t kMax = std::numeric_limits<int>::max();
+	struct Case {
+		int64_t residual;
+		bool orEqual;
+		int64_t offset;
+	};
+	// A backward residual r continues as firstGreaterOrEqual(key) + r, i.e. offset r + 1. The most negative residual
+	// findKey can produce is -(INT_MAX + 2) == INT_MIN - 1, which still encodes as INT_MIN.
+	for (Case c : { Case{ 0, true, 0 },
+	                Case{ -1, false, 0 },
+	                Case{ -2, false, -1 },
+	                Case{ kMin, false, kMin + 1 },
+	                Case{ kMin - 1, false, kMin },
+	                Case{ 1, false, 1 },
+	                Case{ 2, false, 2 },
+	                Case{ kMax, false, kMax } }) {
+		KeySelectorRef sel = keySelectorAfterFindKey("k"_sr, c.residual);
+		ASSERT_EQ(sel.orEqual, c.orEqual);
+		ASSERT_EQ(int64_t(sel.offset), c.offset);
+		ASSERT_EQ(sel.getKey(), "k"_sr);
+	}
+	return Void();
+}
+
+// Whatever one findKey call returns, the selector built from its result must resolve to the same key as the original
+// selector, because the caller continues from it, possibly on another shard. Covers both the cases where the range
+// ends before the answer and the ones where a byte limit stops the read ("more"), for a full and a narrower range.
+TEST_CASE("/fdbserver/storageserver/findKeyResidualResolvesSameKey") {
+	const UID id = deterministicRandom()->randomUniqueID();
+	std::unique_ptr<IKeyValueStore, void (*)(IKeyValueStore*)> store(
+	    keyValueStoreMemory(joinPath(params.getDataDir(), "key-selector-residual-" + id.toString()), id, 10e6),
+	    [](IKeyValueStore* store) { store->dispose(); });
+	Future<Void> closed = store->onClosed();
+	co_await store->init();
+	{
+		StorageServer data(store.get(), makeReference<AsyncVar<ServerDBInfo>>(), StorageServerInterface(id));
+		data.mutableData().createNewVersion(1);
+		data.mutableData().forgetVersionsBefore(1);
+		data.oldestVersion.set(1);
+		data.version.set(1);
+
+		// Eight values of 90 kB exceed STORAGE_LIMIT_BYTES, so a read that spans them stops early.
+		const std::string bigValue(90000, 'x');
+		const std::vector<KeyRef> keys = { "a"_sr, "c"_sr, "e"_sr, "g"_sr, "i"_sr, "k"_sr, "m"_sr, "o"_sr };
+		for (auto key : keys) {
+			store->set(KeyValueRef(key, StringRef(bigValue)));
+		}
+		co_await store->commit();
+
+		auto resolve = [&](KeySelectorRef const& sel) {
+			const auto base = sel.orEqual ? std::upper_bound(keys.begin(), keys.end(), sel.getKey())
+			                              : std::lower_bound(keys.begin(), keys.end(), sel.getKey());
+			return int64_t(base - keys.begin()) + int64_t(sel.offset) - 1;
+		};
+
+		int checked = 0;
+		int partial = 0;
+		for (KeyRange range : { KeyRange(allKeys), KeyRange(KeyRangeRef("d"_sr, "l"_sr)) }) {
+			for (auto anchor : { ""_sr, "a"_sr, "b"_sr, "e"_sr, "f"_sr, "k"_sr, "l"_sr, "z"_sr }) {
+				for (bool orEqual : { false, true }) {
+					for (int offset : { std::numeric_limits<int>::min(),
+					                    std::numeric_limits<int>::min() + 1,
+					                    -9,
+					                    -3,
+					                    -1,
+					                    0,
+					                    1,
+					                    2,
+					                    3,
+					                    9,
+					                    std::numeric_limits<int>::max() - 1,
+					                    std::numeric_limits<int>::max() }) {
+						KeySelectorRef sel(anchor, orEqual, offset);
+						if (!selectorInRange(sel, range)) {
+							continue;
+						}
+						int64_t remaining = 0;
+						Key key =
+						    co_await findKey(&data, sel, 1, range, &remaining, SpanContext(), Optional<ReadOptions>());
+						ASSERT_EQ(resolve(keySelectorAfterFindKey(key, remaining)), resolve(sel));
+						if (remaining == 0) {
+							ASSERT(key >= range.begin && key < range.end);
+						} else if (key != range.begin && key != range.end) {
+							++partial;
+						}
+						++checked;
+					}
+				}
+			}
+		}
+		ASSERT(checked > 0);
+		ASSERT(partial > 0);
 	}
 	store.reset();
 	co_await closed;
