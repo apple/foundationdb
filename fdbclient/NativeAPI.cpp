@@ -3479,12 +3479,13 @@ static std::pair<Key, Key> getRangeStreamConflictRange(const KeySelector& begin,
 	Key originalEnd(end.getKey(), end.arena());
 	// Either selector can depend on keys beyond the other selector's anchor, even for an empty result.
 	return { std::min({ resolvedBegin, resolvedEnd, originalBegin, originalEnd }),
-	         std::max({ resolvedBegin, resolvedEnd, originalBegin, originalEnd }) };
+		     std::max({ resolvedBegin, resolvedEnd, originalBegin, originalEnd }) };
 }
 
 TEST_CASE("/fdbclient/NativeAPI/getRangeStream/selectorConflicts") {
 	auto check = [](KeySelector begin, KeySelector end, Key mutation, bool insert) {
 		std::vector<Key> keys;
+		keys.reserve(10);
 		for (int i = 0; i < 10; ++i) {
 			keys.emplace_back(format("%02d", i * 10));
 		}
@@ -3494,8 +3495,8 @@ TEST_CASE("/fdbclient/NativeAPI/getRangeStream/selectorConflicts") {
 			if (selector.isFirstGreaterOrEqual()) {
 				return Key(selector.getKey(), selector.arena());
 			}
-			auto index = std::lower_bound(keys.begin(), keys.end(), selector.getKey()) - keys.begin() +
-			             selector.offset - 1;
+			auto index =
+			    std::lower_bound(keys.begin(), keys.end(), selector.getKey()) - keys.begin() + selector.offset - 1;
 			ASSERT(index >= 0 && static_cast<size_t>(index) < keys.size());
 			return keys[index];
 		};
