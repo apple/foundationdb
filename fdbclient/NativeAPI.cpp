@@ -5877,8 +5877,24 @@ double ClientTagThrottleData::throttleDuration() const {
 		return 0.0;
 	}
 
-	double capacity =
-	    (smoothRate.smoothTotal() - smoothReleased.smoothRate()) * CLIENT_KNOBS->TAG_THROTTLE_SMOOTHING_WINDOW;
+	double effectiveRate = smoothRate.smoothTotal();
+	double window = CLIENT_KNOBS->TAG_THROTTLE_SMOOTHING_WINDOW;
+	if (effectiveRate * window <= 1.0) {
+		if (tpsRate == 0 || effectiveRate <= 0.0) {
+			return std::max(0.0, expiration - now());
+		}
+		if (!lastReleased.present()) {
+			return 0.0;
+		}
+		double minInterval = 1.0 / effectiveRate;
+		double elapsed = now() - lastReleased.get();
+		if (elapsed >= minInterval) {
+			return 0.0;
+		}
+		return std::min(expiration - now(), minInterval - elapsed);
+	}
+
+	double capacity = (effectiveRate - smoothReleased.smoothRate()) * window;
 
 	if (capacity >= 1) {
 		return 0.0;
@@ -5941,6 +5957,46 @@ TEST_CASE("/fdbclient/NativeAPI/ClientTagThrottleData/throttleDuration") {
 	}
 
 	return Void();
+}
+
+TEST_CASE("/fdbclient/NativeAPI/ClientTagThrottleData/lowRateProgress") {
+	auto near = [](double a, double b) { return std::abs(a - b) < 1e-9; };
+	const double window = CLIENT_KNOBS->TAG_THROTTLE_SMOOTHING_WINDOW;
+
+	{
+		const double tpsRate = 1.0 / window;
+		ClientTagThrottleData data(ClientTagThrottleLimits(tpsRate, now() + 30.0));
+		ASSERT_EQ(data.throttleDuration(), 0.0);
+
+		data.addReleased(1);
+		const double releasedAt = now();
+		ASSERT(near(data.throttleDuration(), window));
+
+		co_await delay(window / 2.0);
+		data.update(ClientTagThrottleLimits(tpsRate, now() + 30.0));
+		const double elapsed = now() - releasedAt;
+		ASSERT_LT(elapsed, window);
+		ASSERT(near(data.throttleDuration(), window - elapsed));
+
+		co_await delay(window - elapsed);
+		ASSERT_EQ(data.throttleDuration(), 0.0);
+
+		data.addReleased(1);
+		ASSERT(near(data.throttleDuration(), window));
+	}
+
+	{
+		const double tpsRate = 0.5 / window;
+		const double interval = 1.0 / tpsRate;
+		ClientTagThrottleData data(ClientTagThrottleLimits(tpsRate, now() + 30.0));
+		ASSERT_EQ(data.throttleDuration(), 0.0);
+
+		data.addReleased(1);
+		ASSERT(near(data.throttleDuration(), interval));
+
+		co_await delay(interval);
+		ASSERT_EQ(data.throttleDuration(), 0.0);
+	}
 }
 
 uint32_t Transaction::getSize() {
