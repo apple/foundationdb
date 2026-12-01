@@ -640,6 +640,7 @@ void ServerKnobs::initialize(Randomize randomize, ClientKnobs* clientKnobs, IsSi
 	init( ROCKSDB_SUGGEST_COMPACT_CLEAR_RANGE,                 false );
 	init( ROCKSDB_DELETE_FILES_ON_SHARD_REMOVAL,                true );
 	init( ROCKSDB_INGEST_SST_PARTITIONER,                       true );
+	init( ROCKSDB_INGEST_LAST_LEVEL_RETRY_SECONDS,              30.0 );
 	init( ROCKSDB_READ_RANGE_ROW_LIMIT,                       65535 ); if( randomize && buggify() )  ROCKSDB_READ_RANGE_ROW_LIMIT = deterministicRandom()->randomInt(2, 10);
 	init( ROCKSDB_READER_THREAD_PRIORITY,                          0 );
 	init( ROCKSDB_WRITER_THREAD_PRIORITY,                          0 );

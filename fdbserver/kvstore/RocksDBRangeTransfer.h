@@ -192,10 +192,12 @@ rocksdb::Status ingestSSTFiles(rocksdb::DB* db,
 // Returns:
 //   - The file's name, if a last-level file starts before `range` and ends after it.
 //   - Nothing, if no last-level file overlaps `range`.
-//   - Nothing, if a file in any level starts or ends inside `range`. A split can't help then.
+//   - Nothing, if a file in any level starts or ends inside `range`. A split can't help then. This also sets `*blocked`
+//     to true, because waiting can't help either: that level has a key in the range.
 std::optional<std::string> findLastLevelFileToSplit(rocksdb::DB* db,
                                                     rocksdb::ColumnFamilyHandle* cf,
-                                                    KeyRangeRef range);
+                                                    KeyRangeRef range,
+                                                    bool* blocked);
 
 // Rewrites the last-level file `fileName` back into the last level, using CompactFiles.
 //   - Returns an error if RocksDB is already compacting the file.
