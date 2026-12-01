@@ -315,6 +315,7 @@ inline void transformVersionstampMutation(MutationRef& mutation,
 		int32_t pos = parseVersionstampOffset(mutation.*param);
 		mutation.*param = (mutation.*param).substr(0, (mutation.*param).size() - 4);
 
+		// For compatibility with older clients, invalid offsets leave the payload unstamped.
 		if (pos >= 0 && pos <= (mutation.*param).size() - 10) {
 			placeVersionstamp(mutateString(mutation.*param) + pos, version, transactionNumber);
 		}
