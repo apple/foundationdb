@@ -46,6 +46,7 @@
 #include "fdbclient/SystemData.h"
 #include "fdbserver/core/QuietDatabase.h"
 #include "fdbserver/tester/workloads.h"
+#include "flow/ProcessEvents.h"
 
 struct RangeDigestValidationWorkload : TestWorkload {
 	static constexpr auto NAME = "RangeDigestValidation";
@@ -575,3 +576,185 @@ struct RangeDigestValidationWorkload : TestWorkload {
 };
 
 WorkloadFactory<RangeDigestValidationWorkload> RangeDigestValidationWorkloadFactory;
+
+// Keep the real audit and DD transactions. Only order the old publisher against the same
+// DD's lock reacquisition. Poll each flag in its own simulated process, so a signal never
+// resumes a client actor on the DD's process (or vice versa).
+struct RangeDigestLockRecoveryWorkload : RangeDigestValidationWorkload {
+	static constexpr auto NAME = "RangeDigestLockRecovery";
+	using RangeDigestValidationWorkload::RangeDigestValidationWorkload;
+
+	enum class Order { ConflictFirst, ReacquireFirst, Cancel };
+
+	struct Publication {
+		bool savedTraceEvents = g_traceProcessEvents;
+		bool atPublish = false;
+		bool disabled = false;
+		bool reacquired = false;
+		bool initialized = false;
+		bool conflicted = false;
+		bool failNextRead = false;
+		UID auditId, ddId;
+		std::shared_ptr<bool> release = std::make_shared<bool>(false);
+
+		static Future<Void> hold(std::shared_ptr<bool> released) {
+			while (!*released) {
+				co_await delay(0.05);
+			}
+		}
+
+		ProcessEvents::Event events;
+		Publication()
+		  : events({ "BeforeRangeDigestPublish"_sr,
+		             "RangeDigestLockedRead"_sr,
+		             "TraceEvent::DataDistributionError"_sr,
+		             "TraceEvent::DDInitTookMoveKeysLock"_sr,
+		             "TraceEvent::DDInitDone"_sr,
+		             "TraceEvent::AuditUtilPersistAuditStateError"_sr },
+		           [this](StringRef name, std::any const& data, Error const&) {
+			           if (name == "BeforeRangeDigestPublish"_sr) {
+				           if (!atPublish) {
+					           atPublish = true;
+					           *std::any_cast<Future<Void>*>(data) = hold(release);
+				           }
+				           return;
+			           }
+			           if (name == "RangeDigestLockedRead"_sr) {
+				           if (failNextRead && conflicted) {
+					           failNextRead = false;
+					           *std::any_cast<Error*>(data) = operation_failed();
+				           }
+				           return;
+			           }
+			           auto const& fields = std::any_cast<BaseTraceEvent*>(data)->getFields();
+			           if (name == "TraceEvent::DataDistributionError"_sr) {
+				           disabled |= fields.getValue("ID") == Traceable<UID>::toString(ddId) &&
+				                       fields.getValue("DataDistributionEnabled") == "0";
+			           } else if (name == "TraceEvent::DDInitTookMoveKeysLock"_sr) {
+				           reacquired |= disabled && fields.getValue("ID") == Traceable<UID>::toString(ddId);
+			           } else if (name == "TraceEvent::DDInitDone"_sr) {
+				           initialized |= reacquired && fields.getValue("ID") == Traceable<UID>::toString(ddId);
+			           } else {
+				           conflicted |= fields.getValue("AuditID") == Traceable<UID>::toString(auditId) &&
+				                         fields.getInt("ErrorCode") == error_code_movekeys_conflict;
+			           }
+		           }) {
+			g_traceProcessEvents = true;
+		}
+		~Publication() {
+			*release = true;
+			g_traceProcessEvents = savedTraceEvents;
+		}
+
+		Future<Void> waitFor(bool const& signal) {
+			double deadline = now() + 120;
+			while (!signal) {
+				if (now() >= deadline) {
+					TraceEvent(SevError, "RangeDigestLockRecoveryMissingEvent")
+					    .detail("AuditID", auditId)
+					    .detail("AtPublish", atPublish)
+					    .detail("Disabled", disabled)
+					    .detail("Reacquired", reacquired)
+					    .detail("Initialized", initialized)
+					    .detail("Conflicted", conflicted);
+					throw timed_out();
+				}
+				co_await delay(0.05);
+			}
+		}
+	};
+
+	Future<UID> exercise(Database cx, Order order, ExpectedDigest expected) {
+		Publication p;
+		auto launch = [&] {
+			return auditStorage(
+			    cx->getConnectionRecord(), normalKeys, AuditType::RangeDigest, KeyValueStoreType::END, maxWaitTime);
+		};
+		p.auditId = co_await launch();
+		auto initial = co_await getAuditState(cx, AuditType::RangeDigest, p.auditId);
+		p.ddId = initial.ddId;
+		ASSERT(initial.getPhase() == AuditPhase::Running);
+		co_await p.waitFor(p.atPublish);
+		// setDDMode changes the persisted lock owner and write token in the mode transaction.
+		int oldMode = co_await setDDMode(cx, 0);
+		Error error;
+		try {
+			co_await p.waitFor(p.disabled);
+			if (order != Order::ReacquireFirst) {
+				*p.release = true;
+				co_await p.waitFor(p.conflicted);
+				auto pending = co_await getAuditState(cx, AuditType::RangeDigest, p.auditId);
+				ASSERT(pending.getPhase() == AuditPhase::Running && pending.ddId == p.ddId);
+				if (order == Order::Cancel) {
+					// A duplicate must see the original reservation while recovery is pending.
+					UID existing = co_await launch();
+					ASSERT(existing == p.auditId);
+					co_await cancelAuditStorage(
+					    cx->getConnectionRecord(), AuditType::RangeDigest, p.auditId, maxWaitTime);
+				}
+			}
+		} catch (Error& e) {
+			if (e.code() == error_code_actor_cancelled) {
+				throw;
+			}
+			error = e;
+		}
+		co_await setDDMode(cx, oldMode);
+		if (error.isValid()) {
+			throw error;
+		}
+		co_await p.waitFor(p.reacquired);
+		if (order == Order::ReacquireFirst) {
+			// Exercise an audit-local metadata error on the next successful locked read.
+			p.failNextRead = true;
+			*p.release = true;
+			co_await p.waitFor(p.conflicted);
+		}
+
+		// Read the exact original ID. Triggering a second audit here could hide a stranded one.
+		double deadline = now() + maxWaitTime;
+		while (true) {
+			auto final = co_await getAuditState(cx, AuditType::RangeDigest, p.auditId);
+			if (final.getPhase() != AuditPhase::Running || now() >= deadline) {
+				TraceEvent("RangeDigestLockRecoveryResult", p.ddId)
+				    .detail("Order", static_cast<int>(order))
+				    .detail("AuditID", p.auditId)
+				    .detail("State", final.toString());
+				ASSERT(final.id == p.auditId && final.ddId == p.ddId);
+				if (order == Order::Cancel) {
+					ASSERT(final.getPhase() == AuditPhase::Failed);
+				} else {
+					ASSERT(final.getPhase() == AuditPhase::Complete);
+					ASSERT(!p.failNextRead);
+					ASSERT(RangeDigest::fromBytes(final.digest) == expected.digest);
+					ASSERT(final.kvCount == expected.kvCount && final.byteCount == expected.byteCount);
+				}
+				// Do not disable DD for the next case before its poller is running.
+				co_await p.waitFor(p.initialized);
+				co_return p.auditId;
+			}
+			co_await delay(checkInterval);
+		}
+	}
+
+	Future<Void> start(Database const& cx) override { return run(cx); }
+
+	Future<Void> run(Database cx) {
+		if (clientId != 0) {
+			co_return;
+		}
+		ASSERT(g_network->isSimulated());
+		bool quiet = co_await waitForQuiescence(cx, quiesceTimeout);
+		ASSERT(quiet);
+		auto expected = co_await computeExpectedDigest(cx);
+		co_await exercise(cx, Order::ConflictFirst, expected);
+		UID cancelled = co_await exercise(cx, Order::Cancel, expected);
+		co_await exercise(cx, Order::ReacquireFirst, expected);
+		// Later successful publications must not let the cancelled actor come back to life.
+		auto tombstone = co_await getAuditState(cx, AuditType::RangeDigest, cancelled);
+		ASSERT(tombstone.getPhase() == AuditPhase::Failed);
+		validated = true;
+	}
+};
+
+WorkloadFactory<RangeDigestLockRecoveryWorkload> RangeDigestLockRecoveryWorkloadFactory;
