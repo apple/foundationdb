@@ -390,6 +390,17 @@ if(WITH_PYTHON)
   add_fdb_test(TEST_FILES rare/StatusBuilderPerf.toml)
   add_fdb_test(TEST_FILES rare/TLogVersionMessagesOverheadFactor.toml)
 
+  # This two-binary test needs an established 7.4.3 backup. Random restart
+  # timing can stop during the initial snapshot, which tests worker recovery.
+  set(partitioned_upgrade "${CMAKE_CURRENT_SOURCE_DIR}/upgrade/partitioned_backup")
+  list(REMOVE_ITEM fdb_test_files "${partitioned_upgrade}/start.toml" "${partitioned_upgrade}/check.toml")
+  if (RESTART_TEST AND ENABLE_SIMULATION_TESTS)
+    add_test(NAME upgrade/LegacyPartitionedBackup
+      COMMAND ${Python3_EXECUTABLE} "${partitioned_upgrade}/run.py"
+        "${OLD_FDBSERVER_BINARY}" $<TARGET_FILE:fdbserver>)
+    set_tests_properties(upgrade/LegacyPartitionedBackup PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+  endif()
+
   if (RESTART_TEST)
     add_fdb_test(
       TEST_FILES restarting/from_7.2.0_until_7.3.0/ConfigureTestRestart-1.toml
@@ -433,9 +444,6 @@ if(WITH_PYTHON)
     add_fdb_test(
       TEST_FILES restarting/from_7.3.0_until_7.4.0/SnapTestRestart-1.toml
       restarting/from_7.3.0_until_7.4.0/SnapTestRestart-2.toml)
-    add_fdb_test(
-      TEST_FILES restarting/from_7.4.0/PartitionedBackupUpgrade-1.toml
-      restarting/from_7.4.0/PartitionedBackupUpgrade-2.toml)
     add_fdb_test(
       TEST_FILES restarting/from_7.4.0/SnapCycleRestart-1.toml
       restarting/from_7.4.0/SnapCycleRestart-2.toml)
