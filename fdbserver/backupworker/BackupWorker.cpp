@@ -1637,7 +1637,7 @@ TEST_CASE("/BackupWorker/MutationLogUpload/LateRecipientMetadata") {
 			worker.stop();
 		}
 		ASSERT(upload.isReady() && upload.isError());
-		ASSERT_EQ(upload.getError().code(), cancel ? error_code_actor_cancelled : error_code_worker_removed);
+		ASSERT_EQ(upload.getError().code(), cancel ? actor_cancelled().code() : worker_removed().code());
 		containerReady.send(Optional<Reference<IBackupContainer>>(late));
 		co_await delay(0);
 		ASSERT_EQ(late->getAttempts(), 0);
