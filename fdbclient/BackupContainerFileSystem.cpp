@@ -624,79 +624,30 @@ public:
 		}
 	}
 
-	// Checks if list of sorted logfiles have the logs from snapshotBeginVersion to snapshotEndversion.
-	// Which means the sorted log files(have beginVersion and endVersion) should cover
-	// all the versions between snapshotBegingVersion and snapshotEndversion.
-	// Note: logs should be pre-sorted according to version order.
+	// Starting at the first file covering beginVersion, follow exactly adjacent unpartitioned logs.
+	// The input is sorted by version. Stop early once the exclusive end covers throughVersion.
+	static Version findContinuousLogEnd(const std::vector<LogFile>& logs,
+	                                    Version beginVersion,
+	                                    Version throughVersion = std::numeric_limits<Version>::max()) {
+		auto it = std::find_if(logs.begin(), logs.end(), [beginVersion](const LogFile& log) {
+			return log.beginVersion <= beginVersion && beginVersion < log.endVersion;
+		});
+		if (it == logs.end()) {
+			return invalidVersion;
+		}
+
+		Version end = it->endVersion;
+		for (++it; end <= throughVersion && it != logs.end() && it->beginVersion == end; ++it) {
+			end = it->endVersion;
+		}
+		return end;
+	}
+
 	static bool hasContinuousLogsForSnapshot(const std::vector<LogFile>& logs,
 	                                         Version snapshotBeginVersion,
 	                                         Version snapshotEndVersion) {
-		auto it = logs.begin();
-
-		// find the first mutation log file that covers snapshotBeginVersion
-		while (it != logs.end()) {
-			if (it->beginVersion <= snapshotBeginVersion && it->endVersion > snapshotBeginVersion)
-				break;
-			++it;
-		}
-
-		// no log find found covering snaphostBeginVersion, return false
-		if (it == logs.end())
-			return false;
-
-		// If current log entry(it), covers the entire snapshot, return true
-		if (it->endVersion > snapshotEndVersion)
-			return true;
-
-		// Iterate over the next logs, check if they are continuous and if
-		// the log file is covering the snapshot.
-		Version prevEnd = it->endVersion;
-		++it;
-
-		while (it != logs.end()) {
-			if (it->beginVersion == prevEnd &&
-			    it->endVersion > snapshotEndVersion) // continuous logs until snapshot is covered
-				return true;
-			else if (it->beginVersion != prevEnd) // not continuous logs
-				return false;
-
-			prevEnd = it->endVersion;
-			++it;
-		} // comes out if the logs are not found until snapshotEndVersion.
-
-		return prevEnd > snapshotEndVersion;
-	}
-
-	// Find the continuous log end version starting from beginVersion in the
-	// given list of sorted logfiles.
-	// Note: logs should be pre-sorted according to version order.
-	static Version findContinuousLogEnd(const std::vector<LogFile>& logs, Version beginVersion) {
-		auto it = logs.begin();
-
-		// find the first mutation log file that covers beginVersion
-		while (it != logs.end()) {
-			if (it->beginVersion <= beginVersion && it->endVersion > beginVersion)
-				break;
-			++it;
-		}
-
-		// no log find found covering beginVersion, return invalidVersion
-		if (it == logs.end())
-			return invalidVersion;
-
-		// Iterate over the next logs, check if they are continuous
-		Version prevEnd = it->endVersion;
-		++it;
-
-		while (it != logs.end()) {
-			if (it->beginVersion != prevEnd) // not continuous logs
-				return prevEnd;
-
-			prevEnd = it->endVersion;
-			++it;
-		} // out of logs.
-
-		return prevEnd;
+		Version end = findContinuousLogEnd(logs, snapshotBeginVersion, snapshotEndVersion);
+		return end != invalidVersion && end > snapshotEndVersion;
 	}
 
 	// Read encryption metadata from JSON file
@@ -2950,6 +2901,12 @@ TEST_CASE("/backup/logs_continuous") {
 	ASSERT(BackupContainerFileSystemImpl::findContinuousLogEnd(files, 400) == invalidVersion);
 	ASSERT(BackupContainerFileSystemImpl::findContinuousLogEnd(files, 401) == invalidVersion);
 	ASSERT(BackupContainerFileSystemImpl::findContinuousLogEnd(files, 450) == invalidVersion);
+
+	// [10, 100), [90, 130), [100, 200): the overlap breaks the chain starting at version 10.
+	files.insert(files.begin() + 1, { 90, 130, 10, "overlap", 100 });
+	ASSERT(BackupContainerFileSystemImpl::findContinuousLogEnd(files, 10) == 100);
+	ASSERT(BackupContainerFileSystemImpl::hasContinuousLogsForSnapshot(files, 10, 99));
+	ASSERT(!BackupContainerFileSystemImpl::hasContinuousLogsForSnapshot(files, 10, 100));
 
 	return Void();
 }
