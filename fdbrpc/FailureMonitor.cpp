@@ -19,6 +19,7 @@
  */
 
 #include "fdbrpc/FailureMonitor.h"
+#include "flow/UnitTest.h"
 
 Future<Void> waitForStateEqual(IFailureMonitor* monitor, Endpoint endpoint, FailureStatus status) {
 	while (true) {
@@ -41,14 +42,7 @@ Future<Void> waitForContinuousFailure(IFailureMonitor* monitor,
 			co_return;
 
 		// X == sustainedFailureDuration + slope * (now()-startT+X)
-		double waitDelay = (sustainedFailureDuration + slope * (now() - startT)) / (1 - slope);
-
-		// SOMEDAY: if we know that this process is a server or client we can tune this optimization better
-		if (waitDelay <
-		    std::min(FLOW_KNOBS->CLIENT_REQUEST_INTERVAL,
-		             FLOW_KNOBS->SERVER_REQUEST_INTERVAL)) // We will not get a failure monitoring update in this amount
-		                                                   // of time, so there is no point in waiting for changes
-			waitDelay = 0;
+		const double waitDelay = std::max(0.0, (sustainedFailureDuration + slope * (now() - startT)) / (1 - slope));
 
 		// SOMEDAY: Use onStateChanged() for efficiency
 		if (auto healthy = co_await timeout(monitor->onStateEqual(endpoint, FailureStatus(false)), waitDelay);
@@ -234,4 +228,28 @@ void SimpleFailureMonitor::reset() {
 	addressStatus = std::unordered_map<NetworkAddress, FailureStatus>();
 	failedEndpoints = std::unordered_map<Endpoint, FailedReason>();
 	endpointKnownFailed.resetNoWaiting();
+}
+
+TEST_CASE("/fdbrpc/FailureMonitor/continuousFailureWindow") {
+	SimpleFailureMonitor monitor;
+	const NetworkAddress address = NetworkAddress::parse("192.0.2.1:1");
+	const Endpoint endpoint({ address }, UID(1, 2));
+	constexpr double window = 0.1;
+
+	// Recover in the same turn so a stalled scheduler cannot let the first window expire.
+	Future<Void> failed = monitor.onFailedFor(endpoint, window);
+	monitor.setStatus(address, FailureStatus(false));
+	co_await orderedDelay(2 * window);
+	ASSERT(!failed.isReady());
+
+	// Queue the deadline first. A fresh failure must last a full window before it is reported.
+	Future<Void> windowElapsed = orderedDelay(window);
+	monitor.setStatus(address, FailureStatus(true));
+	Optional<Void> result = co_await timeout(failed, 5.0);
+	ASSERT(result.present());
+	ASSERT(windowElapsed.isReady());
+
+	monitor.endpointNotFound(endpoint);
+	Future<Void> permanent = monitor.onFailedFor(endpoint, window);
+	ASSERT(permanent.isReady() && !permanent.isError());
 }
