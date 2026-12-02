@@ -109,7 +109,8 @@ Future<int> spawnProcess(std::string binPath,
                          double maxWaitTime,
                          bool isSync,
                          double maxSimDelayTime) {
-	co_await delay(0.0);
+	// Simulated callers depend on the snapshot remaining in progress even when process creation is stubbed out.
+	co_await delay(g_network->isSimulated() && !isSync ? maxSimDelayTime : 0.0);
 	co_return 0;
 }
 #else
