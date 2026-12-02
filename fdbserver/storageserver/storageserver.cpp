@@ -223,6 +223,7 @@ static const std::string checkpointBytesSampleTempFolder = "/metadata_temp";
 static const std::string fetchedCheckpointFolder = "fetchedCheckpoints";
 static const std::string serverBulkDumpFolder = "bulkDumpFiles";
 static const std::string serverBulkLoadFolder = "bulkLoadFiles";
+static const std::string serverFetchKeysSstFolder = "fetchKeysSstFiles";
 static const std::string invalidTeamId = "InvalidTeam";
 
 static const KeyRangeRef persistBulkLoadTaskKeys =
@@ -626,6 +627,7 @@ struct StorageServerDisk {
 	void writeMutation(MutationRef mutation);
 	void writeKeyValue(KeyValueRef kv);
 	void clearRange(KeyRangeRef keys);
+	bool clearRangeIfNotEmpty(KeyRangeRef keys);
 
 	Future<Void> addRange(KeyRangeRef range, std::string id) {
 		return storage->addRange(range, id, !SERVER_KNOBS->SHARDED_ROCKSDB_DELAY_COMPACTION_FOR_DATA_MOVE);
@@ -1402,6 +1404,7 @@ public:
 	std::string fetchedCheckpointFolder;
 	std::string bulkDumpFolder;
 	std::string bulkLoadFolder;
+	std::string fetchKeysSstFolder;
 
 	// defined only during splitMutations()/addMutation()
 	UpdateEagerReadInfo* updateEagerReads;
@@ -7599,6 +7602,11 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 	// Since the fetchKey can split, so multiple fetchkeys can have the same data move id. We want each fetchkey
 	// downloads its file without conflict, so we add fetchKeysID to the bulkLoadLocalDir.
 	PromiseStream<Key> destroyedFeeds;
+	bool useSstIngestion = false;
+	std::string pendingSSTPathPrefix; // Where this fetch's blocks are being written; empty when nothing is pending.
+	int64_t pendingSSTBytes = 0;
+	int pendingSSTGroups = 0;
+	int64_t skippedEmptyClears = 0;
 	FetchKeysMetricReporter metricReporter(fetchKeysID,
 	                                       startTime,
 	                                       keys,
@@ -7779,6 +7787,9 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 		// FIXME: The client cache does not notice when servers are added to a team. To read from a local storage
 		// server we must refresh the cache manually.
 		data->cx->invalidateCache(keys);
+
+		useSstIngestion = SERVER_KNOBS->FETCH_KEYS_USE_SST_INGESTION && !conductBulkLoad &&
+		                  data->storage.getKeyValueStore()->supportsPendingSSTIngestion();
 
 		while (true) {
 			Transaction tr(data->cx);
@@ -8050,7 +8061,29 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 						KeyRange blockRange(KeyRangeRef(blockBegin, blockEnd));
 						// Akanksha: calls clear(rangeRef) to clear the keys so that deleted keys don't appear and then
 						// add them.
-						co_await data->storage.replaceRange(blockRange, blockData);
+						if (useSstIngestion) {
+							// First clear the block's range in the store, as replaceRange() does, so no old keys are
+							// left there. Skip the clear when the range has no keys: a clear writes a delete into
+							// RocksDB's memtable, RocksDB flushes it to level 0 before ingesting, and the ingested
+							// files would then go into level 0 above it, instead of the last level.
+							// Then write the block's new keys into pending SST files, instead of the write batch.
+							if (!data->storage.clearRangeIfNotEmpty(blockRange)) {
+								++skippedEmptyClears;
+							}
+							if (!blockData.empty()) {
+								if (pendingSSTPathPrefix.empty()) {
+									platform::createDirectory(data->fetchKeysSstFolder);
+									pendingSSTPathPrefix = joinPath(
+									    data->fetchKeysSstFolder,
+									    format("%s-%d.sst", fetchKeysID.toString().c_str(), pendingSSTGroups++));
+								}
+								co_await data->storage.getKeyValueStore()->addToPendingSSTFiles(pendingSSTPathPrefix,
+								                                                                blockData);
+								pendingSSTBytes += expectedBlockSize;
+							}
+						} else {
+							co_await data->storage.replaceRange(blockRange, blockData);
+						}
 
 						if (conductBulkLoad) {
 							TraceEvent(bulkLoadVerboseEventSev(), "SSBulkLoadTaskFetchKey", data->thisServerID)
@@ -8103,6 +8136,8 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 				}
 				// Akanksha: If nothing is written, apply jitter and continue and try again.
 				if (blockBegin == keys.begin) {
+					// Nothing was fetched, so nothing is pending either.
+					ASSERT(pendingSSTPathPrefix.empty());
 					TraceEvent("FKBlockFail", data->thisServerID)
 					    .errorUnsuppressed(lastError)
 					    .suppressFor(1.0)
@@ -11686,6 +11721,17 @@ void StorageServerDisk::clearRange(KeyRangeRef keys) {
 	}
 }
 
+bool StorageServerDisk::clearRangeIfNotEmpty(KeyRangeRef keys) {
+	if (!storage->clearIfNotEmpty(keys)) {
+		return false;
+	}
+	++(*kvClearRanges);
+	if (keys.singleKeyRange()) {
+		++(*kvClearSingleKey);
+	}
+	return true;
+}
+
 void StorageServerDisk::writeKeyValue(KeyValueRef kv) {
 	storage->set(kv);
 	*kvCommitLogicalBytes += kv.expectedSize();
@@ -13465,6 +13511,7 @@ Future<Void> storageServer(IKeyValueStore* persistentData,
 	self.fetchedCheckpointFolder = joinPath(self.folder, fetchedCheckpointFolder);
 	self.bulkDumpFolder = joinPath(self.folder, serverBulkDumpFolder);
 	self.bulkLoadFolder = joinPath(self.folder, serverBulkLoadFolder);
+	self.fetchKeysSstFolder = joinPath(self.folder, serverFetchKeysSstFolder);
 	self.actors.add(rocksdbLogCleaner(folder));
 
 	{
@@ -13485,6 +13532,7 @@ Future<Void> storageServer(IKeyValueStore* persistentData,
 
 			clearFileFolder(self.bulkDumpFolder, self.thisServerID, /*ignoreError=*/false);
 			clearFileFolder(self.bulkLoadFolder, self.thisServerID, /*ignoreError=*/false);
+			clearFileFolder(self.fetchKeysSstFolder, self.thisServerID, /*ignoreError=*/false);
 
 			if (seedTag == invalidTag) {
 				ssi.startAcceptingRequests();
@@ -13590,6 +13638,7 @@ Future<Void> storageServer(IKeyValueStore* persistentData,
 	self.fetchedCheckpointFolder = joinPath(self.folder, fetchedCheckpointFolder);
 	self.bulkDumpFolder = joinPath(self.folder, serverBulkDumpFolder);
 	self.bulkLoadFolder = joinPath(self.folder, serverBulkLoadFolder);
+	self.fetchKeysSstFolder = joinPath(self.folder, serverFetchKeysSstFolder);
 
 	if (!directoryExists(self.checkpointFolder)) {
 		TraceEvent(SevWarnAlways, "SSRebootCheckpointDirNotExists", self.thisServerID);
@@ -13602,6 +13651,7 @@ Future<Void> storageServer(IKeyValueStore* persistentData,
 
 	clearFileFolder(self.bulkDumpFolder, self.thisServerID, /*ignoreError=*/false);
 	clearFileFolder(self.bulkLoadFolder, self.thisServerID, /*ignoreError=*/false);
+	clearFileFolder(self.fetchKeysSstFolder, self.thisServerID, /*ignoreError=*/false);
 
 	self.actors.add(rocksdbLogCleaner(folder));
 	Error err;
