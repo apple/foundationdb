@@ -11,6 +11,7 @@ faultInjection = false
 enable_native_cdc = true
 native_cdc_tag_count = 2
 native_cdc_tag_balancing_enabled = false
+cdc_proxy_pop_scan_interval = 0.5
 # Require every status/removal transaction to acquire its own read version from the proxy.
 force_grv_cache_off = true
 

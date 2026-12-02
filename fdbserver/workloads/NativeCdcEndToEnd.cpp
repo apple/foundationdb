@@ -2800,6 +2800,16 @@ class NativeCdcEndToEndWorkload : public TestWorkload {
 		}
 	}
 
+	Future<CDCProxyBufferStatus> waitForPopScans(CDCProxyInterface owner, int64_t targetCompletions) {
+		while (true) {
+			const CDCProxyBufferStatus status = co_await getProxyStatus(owner);
+			if (status.popCompletions >= targetCompletions) {
+				co_return status;
+			}
+			co_await delay(0.2);
+		}
+	}
+
 	Future<Void> validateRemovalUnderGrvThrottle(Database cx) {
 		ASSERT(g_network->isSimulated());
 		while (cx->clientInfo->get().cdcProxies.empty()) {
@@ -2854,6 +2864,12 @@ class NativeCdcEndToEndWorkload : public TestWorkload {
 			}));
 			ASSERT(co_await removeNativeCdcStreamGuarded(cx, name, physical) == NativeCdcRemoveResult::Removed);
 			ASSERT(co_await removeNativeCdcStreamGuarded(cx, name, physical) == NativeCdcRemoveResult::AlreadyAbsent);
+			// Let a scan started before the throttle finish, then require fresh scans while the shared tag
+			// stays blocked. Each additional default read version would remain queued until admission resumes.
+			const CDCProxyBufferStatus initial = co_await getProxyStatus(owner);
+			const CDCProxyBufferStatus stalled = co_await waitForPopScans(owner, initial.popCompletions + 2);
+			const CDCProxyBufferStatus repeated = co_await waitForPopScans(owner, stalled.popCompletions + 2);
+			ASSERT_EQ(repeated.defaultReadVersions, stalled.defaultReadVersions);
 			// The unacknowledged ordered partitions cover both tags, so the removed stream's
 			// tag must remain retired until its last live reader disappears.
 			const NativeCdcStatus pending = co_await getNativeCdcStatus(cx);
@@ -2879,6 +2895,9 @@ class NativeCdcEndToEndWorkload : public TestWorkload {
 		}
 		ASSERT_GT(co_await ordinaryRead, invalidVersion);
 		ASSERT((co_await legacyRemove).present());
+		const CDCProxyBufferStatus resumed = co_await getProxyStatus(owner);
+		const CDCProxyBufferStatus scanned = co_await waitForPopScans(owner, resumed.popCompletions + 2);
+		ASSERT_GT(scanned.defaultReadVersions, resumed.defaultReadVersions);
 	}
 
 	Future<Void> validateRetiredSharedTagSnapshot(Database cx) {

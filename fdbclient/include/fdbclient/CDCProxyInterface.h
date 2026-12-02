@@ -202,6 +202,7 @@ struct CDCProxyBufferStatus {
 	bool popsPaused = false;
 	int64_t popSnapshotsPaused = 0;
 	bool popsPausedAfterSnapshot = false;
+	int64_t defaultReadVersions = 0;
 
 	template <class Ar>
 	void serialize(Ar& ar) {
@@ -219,7 +220,8 @@ struct CDCProxyBufferStatus {
 		           popCancellations,
 		           popsPaused,
 		           popSnapshotsPaused,
-		           popsPausedAfterSnapshot);
+		           popsPausedAfterSnapshot,
+		           defaultReadVersions);
 	}
 };
 

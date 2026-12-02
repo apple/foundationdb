@@ -28,6 +28,7 @@
 #include <utility>
 #include <vector>
 
+#include "fdbclient/DatabaseContext.h"
 #include "fdbclient/Knobs.h"
 #include "fdbclient/SystemData.h"
 #include "NativeCdcInternal.h"
@@ -519,6 +520,7 @@ class CDCProxy {
 	std::unordered_map<CDCStreamId, Reference<CDCBufferedStream>> streams;
 	std::unordered_map<Tag, Reference<CDCBufferedTag>> tags;
 	CoalescedTrigger popAcknowledgedDataRequests;
+	Future<Version> ordinaryPopReadVersion;
 	AsyncTrigger popLogSystemChanged;
 	AsyncTrigger peekCapacityContended;
 	AsyncTrigger bufferCapacityChanged;
@@ -617,6 +619,7 @@ class CDCProxy {
 	Future<Void> bufferTag(Reference<CDCBufferedTag> tag);
 	Future<Void> initializeStream(Reference<CDCBufferedStream> stream);
 	Future<Void> waitForBufferedVersion(Reference<CDCBufferedStream> stream, Version version);
+	AsyncResult<CDCPopState> readPopState();
 	Future<Void> popAcknowledgedData();
 	Future<Void> monitorAcknowledgedDataPops();
 	void reconcileStreams();
@@ -1802,7 +1805,7 @@ Future<Void> waitForRetiredTagPop(Database cx) {
 
 // Post-GA optimization: persist per-tag safe-pop state or coordinate pops centrally instead of rebuilding minima from
 // all stream history on every acknowledgement scan. Revisit if acknowledgement volume makes this scan material.
-AsyncResult<CDCPopState> readPopState(Database cx) {
+AsyncResult<CDCPopState> CDCProxy::readPopState() {
 	Transaction tr(cx);
 	Future<Void> retiredWork;
 	while (true) {
@@ -1821,8 +1824,14 @@ AsyncResult<CDCPopState> readPopState(Database cx) {
 				retiredWork.get();
 				tr.setOption(FDBTransactionOptions::PRIORITY_SYSTEM_IMMEDIATE);
 				result.readVersion = co_await tr.getReadVersion();
+			} else if (ordinaryPopReadVersion.isValid() && !ordinaryPopReadVersion.isReady()) {
+				// Resetting a transaction leaves its submitted GRV in the batcher. Wait for that
+				// request or retired work, then acquire a fresh version for this snapshot.
+				co_await race(retiredWork, ready(ordinaryPopReadVersion));
+				continue;
 			} else {
-				auto ready = co_await race(retiredWork, tr.getReadVersion());
+				ordinaryPopReadVersion = tr.getReadVersion();
+				auto ready = co_await race(retiredWork, ordinaryPopReadVersion);
 				if (ready.index() == 0) {
 					tr.reset();
 					continue;
@@ -1942,7 +1951,7 @@ Future<Void> CDCProxy::popAcknowledgedData() {
 		co_return;
 	}
 
-	const CDCPopState popState = co_await readPopState(cx);
+	const CDCPopState popState = co_await readPopState();
 	if (popsPausedAfterSnapshotForTesting) {
 		++popSnapshotsPausedForTesting;
 		CODE_PROBE(true, "CDC proxy pauses after reading a consistent pop snapshot");
@@ -2456,6 +2465,7 @@ Future<Void> CDCProxy::serveBufferStatusForTestingRequests(FutureStream<GetCDCPr
 		status.popsPaused = popsPausedForTesting;
 		status.popSnapshotsPaused = popSnapshotsPausedForTesting;
 		status.popsPausedAfterSnapshot = popsPausedAfterSnapshotForTesting;
+		status.defaultReadVersions = cx->transactionDefaultReadVersions.getValue();
 		request.reply.send(status);
 	}
 }
