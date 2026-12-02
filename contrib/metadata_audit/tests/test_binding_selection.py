@@ -42,6 +42,8 @@ class BindingSelectionTest(unittest.TestCase):
         )
 
     def test_wrapper_precedence(self):
+        self.env.pop("PYTHONPATH")
+        self.env["PYTHONSAFEPATH"] = "1"
         wrapper = [TOOLS / "metadata-audit.sh", "--fdb-lib", self.root]
         command = ["check", "-C", "unused"]
         self.assertEqual(self.invoke(*wrapper, *command).stdout.strip(), "environment")

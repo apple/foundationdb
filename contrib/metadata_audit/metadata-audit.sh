@@ -206,4 +206,6 @@ fi
 
 # --- Execute ---
 
+# Make sibling tool modules importable even with PYTHONSAFEPATH enabled.
+export PYTHONPATH="${SCRIPT_DIR}${PYTHONPATH:+:$PYTHONPATH}"
 exec python3 "$SCRIPT" "$@"
