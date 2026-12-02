@@ -185,6 +185,7 @@ if(WITH_PYTHON)
   add_fdb_test(TEST_FILES slow/BackupS3BlobCorrectnessHeavyChaos.toml)
   add_fdb_test(TEST_FILES fast/BackupCorrectness.toml)
   add_fdb_test(TEST_FILES fast/BackupCorrectnessClean.toml)
+  add_fdb_test(TEST_FILES fast/LegacyPartitionedBackup.toml)
   add_fdb_test(TEST_FILES fast/BackupRestoreRangeOptions.toml)
   add_fdb_test(TEST_FILES fast/MultiBackupCorrectness.toml)
   add_fdb_test(TEST_FILES fast/MultiBackupS3BlobCorrectness.toml)
@@ -432,6 +433,9 @@ if(WITH_PYTHON)
     add_fdb_test(
       TEST_FILES restarting/from_7.3.0_until_7.4.0/SnapTestRestart-1.toml
       restarting/from_7.3.0_until_7.4.0/SnapTestRestart-2.toml)
+    add_fdb_test(
+      TEST_FILES restarting/from_7.4.0/PartitionedBackupUpgrade-1.toml
+      restarting/from_7.4.0/PartitionedBackupUpgrade-2.toml)
     add_fdb_test(
       TEST_FILES restarting/from_7.4.0/SnapCycleRestart-1.toml
       restarting/from_7.4.0/SnapCycleRestart-2.toml)

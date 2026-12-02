@@ -1,0 +1,25 @@
+[configuration]
+storageEngineExcludeTypes = [3, 4, 5]
+
+[[test]]
+testTitle = 'CheckPartitionedBackupAfterUpgrade'
+simBackupAgents = 'BackupToFile'
+clearAfterTest = false
+runConsistencyCheck = false
+waitForQuiescenceBegin = false
+
+    [[test.workload]]
+    testName = 'CheckPartitionedBackupUpgrade'
+    restart = true
+
+[[test]]
+testTitle = 'CheckManuallyRepairedBackup'
+simBackupAgents = 'BackupToFile'
+clearAfterTest = false
+runConsistencyCheck = false
+waitForQuiescenceBegin = false
+
+    [[test.workload]]
+    testName = 'CheckPartitionedBackupUpgrade'
+    restart = true
+    repair = true
