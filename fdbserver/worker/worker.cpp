@@ -20,6 +20,7 @@
 
 #include <cstdlib>
 #include <map>
+#include <optional>
 #include <tuple>
 #include <boost/lexical_cast.hpp>
 #include <unordered_map>
@@ -32,6 +33,7 @@
 #include "flow/IAsyncFile.h"
 #include "fdbrpc/FailureMonitor.h"
 #include "fdbrpc/Locality.h"
+#include "fdbrpc/SlowTLogMetrics.h"
 #include "fdbclient/GlobalConfig.h"
 #include "fdbclient/ProcessInterface.h"
 #include "fdbclient/StorageServerInterface.h"
@@ -47,6 +49,7 @@
 #include "flow/ObjectSerializer.h"
 #include "flow/Platform.h"
 #include "flow/ProtocolVersion.h"
+#include "flow/ScopeExit.h"
 #include "flow/SystemMonitor.h"
 #include "flow/TDMetric.h"
 #include "fdbrpc/simulator.h"
@@ -2758,10 +2761,15 @@ class WorkerServerCore {
 			EventLogRequest req = co_await interf.eventLogRequest.getFuture();
 
 			TraceEventFields e;
-			if (req.getLastError)
+			if (req.getLastError) {
 				e = latestEventCache.getLatestError();
-			else
+			} else if (req.eventName == StringRef(slow_tlog::EVENT_NAME)) {
+				if (auto* samples = slow_tlog::sampler()) {
+					e = samples->completedMinute(slow_tlog::currentMinute());
+				}
+			} else {
 				e = latestEventCache.get(req.eventName.toString());
+			}
 			req.reply.send(e);
 		}
 	}
@@ -2975,6 +2983,24 @@ Future<Void> workerServer(Reference<IClusterConnectionRecord> connRecord,
                           Reference<AsyncVar<ServerDBInfo>> dbInfo,
                           Reference<AsyncVar<Optional<UID>>> clusterId,
                           bool consistencyCheckUrgentMode) {
+	std::optional<slow_tlog::Sampler> slowTLogMetrics;
+	if (FLOW_KNOBS->ENABLE_SLOW_TLOG_DETECTION) {
+		g_network->setGlobal(INetwork::enSlowTLogMetrics, &slowTLogMetrics.emplace());
+	}
+	// Cancellation can run in a different simulated process. Clear the original worker's slot.
+	auto* samplerProcess = slowTLogMetrics && g_network->isSimulated() ? g_simulator->getCurrentProcess() : nullptr;
+	auto clearSlowTLogMetrics = ScopeExit([&slowTLogMetrics, samplerProcess]() {
+		if (!slowTLogMetrics) {
+			return;
+		}
+		if (samplerProcess) {
+			if (samplerProcess->global(INetwork::enSlowTLogMetrics) == &*slowTLogMetrics) {
+				samplerProcess->setGlobal(INetwork::enSlowTLogMetrics, nullptr);
+			}
+		} else if (g_network->global(INetwork::enSlowTLogMetrics) == &*slowTLogMetrics) {
+			g_network->setGlobal(INetwork::enSlowTLogMetrics, nullptr);
+		}
+	});
 	PromiseStream<ErrorInfo> errors;
 	auto ddInterf = makeReference<AsyncVar<Optional<DataDistributorInterface>>>();
 	auto rkInterf = makeReference<AsyncVar<Optional<RatekeeperInterface>>>();

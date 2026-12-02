@@ -41,6 +41,7 @@
 #include "fdbrpc/FailureMonitor.h"
 #include "fdbrpc/sim_validation.h"
 #include "fdbrpc/simulator.h"
+#include "fdbrpc/SlowTLogMetrics.h"
 #include "fdbrpc/Stats.h"
 #include "fdbserver/core/ServerDBInfo.h"
 #include "fdbserver/logsystem/LogSystem.h"
@@ -3020,6 +3021,7 @@ Future<Void> tLogCommit(TLogData* self,
 
 	if (isNotDuplicate) {
 		self->timeUntilDurableDist->sampleSeconds(durableTime - queueWaitEndTime);
+		slow_tlog::record(slow_tlog::Metric::Durable, durableTime - queueWaitEndTime, logData->logId);
 		self->commitLatencyDist->sampleSeconds(endTime - req.requestTime());
 	}
 }
