@@ -13128,6 +13128,16 @@ Future<Void> storageServerCore(StorageServer* self, StorageServerInterface ssi) 
 	}
 }
 
+void clearWorkerBulkLoadFolder(const std::string& workerFolder, UID workerID) {
+	clearFileFolder(joinPath(workerFolder, serverBulkLoadFolder), workerID, /*ignoreError=*/true);
+}
+
+static std::string prepareBulkLoadFolder(const std::string& workerFolder, UID serverID) {
+	std::string folder = joinPath(joinPath(workerFolder, serverBulkLoadFolder), serverID.toString());
+	clearFileFolder(folder, serverID);
+	return folder;
+}
+
 static Future<Void> stopStorageServerActors(ActorCollection& actors,
                                             SignalableActorCollection& bulkLoadFolderCleanups) {
 	actors = ActorCollection(false);
@@ -13140,8 +13150,11 @@ static Future<Void> stopStorageServerActors(ActorCollection& actors,
 TEST_CASE("/fdbserver/storageserver/bulkLoadFolderSurvivesPendingIngest") {
 	for (bool cancelShutdown : { false, true }) {
 		const UID id = deterministicRandom()->randomUniqueID();
-		const std::string dir = abspath("bulk-load-test-" + id.toString());
+		const std::string workerFolder = abspath("bulk-load-test-" + id.toString());
+		const std::string dir = joinPath(prepareBulkLoadFolder(workerFolder, id), "fetch");
+		const std::string file = joinPath(dir, "data.sst");
 		ASSERT(platform::createDirectory(dir));
+		writeFile(file, "pending");
 		Promise<Void> ingest;
 		{
 			ActorCollection actors;
@@ -13150,7 +13163,9 @@ TEST_CASE("/fdbserver/storageserver/bulkLoadFolderSurvivesPendingIngest") {
 			Future<Void> stopped = stopStorageServerActors(actors, cleanups);
 			co_await delay(0);
 			ASSERT(!stopped.isReady());
-			ASSERT(directoryExists(dir));
+			// A worker can start another storage engine while this one is draining.
+			prepareBulkLoadFolder(workerFolder, deterministicRandom()->randomUniqueID());
+			ASSERT(fileExists(file));
 			if (!cancelShutdown) {
 				ingest.send(Void());
 				co_await stopped;
@@ -13158,10 +13173,11 @@ TEST_CASE("/fdbserver/storageserver/bulkLoadFolderSurvivesPendingIngest") {
 		}
 		if (cancelShutdown) {
 			// The writer reports failure after its storage server and the collections are gone.
-			ASSERT(directoryExists(dir));
+			ASSERT(fileExists(file));
 			ingest.sendError(io_error());
 		}
 		ASSERT(!directoryExists(dir));
+		clearFileFolder(workerFolder);
 	}
 }
 
@@ -13460,7 +13476,6 @@ Future<Void> storageServer(IKeyValueStore* persistentData,
 	self.checkpointFolder = joinPath(self.folder, serverCheckpointFolder);
 	self.fetchedCheckpointFolder = joinPath(self.folder, fetchedCheckpointFolder);
 	self.bulkDumpFolder = joinPath(self.folder, serverBulkDumpFolder);
-	self.bulkLoadFolder = joinPath(self.folder, serverBulkLoadFolder);
 	self.actors.add(rocksdbLogCleaner(folder));
 
 	{
@@ -13480,7 +13495,7 @@ Future<Void> storageServer(IKeyValueStore* persistentData,
 			platform::createDirectory(self.fetchedCheckpointFolder);
 
 			clearFileFolder(self.bulkDumpFolder, self.thisServerID, /*ignoreError=*/false);
-			clearFileFolder(self.bulkLoadFolder, self.thisServerID, /*ignoreError=*/false);
+			self.bulkLoadFolder = prepareBulkLoadFolder(folder, self.thisServerID);
 
 			if (seedTag == invalidTag) {
 				ssi.startAcceptingRequests();
@@ -13565,7 +13580,6 @@ Future<Void> storageServer(IKeyValueStore* persistentData,
 	self.checkpointFolder = joinPath(self.folder, serverCheckpointFolder);
 	self.fetchedCheckpointFolder = joinPath(self.folder, fetchedCheckpointFolder);
 	self.bulkDumpFolder = joinPath(self.folder, serverBulkDumpFolder);
-	self.bulkLoadFolder = joinPath(self.folder, serverBulkLoadFolder);
 
 	if (!directoryExists(self.checkpointFolder)) {
 		TraceEvent(SevWarnAlways, "SSRebootCheckpointDirNotExists", self.thisServerID);
@@ -13577,7 +13591,7 @@ Future<Void> storageServer(IKeyValueStore* persistentData,
 	}
 
 	clearFileFolder(self.bulkDumpFolder, self.thisServerID, /*ignoreError=*/false);
-	clearFileFolder(self.bulkLoadFolder, self.thisServerID, /*ignoreError=*/false);
+	self.bulkLoadFolder = prepareBulkLoadFolder(folder, self.thisServerID);
 
 	self.actors.add(rocksdbLogCleaner(folder));
 	Error err;
