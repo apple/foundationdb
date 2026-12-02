@@ -432,9 +432,11 @@ if(WITH_PYTHON)
     add_fdb_test(
       TEST_FILES restarting/from_7.3.0_until_7.4.0/SnapTestRestart-1.toml
       restarting/from_7.3.0_until_7.4.0/SnapTestRestart-2.toml)
+    # 7.4.7 removed idle pops and their persisted watermark. Only earlier
+    # releases can create the legacy recovery state this pair exercises.
     add_fdb_test(
-      TEST_FILES restarting/from_7.4.0/LegacyBackupWorkerRecovery-1.toml
-      restarting/from_7.4.0/LegacyBackupWorkerRecovery-2.toml)
+      TEST_FILES restarting/from_7.4.0_until_7.4.7/LegacyBackupWorkerRecovery-1.toml
+      restarting/from_7.4.0_until_7.4.7/LegacyBackupWorkerRecovery-2.toml)
     if (ENABLE_SIMULATION_TESTS)
       add_test(NAME upgrade/LegacyBackupWorkerRecovery
         COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/upgrade/legacy_backup_worker/run.py"

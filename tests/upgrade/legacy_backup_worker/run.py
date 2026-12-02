@@ -8,7 +8,9 @@ from pathlib import Path
 
 
 def replay(old, candidate, seed, expected_tags):
-    tests = Path(__file__).resolve().parents[2] / "restarting" / "from_7.4.0"
+    tests = (
+        Path(__file__).resolve().parents[2] / "restarting" / "from_7.4.0_until_7.4.7"
+    )
     with tempfile.TemporaryDirectory() as directory:
         for phase, binary in enumerate((old, candidate), start=1):
             spec = tests / f"LegacyBackupWorkerRecovery-{phase}.toml"
