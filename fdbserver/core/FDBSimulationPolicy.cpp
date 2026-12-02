@@ -65,9 +65,14 @@ std::string disabledRegionConfiguration(StatusArray regions, std::string const& 
 		for (auto& datacenter : region.get_obj().at("datacenters").get_array()) {
 			auto& dc = datacenter.get_obj();
 			auto satellite = dc.find("satellite");
-			if ((satellite == dc.end() || satellite->second.get_int() != 1) && dc.at("id").get_str() == dcId) {
+			if (satellite != dc.end() && satellite->second.get_int() == 1) {
+				continue;
+			}
+			if (dc.at("id").get_str() == dcId) {
 				dc["priority"] = -1;
 				++matches;
+			} else if (dc.at("priority").get_int() < 0) {
+				dc["priority"] = 1;
 			}
 		}
 	}
@@ -533,6 +538,13 @@ TEST_CASE("/fdbserver/FDBSimulationPolicy/RestartRegionCommands") {
 	StatusArray remoteDisabled = regions;
 	remoteDisabled[0].get_obj().at("datacenters").get_array()[1].get_obj()["priority"] = -1;
 	checkRegionCommand(state.disableRemote, remoteDisabled);
+
+	// A restart can inherit a disabled remote. If the primary fails, the remote must be eligible to take over.
+	FDBSimulationPolicyState restarted;
+	restoreRestartedRegionConfiguration(restarted, regionCommandTestConfiguration(remoteDisabled), true);
+	ASSERT_EQ(restarted.originalRegions, regionConfigurationString(remoteDisabled));
+	primaryDisabled[0].get_obj().at("datacenters").get_array()[1].get_obj()["priority"] = 1;
+	checkRegionCommand(restarted.disablePrimary, primaryDisabled);
 	return Void();
 }
 
