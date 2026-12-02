@@ -7795,6 +7795,13 @@ TEST_CASE("/fdbserver/storageserver/selectOwnedBulkLoadFileSets") {
 	return Void();
 }
 
+// Ingests the pending SST files under `pathPrefix`. It first waits for the next commit, so that the clears of their
+// range are in RocksDB before the files; a clear committed after the ingest would hide the ingested data.
+Future<Void> ingestFetchedSstFiles(StorageServer* data, std::string pathPrefix) {
+	co_await data->durableVersion.whenAtLeast(data->storageVersion() + 1);
+	co_await data->storage.getKeyValueStore()->ingestPendingSSTFiles(pathPrefix);
+}
+
 Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 	const UID fetchKeysID = deterministicRandom()->randomUniqueID();
 	TraceInterval interval("FetchKeys");
@@ -8272,6 +8279,11 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 								co_await data->storage.getKeyValueStore()->addToPendingSSTFiles(pendingSSTPathPrefix,
 								                                                                blockData);
 								pendingSSTBytes += expectedBlockSize;
+								if (pendingSSTBytes >= SERVER_KNOBS->FETCH_KEYS_SST_INGESTION_FILE_BYTES) {
+									co_await ingestFetchedSstFiles(data, pendingSSTPathPrefix);
+									pendingSSTPathPrefix.clear();
+									pendingSSTBytes = 0;
+								}
 							}
 						} else {
 							co_await data->storage.replaceRange(blockRange, blockData);
@@ -8409,6 +8421,12 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 				break;
 			}
 		} // fetchKeys loop.
+
+		// Ingest what is still pending. After a split, this is the part of the range this fetch keeps.
+		if (!pendingSSTPathPrefix.empty()) {
+			co_await ingestFetchedSstFiles(data, pendingSSTPathPrefix);
+			pendingSSTPathPrefix.clear();
+		}
 
 		if (conductBulkLoad && !SERVER_KNOBS->BULK_LOAD_USE_SST_INGEST &&
 		    data->storage.getKeyValueStore()->supportsSstIngestion()) {
