@@ -882,10 +882,21 @@ void DDQueue::queueRelocation(RelocateShard rs, std::set<UID>& serversToLaunchFr
 	bool destinationFailureRetry = rs.retryIntent.present();
 	RelocateData rd(rs);
 	if (destinationFailureRetry) {
+		// Only a move for the entire task range can acknowledge a bulk load. A covering move
+		// may still be queued for source lookup or already running when the retry arrives.
+		auto wouldSplitBulkLoad = [&](const RelocateData& move) {
+			return rd.dmReason == DataMovementReason::RECOVER_MOVE && move.keys != rd.keys &&
+			       move.keys.contains(rd.keys) && bulkLoadTaskCollection->hasPendingTaskForRange(move.keys);
+		};
+		const auto& moving = inFlight[rd.keys.begin];
+		if (moving.bulkLoadTask.present() && inFlightActors.liveActorAt(rd.keys.begin) && wouldSplitBulkLoad(moving)) {
+			return;
+		}
 		auto ranges = queueMap.intersectingRanges(rd.keys);
 		for (auto r = ranges.begin(); r != ranges.end(); ++r) {
 			RelocateData const& queued = r->value();
-			if (!shouldYieldDestinationFailureRetry(rd, queued)) {
+			const bool coveringBulkLoad = wouldSplitBulkLoad(queued);
+			if (!coveringBulkLoad && !shouldYieldDestinationFailureRetry(rd, queued)) {
 				continue;
 			}
 
@@ -895,7 +906,10 @@ void DDQueue::queueRelocation(RelocateShard rs, std::set<UID>& serversToLaunchFr
 				active = sourceQueue != queue.end() && sourceQueue->second.contains(queued);
 			}
 			if (active) {
-				TraceEvent(SevInfo, "DestinationFailureRetryYieldedToQueuedSplit", distributorId)
+				TraceEvent(SevInfo,
+				           coveringBulkLoad ? "DestinationFailureRetryYieldedToBulkLoad"
+				                            : "DestinationFailureRetryYieldedToQueuedSplit",
+				           distributorId)
 				    .detail("RetryRange", rd.keys)
 				    .detail("RetryTraceID", rd.randomId)
 				    .detail("QueuedRange", queued.keys)
@@ -3760,6 +3774,88 @@ TEST_CASE("/DataDistribution/DDQueue/RetryDestinationTeamFailure") {
 	return Void();
 }
 
+static RelocateData makeRestoreForRetryTest(KeyRange keys, UID src, UID dest, UID moveId) {
+	DataMoveMetaData meta(moveId, keys);
+	meta.setPhase(DataMoveMetaData::Running);
+	meta.src.insert(src);
+	meta.dest.insert(dest);
+	RelocateShard restore(keys, DataMovementReason::RECOVER_MOVE, RelocateReason::OTHER);
+	restore.dataMove = std::make_shared<DataMove>(meta, true);
+	restore.dataMove->primarySrc = { src };
+	restore.dataMove->primaryDest = { dest };
+	restore.dataMoveId = moveId;
+	return RelocateData(restore);
+}
+
+TEST_CASE("/DataDistribution/DDQueue/RetryInsideBulkLoad") {
+	const KeyRange left = KeyRangeRef("a"_sr, "b"_sr);
+	const KeyRange right = KeyRangeRef("b"_sr, "c"_sr);
+	const KeyRange whole = KeyRangeRef("a"_sr, "c"_sr);
+	const UID src(1, 0), dest(2, 0);
+	using Team = ShardsAffectedByTeamFailure::Team;
+	DDEnabledState enabled;
+	enabled.setShardEncodeLocationMetadata(true);
+	DDQueue self = makeRetryTestQueue();
+	auto shards = self.shardsAffectedByTeamFailure;
+	shards->assignRangeToTeams(left, { Team({ src }, true) });
+	shards->assignRangeToTeams(right, { Team({ dest }, true) });
+	shards->moveShard(left, { Team({ dest }, true) });
+	auto metrics = self.getShardMetrics.getFuture();
+	auto teams = self.teamCollections.front().getTeam.getFuture();
+	self.launchQueuedWork(makeRestoreForRetryTest(left, src, dest, UID(3, 0)), &enabled);
+	metrics.pop().reply.send(StorageMetrics());
+
+	// Publish a bulk load while the restored move is still selecting its destination.
+	BulkLoadManifestSet manifests(1);
+	ASSERT(manifests.addManifest(
+	    BulkLoadManifest(BulkLoadFileSet("root", "relative", "0-manifest.txt", "0-data.sst", "", {}),
+	                     whole.begin,
+	                     whole.end,
+	                     1,
+	                     1,
+	                     1,
+	                     BulkLoadByteSampleSetting(0, "hashlittle2", 250, 100, 0.5),
+	                     BulkLoadType::SST,
+	                     BulkLoadTransportMethod::CP)));
+	BulkLoadTaskState task(UID(4, 0), manifests, whole);
+	task.phase = BulkLoadPhase::Triggered;
+	self.bulkLoadTaskCollection->publishTask(task, 1, {});
+	shards->defineShard(whole);
+	std::set<UID> serversToLaunchFrom;
+	self.queueRelocation(
+	    RelocateShard(whole, DataMovementReason::TEAM_HEALTHY, RelocateReason::OTHER, task.getTaskId()),
+	    serversToLaunchFrom);
+
+	Promise<Void> cleanup;
+	self.dataMoves.rangeContaining(left.begin).value().cancel = cleanup.getFuture();
+	teams.pop().reply.sendError(data_move_dest_team_not_found());
+	complete(self.dataTransferComplete.getFuture().pop(), self.busymap, self.destBusymap);
+	self.processRelocationComplete(self.relocationComplete.getFuture().pop());
+	RelocateShard retry = self.output.getFuture().pop();
+	ASSERT(retry.keys == left);
+	self.queueRelocation(retry, serversToLaunchFrom);
+	ASSERT_EQ(self.fetchingSourcesQueue.size(), 1);
+	auto sourced = *self.fetchingSourcesQueue.begin();
+	ASSERT(sourced.keys == whole);
+	self.getSourceActors.cancel(whole);
+	sourced.src = { src, dest };
+	self.completeSourceFetch(sourced);
+
+	// Delivery through the pipeline gate can also happen after source lookup or launch.
+	self.queueRelocation(retry, serversToLaunchFrom);
+	ASSERT_EQ(self.queuedRelocations, 1);
+	self.launchQueuedWork(sourced, &enabled);
+	const auto& moving = self.inFlight.rangeContaining(left.begin).value();
+	ASSERT(moving.bulkLoadTask.present());
+	ASSERT(moving.bulkLoadTask.get().coreState.getTaskId() == task.getTaskId());
+
+	self.queueRelocation(retry, serversToLaunchFrom);
+	ASSERT_EQ(self.queuedRelocations, 0);
+	self.inFlightActors.cancel(whole);
+	cleanup.send(Void());
+	return Void();
+}
+
 static void checkRetryDuringDestinationCleanup(bool failCleanup) {
 	const KeyRange whole = KeyRangeRef("a"_sr, "c"_sr);
 	const KeyRange left = KeyRangeRef("a"_sr, "b"_sr);
@@ -3781,16 +3877,7 @@ static void checkRetryDuringDestinationCleanup(bool failCleanup) {
 	auto teams = self.teamCollections.front().getTeam.getFuture();
 	auto retries = self.output.getFuture();
 
-	DataMoveMetaData meta(moveId, whole);
-	meta.setPhase(DataMoveMetaData::Running);
-	meta.src.insert(src);
-	meta.dest.insert(dest);
-	RelocateShard restore(whole, DataMovementReason::RECOVER_MOVE, RelocateReason::OTHER);
-	restore.dataMove = std::make_shared<DataMove>(meta, true);
-	restore.dataMove->primarySrc = { src };
-	restore.dataMove->primaryDest = { dest };
-	restore.dataMoveId = moveId;
-	self.launchQueuedWork(RelocateData(restore), &enabled);
+	self.launchQueuedWork(makeRestoreForRetryTest(whole, src, dest, moveId), &enabled);
 	ASSERT(metrics.isReady());
 	metrics.pop().reply.send(StorageMetrics());
 	ASSERT(teams.isReady());
