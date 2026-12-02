@@ -175,8 +175,8 @@ public:
 
 	Future<Void> writeEncryptionMetadata(int encryptionBlockSize) override;
 
-	// Waits for encryption initialization to complete by reading encryption key file during container opening.
 	Future<Void> encryptionSetupComplete() const override;
+	Future<Void> encryptionSetupStatus() const override;
 
 	int getEncryptionBlockSize() const override { return encryptionBlockSize; }
 	void setEncryptionBlockSize(int blockSize) override { encryptionBlockSize = blockSize; }
@@ -229,7 +229,9 @@ private:
 
 	friend class BackupContainerFileSystemImpl;
 
+	Future<std::shared_ptr<const StreamCipherKey>> getEncryptionKey() const;
 	mutable Future<std::shared_ptr<const StreamCipherKey>> encryptionKey;
+	mutable Error lastKeyLoadError;
 };
 
 #endif

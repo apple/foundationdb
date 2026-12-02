@@ -1924,15 +1924,7 @@ public:
 		}
 	}
 
-	static Future<std::shared_ptr<const StreamCipherKey>> getEncryptionKey(
-	    Future<std::shared_ptr<const StreamCipherKey>>& key,
-	    const std::string& keyFileName) {
-		// Share in-flight reads and keep using the first successfully loaded key for the life of the container.
-		if (key.isError() && key.getError().isDiskError()) {
-			key = readEncryptionKey(keyFileName);
-		}
-		return key;
-	}
+	static Future<Void> testEncryptionKeyAfterReadFailure(std::string path);
 
 	static Future<Void> writeEncryptionMetadataIfNotExists(Reference<BackupContainerFileSystem> bc,
 	                                                       int encryptionBlockSize) {
@@ -2387,15 +2379,30 @@ bool BackupContainerFileSystem::usesEncryption() const {
 	return encryptionKey.isValid();
 }
 
+Future<std::shared_ptr<const StreamCipherKey>> BackupContainerFileSystem::getEncryptionKey() const {
+	if (encryptionKey.isError() && encryptionKey.getError().isDiskError()) {
+		lastKeyLoadError = encryptionKey.getError();
+		encryptionKey = BackupContainerFileSystemImpl::readEncryptionKey(encryptionKeyFileName.get());
+	}
+	return encryptionKey;
+}
+
 Future<Void> BackupContainerFileSystem::encryptionSetupComplete() const {
-	return usesEncryption()
-	           ? success(BackupContainerFileSystemImpl::getEncryptionKey(encryptionKey, encryptionKeyFileName.get()))
-	           : Future<Void>();
+	return usesEncryption() ? success(getEncryptionKey()) : Future<Void>();
+}
+
+Future<Void> BackupContainerFileSystem::encryptionSetupStatus() const {
+	auto setup = encryptionSetupComplete();
+	// Repeatedly waiting through the disk retry delays can exhaust every status transaction's lifetime.
+	if (lastKeyLoadError.isValid() && !setup.isReady()) {
+		return lastKeyLoadError;
+	}
+	return setup;
 }
 
 Future<Reference<IAsyncFile>> BackupContainerFileSystem::encryptedFile(Future<Reference<IAsyncFile>> file,
                                                                        AsyncFileEncrypted::Mode mode) const {
-	auto key = BackupContainerFileSystemImpl::getEncryptionKey(encryptionKey, encryptionKeyFileName.get());
+	auto key = getEncryptionKey();
 	return map(success(file) && success(key),
 	           [file, key, mode, blockSize = encryptionBlockSize](Void) -> Reference<IAsyncFile> {
 		           return makeReference<AsyncFileEncrypted>(file.get(), mode, blockSize, key.get());
@@ -2419,6 +2426,34 @@ Future<Void> BackupContainerFileSystem::createTestEncryptionKeyFile(std::string 
 	return BackupContainerFileSystemImpl::createTestEncryptionKeyFile(filename);
 }
 
+Future<Void> BackupContainerFileSystemImpl::testEncryptionKeyAfterReadFailure(std::string path) {
+	const std::string keyFile = path + ".key";
+	co_await BackupContainerFileSystem::createTestEncryptionKeyFile(keyFile);
+	auto container = makeReference<BackupContainerLocalDirectory>("file://" + path, keyFile, 4096);
+	co_await container->encryptionSetupStatus();
+
+	container->encryptionKey = io_timeout();
+	auto status = container->encryptionSetupStatus();
+	ASSERT(status.isReady());
+	auto first = container->encryptionKey;
+	auto second = container->getEncryptionKey();
+	if (!first.isReady()) {
+		ASSERT(status.isError());
+		ASSERT_EQ(status.getError().code(), error_code_io_timeout);
+		ASSERT(container->encryptionSetupStatus().isError());
+		ASSERT(!container->encryptionSetupComplete().isReady());
+	}
+	co_await (success(first) && success(second));
+	ASSERT(first.get() == second.get());
+	ASSERT(container->getEncryptionKey().get() == first.get());
+	ASSERT(container->encryptionSetupStatus().canGet());
+
+	container->encryptionKey = invalid_encryption_key_file();
+	auto invalid = container->encryptionSetupStatus();
+	ASSERT(invalid.isError());
+	ASSERT_EQ(invalid.getError().code(), error_code_invalid_encryption_key_file);
+}
+
 namespace backup_test {
 
 int chooseFileSize(std::vector<int>& sizes) {
@@ -2431,19 +2466,8 @@ int chooseFileSize(std::vector<int>& sizes) {
 }
 
 TEST_CASE("/backup/containers/encryptionKeyAfterReadFailure") {
-	const std::string keyFile = joinPath(params.getDataDir(), deterministicRandom()->randomUniqueID().toString());
-	co_await BackupContainerFileSystem::createTestEncryptionKeyFile(keyFile);
-	Future<std::shared_ptr<const StreamCipherKey>> cached = io_timeout();
-	auto first = BackupContainerFileSystemImpl::getEncryptionKey(cached, keyFile);
-	auto second = BackupContainerFileSystemImpl::getEncryptionKey(cached, keyFile);
-	co_await (success(first) && success(second));
-	ASSERT(first.get() == second.get());
-	ASSERT(BackupContainerFileSystemImpl::getEncryptionKey(cached, keyFile).get() == first.get());
-
-	cached = invalid_encryption_key_file();
-	auto invalid = BackupContainerFileSystemImpl::getEncryptionKey(cached, keyFile);
-	ASSERT(invalid.isError());
-	ASSERT_EQ(invalid.getError().code(), error_code_invalid_encryption_key_file);
+	co_await BackupContainerFileSystemImpl::testEncryptionKeyAfterReadFailure(
+	    joinPath(params.getDataDir(), deterministicRandom()->randomUniqueID().toString()));
 }
 
 TEST_CASE("/backup/containers/localdir/independentEncryptionKeys") {
