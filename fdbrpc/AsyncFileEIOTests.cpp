@@ -228,26 +228,36 @@ TEST_CASE("noSim/fileio/eio/backupAtomicRenameUsesEIO") {
 		co_return;
 	noUnseed = true;
 
-	std::unique_ptr<EIOTestDirectory> directory = std::make_unique<EIOTestDirectory>(
-	    joinPath(params.getDataDir(), "eio-" + deterministicRandom()->randomUniqueID().toString()));
-	std::string part = joinPath(directory->path, "backup.temp.part");
-	std::string final = joinPath(directory->path, "backup.temp");
-	Reference<IAsyncFile> file = co_await AsyncFileEIO::open(
-	    part, IAsyncFile::OPEN_CREATE | IAsyncFile::OPEN_READWRITE | IAsyncFile::OPEN_UNCACHED, 0600, nullptr);
-	co_await file->sync();
-	file.clear();
+	for (bool cancel : { false, true }) {
+		std::unique_ptr<EIOTestDirectory> directory = std::make_unique<EIOTestDirectory>(
+		    joinPath(params.getDataDir(), "eio-" + deterministicRandom()->randomUniqueID().toString()));
+		std::string part = joinPath(directory->path, "backup.temp.part");
+		std::string final = joinPath(directory->path, "backup.temp");
+		Reference<IAsyncFile> file = co_await AsyncFileEIO::open(
+		    part, IAsyncFile::OPEN_CREATE | IAsyncFile::OPEN_READWRITE | IAsyncFile::OPEN_UNCACHED, 0600, nullptr);
+		co_await file->sync();
+		file.clear();
 
-	EIOBlockedPool pool;
-	Future<Void> finished = AsyncFileEIO::waitAndAtomicRename(Void(), part, final, true);
-	co_await delay(0.01);
-	ASSERT(!finished.isReady());
-	ASSERT(fileExists(part));
-	ASSERT(!fileExists(final)); // Opted-in backup renames wait for an EIO worker.
-	pool.release();
-	co_await timeoutError(pool.done(), 5.0);
-	co_await timeoutError(finished, 5.0);
-	ASSERT(!fileExists(part));
-	ASSERT(fileExists(final));
+		EIOBlockedPool pool;
+		Future<Void> finished = AsyncFileEIO::waitAndAtomicRename(Void(), part, final, true);
+		co_await delay(0.01);
+		ASSERT(!finished.isReady());
+		ASSERT(fileExists(part));
+		ASSERT(!fileExists(final)); // Opted-in backup renames wait for an EIO worker.
+		if (cancel) {
+			finished.cancel();
+			ASSERT(finished.isError() && finished.getError().code() == error_code_actor_cancelled);
+		}
+		pool.release();
+		co_await timeoutError(pool.done(), 5.0);
+		if (cancel) {
+			co_await timeoutError(waitForEIOIdle(), 5.0);
+		} else {
+			co_await timeoutError(finished, 5.0);
+		}
+		ASSERT(!fileExists(part));
+		ASSERT(fileExists(final));
+	}
 	co_return;
 }
 

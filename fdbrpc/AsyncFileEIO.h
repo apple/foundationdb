@@ -229,7 +229,8 @@ public:
 
 		if (asyncRename) {
 			try {
-				co_await renameFile(part_filename, final_filename);
+				// Let the rename to the unique backup temp file finish. eio_cancel can race the worker.
+				co_await uncancellable(renameFile(part_filename, final_filename));
 			} catch (Error& e) {
 				if (e.code() == error_code_actor_cancelled)
 					throw;
