@@ -207,6 +207,8 @@ def main():
 
     owner, prev_mode = take_movekeys_lock(db)
     try:
+        mode = "default (enabled)" if prev_mode is None else prev_mode.hex()
+        print(f"Acquired MoveKeysLock {owner.hex()} (previous DD mode {mode})", flush=True)
         total = run(db, args, owner)
     finally:
         if args.keep_dd_disabled:

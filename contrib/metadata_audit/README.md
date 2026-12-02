@@ -176,10 +176,28 @@ in the transaction that clears boundaries. Server scans read the preceding
 boundary at each page break. Earlier committed batches survive interruption.
 Rerunning the command scans the current entries.
 
-The tool restores the previous mode on release if it still owns the lock.
-After a crash or `--keep-dd-disabled`, check the mode and coordinate with
-any other maintenance owner before resuming DD with `fdbcli --exec
-"datadistribution on"`.
+The tool logs the owner and previous DD mode after acquiring the lock.
+It restores the previous mode on release if it still owns the lock and
+DD is still disabled. In 7.3.81, a restarting Data Distributor can retake
+the lock before checking the mode. For a planned repair on that release,
+record the initial mode, run `fdbcli -C fdb.cluster --exec "datadistribution off"`
+and let DD settle before starting the tool.
+
+After a lock check fails, a crash, or `--keep-dd-disabled`, inspect the
+current state on the same cluster.
+
+```bash
+fdbcli -C fdb.cluster --exec 'option on READ_SYSTEM_KEYS; get \xff/dataDistributionMode; get \xff/moveKeysLock/Owner'
+```
+
+The mode is a little-endian integer. An absent value or `01000000` means
+enabled, `00000000` means disabled, and `02000000` indicates security
+mode. Coordinate with the current maintenance owner before retrying or
+changing the mode. Rerun the dry scan and verify the remaining boundaries.
+If DD was enabled before maintenance, resume it with
+`fdbcli -C fdb.cluster --exec "datadistribution on"` once maintenance is
+complete. If DD was already disabled or in security mode, coordinate its
+recovery with the operator responsible for that state.
 
 **After running repair**, confirm DD is healthy:
 ```bash
