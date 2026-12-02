@@ -80,7 +80,7 @@ Future<Void> checkStatus(Database cx, UID uid, Version before) {
 	auto tr = makeReference<ReadYourWritesTransaction>(cx);
 	tr->setOption(FDBTransactionOptions::READ_SYSTEM_KEYS);
 	auto after = co_await BackupConfig(uid).latestBackupWorkerSavedVersion().get(tr);
-	TraceEvent("PartitionedUpgradeStatus").detail("UID", uid).detail("Point", point).detail("LogType", type);
+	TraceEvent("PartitionedUpgradeStatus").detail("UID", id).detail("Point", point).detail("LogType", type);
 	ASSERT(after.present() && before - 1 <= point && point < after.get());
 }
 
@@ -116,32 +116,16 @@ struct CheckPartitionedBackupUpgrade : TestWorkload {
 					co_return;
 				}
 
-				// SaveAndKill chooses a random time and can interrupt submission.
 				auto binding = co_await tag.get(tr);
+				ASSERT(binding.present() && !binding.get().second);
 				if (!uid.present()) {
-					if (!binding.present()) {
-						TraceEvent("PartitionedUpgradeBeforeRegistration");
-						co_await checkEncodings(tr);
-						co_return;
-					}
 					uid = binding.get().first;
 				}
-				ASSERT(binding.present() && !binding.get().second && binding.get().first == uid.get());
+				ASSERT(binding.get().first == uid.get());
 				LegacyBackup config(uid.get());
+				ASSERT(co_await config.requested().getD(tr));
+				ASSERT(co_await config.registered().getD(tr));
 				auto mode = co_await tr->get(config.mutationLogType().key);
-				bool legacy = co_await config.registered().getD(tr);
-				if (legacy) {
-					ASSERT(co_await config.requested().getD(tr));
-				} else if (!mode.present()) {
-					// The restart interrupted the legacy request before workers registered.
-					ASSERT(!first.present());
-					ASSERT(co_await config.requested().getD(tr));
-					TraceEvent("PartitionedUpgradeBeforeRegistration");
-					co_await checkEncodings(tr);
-					co_return;
-				}
-				// Without an eligible old binary the runner uses the new binary for both
-				// phases. Check the live, explicitly typed backup in that case too.
 				if (repair && !mode.present()) {
 					ASSERT(!first.present());
 					tr->set(config.mutationLogType().key, repairedMode);
@@ -149,28 +133,26 @@ struct CheckPartitionedBackupUpgrade : TestWorkload {
 					tr->reset();
 					continue;
 				}
-				ASSERT((repair || !legacy) ? mode.present() && mode.get() == repairedMode : !mode.present());
+				ASSERT(repair ? mode.present() && mode.get() == repairedMode : !mode.present());
 
 				// Read both counters and the reported point at one read version.
 				auto snapshot = co_await config.firstSnapshotEndVersion().get(tr);
 				auto saved = co_await config.latestBackupWorkerSavedVersion().get(tr);
-				if (snapshot.present() && saved.present() && saved.get() > snapshot.get()) {
-					auto reported = co_await config.getLatestRestorableVersion(tr);
-					auto cursor = co_await config.latestLogEndVersion().get(tr);
-					TraceEvent("PartitionedUpgradePoint")
-					    .detail("UID", uid.get())
-					    .detail("Legacy", legacy)
-					    .detail("Explicit", mode.present())
-					    .detail("DispatchEnd", cursor.orDefault(invalidVersion))
-					    .detail("WorkerSaved", saved.get())
-					    .detail("Reported", reported.orDefault(invalidVersion));
-					ASSERT(reported == saved.get() - 1);
-					if (first.present() && saved.get() > first.get()) {
-						co_await checkStatus(cx, uid.get(), saved.get());
-						co_return;
-					}
-					first = saved;
+				ASSERT(snapshot.present() && saved.present() && saved.get() > snapshot.get());
+				auto reported = co_await config.getLatestRestorableVersion(tr);
+				auto cursor = co_await config.latestLogEndVersion().get(tr);
+				TraceEvent("PartitionedUpgradePoint")
+				    .detail("UID", uid.get())
+				    .detail("Explicit", mode.present())
+				    .detail("DispatchEnd", cursor.orDefault(invalidVersion))
+				    .detail("WorkerSaved", saved.get())
+				    .detail("Reported", reported.orDefault(invalidVersion));
+				ASSERT(reported == saved.get() - 1);
+				if (first.present() && saved.get() > first.get()) {
+					co_await checkStatus(cx, uid.get(), saved.get());
+					co_return;
 				}
+				first = saved;
 				tr->reset();
 				co_await delay(1.0);
 				continue;
