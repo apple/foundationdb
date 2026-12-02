@@ -7,6 +7,8 @@ buggify = false
 faultInjection = false
 
 [[knobs]]
+# Use the cluster's replica count when DD reacquires the lock.
+dd_max_shards_on_large_teams = 0
 # Keep all three records through the final check of the cancelled audit.
 persist_finish_audit_count = 3
 
