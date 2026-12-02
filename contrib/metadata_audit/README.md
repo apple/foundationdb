@@ -29,7 +29,10 @@ be sure to file a bug.
 
 2. **Python 3.6+**
 
-The `fdb` Python bindings are bundled in this directory — no `pip install` needed.
+The tools use the offline binding in `vendor/fdb` by default. To use a binding
+matched to your C library, set `FDB_PYTHON_PATH` to the directory containing
+the built or installed `fdb` package. The wrapper's `--fdb-python PATH` option
+takes precedence over `FDB_PYTHON_PATH`.
 
 ## Finding libfdb_c and the Cluster File
 
@@ -191,7 +194,7 @@ If not using the wrapper script:
 
 ```bash
 export LD_LIBRARY_PATH=/path/to/lib/containing/libfdb_c:$LD_LIBRARY_PATH
-export PYTHONPATH=/path/to/fdb/python/bindings:$PYTHONPATH
+export FDB_PYTHON_PATH=/path/to/built/bindings/python
 python3 check_krm_corruption.py -C fdb.cluster
 ```
 

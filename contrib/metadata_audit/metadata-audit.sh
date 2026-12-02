@@ -2,8 +2,7 @@
 #
 # metadata-audit.sh — Wrapper for FDB metadata audit/backup/restore tools.
 #
-# Automatically locates libfdb_c and the fdb Python module, then dispatches
-# to the appropriate Python script.
+# Locates libfdb_c and dispatches to the appropriate Python script.
 #
 # Usage:
 #   ./metadata-audit.sh check -C fdb.cluster
@@ -56,14 +55,13 @@ EOF
 # --- Parse wrapper options (before command) ---
 
 FDB_LIB=""
-FDB_PYTHON=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --fdb-lib)
             FDB_LIB="$2"; shift 2 ;;
         --fdb-python)
-            FDB_PYTHON="$2"; shift 2 ;;
+            export FDB_PYTHON_PATH="$2"; shift 2 ;;
         -h|--help)
             usage 0 ;;
         -*)
@@ -168,80 +166,6 @@ if [[ "$(uname)" == "Darwin" ]]; then
 else
     export LD_LIBRARY_PATH="${FDB_LIB_DIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
-
-# --- Locate fdb Python module ---
-
-find_fdb_python() {
-    # 1. Explicit --fdb-python flag
-    if [[ -n "$FDB_PYTHON" ]]; then
-        if [[ -d "$FDB_PYTHON/fdb" ]] || [[ -f "$FDB_PYTHON/fdb/__init__.py" ]]; then
-            echo "$FDB_PYTHON"; return 0
-        fi
-        echo "Warning: --fdb-python '$FDB_PYTHON' does not contain fdb/ package" >&2
-    fi
-
-    # 2. FDB_PYTHON_PATH env var
-    if [[ -n "${FDB_PYTHON_PATH:-}" ]]; then
-        if [[ -d "$FDB_PYTHON_PATH/fdb" ]]; then
-            echo "$FDB_PYTHON_PATH"; return 0
-        fi
-    fi
-
-    # 3. Already importable
-    if python3 -c "import fdb" 2>/dev/null; then
-        echo ""; return 0  # empty means no extra path needed
-    fi
-
-    # 4. Common locations: build outputs, relative to libfdb_c, site-packages
-    for candidate in \
-        "$REPO_ROOT/build_output/bindings/python" \
-        "$HOME/build_output/bindings/python" \
-        "${FDB_LIB_DIR}/../bindings/python" \
-        "${FDB_LIB_DIR}/../lib/python3/dist-packages" \
-        "${FDB_LIB_DIR}/../lib/python/site-packages" \
-        "$SCRIPT_DIR"; do
-        if [[ -d "$candidate/fdb" ]]; then
-            echo "$candidate"; return 0
-        fi
-    done
-
-    # 5. Search python3 site-packages
-    local site_dir
-    site_dir=$(python3 -c "import site; print(site.getsitepackages()[0])" 2>/dev/null)
-    if [[ -n "$site_dir" ]] && [[ -d "$site_dir/fdb" ]]; then
-        echo "$site_dir"; return 0
-    fi
-
-    return 1
-}
-
-FDB_PYTHON_DIR=$(find_fdb_python) || {
-    echo "Error: Cannot find fdb Python module (directory containing fdb/ package)" >&2
-    echo "" >&2
-    echo "Searched in:" >&2
-    [[ -n "${FDB_PYTHON_PATH:-}" ]] && echo "  FDB_PYTHON_PATH=$FDB_PYTHON_PATH" >&2
-    echo "  python3 -c 'import fdb' (not importable)" >&2
-    echo "  $REPO_ROOT/build_output/bindings/python/" >&2
-    echo "  $HOME/build_output/bindings/python/" >&2
-    echo "  $FDB_LIB_DIR/../bindings/python/" >&2
-    echo "  $SCRIPT_DIR/" >&2
-    echo "" >&2
-    echo "The fdb Python module is included in the FoundationDB build output" >&2
-    echo "or can be installed with:" >&2
-    echo "  pip install foundationdb" >&2
-    echo "" >&2
-    echo "Or point to it directly:" >&2
-    echo "  ./metadata-audit.sh --fdb-python /path/to/bindings/python check ..." >&2
-    echo "  export FDB_PYTHON_PATH=/path/to/bindings/python" >&2
-    exit 1
-}
-
-if [[ -n "$FDB_PYTHON_DIR" ]]; then
-    export PYTHONPATH="${FDB_PYTHON_DIR}${PYTHONPATH:+:$PYTHONPATH}"
-fi
-
-# Also add the script directory so fdb_metadata_utils is importable
-export PYTHONPATH="${SCRIPT_DIR}${PYTHONPATH:+:$PYTHONPATH}"
 
 # --- Check for cluster file ---
 
