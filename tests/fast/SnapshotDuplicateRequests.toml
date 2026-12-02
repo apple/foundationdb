@@ -6,6 +6,8 @@ buggify = false
 [[knobs]]
 enable_read_lock_on_range = false
 max_storage_snapshot_fault_tolerance = 0
+# Retain the competing ID's error past the active snapshot's 70-second timeout.
+snap_minimum_time_gap = 75.0
 
 [[test]]
 testTitle = 'SnapshotDuplicateRequestsPre'
@@ -29,10 +31,7 @@ connectionFailuresDisableDuration = 1000000
     numSnaps = 1
     maxSnapDelay = 1.0
     testID = 1
-    duplicateSnapshotProbability = 1.0
-    duplicateSnapshotDelay = 1.0
-    requireDuplicateSnapshot = true
-    checkFinishedDuplicateSnapshot = true
+    verifyDuplicateSnapshots = true
     retryLimit = 2
 
 [[test]]
