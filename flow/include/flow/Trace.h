@@ -499,7 +499,7 @@ protected:
 			return *this;
 		}
 
-		bool initialized() const { return phase == Phase::Initialized; }
+		bool initialized() const { return phase != Phase::Pending; }
 		bool finished() const { return phase == Phase::Finished; }
 		void initialize() { phase = Phase::Initialized; }
 		void finish() { phase = Phase::Finished; }
