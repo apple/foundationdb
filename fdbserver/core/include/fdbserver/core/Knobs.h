@@ -1149,6 +1149,10 @@ public:
 	int FETCH_KEYS_PARALLELISM_BYTES;
 	int FETCH_KEYS_PARALLELISM;
 	bool FETCH_KEYS_USE_SST_INGESTION;
+	// fetchKeys writes fetched key-values into pending SST files and ingests them in groups of about this many bytes.
+	// A group's files stay on disk until they are ingested, so this limits that disk use per fetch, and limits how much
+	// is thrown away if the fetch is cancelled.
+	int64_t FETCH_KEYS_SST_INGESTION_FILE_BYTES;
 	int FETCH_KEYS_LOWER_PRIORITY;
 	int SERVE_FETCH_CHECKPOINT_PARALLELISM;
 	int SERVE_AUDIT_STORAGE_PARALLELISM;
