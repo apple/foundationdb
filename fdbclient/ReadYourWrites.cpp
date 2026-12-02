@@ -1706,7 +1706,7 @@ Future<Optional<Value>> ReadYourWritesTransaction::get(const Key& key, Snapshot 
 		return key_outside_legal_range();
 
 	// There are no keys in the database with size greater than the max key size
-	if (key.size() > getMaxReadKeySize(key)) {
+	if (key.size() > getMaxKeySize(key)) {
 		return Optional<Value>();
 	}
 
@@ -1917,8 +1917,8 @@ void ReadYourWritesTransaction::addReadConflictRange(KeyRangeRef const& keys) {
 	KeyRef begin = keys.begin;
 	KeyRef end = keys.end;
 
-	int64_t beginMaxSize = getMaxReadKeySize(begin);
-	int64_t endMaxSize = getMaxReadKeySize(end);
+	int64_t beginMaxSize = getMaxKeySize(begin);
+	int64_t endMaxSize = getMaxKeySize(end);
 	if (begin.size() > beginMaxSize) {
 		begin = begin.substr(0, beginMaxSize + 1);
 	}
@@ -2186,7 +2186,7 @@ void ReadYourWritesTransaction::atomicOp(const KeyRef& key, const ValueRef& oper
 	if (!isValidMutationType(operationType) || !isAtomicOp((MutationRef::Type)operationType))
 		throw invalid_mutation_type();
 
-	if (key.size() > getMaxWriteKeySize(key, getTransactionState()->options.rawAccess)) {
+	if (key.size() > getMaxKeySize(key)) {
 		throw key_too_large();
 	}
 	if (operand.size() > CLIENT_KNOBS->VALUE_SIZE_LIMIT)
@@ -2294,7 +2294,7 @@ void ReadYourWritesTransaction::set(const KeyRef& key, const ValueRef& value) {
 	}
 
 	// TODO: check transaction size here
-	if (key.size() > getMaxWriteKeySize(key, getTransactionState()->options.rawAccess)) {
+	if (key.size() > getMaxKeySize(key)) {
 		throw key_too_large();
 	}
 	if (value.size() > CLIENT_KNOBS->VALUE_SIZE_LIMIT)
@@ -2335,8 +2335,8 @@ void ReadYourWritesTransaction::clear(const KeyRangeRef& range) {
 	KeyRef begin = range.begin;
 	KeyRef end = range.end;
 
-	int64_t beginMaxSize = getMaxClearKeySize(begin);
-	int64_t endMaxSize = getMaxClearKeySize(end);
+	int64_t beginMaxSize = getMaxKeySize(begin);
+	int64_t endMaxSize = getMaxKeySize(end);
 	if (begin.size() > beginMaxSize) {
 		begin = begin.substr(0, beginMaxSize + 1);
 	}
@@ -2372,7 +2372,7 @@ void ReadYourWritesTransaction::clear(const KeyRef& key) {
 	if (key >= getMaxWriteKey())
 		throw key_outside_legal_range();
 
-	if (key.size() > getMaxClearKeySize(key)) {
+	if (key.size() > getMaxKeySize(key)) {
 		return;
 	}
 
@@ -2404,7 +2404,7 @@ Future<Void> ReadYourWritesTransaction::watch(const Key& key) {
 	if (key >= allKeys.end || (key >= getMaxReadKey() && key != metadataVersionKey && tr.apiVersionAtLeast(300)))
 		return key_outside_legal_range();
 
-	if (key.size() > getMaxWriteKeySize(key, getTransactionState()->options.rawAccess)) {
+	if (key.size() > getMaxKeySize(key)) {
 		return key_too_large();
 	}
 
