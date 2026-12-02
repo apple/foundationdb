@@ -3550,6 +3550,16 @@ KeyRange getShardKeyRange(StorageServer* data, const KeySelectorRef& sel)
 	return KeyRangeRef(begin, end);
 }
 
+static bool rangeEndFitsShard(KeySelectorRef end, KeyRangeRef shard) {
+	return selectorInRange(end, shard) || (end.isFirstGreaterOrEqual() && end.getKey() == shard.end);
+}
+
+static bool rangeOffsetsFitShard(int64_t beginOffset, int64_t endOffset) {
+	// Residual offset 0 identifies a key in this shard. Offset 1 points to the first key of
+	// the next shard: it can serve as the exclusive end, or as the begin of an empty range.
+	return (beginOffset == 0 || beginOffset == 1) && (endOffset == 0 || endOffset == 1);
+}
+
 void maybeInjectConsistencyScanCorruption(UID thisServerID, GetKeyValuesRequest const& req, GetKeyValuesReply& reply) {
 	if (fdbSimulationPolicyState().consistencyScanState != FDBSimConsistencyScanState::Enabled_InjectCorruption ||
 	    !req.options.present() || !req.options.get().consistencyCheckStartVersion.present() ||
@@ -3674,7 +3684,6 @@ Future<Void> getKeyValuesQ(StorageServer* data, GetKeyValuesRequest req)
 		    g_network->timer() - queueWaitEnd, ReadLatencySamples::READ_VERSION_WAIT, trackedReadType(req));
 
 		uint64_t changeCounter = data->shardChangeCounter;
-		//		try {
 		KeyRange shard = getShardKeyRange(data, req.begin);
 
 		if (req.options.present() && req.options.get().debugID.present()) {
@@ -3684,19 +3693,7 @@ Future<Void> getKeyValuesQ(StorageServer* data, GetKeyValuesRequest req)
 			                      req.spanContext.traceID,
 			                      req.spanContext.spanID);
 		}
-		//.detail("ShardBegin", shard.begin).detail("ShardEnd", shard.end);
-		//} catch (Error& e) { TraceEvent("WrongShardServer", data->thisServerID).detail("Begin",
-		// req.begin.toString()).detail("End", req.end.toString()).detail("Version", version).detail("Shard",
-		//"None").detail("In", "getKeyValues>getShardKeyRange"); throw e; }
-
-		if (!selectorInRange(req.end, shard) && !(req.end.isFirstGreaterOrEqual() && req.end.getKey() == shard.end)) {
-			/* TraceEvent(SevWarn, "WrongShardServer1", data->thisServerID)
-			    .detail("Begin", req.begin.toString())
-			    .detail("End", req.end.toString())
-			    .detail("Version", version)
-			    .detail("ShardBegin", shard.begin)
-			    .detail("ShardEnd", shard.end)
-			    .detail("In", "getKeyValues>checkShardExtents"); */
+		if (!rangeEndFitsShard(req.end, shard)) {
 			throw wrong_shard_server();
 		}
 
@@ -3718,29 +3715,8 @@ Future<Void> getKeyValuesQ(StorageServer* data, GetKeyValuesRequest req)
 			                      req.spanContext.traceID,
 			                      req.spanContext.spanID);
 		}
-		//.detail("Off1",offset1).detail("Off2",offset2).detail("ReqBegin",req.begin.getKey()).detail("ReqEnd",req.end.getKey());
-
-		// Offsets of zero indicate begin/end keys in this shard, which obviously means we can answer the query
-		// An end offset of 1 is also OK because the end key is exclusive, so if the first key of the next shard is the
-		// end the last actual key returned must be from this shard. A begin offset of 1 is also OK because then either
-		// begin is past end or equal to end (so the result is definitely empty)
-		if ((offset1 && offset1 != 1) || (offset2 && offset2 != 1)) {
+		if (!rangeOffsetsFitShard(offset1, offset2)) {
 			CODE_PROBE(true, "wrong_shard_server due to offset");
-			// We could detect when offset1 takes us off the beginning of the database or offset2 takes us off the end,
-			// and return a clipped range rather than an error (since that is what the NativeAPI.getRange will do anyway
-			// via its "slow path"), but we would have to add some flags to the response to encode whether we went off
-			// the beginning and the end, since it needs that information.
-			/* TraceEvent(SevWarn, "WrongShardServer2", data->thisServerID)
-			    .detail("Begin", req.begin.toString())
-			    .detail("End", req.end.toString())
-			    .detail("Version", version)
-			    .detail("ShardBegin", shard.begin)
-			    .detail("ShardEnd", shard.end)
-			    .detail("In", "getKeyValues>checkOffsets")
-			    .detail("BeginKey", begin)
-			    .detail("EndKey", end)
-			    .detail("BeginOffset", offset1)
-			    .detail("EndOffset", offset2); */
 			throw wrong_shard_server();
 		}
 
@@ -6260,7 +6236,6 @@ Future<Void> getMappedKeyValuesQ(StorageServer* data, GetMappedKeyValuesRequest 
 		    g_network->timer() - queueWaitEnd, ReadLatencySamples::READ_VERSION_WAIT, trackedReadType(req));
 
 		uint64_t changeCounter = data->shardChangeCounter;
-		//		try {
 		KeyRange shard = getShardKeyRange(data, req.begin);
 
 		if (req.options.present() && req.options.get().debugID.present()) {
@@ -6270,15 +6245,7 @@ Future<Void> getMappedKeyValuesQ(StorageServer* data, GetMappedKeyValuesRequest 
 			                      req.spanContext.traceID,
 			                      req.spanContext.spanID);
 		}
-		//.detail("ShardBegin", shard.begin).detail("ShardEnd", shard.end);
-		//} catch (Error& e) { TraceEvent("WrongShardServer", data->thisServerID).detail("Begin",
-		// req.begin.toString()).detail("End", req.end.toString()).detail("Version", version).detail("Shard",
-		//"None").detail("In", "getMappedKeyValues>getShardKeyRange"); throw e; }
-
-		if (!selectorInRange(req.end, shard) && !(req.end.isFirstGreaterOrEqual() && req.end.getKey() == shard.end)) {
-			//			TraceEvent("WrongShardServer1", data->thisServerID).detail("Begin",
-			// req.begin.toString()).detail("End", req.end.toString()).detail("Version", version).detail("ShardBegin",
-			// shard.begin).detail("ShardEnd", shard.end).detail("In", "getMappedKeyValues>checkShardExtents");
+		if (!rangeEndFitsShard(req.end, shard)) {
 			throw wrong_shard_server();
 		}
 
@@ -6300,19 +6267,8 @@ Future<Void> getMappedKeyValuesQ(StorageServer* data, GetMappedKeyValuesRequest 
 			                      req.spanContext.traceID,
 			                      req.spanContext.spanID);
 		}
-		//.detail("Off1",offset1).detail("Off2",offset2).detail("ReqBegin",req.begin.getKey()).detail("ReqEnd",req.end.getKey());
-
-		// Offsets of zero indicate begin/end keys in this shard, which obviously means we can answer the query
-		// An end offset of 1 is also OK because the end key is exclusive, so if the first key of the next shard is the
-		// end the last actual key returned must be from this shard. A begin offset of 1 is also OK because then either
-		// begin is past end or equal to end (so the result is definitely empty)
-		if ((offset1 && offset1 != 1) || (offset2 && offset2 != 1)) {
+		if (!rangeOffsetsFitShard(offset1, offset2)) {
 			CODE_PROBE(true, "wrong_shard_server due to offset in getMappedKeyValuesQ", probe::decoration::rare);
-			// We could detect when offset1 takes us off the beginning of the database or offset2 takes us off the end,
-			// and return a clipped range rather than an error (since that is what the NativeAPI.getRange will do anyway
-			// via its "slow path"), but we would have to add some flags to the response to encode whether we went off
-			// the beginning and the end, since it needs that information.
-			//TraceEvent("WrongShardServer2", data->thisServerID).detail("Begin", req.begin.toString()).detail("End", req.end.toString()).detail("Version", version).detail("ShardBegin", shard.begin).detail("ShardEnd", shard.end).detail("In", "getMappedKeyValues>checkOffsets").detail("BeginKey", begin).detail("EndKey", end).detail("BeginOffset", offset1).detail("EndOffset", offset2);
 			throw wrong_shard_server();
 		}
 
@@ -6445,7 +6401,6 @@ Future<Void> getKeyValuesStreamQ(StorageServer* data, GetKeyValuesStreamRequest 
 		Version version = co_await waitForVersion(data, commitVersion, req.version, span.context);
 
 		uint64_t changeCounter = data->shardChangeCounter;
-		//		try {
 		KeyRange shard = getShardKeyRange(data, req.begin);
 
 		if (req.options.present() && req.options.get().debugID.present()) {
@@ -6455,15 +6410,7 @@ Future<Void> getKeyValuesStreamQ(StorageServer* data, GetKeyValuesStreamRequest 
 			                      req.spanContext.traceID,
 			                      req.spanContext.spanID);
 		}
-		//.detail("ShardBegin", shard.begin).detail("ShardEnd", shard.end);
-		//} catch (Error& e) { TraceEvent("WrongShardServer", data->thisServerID).detail("Begin",
-		// req.begin.toString()).detail("End", req.end.toString()).detail("Version", version).detail("Shard",
-		//"None").detail("In", "getKeyValues>getShardKeyRange"); throw e; }
-
-		if (!selectorInRange(req.end, shard) && !(req.end.isFirstGreaterOrEqual() && req.end.getKey() == shard.end)) {
-			//			TraceEvent("WrongShardServer1", data->thisServerID).detail("Begin",
-			// req.begin.toString()).detail("End", req.end.toString()).detail("Version", version).detail("ShardBegin",
-			// shard.begin).detail("ShardEnd", shard.end).detail("In", "getKeyValues>checkShardExtents");
+		if (!rangeEndFitsShard(req.end, shard)) {
 			throw wrong_shard_server();
 		}
 
@@ -6484,19 +6431,8 @@ Future<Void> getKeyValuesStreamQ(StorageServer* data, GetKeyValuesStreamRequest 
 			                      req.spanContext.traceID,
 			                      req.spanContext.spanID);
 		}
-		//.detail("Off1",offset1).detail("Off2",offset2).detail("ReqBegin",req.begin.getKey()).detail("ReqEnd",req.end.getKey());
-
-		// Offsets of zero indicate begin/end keys in this shard, which obviously means we can answer the query
-		// An end offset of 1 is also OK because the end key is exclusive, so if the first key of the next shard is the
-		// end the last actual key returned must be from this shard. A begin offset of 1 is also OK because then either
-		// begin is past end or equal to end (so the result is definitely empty)
-		if ((offset1 && offset1 != 1) || (offset2 && offset2 != 1)) {
+		if (!rangeOffsetsFitShard(offset1, offset2)) {
 			CODE_PROBE(true, "wrong_shard_server due to offset in rangeStream", probe::decoration::rare);
-			// We could detect when offset1 takes us off the beginning of the database or offset2 takes us off the end,
-			// and return a clipped range rather than an error (since that is what the NativeAPI.getRange will do anyway
-			// via its "slow path"), but we would have to add some flags to the response to encode whether we went off
-			// the beginning and the end, since it needs that information.
-			//TraceEvent("WrongShardServer2", data->thisServerID).detail("Begin", req.begin.toString()).detail("End", req.end.toString()).detail("Version", version).detail("ShardBegin", shard.begin).detail("ShardEnd", shard.end).detail("In", "getKeyValues>checkOffsets").detail("BeginKey", begin).detail("EndKey", end).detail("BeginOffset", offset1).detail("EndOffset", offset2);
 			throw wrong_shard_server();
 		}
 
