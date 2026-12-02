@@ -170,6 +170,8 @@ Here is a complete list of valid parameters:
 
  *aws_v4_header* (or *v4*) - Set 1 to sign requests with AWS Signature Version 4, or 0 to use Version 2.  Overrides the ``HTTP_REQUEST_AWS_V4_HEADER`` knob for this URL. The URL is saved with the backup, so each backup can use its own value.
 
+ *overwrite_via_delete* (or *ovd*) - Set 1 to delete an object and write it again when the blobstore rejects replacing it with HTTP status 412, as a proxy in front of the blobstore can do for a write that would replace an existing object with different content.  Applies only to the metadata files under ``properties/`` that a backup rewrites in place.  Any other rejected overwrite is reported as an error.  Defaults to 0.
+
  *sdk_auth* (or *sa*) - Use the AWS SDK to do credentials and authentication. This supports all aws authentication types, including credential-less iam role-based authentication in aws. Experimental, and only works if FDB was compiled with BUILD_AWS_BACKUP=ON. When this parameter is set, all other credential parts of the backup url can be ignored.
  
   **Example**: The URL parameter *header=x-amz-storage-class:REDUCED_REDUNDANCY* would send the HTTP header required to use the reduced redundancy storage option in the S3 API.
