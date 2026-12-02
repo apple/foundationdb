@@ -388,7 +388,9 @@ TEST_CASE("/fdbserver/clustercontroller/SlowTLog/IndependentEvidence") {
 	ASSERT_EQ(w.proxyMinutes, 2);
 	ASSERT(!w.latest.io.present());
 	ASSERT(f.observe(29).empty());
-	ASSERT(f.observe(30).empty()); // Minute zero expired.
+	// Minute zero supplied the second disk vote. Once it expires, another slow
+	// minute without local I/O evidence cannot sustain the match.
+	ASSERT(f.monitor.observe(f.roles, 30, f.reports(30, "0.2", "0.005", "")).empty());
 	return Void();
 }
 
@@ -491,6 +493,10 @@ TEST_CASE("/fdbserver/clustercontroller/SlowTLog/GroupByMachine") {
 	ASSERT(update.size() == 1 && !update.front().newEpisode);
 	// Recovery discards the evidence, but a recurrence on this machine belongs to the same episode.
 	f.roles.recruitment = UID(8, 8);
+	auto replacement = f.roles.logs.extract(f.target);
+	f.target = UID(9, 9);
+	replacement.key() = f.target;
+	f.roles.logs.insert(std::move(replacement));
 	ASSERT(f.observe(180).empty());
 	ASSERT(f.observe(181).empty());
 	auto repeat = f.observe(182);
