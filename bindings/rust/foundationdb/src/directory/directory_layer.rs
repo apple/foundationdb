@@ -15,6 +15,7 @@ use crate::directory::error::DirectoryError;
 use crate::directory::node::Node;
 use crate::directory::{Directory, DirectoryOutput, compare_slice, strinc};
 use crate::future::FdbSlice;
+use crate::options::ConflictRangeType;
 use crate::tuple::hca::HighContentionAllocator;
 use crate::tuple::{Element, Subspace, TuplePack};
 use crate::{FdbResult, Transaction};
@@ -353,6 +354,15 @@ impl DirectoryLayer {
         let key = parent_node.subspace(&(DEFAULT_SUB_DIRS, path_last));
         let key_layer = node.pack(&LAYER_SUFFIX);
 
+        if matches!(prefix, Prefix::Manual(_)) {
+            // Automatic allocators in other bindings check for existing content
+            // with a serializable range read before linking their candidate.
+            trx.add_conflict_range(
+                &new_prefix,
+                &strinc(new_prefix.clone()),
+                ConflictRangeType::Write,
+            )?;
+        }
         trx.set(key.bytes(), &new_prefix);
         trx.set(&key_layer, layer);
 
@@ -384,13 +394,13 @@ impl DirectoryLayer {
         &self,
         trx: &Transaction,
         prefix: &[u8],
-        snapshot: bool,
+        automatic: bool,
     ) -> Result<bool, DirectoryError> {
         if prefix.is_empty() {
             return Ok(false);
         }
 
-        let node = self.node_containing_key(trx, prefix, snapshot).await?;
+        let node = self.node_containing_key(trx, prefix, automatic).await?;
 
         if node.is_some() {
             return Ok(false);
@@ -403,11 +413,42 @@ impl DirectoryLayer {
         range_option.limit = Some(1);
 
         let result = trx
-            .get_ranges_keyvalues(range_option, snapshot)
+            .get_ranges_keyvalues(range_option, false)
             .try_next()
             .await?;
 
+        if automatic && result.is_none() {
+            self.conflict_on_containing_prefixes(trx, prefix)?;
+        }
         Ok(result.is_none())
+    }
+
+    // The forward read protects equal and longer prefixes. The reverse
+    // lookup is a snapshot for automatic allocations because its gap can span
+    // unrelated allocator candidates. Protect the layer keys that an older
+    // manual writer would insert for a proper prefix of this candidate.
+    fn conflict_on_containing_prefixes(&self, trx: &Transaction, prefix: &[u8]) -> FdbResult<()> {
+        // No manual prefix can contain the metadata root. Begin after the
+        // bytes shared with it, excluding the root's allocator counters.
+        let shared = prefix
+            .iter()
+            .zip(self.node_subspace.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let content_len = self.content_subspace.bytes().len();
+        let mut len = shared + 1;
+        while len < prefix.len() {
+            // Group the ancestors of the content subspace in one interval.
+            // All automatic candidates sort after it. In the tuple-encoded
+            // integer suffix, use one exact key per remaining proper prefix.
+            let last = len.max(content_len);
+            let begin = self.node_subspace.pack(&(&prefix[..len], LAYER_SUFFIX));
+            let mut end = self.node_subspace.pack(&(&prefix[..last], LAYER_SUFFIX));
+            end.push(0);
+            trx.add_conflict_range(&begin, &end, ConflictRangeType::Read)?;
+            len = last + 1;
+        }
+        Ok(())
     }
 
     async fn node_containing_key(

@@ -81,6 +81,77 @@ async fn test_directory_checks_manual_prefix_against_new_parent() {
 }
 
 #[tokio::test]
+async fn test_directory_concurrent_manual_and_automatic_prefixes() {
+    let db = common::database().await.unwrap();
+    let root = Subspace::from("test-directory-prefix-conflicts");
+    let content = root.subspace(&"content");
+    let directory = DirectoryLayer::new(root.subspace(&"node"), content.clone(), true);
+    let seed_prefix = root.pack(&"seed");
+    let disjoint_prefix = root.pack(&"before-content");
+
+    for manual_first in [true, false] {
+        for case in [
+            "same",
+            "ancestor",
+            "ancestor after clear",
+            "descendant",
+            "disjoint",
+        ] {
+            // Initialize the version separately so it cannot cause the conflict.
+            let init = db.create_trx().unwrap();
+            init.clear_subspace_range(&root);
+            directory
+                .create(&init, &["seed".into()], Some(&seed_prefix), None)
+                .await
+                .unwrap();
+            init.commit().await.unwrap();
+
+            let auto = db.create_trx().unwrap();
+            let manual = db.create_trx().unwrap();
+            if case == "ancestor after clear" {
+                // A content read served by this local clear cannot detect the
+                // manual writer. Directory metadata must carry the conflict.
+                auto.clear_subspace_range(&content);
+            }
+            let dir = directory
+                .create(&auto, &["auto".into()], None, None)
+                .await
+                .unwrap();
+            let prefix = dir.bytes().unwrap();
+            let requested = match case {
+                "same" => prefix.to_vec(),
+                "ancestor" => content.bytes().to_vec(),
+                "ancestor after clear" => prefix[..prefix.len() - 1].to_vec(),
+                "descendant" => [prefix, &[0xff]].concat(),
+                "disjoint" => disjoint_prefix.clone(),
+                _ => unreachable!(),
+            };
+            directory
+                .create(&manual, &["manual".into()], Some(&requested), None)
+                .await
+                .unwrap();
+
+            let (first, second) = if manual_first {
+                (manual, auto)
+            } else {
+                (auto, manual)
+            };
+            first.commit().await.unwrap();
+            let result = second.commit().await;
+            if case == "disjoint" {
+                result.unwrap();
+            } else {
+                assert_eq!(
+                    result.unwrap_err().code(),
+                    1020,
+                    "{case}, manual first = {manual_first}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_directory_newer_minor_version_is_read_only() {
     let db = common::database().await.expect("cannot open fdb");
     let test_root = Subspace::from("test-directory-newer-minor");
