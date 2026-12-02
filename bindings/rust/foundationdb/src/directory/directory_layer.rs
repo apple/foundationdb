@@ -34,6 +34,32 @@ const DEFAULT_HCA_PREFIX: &[u8] = b"hca";
 pub(crate) const PARTITION_LAYER: &[u8] = b"partition";
 pub(crate) const LAYER_SUFFIX: &[u8] = b"layer";
 
+#[derive(Clone, Copy)]
+enum Prefix<'a> {
+    Manual(&'a [u8]),
+    Allocate { reserved: Option<&'a [u8]> },
+}
+
+impl<'a> From<Option<&'a [u8]>> for Prefix<'a> {
+    fn from(prefix: Option<&'a [u8]>) -> Self {
+        match prefix {
+            Some(bytes) => Self::Manual(bytes),
+            None => Self::Allocate { reserved: None },
+        }
+    }
+}
+
+impl Prefix<'_> {
+    fn for_parent(self) -> Self {
+        match self {
+            Self::Manual(prefix) => Self::Allocate {
+                reserved: Some(prefix),
+            },
+            Self::Allocate { .. } => self,
+        }
+    }
+}
+
 /// A DirectoryLayer defines a new root directory.
 /// The node subspace and content subspace control where the directory metadata and contents,
 /// respectively, are stored. The default root directory has a node subspace with raw prefix \xFE
@@ -217,14 +243,14 @@ impl DirectoryLayer {
         &self,
         trx: &Transaction,
         path: &[String],
-        prefix: Option<&'async_recursion [u8]>,
+        prefix: Prefix<'async_recursion>,
         layer: Option<&'async_recursion [u8]>,
         allow_create: bool,
         allow_open: bool,
     ) -> Result<DirectoryOutput, DirectoryError> {
         self.check_version(trx, false).await?;
 
-        if prefix.is_some() && !self.allow_manual_prefixes {
+        if matches!(prefix, Prefix::Manual(_)) && !self.allow_manual_prefixes {
             if self.path.is_empty() {
                 return Err(DirectoryError::PrefixNotAllowed);
             }
@@ -295,7 +321,7 @@ impl DirectoryLayer {
         trx: &Transaction,
         path: &[String],
         layer: Option<&[u8]>,
-        prefix: Option<&[u8]>,
+        prefix: Prefix<'_>,
         allow_create: bool,
     ) -> Result<DirectoryOutput, DirectoryError> {
         let path_last = path.last().ok_or(DirectoryError::NoPathProvided)?;
@@ -310,14 +336,18 @@ impl DirectoryLayer {
         let new_prefix = self.get_prefix(trx, prefix).await?;
 
         let is_prefix_free = self
-            .is_prefix_free(trx, new_prefix.as_slice(), prefix.is_none())
+            .is_prefix_free(
+                trx,
+                new_prefix.as_slice(),
+                matches!(prefix, Prefix::Allocate { .. }),
+            )
             .await?;
 
         if !is_prefix_free {
             return Err(DirectoryError::DirectoryPrefixInUse);
         }
 
-        let parent_node = self.get_parent_node(trx, path).await?;
+        let parent_node = self.get_parent_node(trx, path, prefix.for_parent()).await?;
         let node = self.node_with_prefix(&new_prefix);
 
         let key = parent_node.subspace(&(DEFAULT_SUB_DIRS, path_last));
@@ -333,6 +363,7 @@ impl DirectoryLayer {
         &self,
         trx: &Transaction,
         path: &[String],
+        prefix: Prefix<'_>,
     ) -> Result<Subspace, DirectoryError> {
         match path.split_last() {
             None => Ok(self.root_node.clone()),
@@ -341,7 +372,7 @@ impl DirectoryLayer {
                     return Ok(self.root_node.clone());
                 }
                 let parent = self
-                    .create_or_open_internal(trx, remains, None, None, true, true)
+                    .create_or_open_internal(trx, remains, prefix, None, true, true)
                     .await?;
 
                 Ok(self.node_with_prefix(&parent.bytes()?))
@@ -420,13 +451,21 @@ impl DirectoryLayer {
     async fn get_prefix(
         &self,
         trx: &Transaction,
-        prefix: Option<&[u8]>,
+        prefix: Prefix<'_>,
     ) -> Result<Vec<u8>, DirectoryError> {
         match prefix {
-            None => {
+            Prefix::Allocate { reserved } => {
                 // no prefix provided, allocating one
                 let allocator = self.allocator.allocate(trx).await?;
                 let subspace = self.content_subspace.subspace(&allocator);
+
+                // Ancestors are allocated before the manual descendant has
+                // metadata visible to is_prefix_free.
+                if reserved.is_some_and(|prefix| {
+                    subspace.bytes().starts_with(prefix) || prefix.starts_with(subspace.bytes())
+                }) {
+                    return Err(DirectoryError::DirectoryPrefixInUse);
+                }
 
                 // A directory owns every raw key under its prefix, including the
                 // bare prefix and suffixes outside the tuple-element range.
@@ -447,7 +486,7 @@ impl DirectoryLayer {
 
                 Ok(subspace.into_bytes())
             }
-            Some(v) => Ok(v.to_vec()),
+            Prefix::Manual(v) => Ok(v.to_vec()),
         }
     }
 
@@ -731,7 +770,7 @@ impl Directory for DirectoryLayer {
         prefix: Option<&[u8]>,
         layer: Option<&[u8]>,
     ) -> Result<DirectoryOutput, DirectoryError> {
-        self.create_or_open_internal(txn, path, prefix, layer, true, true)
+        self.create_or_open_internal(txn, path, prefix.into(), layer, true, true)
             .await
     }
 
@@ -742,7 +781,7 @@ impl Directory for DirectoryLayer {
         prefix: Option<&[u8]>,
         layer: Option<&[u8]>,
     ) -> Result<DirectoryOutput, DirectoryError> {
-        self.create_or_open_internal(txn, path, prefix, layer, true, false)
+        self.create_or_open_internal(txn, path, prefix.into(), layer, true, false)
             .await
     }
 
@@ -752,7 +791,7 @@ impl Directory for DirectoryLayer {
         path: &[String],
         layer: Option<&[u8]>,
     ) -> Result<DirectoryOutput, DirectoryError> {
-        self.create_or_open_internal(txn, path, None, layer, false, true)
+        self.create_or_open_internal(txn, path, None.into(), layer, false, true)
             .await
     }
 

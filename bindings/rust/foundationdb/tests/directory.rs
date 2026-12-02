@@ -56,6 +56,31 @@ async fn test_directory_rejects_occupied_ff_suffix() {
 }
 
 #[tokio::test]
+async fn test_directory_checks_manual_prefix_against_new_parent() {
+    let db = common::database().await.expect("cannot open fdb");
+    let root = Subspace::from("test-directory-manual-child");
+    let content = root.subspace(&"content");
+    let directory = DirectoryLayer::new(root.subspace(&"node"), content.clone(), true);
+    let path = [String::from("parent"), String::from("child")];
+    let trx = db.create_trx().expect("cannot create txn");
+    trx.clear_subspace_range(&root);
+
+    // Every possible prefix for the missing parent starts with the content prefix.
+    let result = directory
+        .create(&trx, &path, Some(content.bytes()), None)
+        .await;
+    assert!(matches!(result, Err(DirectoryError::DirectoryPrefixInUse)));
+    assert!(!directory.exists(&trx, &path[..1]).await.unwrap());
+
+    let manual = root.subspace(&"manual");
+    let child = directory
+        .create(&trx, &path, Some(manual.bytes()), None)
+        .await
+        .unwrap();
+    assert_eq!(child.bytes().unwrap(), manual.bytes());
+}
+
+#[tokio::test]
 async fn test_directory_newer_minor_version_is_read_only() {
     let db = common::database().await.expect("cannot open fdb");
     let test_root = Subspace::from("test-directory-newer-minor");
