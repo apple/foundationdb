@@ -1,0 +1,14 @@
+# Give workers time to recover the previous epoch. Unexpected missing logs
+# remain severity 40 and fail the simulation.
+[[test]]
+testTitle = 'RecoverPartitionedBackupWorkers'
+simBackupAgents = 'BackupToFile'
+clearAfterTest = false
+runConsistencyCheck = false
+waitForQuiescenceBegin = false
+
+    [[test.workload]]
+    testName = 'Status'
+    enableLatencyBands = false
+    schema = ''
+    testDuration = 30.0

@@ -433,6 +433,15 @@ if(WITH_PYTHON)
       TEST_FILES restarting/from_7.3.0_until_7.4.0/SnapTestRestart-1.toml
       restarting/from_7.3.0_until_7.4.0/SnapTestRestart-2.toml)
     add_fdb_test(
+      TEST_FILES restarting/from_7.4.0/LegacyBackupWorkerRecovery-1.toml
+      restarting/from_7.4.0/LegacyBackupWorkerRecovery-2.toml)
+    if (ENABLE_SIMULATION_TESTS)
+      add_test(NAME upgrade/LegacyBackupWorkerRecovery
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/upgrade/legacy_backup_worker/run.py"
+          "${OLD_FDBSERVER_BINARY}" $<TARGET_FILE:fdbserver>)
+      set_tests_properties(upgrade/LegacyBackupWorkerRecovery PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+    endif()
+    add_fdb_test(
       TEST_FILES restarting/from_7.4.0/SnapCycleRestart-1.toml
       restarting/from_7.4.0/SnapCycleRestart-2.toml)
     add_fdb_test(
