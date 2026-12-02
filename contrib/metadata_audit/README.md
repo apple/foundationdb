@@ -129,14 +129,17 @@ encounters adjacent serverKeys entries with the same value. The `check` command
 will report uncoalesced entries. This tool deletes the redundant entries so DD
 can operate normally.
 
-Removes redundant adjacent KRM entries with the same value. This is safe and
-idempotent — running it on a healthy cluster finds nothing to delete, and
-running it multiple times is harmless.
+Each `serverKeys` map tracks assignment transitions for one server. The tool
+removes interior boundaries with the same stored bytes as the preceding
+boundary. Both endpoints, including the terminal `ffff`, are preserved.
 
-**Background:** KRM (Key Range Map) entries define where a value starts. If
-two adjacent entries have the same value, the second is redundant and wastes
-space. Uncoalesced entries on live servers can trigger assertions during active
-shard moves; on dead servers they are inert garbage.
+Each `keyServers` boundary identifies a logical shard. Two adjacent shards
+can have identical assignments, so a broad scan reports candidates for
+review. To repair a fragmented shard, establish its intended bounds from an
+independent source such as a metadata backup validated against subsequent
+shard movements. Pass the bounds with `--shard-range`. The tool checks that
+both boundaries exist and all entries in the half-open interval contain the
+same nonempty assignment before clearing its interior in one transaction.
 
 ```bash
 # Dry run — read-only, shows what would be deleted
@@ -151,33 +154,32 @@ shard moves; on dead servers they are inert garbage.
 # Fix a single server only (smallest blast radius for first test)
 ./metadata-audit.sh repair-coalesce --type serverKeys --server <UID_HEX> --yes-i-am-sure -C fdb.cluster
 
-# Fix keyServers entries
+# Inspect keyServers candidates
 ./metadata-audit.sh repair-coalesce --type keyServers --dry-run -C fdb.cluster
-./metadata-audit.sh repair-coalesce --type keyServers --yes-i-am-sure -C fdb.cluster
+
+# Repair a shard with independently established bounds
+./metadata-audit.sh repair-coalesce --type keyServers --shard-range "$BEGIN_HEX" "$END_HEX" --yes-i-am-sure -C fdb.cluster
 ```
 
 **Options:**
 - `--type serverKeys|keyServers` — which metadata to coalesce (required)
 - `--server UID` — limit to a specific server (hex UID, serverKeys only)
-- `--key-prefix HEX` — limit to keys with this prefix (keyServers only)
+- `--key-prefix HEX` — report keyServers candidates whose keys have this prefix
+- `--shard-range BEGIN END` — target one logical shard in keyServers by its hex bounds (use `""` for the empty key)
 - `--dry-run` — show what would be deleted without making changes
 - `--yes-i-am-sure` — required to actually write; ignored if `--dry-run` is also set
 - `--keep-dd-disabled` — don't re-enable DD after repair (use when chaining multiple repairs; remember to re-enable DD manually when done)
 
-**What it does:**
-1. Disables Data Distribution and takes the MoveKeysLock
-2. Reads all entries in the target range
-3. Identifies runs of adjacent entries with the same value
-4. Deletes redundant entries in batches (keeps the first entry in each run)
-5. Re-enables DD and releases the lock
+For writes, the tool disables Data Distribution and acquires MoveKeysLock.
+Each batch checks the owner and the DD mode and reads the current assignments
+in the transaction that clears boundaries. Server scans read the preceding
+boundary at each page break. Earlier committed batches survive interruption.
+Rerunning the command scans the current entries.
 
-**Safety:**
-- DD is disabled during writes — no conflicts with shard moves
-- Only deletes redundant boundaries — KRM semantics are unchanged
-- Idempotent — running again after repair finds 0 entries to delete
-- If interrupted (ctrl-C, crash), DD remains disabled. Re-enable manually:
-  `fdbcli --exec "option on ACCESS_SYSTEM_KEYS; writemode on; set \xff/dataDistributionMode \x01\x00\x00\x00"`
-- Verify with `status details` after repair — DD should reinitialize and show "Healthy"
+The tool restores the previous mode on release if it still owns the lock.
+After a crash or `--keep-dd-disabled`, check the mode and coordinate with
+any other maintenance owner before resuming DD with `fdbcli --exec
+"datadistribution on"`.
 
 **After running repair**, confirm DD is healthy:
 ```bash

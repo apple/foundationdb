@@ -99,6 +99,7 @@ import os
 from fdb_metadata_utils import (
     KEY_SERVERS_PREFIX, SERVER_KEYS_PREFIX, SERVER_LIST_PREFIX,
     KEY_SERVERS_END, SERVER_KEYS_END, SERVER_LIST_END,
+    is_equal_interior_boundary, key_servers_bounds,
     strinc, set_read_transaction_options,
     update_movekeys_lock_write, take_movekeys_lock, release_movekeys_lock,
 )
@@ -2341,8 +2342,7 @@ def check_key_servers(tr, live_servers, key_prefix=None, limit=100000):
         'servers_referenced': set(),  # All unique servers referenced
     }
 
-    start = KEY_SERVERS_PREFIX + (key_prefix or b'')
-    end = KEY_SERVERS_END
+    start, end = key_servers_bounds(key_prefix)
 
     prev_key = None
     prev_value = None
@@ -2410,7 +2410,7 @@ def check_key_servers(tr, live_servers, key_prefix=None, limit=100000):
                 })
 
         # Check for uncoalesced adjacent entries
-        if prev_value is not None and prev_value == v:
+        if is_equal_interior_boundary(user_key, prev_value, v):
             issues['uncoalesced'].append({
                 'key1': prev_key[len(KEY_SERVERS_PREFIX):],
                 'key2': user_key,
@@ -2498,17 +2498,13 @@ def check_server_keys(tr, live_servers, limit=100000):
                     issues['blog_ranges'] += 1
 
             # Check for uncoalesced adjacent entries
-            if prev_value == v:
-                # Check if this spans the full keyspace (very wrong!)
-                is_full_keyspace = (prev_user_key == b'' and user_key == b'\xff\xff')
-
+            if is_equal_interior_boundary(user_key, prev_value, v):
                 issues['uncoalesced'].append({
                     'server_id': server_id,
                     'key1': prev_user_key,
                     'key2': user_key,
                     'value': v,
                     'is_live': is_live,
-                    'is_full_keyspace': is_full_keyspace,
                 })
 
         prev_by_server[server_id] = (user_key, v, owns)
@@ -2542,7 +2538,7 @@ def check_key_servers_for_range(tr, live_servers, key_start, key_end, verbose=Fa
             print(f"      src=[{src_str}] dest=[{dest_str}]")
 
             # Check if same as previous
-            if i > 0 and entries[i-1]['value'] == e['value']:
+            if i > 0 and is_equal_interior_boundary(e['key'], entries[i-1]['value'], e['value']):
                 print(f"      *** UNCOALESCED - same value as previous entry!")
 
     return entries
@@ -4754,7 +4750,7 @@ def main():
         finally:
             if not dry_run:
                 print("\nRe-enabling DD and releasing MoveKeysLock...")
-                release_movekeys_lock(db, prev_dd_mode)
+                release_movekeys_lock(db, prev_dd_mode, our_uid)
                 print("  Lock released, DD re-enabled")
 
         sys.exit(0)
@@ -4941,9 +4937,8 @@ def main():
         print("\n[keyServers Issues]")
 
         if ks_issues['uncoalesced']:
-            print(f"\n  CRITICAL: {len(ks_issues['uncoalesced'])} uncoalesced adjacent entries!")
-            print("            (This violates the coalescing check in fdbclient/KeyRangeMap.cpp:302)")
-            total_issues += len(ks_issues['uncoalesced'])
+            print(f"\n  Found {len(ks_issues['uncoalesced'])} adjacent keyServers entries with identical assignments.")
+            print("  Check the intended logical shard boundaries.")
             for issue in ks_issues['uncoalesced'][:10]:
                 print(f"    - keys: {issue['key1'][:30]!r}... -> {issue['key2'][:30]!r}...")
                 print(f"      servers: {issue['src_servers']}")
@@ -4998,13 +4993,9 @@ def main():
         print("\n[serverKeys Issues]")
 
         if sk_issues['uncoalesced']:
-            # Categorize by live/dead and full-keyspace
+            # Categorize by live/dead
             live_uncoalesced = [u for u in sk_issues['uncoalesced'] if u.get('is_live', False)]
             dead_uncoalesced = [u for u in sk_issues['uncoalesced'] if not u.get('is_live', False)]
-            full_keyspace = [u for u in sk_issues['uncoalesced'] if u.get('is_full_keyspace', False)]
-            full_ks_live = [u for u in full_keyspace if u.get('is_live', False)]
-            full_ks_dead = [u for u in full_keyspace if not u.get('is_live', False)]
-
             # Count unique servers
             live_servers_affected = set(u['server_id'] for u in live_uncoalesced)
             dead_servers_affected = set(u['server_id'] for u in dead_uncoalesced)
@@ -5019,10 +5010,6 @@ def main():
             print(f"\n    Breakdown:")
             print(f"      Live servers: {len(live_uncoalesced)} entries across {len(live_servers_affected)} servers")
             print(f"      Dead servers: {len(dead_uncoalesced)} entries across {len(dead_servers_affected)} servers")
-            if full_keyspace:
-                print(f"\n    FULL KEYSPACE entries (b'' -> b'\\xff\\xff') — orphaned dead server state:")
-                print(f"      Live servers: {len(full_ks_live)}")
-                print(f"      Dead servers: {len(full_ks_dead)}")
             print(f"\n    NOTE: DD only reads serverKeys for servers in serverList (live servers).")
             print(f"          Dead server entries are inert garbage — safe to clean up but not urgent.")
 
@@ -5032,8 +5019,7 @@ def main():
             if live_uncoalesced:
                 print(f"\n    Live server uncoalesced entries:")
                 for issue in live_uncoalesced[:10]:
-                    marker = " [FULL KEYSPACE!]" if issue.get('is_full_keyspace') else ""
-                    print(f"      - server: {short_uid(issue['server_id'])}{marker}")
+                    print(f"      - server: {short_uid(issue['server_id'])}")
                     print(f"        keys: {issue['key1'][:30]!r}... -> {issue['key2'][:30]!r}...")
                 if len(live_uncoalesced) > 10:
                     print(f"      ... and {len(live_uncoalesced) - 10} more live server entries")
@@ -5042,8 +5028,7 @@ def main():
             if dead_uncoalesced:
                 print(f"\n    Dead server uncoalesced entries:")
                 for issue in dead_uncoalesced[:5]:
-                    marker = " [FULL KEYSPACE!]" if issue.get('is_full_keyspace') else ""
-                    print(f"      - server: {short_uid(issue['server_id'])}{marker}")
+                    print(f"      - server: {short_uid(issue['server_id'])}")
                     print(f"        keys: {issue['key1'][:30]!r}... -> {issue['key2'][:30]!r}...")
                 if len(dead_uncoalesced) > 5:
                     print(f"      ... and {len(dead_uncoalesced) - 5} more dead server entries")
@@ -5560,7 +5545,7 @@ def main():
 
             # Categorize issues
             has_wrong_shard = bool(wrong_shard_issues.get('wrong_shard_ranges'))
-            has_uncoalesced = bool(ks_issues.get('uncoalesced') or sk_issues.get('uncoalesced'))
+            has_uncoalesced = bool(sk_issues.get('uncoalesced'))
             has_dead_refs = bool(ks_issues.get('dead_servers') or sk_issues.get('dead_servers'))
 
             if has_wrong_shard:
@@ -5629,13 +5614,12 @@ def main():
 
             if has_uncoalesced:
                 print("\nUNCOALESCED ENTRIES DETECTED:")
-                print("  Adjacent KRM entries with the same value should be merged.")
+                print("  Duplicate interior serverKeys boundaries can be merged.")
                 print("  Impact:")
-                print("    - keyServers: Wastes memory in DD shard map (no crash)")
                 print("    - serverKeys (live): May trigger ASSERT during active shard moves")
                 print("      (MoveKeys.cpp unassignServerKeys asserts no adjacent duplicates when writing)")
                 print("    - serverKeys (dead): Inert garbage, never read by DD")
-                print("\n  Fix: Run ./metadata-audit.sh repair-coalesce to delete redundant entries (idempotent)")
+                print("\n  Fix: Inspect with ./metadata-audit.sh repair-coalesce --type serverKeys --dry-run")
 
             if has_dead_refs:
                 print("\nDEAD SERVER REFERENCES DETECTED:")
