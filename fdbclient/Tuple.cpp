@@ -375,8 +375,10 @@ int64_t Tuple::getInt(size_t index, bool allow_incomplete) const {
 	}
 
 	memset(&swap, neg ? '\xff' : 0, 8 - len);
-	// presentLen is how many of len bytes are actually present, it will be < len if the encoded tuple was truncated
-	int presentLen = std::min<int8_t>(len, data.size() - offsets[index] - 1);
+	// presentLen is how many of len bytes are actually present, it will be < len if the encoded tuple was truncated.
+	// Compare as size_t: the bytes remaining after this element can be more than int8_t holds, e.g. an int followed
+	// by a long string, and narrowing them would make a complete int look truncated.
+	int presentLen = std::min<size_t>(len, data.size() - offsets[index] - 1);
 	ASSERT(len == presentLen || allow_incomplete);
 	memcpy(((uint8_t*)&swap) + 8 - len, data.begin() + offsets[index] + 1, presentLen);
 	if (presentLen < len) {
@@ -597,6 +599,55 @@ TEST_CASE("/fdbclient/Tuple/unpack") {
 		if (e.code() != error_code_invalid_tuple_data_type) {
 			throw e;
 		}
+	}
+
+	return Void();
+}
+
+// getInt() used to narrow the number of bytes after an int's type code to int8_t, so an int followed by 128 or more
+// bytes looked truncated and failed ASSERT(len == presentLen || allow_incomplete). A restore stopped on this with a
+// 129-byte RestoreFile tuple: its file name was one character longer because the snapshot reached folder 100.
+TEST_CASE("/fdbclient/Tuple/getIntInLongTuple") {
+	// The same shape as RestoreConfig::RestoreFile::pack(): version, fileName, isRange, fileSize, blockSize,
+	// endVersion, tagId, totalTags.
+	Tuple restoreFile = Tuple::makeTuple(
+	    int64_t(103191934605383),
+	    "kvranges/snapshot.000103161823757942/100/range,103191934605383,c98be3d9c00c078ef643866afacc4172,1048576"_sr,
+	    int64_t(1),
+	    int64_t(20023944),
+	    int64_t(1048576),
+	    int64_t(-1),
+	    int64_t(-1),
+	    int64_t(-1));
+	Standalone<StringRef> packed = restoreFile.pack();
+	ASSERT_EQ(packed.size(), 129);
+	Tuple decoded = Tuple::unpack(packed);
+	ASSERT_EQ(decoded.getInt(0), 103191934605383);
+	ASSERT(decoded.getString(1) == restoreFile.getString(1));
+	ASSERT_EQ(decoded.getInt(3), 20023944);
+	ASSERT_EQ(decoded.getInt(7), -1);
+
+	// An int before and after strings of many lengths, around the counts where int8_t used to wrap (128, 256).
+	for (int paddingLength : { 0, 1, 120, 126, 127, 128, 129, 200, 254, 255, 256, 257, 300, 1000 }) {
+		std::string padding(paddingLength, 'x');
+		for (int64_t value : { int64_t(0), int64_t(1), int64_t(-1), int64_t(103191934605383), int64_t(-103191934605383),
+		                       int64_t(INT64_MAX), int64_t(-INT64_MAX) }) {
+			Tuple before = Tuple::unpack(Tuple::makeTuple(value, StringRef(padding)).pack());
+			ASSERT_EQ(before.getInt(0), value);
+			Tuple after = Tuple::unpack(Tuple::makeTuple(StringRef(padding), value).pack());
+			ASSERT_EQ(after.getInt(1), value);
+		}
+	}
+
+	// A truncated int is still decoded as truncated when allow_incomplete is set: 0x112233 missing its last byte
+	// reads as 0x112200, both on its own and after a long string.
+	for (int paddingLength : { 0, 200 }) {
+		std::string padding(paddingLength, 'x');
+		Tuple full = paddingLength ? Tuple::makeTuple(StringRef(padding), int64_t(0x112233))
+		                           : Tuple::makeTuple(int64_t(0x112233));
+		Standalone<StringRef> fullPacked = full.pack();
+		Tuple truncated = Tuple::unpack(fullPacked.substr(0, fullPacked.size() - 1));
+		ASSERT_EQ(truncated.getInt(truncated.size() - 1, true), 0x112200);
 	}
 
 	return Void();
