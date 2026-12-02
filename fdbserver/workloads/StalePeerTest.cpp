@@ -194,8 +194,12 @@ struct StalePeerTestWorkload : TestWorkload {
 	}
 
 	static Future<bool> storageServerRemoved(Database cx, NetworkAddress addr) {
-		const bool removed = std::ranges::none_of(
-		    co_await getStorageServers(cx), [addr](const StorageServerInterface& ss) { return ss.address() == addr; });
+		// A server-list read can refresh a stale location in the cache under test.
+		const bool removed =
+		    std::ranges::none_of(co_await getStorageServers(cx->clone()),
+		                         [addr](const StorageServerInterface& ss) { return ss.address() == addr; });
+		// Let the read callback release its context and interfaces before sampling process-wide references.
+		co_await delay(0);
 		if (removed) {
 			TraceEvent("StalePeerTestStorageServerRemoved").detail("OldAddress", addr);
 		}
@@ -497,11 +501,6 @@ struct StalePeerTestWorkload : TestWorkload {
 			if (!result.present() && self->countSourcesReferencing(oldAddr, trackerRole, false) > 0) {
 				// The server may have retired between the last poll and the deadline.
 				auto removed = co_await timeout(storageServerRemoved(cx, oldAddr), self->waitAfterKill);
-				if (removed.present() && !removed.get()) {
-					// The server-list read resumes us inline while its result still owns the target's interface.
-					// Let that callback unwind before sampling the tester's tracked references.
-					co_await delay(0);
-				}
 				if (!removed.orDefault(false) && self->countSourcesReferencing(oldAddr, trackerRole, false) > 0) {
 					if (self->skipIfClusterUnhealthy()) {
 						co_return;
