@@ -130,6 +130,25 @@ if(BUILD_RUST_SIMULATION)
   set_tests_properties(rust_simulation_unit_tests PROPERTIES
     TIMEOUT 300 LABELS "rust;simulation")
 
+  if(ENABLE_SIMULATION_TESTS AND WITH_PYTHON)
+    add_dependencies(fdb_rust_simulation_tests fdbserver)
+    # The runner uses a fresh directory for each simulation. Point the
+    # standalone specification at the library from this build configuration.
+    set(atomic_spec ${CMAKE_CURRENT_SOURCE_DIR}/foundationdb-simulation/examples/atomic/test_file.toml)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${atomic_spec}")
+    file(READ "${atomic_spec}" atomic_workload)
+    string(REPLACE "./target/release/examples" "${rust_target_dir}/${rust_profile}/examples"
+      atomic_workload "${atomic_workload}")
+    set(atomic_test_file "${CMAKE_CURRENT_BINARY_DIR}/atomic-$<CONFIG>.toml")
+    file(GENERATE OUTPUT "${atomic_test_file}" CONTENT "${atomic_workload}")
+    add_test(NAME rust_simulation_atomic
+      COMMAND ${CMAKE_COMMAND} -E env ${rust_test_env}
+        ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/TestRunner/run_test_runner.py
+        -n rust_simulation_atomic -b ${PROJECT_BINARY_DIR} --seed 14189 "${atomic_test_file}"
+      COMMAND_EXPAND_LISTS)
+    set_tests_properties(rust_simulation_atomic PROPERTIES TIMEOUT 300 LABELS "rust;simulation")
+  endif()
+
   foreach(symbol str_from_c WorkloadContext::new WorkloadContext::set_process_id register_workload_context WrappedWorkload Metrics)
     string(REPLACE "::" "_" test_suffix ${symbol})
     add_test(NAME rust_simulation_${test_suffix}_safety_tests

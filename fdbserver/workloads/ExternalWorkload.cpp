@@ -44,8 +44,10 @@ struct FDBPromiseImpl : FDBPromise {
 	}
 };
 
+// The external phase borrows db until it resolves or releases its promise,
+// even if the simulator has already abandoned the phase's result.
 template <class F, class T>
-Future<Void> keepAlive(F until, T db) {
+Future<Void> keepAlive(F until, T db, Uncancellable = Uncancellable()) {
 	try {
 		co_await until;
 	} catch (...) {

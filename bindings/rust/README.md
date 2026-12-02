@@ -43,6 +43,8 @@ To build the optional simulator adapter and its examples, also configure
 repository's canonical `CWorkload.h`, the C external-workload interface, and an
 executor that keeps futures on their simulator thread. Its unit and safety tests
 can be run with `ctest --test-dir build -R '^rust_simulation_' --output-on-failure`.
+With Python and `ENABLE_SIMULATION_TESTS=ON`, this target also builds `fdbserver`
+and the same CTest command replays the atomic workload at seed 14189.
 Running workloads requires a compatible `fdbserver`; see the crate's README.
 
 ## Compatibility
