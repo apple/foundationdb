@@ -1912,22 +1912,7 @@ void ReadYourWritesTransaction::addReadConflictRange(KeyRangeRef const& keys) {
 		}
 	}
 
-	// There aren't any keys in the database with size larger than max key size, so if range contains large keys
-	// we can translate it to an equivalent one with smaller keys
-	KeyRef begin = keys.begin;
-	KeyRef end = keys.end;
-
-	int64_t beginMaxSize = getMaxKeySize(begin);
-	int64_t endMaxSize = getMaxKeySize(end);
-	if (begin.size() > beginMaxSize) {
-		begin = begin.substr(0, beginMaxSize + 1);
-	}
-	if (end.size() > endMaxSize) {
-		end = end.substr(0, endMaxSize + 1);
-	}
-
-	KeyRangeRef r = KeyRangeRef(begin, end);
-
+	KeyRangeRef r = truncateRangeEndpoints(keys);
 	if (r.empty()) {
 		return;
 	}
@@ -2330,22 +2315,7 @@ void ReadYourWritesTransaction::clear(const KeyRangeRef& range) {
 		return tr.clear(range, addWriteConflict);
 	}
 
-	// There aren't any keys in the database with size larger than the max key size, so if range contains large keys
-	// we can translate it to an equivalent one with smaller keys
-	KeyRef begin = range.begin;
-	KeyRef end = range.end;
-
-	int64_t beginMaxSize = getMaxKeySize(begin);
-	int64_t endMaxSize = getMaxKeySize(end);
-	if (begin.size() > beginMaxSize) {
-		begin = begin.substr(0, beginMaxSize + 1);
-	}
-	if (end.size() > endMaxSize) {
-		end = end.substr(0, endMaxSize + 1);
-	}
-
-	KeyRangeRef r = KeyRangeRef(begin, end);
-
+	KeyRangeRef r = truncateRangeEndpoints(range);
 	if (r.empty()) {
 		return;
 	}
@@ -2422,22 +2392,7 @@ void ReadYourWritesTransaction::addWriteConflictRange(KeyRangeRef const& keys) {
 		}
 	}
 
-	// There aren't any keys in the database with size larger than the max key size, so if range contains large keys
-	// we can translate it to an equivalent one with smaller keys
-	KeyRef begin = keys.begin;
-	KeyRef end = keys.end;
-
-	int64_t beginMaxSize = getMaxKeySize(begin);
-	int64_t endMaxSize = getMaxKeySize(end);
-	if (begin.size() > beginMaxSize) {
-		begin = begin.substr(0, beginMaxSize + 1);
-	}
-	if (end.size() > endMaxSize) {
-		end = end.substr(0, endMaxSize + 1);
-	}
-
-	KeyRangeRef r = KeyRangeRef(begin, end);
-
+	KeyRangeRef r = truncateRangeEndpoints(keys);
 	if (r.empty()) {
 		return;
 	}

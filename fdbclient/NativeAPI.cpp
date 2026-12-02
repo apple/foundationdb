@@ -4025,22 +4025,7 @@ Future<Void> Transaction::getRangeStream(PromiseStream<RangeResult>& results,
 void Transaction::addReadConflictRange(KeyRangeRef const& keys) {
 	ASSERT(!keys.empty());
 
-	// There aren't any keys in the database with size larger than the max key size, so if range contains large keys
-	// we can translate it to an equivalent one with smaller keys
-	KeyRef begin = keys.begin;
-	KeyRef end = keys.end;
-
-	int64_t beginMaxSize = getMaxKeySize(begin);
-	int64_t endMaxSize = getMaxKeySize(end);
-	if (begin.size() > beginMaxSize) {
-		begin = begin.substr(0, beginMaxSize + 1);
-	}
-	if (end.size() > endMaxSize) {
-		end = end.substr(0, endMaxSize + 1);
-	}
-
-	KeyRangeRef r = KeyRangeRef(begin, end);
-
+	KeyRangeRef r = truncateRangeEndpoints(keys);
 	if (r.empty()) {
 		return;
 	}
@@ -4119,21 +4104,7 @@ void Transaction::clear(const KeyRangeRef& range, AddConflictRange addConflictRa
 	auto& req = tr;
 	auto& t = req.transaction;
 
-	KeyRef begin = range.begin;
-	KeyRef end = range.end;
-
-	// There aren't any keys in the database with size larger than the max key size, so if range contains large keys
-	// we can translate it to an equivalent one with smaller keys
-	int64_t beginMaxSize = getMaxKeySize(begin);
-	int64_t endMaxSize = getMaxKeySize(end);
-	if (begin.size() > beginMaxSize) {
-		begin = begin.substr(0, beginMaxSize + 1);
-	}
-	if (end.size() > endMaxSize) {
-		end = end.substr(0, endMaxSize + 1);
-	}
-
-	auto r = KeyRangeRef(req.arena, KeyRangeRef(begin, end));
+	KeyRangeRef r(req.arena, truncateRangeEndpoints(range));
 	if (r.empty())
 		return;
 
@@ -4167,21 +4138,7 @@ void Transaction::addWriteConflictRange(const KeyRangeRef& keys) {
 	auto& req = tr;
 	auto& t = req.transaction;
 
-	// There aren't any keys in the database with size larger than the max key size, so if range contains large keys
-	// we can translate it to an equivalent one with smaller keys
-	KeyRef begin = keys.begin;
-	KeyRef end = keys.end;
-
-	int64_t beginMaxSize = getMaxKeySize(begin);
-	int64_t endMaxSize = getMaxKeySize(end);
-	if (begin.size() > beginMaxSize) {
-		begin = begin.substr(0, beginMaxSize + 1);
-	}
-	if (end.size() > endMaxSize) {
-		end = end.substr(0, endMaxSize + 1);
-	}
-	KeyRangeRef r = KeyRangeRef(begin, end);
-
+	KeyRangeRef r = truncateRangeEndpoints(keys);
 	if (r.empty()) {
 		return;
 	}

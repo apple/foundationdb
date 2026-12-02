@@ -645,6 +645,10 @@ Key randomKeyBetween(const KeyRangeRef& keys);
 
 KeyRangeRef toPrefixRelativeRange(KeyRangeRef range, Optional<KeyRef> prefix);
 
+// Shortens oversized endpoints while preserving the set of legal keys in the range.
+// The returned endpoints refer to the input's storage.
+KeyRangeRef truncateRangeEndpoints(KeyRangeRef range);
+
 struct KeySelectorRef {
 private:
 	KeyRef key; // Find the last item less than key
