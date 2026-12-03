@@ -821,6 +821,9 @@ Future<Void> abortBulkLoadRestore(Database cx, RestoreConfig restore, std::strin
 			abortTr->setOption(FDBTransactionOptions::LOCK_AWARE);
 			restore.stateEnum().set(abortTr, ERestoreState::ABORTED);
 			restore.clearApplyMutationsKeys(abortTr);
+			// No live job of this restore remains, so a later abort on this tag must not match another
+			// restore's job with the same id.
+			restore.bulkLoadJobSubmitted().clear(abortTr);
 			bool unlockDB = co_await restore.unlockDBAfterRestore().getD(abortTr, Snapshot::False, true);
 			if (unlockDB) {
 				co_await unlockDatabase(abortTr, restore.getUid());
