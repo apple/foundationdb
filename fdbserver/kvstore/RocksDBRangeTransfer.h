@@ -204,6 +204,13 @@ std::optional<std::string> findLastLevelFileToSplit(rocksdb::DB* db,
 //   - It waits until the rewrite is done, so don't call it on the RocksDB writer thread.
 rocksdb::Status rewriteLastLevelFile(rocksdb::DB* db, rocksdb::ColumnFamilyHandle* cf, const std::string& fileName);
 
+// Returns the first level, from level 0 down, that has any of `files` after they were ingested, or -1 if none of them
+// is found. RocksDB doesn't say which level it picked, so this looks for a database file with the same first key,
+// last key and size. It reads the list of all files in the database.
+int firstLevelWithIngestedFiles(rocksdb::DB* db,
+                                rocksdb::ColumnFamilyHandle* cf,
+                                const std::vector<IngestSSTFileSetBuilder::FileInfo>& files);
+
 } // namespace RocksDBRangeTransfer
 
 #endif // WITH_ROCKSDB
