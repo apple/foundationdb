@@ -3419,7 +3419,7 @@ Future<Key> findKey(StorageServer* data,
                     KeySelectorRef sel,
                     Version version,
                     KeyRange range,
-                    int* pOffset,
+                    int64_t* pOffset,
                     SpanContext parentSpan,
                     Optional<ReadOptions> options)
 // Attempts to find the key indicated by sel in the data at version, within range.
@@ -3440,7 +3440,9 @@ Future<Key> findKey(StorageServer* data,
 	bool forward = sel.offset > 0; // If forward, result >= sel.getKey(); else result <= sel.getKey()
 	int sign = forward ? +1 : -1;
 	bool skipEqualKey = sel.orEqual == forward;
-	int distance = forward ? sel.offset : 1 - sel.offset;
+	int64_t distance = forward ? sel.offset : 1 - int64_t(sel.offset);
+	// readRange takes a signed row limit; INT_MIN cannot be safely negated there.
+	int rowLimit = std::min<int64_t>(distance + skipEqualKey, std::numeric_limits<int>::max()) * sign;
 	Span span("SS.findKey"_loc, parentSpan);
 
 	// Don't limit the number of bytes if this is a trivial key selector (there will be at most two items returned from
@@ -3459,7 +3461,7 @@ Future<Key> findKey(StorageServer* data,
 	                                           version,
 	                                           forward ? KeyRangeRef(sel.getKey(), range.end)
 	                                                   : KeyRangeRef(range.begin, keyAfter(sel.getKey())),
-	                                           (distance + skipEqualKey) * sign,
+	                                           rowLimit,
 	                                           &maxBytes,
 	                                           span.context,
 	                                           options);
@@ -3477,7 +3479,7 @@ Future<Key> findKey(StorageServer* data,
 		ASSERT(rep.data.size() == 2 || !more);
 	}
 
-	int index = distance - 1;
+	int64_t index = distance - 1;
 	if (skipEqualKey && !rep.data.empty() && rep.data[0].key == sel.getKey())
 		++index;
 
@@ -3698,8 +3700,8 @@ Future<Void> getKeyValuesQ(StorageServer* data, GetKeyValuesRequest req)
 			throw wrong_shard_server();
 		}
 
-		int offset1 = 0;
-		int offset2{ 0 };
+		int64_t offset1 = 0;
+		int64_t offset2{ 0 };
 		Future<Key> fBegin = req.begin.isFirstGreaterOrEqual()
 		                         ? Future<Key>(req.begin.getKey())
 		                         : findKey(data, req.begin, version, shard, &offset1, span.context, req.options);
@@ -3841,11 +3843,11 @@ Future<Void> getKeyValuesQ(StorageServer* data, GetKeyValuesRequest req)
 		    data->latencyBandConfig.get().readConfig.maxReadBytes.orDefault(std::numeric_limits<int>::max());
 		int maxSelectorOffset =
 		    data->latencyBandConfig.get().readConfig.maxKeySelectorOffset.orDefault(std::numeric_limits<int>::max());
-		data->counters.readLatencyBands.addMeasurement(duration,
-		                                               1,
-		                                               Filtered(resultSize > maxReadBytes ||
-		                                                        abs(req.begin.offset) > maxSelectorOffset ||
-		                                                        abs(req.end.offset) > maxSelectorOffset));
+		data->counters.readLatencyBands.addMeasurement(
+		    duration,
+		    1,
+		    Filtered(resultSize > maxReadBytes || std::abs(int64_t(req.begin.offset)) > maxSelectorOffset ||
+		             std::abs(int64_t(req.end.offset)) > maxSelectorOffset));
 	}
 }
 
@@ -6280,8 +6282,8 @@ Future<Void> getMappedKeyValuesQ(StorageServer* data, GetMappedKeyValuesRequest 
 			throw wrong_shard_server();
 		}
 
-		int offset1 = 0;
-		int offset2{ 0 };
+		int64_t offset1 = 0;
+		int64_t offset2{ 0 };
 		Future<Key> fBegin = req.begin.isFirstGreaterOrEqual()
 		                         ? Future<Key>(req.begin.getKey())
 		                         : findKey(data, req.begin, version, shard, &offset1, span.context, req.options);
@@ -6402,11 +6404,11 @@ Future<Void> getMappedKeyValuesQ(StorageServer* data, GetMappedKeyValuesRequest 
 		    data->latencyBandConfig.get().readConfig.maxReadBytes.orDefault(std::numeric_limits<int>::max());
 		int maxSelectorOffset =
 		    data->latencyBandConfig.get().readConfig.maxKeySelectorOffset.orDefault(std::numeric_limits<int>::max());
-		data->counters.readLatencyBands.addMeasurement(duration,
-		                                               1,
-		                                               Filtered(resultSize > maxReadBytes ||
-		                                                        abs(req.begin.offset) > maxSelectorOffset ||
-		                                                        abs(req.end.offset) > maxSelectorOffset));
+		data->counters.readLatencyBands.addMeasurement(
+		    duration,
+		    1,
+		    Filtered(resultSize > maxReadBytes || std::abs(int64_t(req.begin.offset)) > maxSelectorOffset ||
+		             std::abs(int64_t(req.end.offset)) > maxSelectorOffset));
 	}
 }
 
@@ -6465,8 +6467,8 @@ Future<Void> getKeyValuesStreamQ(StorageServer* data, GetKeyValuesStreamRequest 
 			throw wrong_shard_server();
 		}
 
-		int offset1 = 0;
-		int offset2{ 0 };
+		int64_t offset1 = 0;
+		int64_t offset2{ 0 };
 		Future<Key> fBegin = req.begin.isFirstGreaterOrEqual()
 		                         ? Future<Key>(req.begin.getKey())
 		                         : findKey(data, req.begin, version, shard, &offset1, span.context, req.options);
@@ -6614,6 +6616,185 @@ Future<Void> getKeyValuesStreamQ(StorageServer* data, GetKeyValuesStreamRequest 
 	data->transactionTagCounter.addRequest(req.tags, resultSize);
 }
 
+// Encodes the (key, residual offset) pair findKey returns as the selector the caller continues from. The residual
+// must be in [INT_MIN - 1, INT_MAX]: an empty backward shard leaves INT_MIN - 1 unresolved rows, which the
+// firstGreaterOrEqual-relative encoding (offset + 1) brings back to INT_MIN.
+static KeySelectorRef keySelectorAfterFindKey(KeyRef key, int64_t offset) {
+	if (offset == 0) {
+		return KeySelectorRef(key, true, 0);
+	}
+	int64_t selectorOffset = offset < 0 ? offset + 1 : offset;
+	ASSERT(selectorOffset >= std::numeric_limits<int>::min() && selectorOffset <= std::numeric_limits<int>::max());
+	return KeySelectorRef(key, false, static_cast<int>(selectorOffset));
+}
+
+TEST_CASE("/fdbserver/storageserver/findKeyOffsetBounds") {
+	const UID id = deterministicRandom()->randomUniqueID();
+	std::unique_ptr<IKeyValueStore, void (*)(IKeyValueStore*)> store(
+	    keyValueStoreMemory(joinPath(params.getDataDir(), "key-selector-" + id.toString()), id, 10e6),
+	    [](IKeyValueStore* store) { store->dispose(); });
+	Future<Void> closed = store->onClosed();
+	co_await store->init();
+	{
+		StorageServer data(store.get(), makeReference<AsyncVar<ServerDBInfo>>(), StorageServerInterface(id));
+		data.mutableData().createNewVersion(1);
+		data.mutableData().forgetVersionsBefore(1);
+		data.oldestVersion.set(1);
+		data.version.set(1);
+		for (bool empty : { true, false }) {
+			std::vector<KeyRef> keys;
+			if (!empty) {
+				keys = { "a"_sr, "m"_sr, "z"_sr };
+				for (auto key : keys) {
+					store->set(KeyValueRef(key, "v"_sr));
+				}
+				co_await store->commit();
+			}
+			for (auto anchor : { "b"_sr, "m"_sr, "y"_sr }) {
+				for (bool orEqual : { false, true }) {
+					for (int offset : { std::numeric_limits<int>::min(),
+					                    std::numeric_limits<int>::min() + 1,
+					                    std::numeric_limits<int>::min() + 2,
+					                    -2,
+					                    -1,
+					                    0,
+					                    1,
+					                    2,
+					                    std::numeric_limits<int>::max() - 1,
+					                    std::numeric_limits<int>::max() }) {
+						const auto base = orEqual ? std::upper_bound(keys.begin(), keys.end(), anchor)
+						                          : std::lower_bound(keys.begin(), keys.end(), anchor);
+						const int64_t expectedIndex = (base - keys.begin()) + int64_t(offset) - 1;
+						int64_t remaining = 0;
+						Key key = co_await findKey(&data,
+						                           KeySelectorRef(anchor, orEqual, offset),
+						                           1,
+						                           allKeys,
+						                           &remaining,
+						                           SpanContext(),
+						                           Optional<ReadOptions>());
+						KeySelectorRef next = keySelectorAfterFindKey(key, remaining);
+						if (expectedIndex < 0) {
+							ASSERT_EQ(key, allKeys.begin);
+							ASSERT(!next.orEqual);
+							ASSERT_EQ(int64_t(next.offset), expectedIndex + 1);
+						} else if (expectedIndex >= int64_t(keys.size())) {
+							ASSERT_EQ(key, allKeys.end);
+							ASSERT(!next.orEqual);
+							ASSERT_EQ(int64_t(next.offset), expectedIndex - int64_t(keys.size()) + 1);
+						} else {
+							ASSERT_EQ(key, keys[expectedIndex]);
+							ASSERT(next.orEqual);
+							ASSERT_EQ(next.offset, 0);
+						}
+					}
+				}
+			}
+		}
+	}
+	store.reset();
+	co_await closed;
+}
+
+TEST_CASE("/fdbserver/storageserver/keySelectorAfterFindKeyBounds") {
+	constexpr int64_t kMin = std::numeric_limits<int>::min();
+	constexpr int64_t kMax = std::numeric_limits<int>::max();
+	struct Case {
+		int64_t residual;
+		bool orEqual;
+		int64_t offset;
+	};
+	// A backward residual r continues as firstGreaterOrEqual(key) + r, i.e. offset r + 1. The most negative residual
+	// findKey can produce is -(INT_MAX + 2) == INT_MIN - 1, which still encodes as INT_MIN.
+	for (Case c : { Case{ 0, true, 0 },
+	                Case{ -1, false, 0 },
+	                Case{ -2, false, -1 },
+	                Case{ kMin, false, kMin + 1 },
+	                Case{ kMin - 1, false, kMin },
+	                Case{ 1, false, 1 },
+	                Case{ 2, false, 2 },
+	                Case{ kMax, false, kMax } }) {
+		KeySelectorRef sel = keySelectorAfterFindKey("k"_sr, c.residual);
+		ASSERT_EQ(sel.orEqual, c.orEqual);
+		ASSERT_EQ(int64_t(sel.offset), c.offset);
+		ASSERT_EQ(sel.getKey(), "k"_sr);
+	}
+	return Void();
+}
+
+// Whatever one findKey call returns, the selector built from its result must resolve to the same key as the original
+// selector, because the caller continues from it, possibly on another shard. Covers both the cases where the range
+// ends before the answer and the ones where a byte limit stops the read ("more"), for a full and a narrower range.
+TEST_CASE("/fdbserver/storageserver/findKeyResidualResolvesSameKey") {
+	const UID id = deterministicRandom()->randomUniqueID();
+	std::unique_ptr<IKeyValueStore, void (*)(IKeyValueStore*)> store(
+	    keyValueStoreMemory(joinPath(params.getDataDir(), "key-selector-residual-" + id.toString()), id, 10e6),
+	    [](IKeyValueStore* store) { store->dispose(); });
+	Future<Void> closed = store->onClosed();
+	co_await store->init();
+	{
+		StorageServer data(store.get(), makeReference<AsyncVar<ServerDBInfo>>(), StorageServerInterface(id));
+		data.mutableData().createNewVersion(1);
+		data.mutableData().forgetVersionsBefore(1);
+		data.oldestVersion.set(1);
+		data.version.set(1);
+
+		// Eight values of 90 kB exceed STORAGE_LIMIT_BYTES, so a read that spans them stops early.
+		const std::string bigValue(90000, 'x');
+		const std::vector<KeyRef> keys = { "a"_sr, "c"_sr, "e"_sr, "g"_sr, "i"_sr, "k"_sr, "m"_sr, "o"_sr };
+		for (auto key : keys) {
+			store->set(KeyValueRef(key, StringRef(bigValue)));
+		}
+		co_await store->commit();
+
+		auto resolve = [&](KeySelectorRef const& sel) {
+			const auto base = sel.orEqual ? std::upper_bound(keys.begin(), keys.end(), sel.getKey())
+			                              : std::lower_bound(keys.begin(), keys.end(), sel.getKey());
+			return int64_t(base - keys.begin()) + int64_t(sel.offset) - 1;
+		};
+
+		int checked = 0;
+		int partial = 0;
+		for (KeyRange const& range : { KeyRange(allKeys), KeyRange(KeyRangeRef("d"_sr, "l"_sr)) }) {
+			for (auto anchor : { ""_sr, "a"_sr, "b"_sr, "e"_sr, "f"_sr, "k"_sr, "l"_sr, "z"_sr }) {
+				for (bool orEqual : { false, true }) {
+					for (int offset : { std::numeric_limits<int>::min(),
+					                    std::numeric_limits<int>::min() + 1,
+					                    -9,
+					                    -3,
+					                    -1,
+					                    0,
+					                    1,
+					                    2,
+					                    3,
+					                    9,
+					                    std::numeric_limits<int>::max() - 1,
+					                    std::numeric_limits<int>::max() }) {
+						KeySelectorRef sel(anchor, orEqual, offset);
+						if (!selectorInRange(sel, range)) {
+							continue;
+						}
+						int64_t remaining = 0;
+						Key key =
+						    co_await findKey(&data, sel, 1, range, &remaining, SpanContext(), Optional<ReadOptions>());
+						ASSERT_EQ(resolve(keySelectorAfterFindKey(key, remaining)), resolve(sel));
+						if (remaining == 0) {
+							ASSERT(key >= range.begin && key < range.end);
+						} else if (key != range.begin && key != range.end) {
+							++partial;
+						}
+						++checked;
+					}
+				}
+			}
+		}
+		ASSERT(checked > 0);
+		ASSERT(partial > 0);
+	}
+	store.reset();
+	co_await closed;
+}
+
 Future<Void> getKeyQ(StorageServer* data, GetKeyRequest req) {
 	Span span("SS:getKey"_loc, req.spanContext);
 	int64_t resultSize = 0;
@@ -6645,7 +6826,7 @@ Future<Void> getKeyQ(StorageServer* data, GetKeyRequest req) {
 
 		KeyRange shard = getShardKeyRange(data, req.sel);
 
-		int offset{ 0 };
+		int64_t offset{ 0 };
 		Key absoluteKey = co_await findKey(data, req.sel, version, shard, &offset, req.spanContext, req.options);
 
 		data->checkChangeCounter(changeCounter,
@@ -6653,17 +6834,7 @@ Future<Void> getKeyQ(StorageServer* data, GetKeyRequest req) {
 		                                     std::max<KeyRef>(req.sel.getKey(), absoluteKey)));
 
 		KeyRef k = absoluteKey;
-		KeySelector updated;
-		if (offset < 0) {
-			updated = firstGreaterOrEqual(k) +
-			          offset; // first thing on this shard OR (large offset case) smallest key retrieved in range read
-		} else if (offset > 0) {
-			updated =
-			    firstGreaterOrEqual(k) + offset -
-			    1; // first thing on next shard OR (large offset case) keyAfter largest key retrieved in range read
-		} else {
-			updated = KeySelectorRef(k, true, 0); // found
-		}
+		KeySelector updated = keySelectorAfterFindKey(k, offset);
 
 		resultSize = k.size();
 		data->counters.bytesQueried += resultSize;
@@ -6695,7 +6866,7 @@ Future<Void> getKeyQ(StorageServer* data, GetKeyRequest req) {
 		int maxSelectorOffset =
 		    data->latencyBandConfig.get().readConfig.maxKeySelectorOffset.orDefault(std::numeric_limits<int>::max());
 		data->counters.readLatencyBands.addMeasurement(
-		    duration, 1, Filtered(resultSize > maxReadBytes || abs(req.sel.offset) > maxSelectorOffset));
+		    duration, 1, Filtered(resultSize > maxReadBytes || std::abs(int64_t(req.sel.offset)) > maxSelectorOffset));
 	}
 }
 
@@ -7923,13 +8094,16 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 					    .detail("FKID", fetchKeysID);
 					// Clear the key range before ingestion. This mirrors the replaceRange done in the case were
 					// we do not ingest SST files.
+					const double phasesStartTime = g_network->timer();
 					data->storage.getKeyValueStore()->clear(keys);
 
 					// Now wait on the durableVersion to be updated so clear has been committed.
 					co_await data->durableVersion.whenAtLeast(data->storageVersion() + 1);
+					const double clearDurableTime = g_network->timer();
 
 					// Compact the range before ingestion to optimize storage
 					co_await data->storage.getKeyValueStore()->compactRange(keys);
+					const double preCompactTime = g_network->timer();
 
 					// Ingest the SST files.
 					// Measure duration at this level so we capture the inter-thread handoff time.
@@ -7938,11 +8112,24 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 					const double ingestDuration = g_network->timer() - ingestStartTime;
 					data->counters.ingestDurationLatencySample->addMeasurement(ingestDuration);
 
+					const double ingestEndTime = ingestStartTime + ingestDuration;
 					// Compact the range after ingestion to avoid accumulating compaction overtime
 					co_await data->storage.getKeyValueStore()->compactRange(keys);
+					const double postCompactTime = g_network->timer();
 
 					// Process sample files after SST ingestion
 					co_await processSampleFiles(data, keys, ownedBulkLoadFileSets, readOptions);
+
+					TraceEvent(bulkLoadPerfEventSev(), "SSBulkLoadTaskIngestPhases", data->thisServerID)
+					    .detail("DataMoveId", dataMoveId.toString())
+					    .detail("Range", keys)
+					    .detail("FKID", fetchKeysID)
+					    .detail("FileSets", ownedBulkLoadFileSets->size())
+					    .detail("ClearDurable", clearDurableTime - phasesStartTime)
+					    .detail("PreCompact", preCompactTime - clearDurableTime)
+					    .detail("Ingest", ingestDuration)
+					    .detail("PostCompact", postCompactTime - ingestEndTime)
+					    .detail("SampleFiles", g_network->timer() - postCompactTime);
 
 					// NOTICE: We break the 'fetchKeys' loop here if we successfully ingest the SST files.
 					// EARLY EXIT FROM 'fetchKeys' LOOP!!!
