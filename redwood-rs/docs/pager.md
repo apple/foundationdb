@@ -45,11 +45,13 @@ All integers are unsigned and little-endian. Blocks contain 4,096 bytes. The fir
 | 0 | 8 | ASCII `REDWOODR` |
 | 8 | 4 | Format number, currently 1 |
 | 12 | 4 | Slot number |
-| 16 | 8 | Commit version |
+| 16 | 8 | Tree commit version plus 1 |
 | 24 | 8 | Root page ID, or 0 for an empty tree |
 | 32 | 8 | Index of the first block beyond the committed data area |
 | 40 | 4,052 | Reserved, written as zero |
 | 4,092 | 4 | CRC32C of the preceding 4,092 bytes |
+
+The [store](../src/lib.rs) calls the initial empty tree version −1. The pager stores that version as 0. The first automatic commit has tree version 0 and stored version 1. The store shifts snapshot versions by the same amount before passing them to the pager.
 
 The low 40 bits of a page ID hold its first block index. The high 24 bits hold the number of consecutive blocks. The pager accepts 1 to 4,096 blocks per page. The highest file boundary is 2⁴⁰ blocks. A single block has room for 4,080 payload bytes. Larger pages have one header for the entire run.
 
@@ -61,6 +63,23 @@ The low 40 bits of a page ID hold its first block index. The high 24 bits hold t
 | 16 | Variable | Payload, then zero padding to a block boundary |
 
 The reader checks that the stored ID matches the requested ID and that the payload uses exactly the encoded number of blocks. Padding is outside the checksum.
+
+### Tree payload
+
+The [tree page codec](../src/page.rs) writes a one-byte height, a two-byte row count and the rows in ascending key order. A leaf has height 1. Each level above the leaves adds one to the height. A branch row stores the first key in a child and uses the child's eight-byte page ID as its value. A leaf row stores the user key and value.
+
+Each row has the following fields in order.
+
+| Length in bytes | Contents |
+| --- | --- |
+| 2 | Number of key bytes to copy from the start of the previous key |
+| 2 | Number of remaining key bytes |
+| 2 | Value length, or 65,535 if the length needs the next field |
+| 4, only if the preceding field is 65,535 | Full value length |
+| Variable | Remaining key bytes |
+| Variable | Value bytes |
+
+The first row stores the whole key. If two consecutive keys are `account/Alice` and `account/Bob`, the second row reuses 8 bytes and stores `Bob`. There is no compression across page boundaries. The reader expands the keys once per load.
 
 ## Filesystem assumptions
 

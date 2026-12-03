@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Convert ordered mutations to disjoint clears and a sorted list of surviving sets.
 use std::collections::BinaryHeap;
 
@@ -31,6 +33,10 @@ impl Batch {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.clears.is_empty() && self.sets.is_empty()
+    }
+
     pub fn reset(&mut self) {
         self.sets.clear();
         self.arena.clear();
@@ -49,11 +55,11 @@ impl Batch {
         self.clears.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let mut clears: Vec<Row<'_>> = Vec::new();
         for (begin, end, _) in &self.clears {
-            if let Some(last) = clears.last_mut() {
-                if begin.as_slice() <= last.1 {
-                    last.1 = last.1.max(end.as_slice());
-                    continue;
-                }
+            if let Some(last) = clears.last_mut()
+                && begin.as_slice() <= last.1
+            {
+                last.1 = last.1.max(end.as_slice());
+                continue;
             }
             clears.push((begin, end));
         }
