@@ -79,7 +79,17 @@ impl Store {
     /// The budget covers decoded page storage. Pinned pages, pending writes
     /// and bookkeeping are additional. Zero disables the shared cache.
     pub fn open_with_cache(path: impl AsRef<Path>, cache_bytes: usize) -> io::Result<Self> {
-        let mut pager = Pager::open(path)?;
+        Self::from_pager(Pager::open(path)?, cache_bytes)
+    }
+
+    /// Open or create a file with Linux O_DIRECT. Uses the same format and
+    /// cache budget as open_with_cache. Returns Unsupported outside x86-64
+    /// and AArch64 Linux. Never retries a failed direct I/O as buffered I/O.
+    pub fn open_direct(path: impl AsRef<Path>, cache_bytes: usize) -> io::Result<Self> {
+        Self::from_pager(Pager::open_direct(path)?, cache_bytes)
+    }
+
+    fn from_pager(mut pager: Pager, cache_bytes: usize) -> io::Result<Self> {
         pager.recover_free(|p, id| tree::live_pages(p, id, false))?;
         let version =
             i64::try_from(i128::from(pager.version()) - 1).map_err(|_| page::corrupt())?;

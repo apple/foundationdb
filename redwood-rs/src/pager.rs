@@ -2,10 +2,11 @@
 
 //! Copy-on-write page store. See docs/pager.md for the on-disk layout and sync order.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -18,6 +19,54 @@ const MAX_END: u64 = 1 << START_BITS;
 const BATCH: usize = 1 << 20;
 const MAGIC: &[u8; 8] = b"REDWOODR";
 const FORMAT: u32 = 1;
+
+// Linux assigns different flag bits to O_DIRECT on these architectures.
+fn direct_flag() -> io::Result<i32> {
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        Ok(0x4000)
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        Ok(0x10000)
+    } else {
+        Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "direct I/O requires x86-64 or AArch64 Linux",
+        ))
+    }
+}
+
+// Metadata always occupies one whole block.
+#[repr(C, align(4096))]
+struct HeaderBlock([u8; BLOCK]);
+
+// Keep a block-aligned window inside a reusable Vec. No custom allocator or
+// raw pointer access is needed. Growth can move the allocation, so preserve
+// the existing batch at the new alignment offset before appending.
+#[derive(Default)]
+struct BlockBuffer {
+    data: Vec<u8>,
+    skip: usize,
+    len: usize,
+}
+
+impl BlockBuffer {
+    fn bytes(&self) -> &[u8] {
+        &self.data[self.skip..self.skip + self.len]
+    }
+
+    fn resize(&mut self, len: usize) -> &mut [u8] {
+        debug_assert!(len.is_multiple_of(BLOCK));
+        if self.skip + len > self.data.len() {
+            self.data.resize(len + BLOCK - 1, 0);
+            let skip = self.data.as_ptr().align_offset(BLOCK);
+            if self.skip != skip {
+                self.data.copy_within(self.skip..self.skip + self.len, skip);
+                self.skip = skip;
+            }
+        }
+        self.len = len;
+        &mut self.data[self.skip..self.skip + len]
+    }
+}
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, message)
@@ -96,8 +145,9 @@ struct Meta {
 }
 
 impl Meta {
-    fn encode(self) -> [u8; BLOCK] {
-        let mut block = [0; BLOCK];
+    fn encode(self) -> HeaderBlock {
+        let mut aligned = HeaderBlock([0; BLOCK]);
+        let block = &mut aligned.0;
         block[..8].copy_from_slice(MAGIC);
         block[8..12].copy_from_slice(&FORMAT.to_le_bytes());
         block[12..16].copy_from_slice(&self.slot.to_le_bytes());
@@ -106,24 +156,25 @@ impl Meta {
         block[32..40].copy_from_slice(&self.end.to_le_bytes());
         let checksum = crc32c(&block[..BLOCK - 4]);
         block[BLOCK - 4..].copy_from_slice(&checksum.to_le_bytes());
-        block
+        aligned
     }
 
     fn read(file: &File, slot: u32) -> io::Result<Option<Self>> {
-        let mut block = [0; BLOCK];
-        file.read_exact_at(&mut block, slot as u64 * BLOCK as u64)?;
-        if crc32c(&block[..BLOCK - 4]) != u32_at(&block, BLOCK - 4) {
+        let mut aligned = HeaderBlock([0; BLOCK]);
+        file.read_exact_at(&mut aligned.0, slot as u64 * BLOCK as u64)?;
+        let block = &aligned.0;
+        if crc32c(&block[..BLOCK - 4]) != u32_at(block, BLOCK - 4) {
             return Ok(None);
         }
-        if &block[..8] != MAGIC || u32_at(&block, 8) != FORMAT {
+        if &block[..8] != MAGIC || u32_at(block, 8) != FORMAT {
             return Err(invalid("unrecognized Redwood Rust format"));
         }
-        if slot != u32_at(&block, 12) {
+        if slot != u32_at(block, 12) {
             return Err(invalid("misdirected root header"));
         }
-        let version = u64_at(&block, 16);
-        let root = u64_at(&block, 24);
-        let end = u64_at(&block, 32);
+        let version = u64_at(block, 16);
+        let root = u64_at(block, 24);
+        let end = u64_at(block, 32);
         if !(2..=MAX_END).contains(&end) || (version == 0 && (root != 0 || end != 2)) {
             return Err(invalid("invalid root header"));
         }
@@ -141,7 +192,7 @@ impl Meta {
 
 // A crash before the hard link can leave a temporary file, but cannot leave
 // a partial database at path. hard_link never replaces a racing creator.
-fn create(path: &Path, parent: &Path) -> io::Result<File> {
+fn create(path: &Path, parent: &Path, mut options: OpenOptions) -> io::Result<File> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let (tmp, file) = loop {
         let serial = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -149,7 +200,7 @@ fn create(path: &Path, parent: &Path) -> io::Result<File> {
         if tmp.file_name() == path.file_name() {
             continue;
         }
-        match File::create_new(&tmp) {
+        match options.create_new(true).open(&tmp) {
             Ok(file) => break (tmp, file),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
@@ -164,7 +215,7 @@ fn create(path: &Path, parent: &Path) -> io::Result<File> {
                 root: 0,
                 end: 2,
             };
-            file.write_all_at(&meta.encode(), slot as u64 * BLOCK as u64)?;
+            file.write_all_at(&meta.encode().0, slot as u64 * BLOCK as u64)?;
         }
         file.sync_all()?;
         fs::hard_link(&tmp, path)
@@ -261,23 +312,33 @@ pub(crate) struct Pager {
     deferred: VecDeque<(u64, Vec<u64>)>,
     retired: Vec<u64>,
     batch_start: u64,
-    batch: Vec<u8>,
+    batch: BlockBuffer,
+    read_buf: RefCell<BlockBuffer>,
     state: State,
 }
 
 impl Pager {
     pub(crate) fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-        let path = path.as_ref();
+        Self::open_flags(path.as_ref(), 0)
+    }
+
+    pub(crate) fn open_direct(path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::open_flags(path.as_ref(), direct_flag()?)
+    }
+
+    fn open_flags(path: &Path, flags: i32) -> io::Result<Self> {
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        let file = match OpenOptions::new().read(true).write(true).open(path) {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).custom_flags(flags);
+        let file = match options.open(path) {
             Ok(file) => {
                 file.try_lock()?;
                 file
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => create(path, parent)?,
+            Err(e) if e.kind() == ErrorKind::NotFound => create(path, parent, options)?,
             Err(e) => return Err(e),
         };
         let (current, backup) = match (Meta::read(&file, 0)?, Meta::read(&file, 1)?) {
@@ -307,7 +368,8 @@ impl Pager {
             deferred: VecDeque::new(),
             retired: Vec::new(),
             batch_start: 0,
-            batch: Vec::new(),
+            batch: BlockBuffer::default(),
+            read_buf: RefCell::default(),
             state: State::Open,
         })
     }
@@ -381,28 +443,33 @@ impl Pager {
         check_id(id, self.end)?;
         let pos = start(id) * BLOCK as u64;
         let length = span(id) as usize * BLOCK;
-        let mut buf = vec![0; length];
-        if pos >= self.batch_start
-            && pos + length as u64 <= self.batch_start + self.batch.len() as u64
+        let mut scratch;
+        let buf = if pos >= self.batch_start
+            && pos + length as u64 <= self.batch_start + self.batch.len as u64
         {
             let begin = (pos - self.batch_start) as usize;
-            buf.copy_from_slice(&self.batch[begin..begin + length]);
+            &self.batch.bytes()[begin..begin + length]
         } else {
-            self.file.read_exact_at(&mut buf, pos)?;
-        }
-        let size = u32_at(&buf, 4) as usize;
-        if u64_at(&buf, 8) != id
-            || size > length - HEADER
+            scratch = self.read_buf.borrow_mut();
+            self.file.read_exact_at(scratch.resize(length), pos)?;
+            scratch.bytes()
+        };
+        Ok(Self::payload(id, buf)?.to_vec())
+    }
+
+    fn payload(id: u64, buf: &[u8]) -> io::Result<&[u8]> {
+        debug_assert_eq!(buf.len(), span(id) as usize * BLOCK);
+        let size = u32_at(buf, 4) as usize;
+        if u64_at(buf, 8) != id
+            || size > buf.len() - HEADER
             || (size + HEADER).div_ceil(BLOCK) != span(id) as usize
         {
             return Err(invalid("invalid data page ID or length"));
         }
-        if crc32c(&buf[4..HEADER + size]) != u32_at(&buf, 0) {
+        if crc32c(&buf[4..HEADER + size]) != u32_at(buf, 0) {
             return Err(invalid("data page checksum mismatch"));
         }
-        buf.copy_within(HEADER..HEADER + size, 0);
-        buf.truncate(size);
-        Ok(buf)
+        Ok(&buf[HEADER..HEADER + size])
     }
 
     fn check_writable(&self) -> io::Result<()> {
@@ -413,12 +480,12 @@ impl Pager {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if !self.batch.is_empty() {
-            if let Err(e) = self.file.write_all_at(&self.batch, self.batch_start) {
+        if self.batch.len != 0 {
+            if let Err(e) = self.file.write_all_at(self.batch.bytes(), self.batch_start) {
                 self.state = State::Failed;
                 return Err(e);
             }
-            self.batch.clear();
+            self.batch.len = 0;
         }
         Ok(())
     }
@@ -432,7 +499,7 @@ impl Pager {
             ));
         }
         let count = (payload.len() + HEADER).div_ceil(BLOCK) as u64;
-        let next = (self.batch_start + self.batch.len() as u64) / BLOCK as u64;
+        let next = (self.batch_start + self.batch.len as u64) / BLOCK as u64;
         let first = if let Some(block) = self.free.allocate(count, next, self.end) {
             block
         } else {
@@ -444,19 +511,19 @@ impl Pager {
         };
         let id = first | (count << START_BITS);
         let pos = first * BLOCK as u64;
-        if pos != self.batch_start + self.batch.len() as u64 || self.batch.len() >= BATCH {
+        if pos != self.batch_start + self.batch.len as u64 || self.batch.len >= BATCH {
             self.flush()?;
             self.batch_start = pos;
         }
-        let offset = self.batch.len();
-        self.batch.extend_from_slice(&[0; 4]);
-        self.batch
-            .extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        self.batch.extend_from_slice(&id.to_le_bytes());
-        self.batch.extend_from_slice(payload);
-        let checksum = crc32c(&self.batch[offset + 4..]);
-        self.batch[offset..offset + 4].copy_from_slice(&checksum.to_le_bytes());
-        self.batch.resize(offset + count as usize * BLOCK, 0);
+        let offset = self.batch.len;
+        let block = &mut self.batch.resize(offset + count as usize * BLOCK)[offset..];
+        block[4..8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        block[8..HEADER].copy_from_slice(&id.to_le_bytes());
+        let end = HEADER + payload.len();
+        block[HEADER..end].copy_from_slice(payload);
+        block[end..].fill(0);
+        let checksum = crc32c(&block[4..end]);
+        block[..4].copy_from_slice(&checksum.to_le_bytes());
         Ok(id)
     }
 
@@ -495,7 +562,7 @@ impl Pager {
         self.flush()?;
         self.file.sync_data()?;
         self.file
-            .write_all_at(&next.encode(), next.slot as u64 * BLOCK as u64)?;
+            .write_all_at(&next.encode().0, next.slot as u64 * BLOCK as u64)?;
         self.file.sync_data()?;
 
         let safe = oldest_snapshot.min(self.version());
@@ -616,6 +683,33 @@ mod tests {
     }
 
     #[test]
+    fn io_buffers_stay_aligned() {
+        let mut batch = BlockBuffer::default();
+        for count in 1..=512 {
+            let bytes = batch.resize(count * BLOCK);
+            assert_eq!(bytes.as_ptr().align_offset(BLOCK), 0);
+            bytes[(count - 1) * BLOCK..].fill(count as u8);
+        }
+        for (i, block) in batch.bytes().as_chunks::<BLOCK>().0.iter().enumerate() {
+            assert_eq!(block, &[(i + 1) as u8; BLOCK]);
+        }
+        let header = Meta {
+            slot: 0,
+            version: 0,
+            root: 0,
+            end: 2,
+        }
+        .encode();
+        assert_eq!(header.0.as_ptr().align_offset(BLOCK), 0);
+        if direct_flag().is_err() {
+            assert_eq!(
+                Pager::open_direct("unused").err().unwrap().kind(),
+                ErrorKind::Unsupported
+            );
+        }
+    }
+
+    #[test]
     fn crc32c_vectors() {
         assert_eq!(crc32c(b""), 0);
         assert_eq!(crc32c(b"123456789"), 0xe306_9283);
@@ -708,7 +802,10 @@ mod tests {
         };
         pager
             .file
-            .write_all_at(&torn.encode()[..BLOCK / 2], torn.slot as u64 * BLOCK as u64)
+            .write_all_at(
+                &torn.encode().0[..BLOCK / 2],
+                torn.slot as u64 * BLOCK as u64,
+            )
             .unwrap();
         drop(pager);
         let mut pager = db.open();
@@ -728,7 +825,7 @@ mod tests {
         }
         fs::remove_file(&db.0).unwrap();
         let pager = db.open();
-        let mut block = pager.current.encode();
+        let mut block = pager.current.encode().0;
         block[8] += 1;
         let checksum = crc32c(&block[..BLOCK - 4]);
         block[BLOCK - 4..].copy_from_slice(&checksum.to_le_bytes());
