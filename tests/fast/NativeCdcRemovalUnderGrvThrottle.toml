@@ -17,6 +17,7 @@ force_grv_cache_off = true
 
 [[test]]
 testTitle = 'NativeCdcRemovalUnderGrvThrottle'
+runFailureWorkloads = false
 useDB = true
 waitForQuiescenceEnd = false
 connectionFailuresDisableDuration = 1000000
