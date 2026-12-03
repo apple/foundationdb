@@ -592,11 +592,11 @@ public:
 	explicit ThreadFuture(ThreadSingleAssignmentVar<T>* sav) : sav(sav) {
 		// sav->addref();
 	}
-	explicit(false) ThreadFuture(const ThreadFuture<T>& rhs) : sav(rhs.sav) {
+	ThreadFuture(const ThreadFuture<T>& rhs) : sav(rhs.sav) {
 		if (sav)
 			sav->addref();
 	}
-	explicit(false) ThreadFuture(ThreadFuture<T>&& rhs) noexcept : sav(rhs.sav) { rhs.sav = 0; }
+	ThreadFuture(ThreadFuture<T>&& rhs) noexcept : sav(rhs.sav) { rhs.sav = 0; }
 	explicit(false) ThreadFuture(const T& presentValue) : sav(new ThreadSingleAssignmentVar<T>()) {
 		sav->send(presentValue);
 	}
@@ -615,6 +615,8 @@ public:
 		if (sav)
 			sav->delref();
 	}
+	// Acquiring the incoming reference first keeps the shared state alive during self-assignment.
+	// NOLINTNEXTLINE(bugprone-unhandled-self-assignment)
 	void operator=(const ThreadFuture<T>& rhs) {
 		if (rhs.sav)
 			rhs.sav->addref();
@@ -837,8 +839,12 @@ Future<Void> doOnMainThread(Future<Void> signal,
 	}
 
 	function.destroy(result);
-	ThreadFuture<R> destroyResultAfterReturning(
-	    result); // Call result->delref(), but only after our return promise is no longer referenced on this thread
+	// Coroutine locals are destroyed before final_suspend(), unlike the local guard in the generated Flow actor.
+	// Detach our cancellation future while we still own a result reference, so a client thread cannot release it
+	// concurrently with final_suspend() accessing the non-thread-safe SAV. Dropping the last future reference may
+	// mark this running coroutine cancelled, but there are no more waits and its promise keeps the frame alive.
+	result->setCancel(Future<Void>());
+	ThreadFuture<R> destroyResult(result);
 	co_return Void();
 }
 
@@ -940,11 +946,11 @@ public:
 		ASSERT(sav->isReady());
 		// sav->addref();
 	}
-	explicit(false) ThreadResult(const ThreadResult<T>& rhs) : sav(rhs.sav) {
+	ThreadResult(const ThreadResult<T>& rhs) : sav(rhs.sav) {
 		if (sav)
 			sav->addref();
 	}
-	explicit(false) ThreadResult(ThreadResult<T>&& rhs) noexcept : sav(rhs.sav) { rhs.sav = 0; }
+	ThreadResult(ThreadResult<T>&& rhs) noexcept : sav(rhs.sav) { rhs.sav = 0; }
 	explicit(false) ThreadResult(const T& presentValue) : sav(new ThreadSingleAssignmentVar<T>()) {
 		sav->send(presentValue);
 	}

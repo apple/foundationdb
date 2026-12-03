@@ -23,7 +23,7 @@
 #include "fdbclient/Status.h"
 #pragma once
 
-#include "fdbclient/NativeAPI.actor.h"
+#include "fdbclient/NativeAPI.h"
 #include "fdbclient/KeyRangeMap.h"
 #include "flow/FastRef.h"
 #include "flow/WipedString.h"
@@ -147,7 +147,7 @@ public:
 	// These are to permit use as state variables in actors:
 	ReadYourWritesTransaction();
 	void operator=(ReadYourWritesTransaction&& r) noexcept;
-	explicit(false) ReadYourWritesTransaction(ReadYourWritesTransaction&& r) noexcept;
+	ReadYourWritesTransaction(ReadYourWritesTransaction&& r) noexcept;
 
 	void cancel();
 	void reset();
@@ -237,8 +237,8 @@ private:
 	Future<Standalone<StringRef>> versionStampFuture;
 	Standalone<VectorRef<KeyRangeRef>>
 	    nativeReadRanges; // Used to read conflict ranges after committing an ryw disabled transaction
-	Standalone<VectorRef<KeyRangeRef>>
-	    nativeWriteRanges; // Used to read conflict ranges after committing an ryw disabled transaction
+	// Write conflicts flushed out of the write map by versionstamped keys, or saved before a RYW-disabled commit.
+	Standalone<VectorRef<KeyRangeRef>> nativeWriteRanges;
 
 	Reference<TransactionDebugInfo> transactionDebugInfo;
 
