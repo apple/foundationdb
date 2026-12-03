@@ -228,6 +228,24 @@ rocksdb::Status rewriteLastLevelFile(rocksdb::DB* db, rocksdb::ColumnFamilyHandl
 	return db->CompactFiles(options, cf, { fileName }, db->NumberLevels(cf) - 1);
 }
 
+int firstLevelWithIngestedFiles(rocksdb::DB* db,
+                                rocksdb::ColumnFamilyHandle* cf,
+                                const std::vector<IngestSSTFileSetBuilder::FileInfo>& files) {
+	rocksdb::ColumnFamilyMetaData metaData;
+	db->GetColumnFamilyMetaData(cf, &metaData);
+	for (const rocksdb::LevelMetaData& level : metaData.levels) {
+		for (const rocksdb::SstFileMetaData& dbFile : level.files) {
+			for (const IngestSSTFileSetBuilder::FileInfo& file : files) {
+				if (dbFile.smallestkey == file.firstKey && dbFile.largestkey == file.lastKey &&
+				    dbFile.size == file.fileBytes) {
+					return level.level;
+				}
+			}
+		}
+	}
+	return -1;
+}
+
 } // namespace RocksDBRangeTransfer
 
 #endif // WITH_ROCKSDB
