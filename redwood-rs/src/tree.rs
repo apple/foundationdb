@@ -58,7 +58,7 @@ pub fn live_pages(pager: &Pager, root: u64, full: bool) -> io::Result<Vec<u64>> 
         if height == 1 && !full {
             return Ok(());
         }
-        let p = Page::decode(&pager.read(id)?)?;
+        let p = Page::decode(pager.read(id)?)?;
         if (height != 0 && (p.height != height || p.key(0) != bounds.0))
             || p.key(p.len() - 1) >= bounds.1
         {
@@ -105,7 +105,7 @@ impl Tree {
             bit.set(true);
             return Ok(p.clone());
         }
-        let p = Rc::new(Page::decode(&self.pager.borrow().read(id)?)?);
+        let p = Rc::new(Page::decode(self.pager.borrow().read(id)?)?);
         self.cache.borrow_mut().insert(id, p.clone());
         Ok(p)
     }
@@ -124,18 +124,14 @@ impl Tree {
         if c.sets.is_empty() && c.clears.is_empty() {
             return Ok(root);
         }
-        let mut w = Writer {
-            tree: self,
-            scratch: Vec::new(),
-        };
         let mut links = Vec::new();
         let mut height = 1;
         if root == 0 {
-            w.pack(1, &c.sets, &mut links)?;
+            self.pack(1, &c.sets, &mut links)?;
         } else {
             let p = self.load(root)?;
             height = p.height;
-            w.update(&p, root, END, &c.sets, &c.clears, &mut links)?;
+            self.update(&p, root, END, &c.sets, &c.clears, &mut links)?;
         }
         while links.len() > 1 {
             height += 1;
@@ -143,7 +139,7 @@ impl Tree {
                 return Err(io::Error::other("tree too deep"));
             }
             let mut parents = vec![];
-            w.branch(height, &links, &mut parents)?;
+            self.branch(height, &links, &mut parents)?;
             links = parents;
         }
         let Some(top) = links.first() else {
@@ -162,29 +158,26 @@ impl Tree {
         }
         Ok(id)
     }
-}
+    fn write(&self, p: Page, out: &mut Vec<Link>) -> io::Result<()> {
+        let id = self.pager.borrow_mut().write(&p.encoded)?;
+        out.push(Link {
+            first: p.key(0).to_vec(),
+            id: id.to_le_bytes(),
+        });
+        self.cache.borrow_mut().insert(id, Rc::new(p));
+        Ok(())
+    }
 
-struct Writer<'a> {
-    tree: &'a Tree,
-    scratch: Vec<u8>,
-}
-
-impl Writer<'_> {
-    fn pack(&mut self, height: u8, mut rows: &[Row<'_>], out: &mut Vec<Link>) -> io::Result<()> {
+    fn pack(&self, height: u8, mut rows: &[Row<'_>], out: &mut Vec<Link>) -> io::Result<()> {
         while !rows.is_empty() {
-            let p = Page::pack(height, rows, &mut self.scratch);
-            let id = self.tree.pager.borrow_mut().write(&self.scratch)?;
-            out.push(Link {
-                first: rows[0].0.to_vec(),
-                id: id.to_le_bytes(),
-            });
+            let p = Page::pack(height, rows);
             rows = &rows[p.len()..];
-            self.tree.cache.borrow_mut().insert(id, Rc::new(p));
+            self.write(p, out)?;
         }
         Ok(())
     }
 
-    fn branch(&mut self, height: u8, links: &[Link], out: &mut Vec<Link>) -> io::Result<()> {
+    fn branch(&self, height: u8, links: &[Link], out: &mut Vec<Link>) -> io::Result<()> {
         let rows: Vec<_> = links
             .iter()
             .map(|l| (l.first.as_slice(), l.id.as_slice()))
@@ -194,7 +187,7 @@ impl Writer<'_> {
 
     fn retire_subtree(&self, id: u64, height: u8) -> io::Result<()> {
         if height > 1 {
-            let p = self.tree.load(id)?;
+            let p = self.load(id)?;
             if p.height != height {
                 return Err(corrupt());
             }
@@ -202,14 +195,14 @@ impl Writer<'_> {
                 self.retire_subtree(p.child(i), height - 1)?;
             }
         }
-        self.tree.pager.borrow_mut().retire(id);
+        self.pager.borrow_mut().retire(id);
         Ok(())
     }
 
     // Each call replaces one node with zero or more nodes at the same height.
     // A clear can cross many child intervals. A set belongs to exactly one.
     fn update(
-        &mut self,
+        &self,
         p: &Page,
         id: u64,
         upper: &[u8],
@@ -217,8 +210,13 @@ impl Writer<'_> {
         mut clears: &[Row<'_>],
         out: &mut Vec<Link>,
     ) -> io::Result<()> {
-        self.tree.pager.borrow_mut().retire(id);
+        self.pager.borrow_mut().retire(id);
         if p.height == 1 {
+            if clears.is_empty()
+                && let Some(updated) = p.replace(sets)
+            {
+                return self.write(updated, out);
+            }
             let mut rows = Vec::with_capacity(p.len() + sets.len());
             for i in 0..p.len() {
                 let row = p.row(i);
@@ -265,7 +263,7 @@ impl Writer<'_> {
             } else if n == 0 && clears[0].0 <= lo && clears[0].1 >= hi {
                 self.retire_subtree(child, p.height - 1)?;
             } else {
-                let next = self.tree.child(p, i)?;
+                let next = self.child(p, i)?;
                 self.update(&next, child, hi, &sets[..n], &clears[..m], &mut children)?;
             }
             sets = &sets[n..];

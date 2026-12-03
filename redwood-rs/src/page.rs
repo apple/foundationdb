@@ -3,7 +3,7 @@
 //! A node is a sorted sequence of (key, value) or (lower bound, child ID).
 //! Store prefix deltas on disk. Decode once into a contiguous, searchable arena.
 use crate::{batch::Row, pager::PAYLOAD_SIZE};
-use std::io;
+use std::{io, rc::Rc};
 
 pub const MAX_KEY: usize = 65535;
 pub const MAX_VALUE: usize = 1 << 20;
@@ -15,11 +15,44 @@ pub fn corrupt() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid Redwood tree page")
 }
 
-#[derive(Default)]
+// The index is immutable and can be shared by same-size replacements.
+// Values stay in the encoded bytes, so there is just one cached copy.
+struct Slot {
+    key: std::ops::Range<u32>,
+    value: std::ops::Range<u32>,
+    end: u32, // cumulative decoded key and value bytes through this row
+}
+
+struct Index {
+    keys: Vec<u8>,
+    slots: Vec<Slot>,
+}
+
+impl Index {
+    fn new(count: usize, keys: usize) -> Self {
+        Self {
+            keys: Vec::with_capacity(keys),
+            slots: Vec::with_capacity(count),
+        }
+    }
+    fn push(&mut self, k: usize, start: usize, v: usize) {
+        let m = self.keys.len();
+        self.slots.push(Slot {
+            key: (m - k) as u32..m as u32,
+            value: start as u32..(start + v) as u32,
+            end: self.slots.last().map_or(0, |s| s.end) + (k + v) as u32,
+        });
+    }
+    fn key(&self, slot: &Slot) -> &[u8] {
+        &self.keys[slot.key.start as usize..slot.key.end as usize]
+    }
+}
+
+#[derive(Clone)]
 pub struct Page {
     pub height: u8,
-    offsets: Vec<[u32; 3]>,
-    data: Vec<u8>,
+    index: Rc<Index>,
+    pub encoded: Vec<u8>,
 }
 
 fn prefix(a: &[u8], b: &[u8]) -> usize {
@@ -51,31 +84,55 @@ fn short(src: &mut &[u8]) -> io::Result<usize> {
 
 impl Page {
     pub fn len(&self) -> usize {
-        self.offsets.len()
+        self.index.slots.len()
     }
     pub fn cost(&self) -> usize {
-        self.data.capacity() + 12 * self.offsets.capacity() + std::mem::size_of::<Self>()
+        self.index.keys.capacity()
+            + std::mem::size_of::<Slot>() * self.index.slots.capacity()
+            + self.encoded.capacity()
+            + std::mem::size_of::<Self>()
+            + std::mem::size_of::<Index>()
     }
     pub fn row(&self, i: usize) -> Row<'_> {
-        let [l, m, r] = self.offsets[i];
+        let slot = &self.index.slots[i];
         (
-            &self.data[l as usize..m as usize],
-            &self.data[m as usize..r as usize],
+            self.index.key(slot),
+            &self.encoded[slot.value.start as usize..slot.value.end as usize],
         )
     }
     pub fn bytes(&self, first: usize, last: usize) -> usize {
-        (self.offsets[last - 1][2] - self.offsets[first][0]) as usize
+        let before = if first == 0 {
+            0
+        } else {
+            self.index.slots[first - 1].end
+        };
+        (self.index.slots[last - 1].end - before) as usize
     }
     pub fn key(&self, i: usize) -> &[u8] {
-        self.row(i).0
+        self.index.key(&self.index.slots[i])
+    }
+    // Copy the packed page once. Use the full merge for insertions and
+    // changes in length. Never modify a page visible to an older reader.
+    pub fn replace(&self, sets: &[Row<'_>]) -> Option<Self> {
+        let mut updated = None;
+        for &(key, value) in sets {
+            let i = self.bound(key, false);
+            let slot = self.index.slots.get(i)?;
+            if self.index.key(slot) != key || slot.value.len() != value.len() {
+                return None;
+            }
+            let next = updated.get_or_insert_with(|| self.clone());
+            next.encoded[slot.value.start as usize..slot.value.end as usize].copy_from_slice(value);
+        }
+        updated
     }
     pub fn child(&self, i: usize) -> u64 {
         u64::from_le_bytes(self.row(i).1.try_into().unwrap())
     }
     // Find the first key >= the target, or > it when strict is true.
     pub fn bound(&self, key: &[u8], strict: bool) -> usize {
-        self.offsets.partition_point(|&[l, m, _]| {
-            let k = &self.data[l as usize..m as usize];
+        self.index.slots.partition_point(|slot| {
+            let k = self.index.key(slot);
             if strict { k <= key } else { k < key }
         })
     }
@@ -83,17 +140,15 @@ impl Page {
         self.bound(key, true).saturating_sub(1)
     }
 
-    pub fn decode(mut src: &[u8]) -> io::Result<Self> {
+    pub fn decode(encoded: Vec<u8>) -> io::Result<Self> {
+        let mut src = encoded.as_slice();
         let height = take(&mut src, 1)?[0];
         let count = short(&mut src)?;
         if !(1..=64).contains(&height) || count == 0 || count > src.len() / 6 {
             return Err(corrupt());
         }
-        let mut p = Self {
-            height,
-            offsets: Vec::with_capacity(count),
-            data: Vec::with_capacity(src.len().min(MAX_DECODED)),
-        };
+        let mut index = Index::new(count, 0);
+        let mut decoded = 0;
         let mut prev = 0..0;
         for i in 0..count {
             let shared = short(&mut src)?;
@@ -103,41 +158,53 @@ impl Page {
                 v = u32::from_le_bytes(take(&mut src, 4)?.try_into().unwrap()) as usize;
             }
             let k = shared + suffix;
-            let l = p.data.len();
+            let l = index.keys.len();
             if shared > prev.len()
                 || k > MAX_KEY
                 || v > MAX_VALUE
-                || l + k + v > MAX_DECODED
+                || decoded + k + v > MAX_DECODED
                 || (height > 1 && v != 8)
             {
                 return Err(corrupt());
             }
-            p.data.extend_from_within(prev.start..prev.start + shared);
-            p.data.extend_from_slice(take(&mut src, suffix + v)?);
-            prev = l..l + k;
-            p.offsets
-                .push([l as u32, (l + k) as u32, (l + k + v) as u32]);
-            if p.key(i) >= END
-                || (i > 0 && p.key(i - 1) >= p.key(i))
-                || (height > 1 && p.child(i) == 0)
+            decoded += k + v;
+            if i == 0 {
+                index.keys.reserve((k * count).min(MAX_DECODED));
+            }
+            index
+                .keys
+                .extend_from_within(prev.start..prev.start + shared);
+            index.keys.extend_from_slice(take(&mut src, suffix)?);
+            index.push(k, encoded.len() - src.len(), v);
+            let value = take(&mut src, v)?;
+            let key = &index.keys[l..];
+            if key >= END
+                || (i > 0 && &index.keys[prev.clone()] >= key)
+                || (height > 1 && value == [0; 8])
             {
                 return Err(corrupt());
             }
+            prev = l..l + k;
         }
         if !src.is_empty() {
             return Err(corrupt());
         }
-        Ok(p)
+        Ok(Self {
+            height,
+            index: Rc::new(index),
+            encoded,
+        })
     }
 
     /// Pack a prefix of the input. Allow one oversized leaf row or four
     /// oversized child links so a split can keep two links on each side.
-    pub fn pack(height: u8, rows: &[Row<'_>], out: &mut Vec<u8>) -> Self {
+    pub fn pack(height: u8, rows: &[Row<'_>]) -> Self {
         let mut size = HEADER;
         let mut decoded = 0;
         let mut prev: &[u8] = &[];
         let mut shared = [0u16; PAYLOAD_SIZE / 6 + 1];
         let mut n = 0;
+        let mut key_bytes = 0;
         for &(k, v) in rows {
             let common = prefix(prev, k);
             let cost = 6 + k.len() - common + v.len() + if v.len() >= 65535 { 4 } else { 0 };
@@ -148,6 +215,7 @@ impl Page {
             }
             shared[n] = common as u16;
             size += cost;
+            key_bytes += k.len();
             decoded += k.len() + v.len();
             prev = k;
             n += 1;
@@ -155,23 +223,14 @@ impl Page {
         // Balance a small overflow to leave space for subsequent inserts.
         if n >= 4 && n < rows.len() && rows.len() - n < n / 2 {
             n = rows.len().div_ceil(2);
-            decoded = rows[..n].iter().map(|(k, v)| k.len() + v.len()).sum();
+            key_bytes = rows[..n].iter().map(|(k, _)| k.len()).sum();
         }
-        out.clear();
-        out.reserve(size);
+        let mut out = Vec::with_capacity(size);
         out.push(height);
         out.extend_from_slice(&(n as u16).to_le_bytes());
-        let mut page = Self {
-            height,
-            offsets: Vec::with_capacity(n),
-            data: Vec::with_capacity(decoded),
-        };
+        let mut index = Index::new(n, key_bytes);
         for (i, &(k, v)) in rows[..n].iter().enumerate() {
-            let l = page.data.len();
-            page.data.extend_from_slice(k);
-            page.data.extend_from_slice(v);
-            page.offsets
-                .push([l as u32, (l + k.len()) as u32, page.data.len() as u32]);
+            index.keys.extend_from_slice(k);
             let suffix = &k[shared[i] as usize..];
             out.extend_from_slice(&shared[i].to_le_bytes());
             out.extend_from_slice(&(suffix.len() as u16).to_le_bytes());
@@ -180,9 +239,14 @@ impl Page {
                 out.extend_from_slice(&(v.len() as u32).to_le_bytes());
             }
             out.extend_from_slice(suffix);
+            index.push(k.len(), out.len(), v.len());
             out.extend_from_slice(v);
         }
-        page
+        Self {
+            height,
+            index: Rc::new(index),
+            encoded: out,
+        }
     }
 }
 
@@ -190,23 +254,35 @@ impl Page {
 mod tests {
     use super::*;
     #[test]
+    fn same_size_overwrite_keeps_index_and_old_values() {
+        let p = Page::pack(1, &[(b"a", b"one"), (b"ab", b"two")]);
+        let q = p.replace(&[(b"a", b"new"), (b"ab", b"new")]).unwrap();
+        assert!(Rc::ptr_eq(&p.index, &q.index));
+        assert_eq!(p.row(0).1, b"one");
+        let decoded = Page::decode(q.encoded).unwrap();
+        assert_eq!(decoded.row(0).1, b"new");
+        assert_eq!(decoded.row(1).1, b"new");
+        assert!(p.replace(&[(b"a", b"new"), (b"ab", b"longer")]).is_none());
+        assert!(p.replace(&[(b"aa", b"new")]).is_none());
+        assert_eq!(p.row(1).1, b"two");
+    }
+    #[test]
     fn deltas_round_trip_and_truncation_fails() {
         let rows: &[Row] = &[
             (b"", b""),
             (b"aaaaaaaaaaaaab", b"1"),
             (b"aaaaaaaaaaaaac", b"2"),
         ];
-        let mut bytes = vec![];
-        Page::pack(1, rows, &mut bytes);
-        let p = Page::decode(&bytes).unwrap();
+        let mut bytes = Page::pack(1, rows).encoded;
+        let p = Page::decode(bytes.clone()).unwrap();
         for (i, row) in rows.iter().enumerate() {
             assert_eq!(p.row(i), *row);
         }
         assert_eq!(bytes.len(), HEADER + 3 * 6 + 14 + 1 + 2);
         for n in 0..bytes.len() {
-            assert!(Page::decode(&bytes[..n]).is_err());
+            assert!(Page::decode(bytes[..n].to_vec()).is_err());
         }
         bytes[3] = 1;
-        assert!(Page::decode(&bytes).is_err());
+        assert!(Page::decode(bytes.clone()).is_err());
     }
 }
