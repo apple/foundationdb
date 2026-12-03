@@ -7941,6 +7941,7 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 					const double ingestDuration = g_network->timer() - ingestStartTime;
 					data->counters.ingestDurationLatencySample->addMeasurement(ingestDuration);
 
+					const double ingestEndTime = ingestStartTime + ingestDuration;
 					// Compact the range after ingestion to avoid accumulating compaction overtime
 					co_await data->storage.getKeyValueStore()->compactRange(keys);
 					const double postCompactTime = g_network->timer();
@@ -7956,7 +7957,7 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 					    .detail("ClearDurable", clearDurableTime - phasesStartTime)
 					    .detail("PreCompact", preCompactTime - clearDurableTime)
 					    .detail("Ingest", ingestDuration)
-					    .detail("PostCompact", postCompactTime - ingestStartTime - ingestDuration)
+					    .detail("PostCompact", postCompactTime - ingestEndTime)
 					    .detail("SampleFiles", g_network->timer() - postCompactTime);
 
 					// NOTICE: We break the 'fetchKeys' loop here if we successfully ingest the SST files.
