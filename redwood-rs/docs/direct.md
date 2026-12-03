@@ -16,7 +16,7 @@ fn main() -> std::io::Result<()> {
 
 The flag asks Linux to bypass the file page cache. It does not disable Redwood's cache of decoded tree pages. Set `cache_bytes` to 0 to disable that shared cache. A snapshot can still hold the root page and a read result can hold leaf pages.
 
-The [pager](../src/pager.rs) sets the flag on creation and reopen. All database reads and writes use the same descriptor, including the two root headers and the tree walk at startup. The pager aligns buffers, lengths and file offsets to 4,096 bytes. Direct I/O does not change the [file format or two-sync commit protocol](pager.md). Close all snapshots and the store before changing modes.
+The [pager](../src/pager.rs) sets the flag on creation and reopen. All database reads and writes use the same descriptor, including the two root headers and the allocation checks before the first commit. The pager aligns buffers, lengths and file offsets to 4,096 bytes. Direct I/O does not change the [file format or two-sync commit protocol](pager.md). Close all snapshots and the store before changing modes.
 
 Other platforms return `ErrorKind::Unsupported`. If the filesystem rejects the open or an I/O request, the pager returns the error. It never retries with a buffered descriptor. A filesystem can accept the flag without bypassing its cache. For a disk benchmark, check the filesystem and device as well as the descriptor flags.
 

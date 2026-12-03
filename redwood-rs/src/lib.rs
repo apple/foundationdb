@@ -2,6 +2,8 @@
 
 //! Standalone, single-threaded Redwood prototype. Uses a distinct on-disk format.
 mod batch;
+#[cfg(test)]
+mod bounds_tests;
 mod page;
 mod pager;
 mod tree;
@@ -89,8 +91,7 @@ impl Store {
         Self::from_pager(Pager::open_direct(path)?, cache_bytes)
     }
 
-    fn from_pager(mut pager: Pager, cache_bytes: usize) -> io::Result<Self> {
-        pager.recover_free(|p, id| tree::live_pages(p, id, false))?;
+    fn from_pager(pager: Pager, cache_bytes: usize) -> io::Result<Self> {
         let version =
             i64::try_from(i128::from(pager.version()) - 1).map_err(|_| page::corrupt())?;
         let root = Rc::new(Root {
@@ -188,6 +189,11 @@ impl Store {
         // Any I/O failure may leave unpublished pages or an uncertain commit.
         // Never allow a second writer attempt on that allocation state.
         self.failed = true;
+        // Readers never allocate. Validate both roots and reconstruct the
+        // free runs once, before the first possible allocation or retire.
+        tree.pager
+            .borrow_mut()
+            .recover_free(|p, id| tree::live_pages(p, id, false))?;
         let id = tree.apply(self.current.root.id, self.batch.normalize())?;
         self.pins.retain(|_, w| w.strong_count() > 0);
         let oldest_pin = self
@@ -249,12 +255,10 @@ impl Snapshot {
     }
 
     pub fn get_ref(&self, key: &[u8]) -> io::Result<Option<Value>> {
-        let Some(mut p) = self.top()? else {
+        let Some(root) = self.top()? else {
             return Ok(None);
         };
-        while p.height > 1 {
-            p = self.tree.child(&p, p.route(key))?;
-        }
+        let p = self.tree.seek(root, key, END)?;
         let i = p.bound(key, false);
         if i < p.len() && p.key(i) == key {
             Ok(Some(Value { leaf: p, slot: i }))
@@ -335,7 +339,7 @@ impl Snapshot {
                 bytes,
                 result: &mut result,
             };
-            result.more = scan.walk(p, Some(begin), Some(end))?;
+            result.more = scan.walk(p, END, Some(begin), Some(end))?;
         }
         Ok(result)
     }
@@ -378,7 +382,13 @@ struct Scan<'a> {
 }
 
 impl Scan<'_> {
-    fn walk(&mut self, p: Rc<Page>, begin: Option<&[u8]>, end: Option<&[u8]>) -> io::Result<bool> {
+    fn walk(
+        &mut self,
+        p: Rc<Page>,
+        upper: &[u8],
+        begin: Option<&[u8]>,
+        end: Option<&[u8]>,
+    ) -> io::Result<bool> {
         let first = begin.map_or(0, |key| {
             if p.height == 1 {
                 p.bound(key, false)
@@ -429,9 +439,19 @@ impl Scan<'_> {
         } else {
             slots.next()
         } {
-            let child = self.tree.child(&p, i)?;
+            if p.height == 2 && !slots.is_empty() && self.rows > 1 {
+                // Cap speculative work for wide key intervals with small
+                // limits. The row estimate is only a read-ahead hint.
+                let max = (slots.len() + 1)
+                    .min(self.rows.div_ceil(8) + 1)
+                    .min(self.bytes.div_ceil(pager::PAYLOAD_SIZE) + 1);
+                self.tree.prefetch(&p, i, self.result.reverse, max);
+            }
+            let hi = p.upper(i, upper);
+            let child = self.tree.child(&p, i, hi)?;
             if self.walk(
                 child,
+                hi,
                 begin.filter(|_| i == first),
                 end.filter(|_| i + 1 == last),
             )? {

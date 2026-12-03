@@ -239,3 +239,60 @@ fn randomized_model_snapshots_and_reopen() -> io::Result<()> {
     assert_eq!(s.snapshot().get(b"")?, Some(b"reborn".to_vec()));
     Ok(())
 }
+
+#[test]
+fn recovery_checks_backup_before_any_allocation() -> io::Result<()> {
+    let db = Db::new();
+    let mut s = db.open(0);
+    s.set(b"a", b"old")?;
+    s.commit()?;
+    s.set(b"a", b"new")?;
+    s.commit()?;
+    drop(s);
+    // Block 2 was the first root. Only the backup still references it.
+    let mut damaged = std::fs::read(&db.0)?;
+    damaged[2 * 4096 + 16] ^= 1;
+    std::fs::write(&db.0, &damaged)?;
+    let mut s = db.open(0);
+    assert_eq!(s.snapshot().get(b"a")?.as_deref(), Some(&b"new"[..]));
+    s.set(b"b", b"x")?;
+    assert_eq!(s.commit().unwrap_err().kind(), io::ErrorKind::InvalidData);
+    assert!(s.commit().is_err());
+    assert!(s.snapshot().get(b"b")?.is_none());
+    assert_eq!(std::fs::read(&db.0)?, damaged);
+    Ok(())
+}
+
+#[test]
+fn speculative_reads_respect_limits_and_report_required_corruption() -> io::Result<()> {
+    let db = Db::new();
+    let mut s = db.open(0);
+    for i in 0..64u8 {
+        s.set(&[i], &[i; 3000])?;
+    }
+    s.commit()?;
+    drop(s);
+    // One row per block. Damage the second leaf, which a limited scan
+    // can read speculatively without returning any rows from that leaf.
+    let mut damaged = std::fs::read(&db.0)?;
+    damaged[3 * 4096 + 16] ^= 1;
+    std::fs::write(&db.0, &damaged)?;
+    let check = |s: Store| -> io::Result<()> {
+        let snap = s.snapshot();
+        let first = snap.range_ref(b"", END, 64, 1)?;
+        assert_eq!(first.len(), 1);
+        assert!(first.more);
+        let reverse = snap.range_ref(b"", END, -62, usize::MAX)?;
+        assert!(reverse.iter().map(|(k, _)| k[0]).eq((2..64).rev()));
+        assert!(snap.range_ref(b"", END, 2, usize::MAX).is_err());
+        assert!(snap.get(&[1]).is_err());
+        Ok(())
+    };
+    check(db.open(1 << 20))?;
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    check(Store::open_direct(&db.0, 1 << 20)?)?;
+    Ok(())
+}

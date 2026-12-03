@@ -6,7 +6,8 @@ This experimental engine implements Redwood's ordered key-value operations and s
 - [C++ specification](docs/cpp-spec.md) defines the storage contract and links to a fixed source revision.
 - [Rust file format](docs/pager.md) explains allocation, sync order, recovery and filesystem assumptions.
 - [Standalone commands](docs/cli.md) include an example that closes and reopens a store.
-- [Single-core comparison](bench/README.md) describes the workloads and the pass criteria. See the [measurements](results/performance.md).
+- [Cold reads on one CPU](bench/cold.md) use [Linux direct I/O](docs/direct.md) in both engines. See the [initial measurements](results/cold-initial.md) and [read-path tests](results/reads.md).
+- [Warm single-core comparison](bench/README.md) describes the workloads and the pass criteria. See the [measurements](results/performance.md).
 
 ## Run
 
@@ -61,7 +62,7 @@ Use `commit()` for consecutive versions starting at zero. Use `commit_at(version
 | [Mutation buffer](src/batch.rs) | Collect sets in an arena. At commit, sort them and keep the last set for each key. Discard sets covered by a later clear. Merge overlapping clear intervals before visiting the tree. |
 | [Tree updates](src/tree.rs) | Reuse unchanged child links. Merge changes into affected leaves and write new paths to the root. Unlink fully cleared subtrees and collect their page IDs during the commit. |
 | [Page encoding](src/page.rs) | Compress each key against its immediate predecessor. Index decoded keys and keep values in the encoded page. A same-size overwrite copies the packed page and reuses the key index. C++ uses ancestor deltas in `DeltaTree2`. |
-| [Storage](src/pager.rs) | Use physical links, checksummed blocks and two alternating root headers. Rebuild free space on open. C++ uses logical remapping and persistent queues. |
+| [Storage](src/pager.rs) | Use physical links, checksummed blocks and two alternating root headers. Rebuild free space before the first commit after open. C++ uses logical remapping and persistent queues. |
 | [Reads](src/lib.rs) | Seek by unsigned byte order. Support exact and prefix reads and half-open scans in both directions. Include the row that reaches the byte limit. Set `more` when either limit is reached. |
 | [Version retention](src/lib.rs) | For a cutoff in a version gap, Rust keeps the preceding commit. C++ can expire it. Rust can prune through the current commit immediately. Both preserve held readers and recover only the latest selected commit on reopen. |
 
@@ -69,6 +70,6 @@ The supported key space ends before five `ff` bytes. Keys may contain up to 65,5
 
 ## Scope and limits
 
-The port uses synchronous buffered I/O. It has no Flow adapter, parallel commits, asynchronous prefetch, encryption, simulation integration or automatic migration. Reopen cost grows with the number of live pages. The file reuses freed space but does not shrink. Sparse leaves can remain after clears. Corruption of the newest root header can cause recovery to select an older commit. See the [recovery limits](docs/pager.md#commit-and-recovery).
+The port uses synchronous I/O. Buffered I/O is the default. On Linux, `Store::open_direct` requests `O_DIRECT`. Scans can combine adjacent reads. It has no Flow adapter, parallel commits, asynchronous prefetch, encryption, simulation integration or automatic migration. The cost of the first commit after open grows with the number of live pages. The file reuses freed space but does not shrink. Sparse leaves can remain after clears. Corruption of the newest root header can cause recovery to select an older commit. See the [recovery limits](docs/pager.md#commit-and-recovery).
 
 The [milestone results](results/) distinguish model tests, process termination, simulated file damage and measured comparisons with the real C++ engine. Single-core results apply to the workloads and machine tested. Multithreading is a separate step after single-thread verification.

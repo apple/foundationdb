@@ -10,7 +10,8 @@ use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const BLOCK: usize = 4096;
+pub(crate) const BLOCK: usize = 4096;
+pub(crate) const PREFETCH_BLOCKS: usize = 32;
 const HEADER: usize = 16;
 pub(crate) const PAYLOAD_SIZE: usize = BLOCK - HEADER;
 const MAX_SPAN: u64 = 4096;
@@ -382,12 +383,15 @@ impl Pager {
         self.current.version
     }
 
-    /// Call once after open. tree must enumerate every page reachable from
+    /// Prepare for writes once per open. tree must enumerate every page reachable from
     /// the supplied root, including the root itself.
     pub(crate) fn recover_free(
         &mut self,
         mut tree: impl FnMut(&Self, u64) -> io::Result<Vec<u64>>,
     ) -> io::Result<()> {
+        if matches!(self.state, State::Writable) {
+            return Ok(());
+        }
         if !matches!(self.state, State::Open) {
             return Err(io::Error::other("pager recovery requires reopen"));
         }
@@ -455,6 +459,39 @@ impl Pager {
             scratch.bytes()
         };
         Ok(Self::payload(id, buf)?.to_vec())
+    }
+
+    /// Two consecutive single-block pages in file order.
+    pub(crate) fn adjacent(a: u64, b: u64) -> bool {
+        span(a) == 1 && span(b) == 1 && start(a) + 1 == start(b)
+    }
+
+    /// Speculative reads only. An unreadable or corrupt block stays out
+    /// of the cache. The normal demand read will report any error if a
+    /// scan actually needs that block.
+    pub(crate) fn prefetch(&self, first: u64, count: usize, mut visit: impl FnMut(u64, &[u8])) {
+        if !(2..=PREFETCH_BLOCKS).contains(&count)
+            || span(first) != 1
+            || check_id(first, self.end).is_err()
+            || start(first) + count as u64 > self.end
+        {
+            return;
+        }
+        let mut scratch = self.read_buf.borrow_mut();
+        let buf = scratch.resize(count * BLOCK);
+        if self
+            .file
+            .read_exact_at(buf, start(first) * BLOCK as u64)
+            .is_err()
+        {
+            return;
+        }
+        for (i, block) in buf.as_chunks::<BLOCK>().0.iter().enumerate() {
+            let id = first + i as u64;
+            if let Ok(data) = Self::payload(id, block) {
+                visit(id, data);
+            }
+        }
     }
 
     fn payload(id: u64, buf: &[u8]) -> io::Result<&[u8]> {

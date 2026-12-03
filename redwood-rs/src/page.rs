@@ -126,6 +126,15 @@ impl Page {
         }
         updated
     }
+    // The last child inherits the next separator from higher in the tree.
+    pub fn upper<'a>(&'a self, i: usize, inherited: &'a [u8]) -> &'a [u8] {
+        if i + 1 == self.len() {
+            inherited
+        } else {
+            self.key(i + 1)
+        }
+    }
+
     pub fn child(&self, i: usize) -> u64 {
         u64::from_le_bytes(self.row(i).1.try_into().unwrap())
     }

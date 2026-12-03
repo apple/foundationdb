@@ -32,9 +32,9 @@ Suppose the transfer replaces Alice's page in version 7. Version 6 can still rea
 
 The tree must retire each displaced page exactly once and pass the oldest retained version to the pager. A long-lived snapshot can delay reuse and increase file size. Page IDs can repeat after reuse. A cache must replace or evict any old entry for the reused ID.
 
-At reopen, the tree enumerates the page IDs reachable from each distinct root. The pager sorts these IDs, checks bounds and rejects overlapping pages. The two trees can share the same page. Pages reachable only from the backup stay reserved until the next commit. Gaps in the combined list are free. Bytes past the committed file boundary are ignored and may be overwritten.
+Before the first commit after open, the tree enumerates the page IDs reachable from each distinct root. The pager sorts these IDs, checks bounds and rejects overlapping pages. The two trees can share the same page. Pages reachable only from the backup stay reserved until the next commit. Gaps in the combined list are free. Bytes past the committed file boundary are ignored and may be overwritten.
 
-This design avoids writing a free list on every commit. Reopening costs memory proportional to the number of live pages and time to walk the trees and sort the IDs. During normal operation the pager merges adjacent free runs. It does not shrink the file.
+This design avoids writing a free list on every commit. A reader can start after header recovery. It checks the height and key interval of each child it visits. The last child uses the upper bound its parent inherited from the level above. This check also applies to cached pages. A damaged branch outside the read path may first cause an error during the initial commit. Before it can allocate or retire pages, the writer must finish the walk for both roots. This costs memory proportional to the live page count and time to walk the branches and sort the IDs. To check every page of the selected tree before reading, call `Snapshot::verify()`. During normal operation the pager merges adjacent free runs. It does not shrink the file.
 
 ### How the pager groups writes
 
@@ -86,6 +86,14 @@ Each row has the following fields in order.
 | Variable | Value bytes |
 
 The first row stores the whole key. If two consecutive keys are `account/Alice` and `account/Bob`, the second row reuses 8 bytes and stores `Bob`. There is no compression across page boundaries. The reader expands the keys once per load.
+
+### How the pager groups reads
+
+Suppose a range crosses three leaves that occupy consecutive blocks. Reading one leaf at a time waits for storage three times. The [scan](../src/lib.rs) uses the child links in the parent to request all three blocks in one read. It can return the rows in either direction. It checks the ID, length and checksum of each block before decoding the page.
+
+The [tree](../src/tree.rs) groups up to 32 single-block leaves (128 KiB) from the same parent. It stops at a gap, a cached page or the end of the key interval. The cache budget and remaining row and byte limits can shorten the group. Decoded pages count against the shared cache. Grouping does not change the file format or require another thread.
+
+A scan can reach a limit before it needs the last leaf in a group. If an early read fails, the scan loads any required page normally and reports errors from that read. Damage to a leaf outside the result need not fail a limited scan. [Regression tests](../tests/engine.rs) cover both cases.
 
 ## Filesystem assumptions
 

@@ -2,7 +2,7 @@
 
 use crate::batch::{Changes, Row};
 use crate::page::{END, Page, corrupt};
-use crate::pager::Pager;
+use crate::pager::{BLOCK, PREFETCH_BLOCKS, Pager};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
@@ -41,7 +41,7 @@ pub struct Tree {
     cache: RefCell<Cache>,
 }
 
-// Follow branch links on open to rebuild allocation state. A full check also
+// Follow branch links before writes to rebuild allocation state. A full check also
 // reads each leaf. Check that each node occupies its assigned key interval.
 pub fn live_pages(pager: &Pager, root: u64, full: bool) -> io::Result<Vec<u64>> {
     fn walk(
@@ -66,11 +66,7 @@ pub fn live_pages(pager: &Pager, root: u64, full: bool) -> io::Result<Vec<u64>> 
         }
         if p.height > 1 {
             for i in 0..p.len() {
-                let hi = if i + 1 == p.len() {
-                    bounds.1
-                } else {
-                    p.key(i + 1)
-                };
+                let hi = p.upper(i, bounds.1);
                 walk(pager, p.child(i), (p.key(i), hi), p.height - 1, full, seen)?;
             }
         }
@@ -109,15 +105,67 @@ impl Tree {
         self.cache.borrow_mut().insert(id, p.clone());
         Ok(p)
     }
-    pub fn child(&self, p: &Page, i: usize) -> io::Result<Rc<Page>> {
+    pub fn child(&self, p: &Page, i: usize, hi: &[u8]) -> io::Result<Rc<Page>> {
         let next = self.load(p.child(i))?;
-        if next.height != p.height - 1
-            || next.key(0) != p.key(i)
-            || (i + 1 < p.len() && next.key(next.len() - 1) >= p.key(i + 1))
+        if next.height != p.height - 1 || next.key(0) != p.key(i) || next.key(next.len() - 1) >= hi
         {
             return Err(corrupt());
         }
         Ok(next)
+    }
+
+    // Borrow the upper bound from the branch that owns the separator.
+    // Child validation requires the height to decrease at every hop.
+    pub fn seek(&self, p: Rc<Page>, key: &[u8], upper: &[u8]) -> io::Result<Rc<Page>> {
+        if p.height == 1 {
+            return Ok(p);
+        }
+        let i = p.route(key);
+        let hi = p.upper(i, upper);
+        self.seek(self.child(&p, i, hi)?, key, hi)
+    }
+
+    // Only group uncached, physically adjacent leaves within the requested
+    // interval. Stop at a gap or cached page. Each block is still validated
+    // separately and charged to the regular cache.
+    pub fn prefetch(&self, parent: &Page, i: usize, reverse: bool, max: usize) {
+        let mut cache = self.cache.borrow_mut();
+        // Budget an extra block per leaf for its decoded key index.
+        let n = max.min(PREFETCH_BLOCKS).min(cache.limit / (2 * BLOCK));
+        if n < 2 {
+            return;
+        }
+        let id = parent.child(i);
+        if cache.map.contains_key(&id) {
+            return;
+        }
+        let mut prev = id;
+        let mut count = 1;
+        for j in 1..n {
+            let next = parent.child(if reverse { i - j } else { i + j });
+            let adjacent = if reverse {
+                Pager::adjacent(next, prev)
+            } else {
+                Pager::adjacent(prev, next)
+            };
+            if !adjacent || cache.map.contains_key(&next) {
+                break;
+            }
+            prev = next;
+            count += 1;
+        }
+        if count > 1 {
+            self.pager
+                .borrow()
+                .prefetch(if reverse { prev } else { id }, count, |id, bytes| {
+                    if let Ok(page) = Page::decode(bytes.to_vec())
+                        && page.height == 1
+                        && page.cost() <= cache.limit
+                    {
+                        cache.insert(id, Rc::new(page));
+                    }
+                });
+        }
     }
 
     pub fn apply(&self, root: u64, c: Changes<'_>) -> io::Result<u64> {
@@ -240,11 +288,7 @@ impl Tree {
         let mut children = Vec::with_capacity(p.len());
         for i in 0..p.len() {
             let lo = p.key(i);
-            let hi = if i + 1 == p.len() {
-                upper
-            } else {
-                p.key(i + 1)
-            };
+            let hi = p.upper(i, upper);
             let n = if sets.first().is_some_and(|s| s.0 < hi) {
                 sets.partition_point(|s| s.0 < hi)
             } else {
@@ -263,7 +307,7 @@ impl Tree {
             } else if n == 0 && clears[0].0 <= lo && clears[0].1 >= hi {
                 self.retire_subtree(child, p.height - 1)?;
             } else {
-                let next = self.child(p, i)?;
+                let next = self.child(p, i, hi)?;
                 self.update(&next, child, hi, &sets[..n], &clears[..m], &mut children)?;
             }
             sets = &sets[n..];
