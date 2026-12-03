@@ -3147,7 +3147,8 @@ struct BackupSnapshotDispatchTask : BackupTaskFuncBase {
 		// Each continuation waits for the current batch of range tasks.
 		if (Params.stopAfterBatch().getOrDefault(task, false)) {
 			// A retried dispatch may have already queued ranges. Let them drain before the backup finalizer runs.
-			co_await snapshotFinishedFuture->join(tr, taskBucket, { snapshotBatchFuture });
+			std::vector<Reference<TaskFuture>> batch{ snapshotBatchFuture };
+			co_await snapshotFinishedFuture->join(tr, taskBucket, std::move(batch));
 		} else if (snapshotFinished) {
 			TraceEvent("FileBackupSnapshotDispatchAddingManifestTask").detail("BackupUID", config.getUid());
 			co_await addSnapshotManifestTask(
