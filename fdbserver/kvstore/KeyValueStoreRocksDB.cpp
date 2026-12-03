@@ -1235,6 +1235,15 @@ Error statusToError(const rocksdb::Status& s) {
 	}
 }
 
+// In simulation, RocksDB's flushes and compactions run on real threads, so the files in each level can differ between
+// two runs of the same seed. RocksDB can then answer an ingest differently in the two runs: for example, OK in one and
+// TryAgain in the other. If the ingest steps depended on those answers, the two runs would go different ways. So when
+// this returns true, an ingest runs all its steps, whatever RocksDB answers. Tests that set
+// ROCKSDB_ENABLE_NONDETERMINISM don't compare two runs, so they skip steps as in production.
+static bool runAllIngestSteps() {
+	return g_network->isSimulated() && !SERVER_KNOBS->ROCKSDB_ENABLE_NONDETERMINISM;
+}
+
 struct RocksDBKeyValueStore : IKeyValueStore {
 	struct Writer : IThreadPoolReceiver {
 		struct CheckpointAction : TypedAction<Writer, CheckpointAction> {
@@ -1469,9 +1478,9 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 			IngestAttemptResult result;
 			auto it = pendingSSTFiles.find(a.pathPrefix);
 			if (it == pendingSSTFiles.end()) {
-				// Nothing was written for this prefix, so there's nothing to ingest.
+				// Nothing was written for this prefix, or the files are already ingested, so there's nothing to ingest.
 				result.ingested = true;
-				a.done.send(result);
+				sendIngestResult(a, result);
 				return;
 			}
 			RocksDBRangeTransfer::IngestSSTFileSetBuilder& builder = it->second;
@@ -1499,7 +1508,7 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 			if (a.lastLevelOnly && s.IsTryAgain()) {
 				// RocksDB adds none of the files when at least one of them doesn't fit in the last level. The files
 				// stay pending, so the caller can split and try again.
-				a.done.send(result);
+				sendIngestResult(a, result);
 				return;
 			}
 			if (!s.ok()) {
@@ -1519,8 +1528,16 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 			                               : RocksDBRangeTransfer::firstLevelWithIngestedFiles(db, cf, files);
 			// The files are now part of the database.
 			pendingSSTFiles.erase(it);
-			// Pooled iterators hold snapshots taken before the files were ingested.
-			readIterPool->update();
+			sendIngestResult(a, result);
+		}
+
+		// Pooled iterators hold snapshots taken before an ingest, so they are refreshed once the files are ingested.
+		// The refresh wakes a flow task. When runAllIngestSteps(), it happens after every try, because the try that
+		// ingests the files can differ between two runs of the same seed.
+		void sendIngestResult(IngestPendingSSTFilesAction& a, const IngestAttemptResult& result) {
+			if (result.ingested || runAllIngestSteps()) {
+				readIterPool->update();
+			}
 			a.done.send(result);
 		}
 
@@ -2891,14 +2908,20 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 		return res;
 	}
 
-	// Makes one attempt to ingest the pending SST files under `pathPrefix`, on the writer thread.
-	static Future<Writer::IngestAttemptResult> ingestPendingSSTFilesAttempt(Reference<IThreadPool> writeThread,
-	                                                                        std::string pathPrefix,
-	                                                                        bool lastLevelOnly) {
+	// Makes one attempt to ingest the pending SST files under `pathPrefix`, on the writer thread, and stores its result
+	// in `*result`. If `*result` already says the files are ingested, it is kept: the attempt found nothing pending.
+	// That only happens when runAllIngestSteps().
+	static Future<Void> ingestPendingSSTFilesAttempt(Reference<IThreadPool> writeThread,
+	                                                 std::string pathPrefix,
+	                                                 bool lastLevelOnly,
+	                                                 Writer::IngestAttemptResult* result) {
 		auto a = new Writer::IngestPendingSSTFilesAction(std::move(pathPrefix), lastLevelOnly);
-		auto res = a->done.getFuture();
+		Future<Writer::IngestAttemptResult> done = a->done.getFuture();
 		writeThread->post(a);
-		return res;
+		Writer::IngestAttemptResult attempt = co_await done;
+		if (!result->ingested) {
+			*result = attempt;
+		}
 	}
 
 	// Waits between last-level retries start at this and double each time.
@@ -2918,31 +2941,35 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 	}
 
 	// Retries the last level for up to ROCKSDB_INGEST_LAST_LEVEL_RETRY_SECONDS, waiting kLastLevelRetryFirstDelay and
-	// then twice as long each time. After a split it also tries at once. Adds each try to `*attempts`. Returns the last
-	// attempt's result.
-	static Future<Writer::IngestAttemptResult> retryLastLevel(std::shared_ptr<SharedRocksDBState> sharedState,
-	                                                          Reference<IThreadPool> writeThread,
-	                                                          std::string pathPrefix,
-	                                                          CompactionWorker::SplitResult split,
-	                                                          int* attempts) {
-		Writer::IngestAttemptResult result;
-		if (split == CompactionWorker::SplitResult::Split) {
-			++*attempts;
-			result = co_await ingestPendingSSTFilesAttempt(writeThread, pathPrefix, /*lastLevelOnly=*/true);
+	// then twice as long each time. After a split it also tries at once. Stops once the files are ingested, unless
+	// runAllIngestSteps(). Adds each try made before the files were ingested to `*attempts`.
+	static Future<Void> retryLastLevel(std::shared_ptr<SharedRocksDBState> sharedState,
+	                                   Reference<IThreadPool> writeThread,
+	                                   std::string pathPrefix,
+	                                   CompactionWorker::SplitResult split,
+	                                   Writer::IngestAttemptResult* result,
+	                                   int* attempts) {
+		const bool runAll = runAllIngestSteps();
+		if (split == CompactionWorker::SplitResult::Split || runAll) {
+			if (!result->ingested) {
+				++*attempts;
+			}
+			co_await ingestPendingSSTFilesAttempt(writeThread, pathPrefix, /*lastLevelOnly=*/true, result);
 			throwIfClosing(sharedState);
 		}
 		const double maxSeconds = SERVER_KNOBS->ROCKSDB_INGEST_LAST_LEVEL_RETRY_SECONDS;
 		const double start = now();
 		double retryDelay = kLastLevelRetryFirstDelay;
-		while (!result.ingested && now() - start < maxSeconds) {
+		while ((!result->ingested || runAll) && now() - start < maxSeconds) {
 			co_await delay(std::min(retryDelay, maxSeconds - (now() - start)));
 			throwIfClosing(sharedState);
 			retryDelay *= 2;
-			++*attempts;
-			result = co_await ingestPendingSSTFilesAttempt(writeThread, pathPrefix, /*lastLevelOnly=*/true);
+			if (!result->ingested) {
+				++*attempts;
+			}
+			co_await ingestPendingSSTFilesAttempt(writeThread, pathPrefix, /*lastLevelOnly=*/true, result);
 			throwIfClosing(sharedState);
 		}
-		co_return result;
 	}
 
 	// Waits while level 0 has too many files for a fallback ingest to stay below RocksDB's write slowdown, for at most
@@ -2950,6 +2977,12 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 	static Future<Void> waitForLevelZeroRoom(std::shared_ptr<SharedRocksDBState> sharedState,
 	                                         DB db,
 	                                         rocksdb::ColumnFamilyHandle* cf) {
+		if (runAllIngestSteps()) {
+			if (deterministicRandom()->random01() < 0.05) {
+				co_await delay(deterministicRandom()->random01());
+			}
+			co_return;
+		}
 		const int limit = SERVER_KNOBS->ROCKSDB_LEVEL0_SLOWDOWN_WRITES_TRIGGER - kMaxLevelZeroFilesPerIngest;
 		const double start = now();
 		while (now() - start < kLevelZeroMaxWaitSeconds) {
@@ -3027,6 +3060,8 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 	//      the last level once more, unless a key in the range blocks it. Done if that works.
 	//   5. Remove the begin key, and ingest the files at whatever level RocksDB picks, often level 0. This always
 	//      works, but compaction rewrites those files later.
+	// When runAllIngestSteps(), no step is skipped; a try after the files are ingested finds nothing pending and does
+	// nothing.
 	// The store can be closed and deleted while this waits, so this uses only its arguments, not the store.
 	static Future<Void> ingestPendingSSTFilesImpl(UID id,
 	                                              std::shared_ptr<SharedRocksDBState> sharedState,
@@ -3036,13 +3071,14 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 	                                              Reference<IThreadPool> compactionThread,
 	                                              Reference<FlowLock> fallbackLock,
 	                                              std::string pathPrefix) {
+		const bool runAll = runAllIngestSteps();
 		IngestStats stats;
+		Writer::IngestAttemptResult result;
 		// Step 1.
 		stats.lastLevelAttempts = 1;
-		Writer::IngestAttemptResult result =
-		    co_await ingestPendingSSTFilesAttempt(writeThread, pathPrefix, /*lastLevelOnly=*/true);
+		co_await ingestPendingSSTFilesAttempt(writeThread, pathPrefix, /*lastLevelOnly=*/true, &result);
 		throwIfClosing(sharedState);
-		if (result.ingested) {
+		if (result.ingested && !runAll) {
 			traceIngest(id, pathPrefix, result, stats);
 			co_return;
 		}
@@ -3059,15 +3095,15 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 				split = co_await splitForIngest(compactionThread, result.range);
 				throwIfClosing(sharedState);
 				stats.splitResult = splitResultName(split);
-				if (split != CompactionWorker::SplitResult::Blocked) {
+				if (split != CompactionWorker::SplitResult::Blocked || runAll) {
 					// Step 3.
 					const double retryStart = now();
-					result =
-					    co_await retryLastLevel(sharedState, writeThread, pathPrefix, split, &stats.lastLevelAttempts);
+					co_await retryLastLevel(
+					    sharedState, writeThread, pathPrefix, split, &result, &stats.lastLevelAttempts);
 					stats.retrySeconds = now() - retryStart;
 				}
 			}
-			if (!result.ingested) {
+			if (!result.ingested || runAll) {
 				// Step 4.
 				const double lockStart = now();
 				co_await fallbackLock->take();
@@ -3078,19 +3114,21 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 				co_await waitForLevelZeroRoom(sharedState, db, cf);
 				throwIfClosing(sharedState);
 				stats.levelZeroWaitSeconds = now() - levelZeroStart;
-				if (split != CompactionWorker::SplitResult::Blocked) {
-					++stats.lastLevelAttempts;
-					result = co_await ingestPendingSSTFilesAttempt(writeThread, pathPrefix, /*lastLevelOnly=*/true);
+				if (split != CompactionWorker::SplitResult::Blocked || runAll) {
+					if (!result.ingested) {
+						++stats.lastLevelAttempts;
+					}
+					co_await ingestPendingSSTFilesAttempt(writeThread, pathPrefix, /*lastLevelOnly=*/true, &result);
 					throwIfClosing(sharedState);
 				}
-				if (!result.ingested) {
+				if (!result.ingested || runAll) {
 					// Step 5.
 					if (beginKey) {
 						factory->removeIngestBeginKey(*beginKey);
 						beginKey.reset();
 					}
-					stats.fallback = true;
-					result = co_await ingestPendingSSTFilesAttempt(writeThread, pathPrefix, /*lastLevelOnly=*/false);
+					stats.fallback = !result.ingested;
+					co_await ingestPendingSSTFilesAttempt(writeThread, pathPrefix, /*lastLevelOnly=*/false, &result);
 				}
 			}
 		} catch (Error& e) {
