@@ -1,0 +1,71 @@
+# How the Rust pager keeps a commit intact
+
+**Problem.** If the computer stops halfway through saving a change, a reader could see half the change.
+
+**Example.** Alice has 8 tokens and Bob has 2. Alice sends Bob 3. If the store overwrites Alice's page first, a restart could show Alice with 5 and Bob with 2.
+
+**Solution.** Write the changed pages in free space. Save the address of the new tree only after those pages reach storage. Keep the old address in a separate block.
+
+**Same transfer.** The old address leads to the pages with 8 and 2. The new address leads to the pages with 5 and 5. If the new address is only partly written, its checksum can fail. In that case, the store can reopen at the old address. A reader that already holds the old snapshot continues to see 8 and 2.
+
+## Commit and recovery
+
+The [C++ pager](https://github.com/apple/foundationdb/blob/25d8e2c080fd4403e99638bad7ae538f2c0f6023/fdbserver/kvstore/VersionedBTree.cpp#L3647-L3722) saves a backup header and then replaces the primary header. The [standalone Rust pager](../src/pager.rs) alternates between two header slots. It uses a separate file format. It cannot open a C++ Redwood database. It does not implement page remapping or encryption.
+
+1. The tree writes new pages and lists the pages they replace. The pager batches adjacent writes. Unchanged pages stay in place. The new root is the address of the top page of the new tree.
+2. The pager writes the remaining batch and calls `File::sync_data`. A crash here leaves the current root intact.
+3. It writes the new root, version and file boundary to the other header slot. It calls `File::sync_data` again.
+4. After the second sync succeeds, the pager publishes the new root in memory. The former current slot becomes the backup.
+
+An error during either write or sync blocks further commits until reopen. If the process stops after the header write but before it reports success, recovery can select either version. An uncertain commit must be checked after reopen.
+
+On open, the pager verifies both headers and chooses the highest version with a valid checksum. It ignores a slot with a bad checksum. It fails if both checksums are bad. An I/O error, a valid checksum on an unsupported format, an inconsistent header, or a truncated file also causes open to fail. A data page with a bad checksum causes an error when read. The store does not roll back to hide a data error.
+
+Recovery cannot distinguish a torn header from damage to a previously durable header. Losing the newest header can therefore roll back a completed commit. CRC32C detects many forms of accidental damage. It cannot authenticate data or detect a stale but intact page from an earlier use of the same ID.
+
+## When a page can be reused
+
+Suppose the transfer replaces Alice's page in version 7. Version 6 can still reach her old page. The pager records 7 as the first version that does **not** need it. The old page becomes free only after both conditions hold.
+
+- The backup version is at least 7.
+- The oldest snapshot the tree retains is at least 7, or there are no retained snapshots.
+
+The tree must retire each displaced page exactly once and pass the oldest retained version to the pager. A long-lived snapshot can delay reuse and increase file size. Page IDs can repeat after reuse. A cache must replace or evict any old entry for the reused ID.
+
+At reopen, the tree enumerates the page IDs reachable from each distinct root. The pager sorts these IDs, checks bounds and rejects overlapping pages. The two trees can share the same page. Pages reachable only from the backup stay reserved until the next commit. Gaps in the combined list are free. Bytes past the committed file boundary are ignored and may be overwritten.
+
+This design avoids writing a free list on every commit. Reopening costs memory proportional to the number of live pages and time to walk the trees and sort the IDs. During normal operation the pager merges adjacent free runs and takes the smallest run that fits a write. It grows the file if no run fits. It does not shrink the file.
+
+## File format 1
+
+All integers are unsigned and little-endian. Blocks contain 4,096 bytes. The first two blocks are header slots 0 and 1. Each has the following layout.
+
+| Byte offset | Length | Contents |
+| --- | --- | --- |
+| 0 | 8 | ASCII `REDWOODR` |
+| 8 | 4 | Format number, currently 1 |
+| 12 | 4 | Slot number |
+| 16 | 8 | Commit version |
+| 24 | 8 | Root page ID, or 0 for an empty tree |
+| 32 | 8 | Index of the first block beyond the committed data area |
+| 40 | 4,052 | Reserved, written as zero |
+| 4,092 | 4 | CRC32C of the preceding 4,092 bytes |
+
+The low 40 bits of a page ID hold its first block index. The high 24 bits hold the number of consecutive blocks. The pager accepts 1 to 4,096 blocks per page. The highest file boundary is 2⁴⁰ blocks. A single block has room for 4,080 payload bytes. Larger pages have one header for the entire run.
+
+| Byte offset | Length | Contents |
+| --- | --- | --- |
+| 0 | 4 | CRC32C of the length, ID and payload |
+| 4 | 4 | Payload length in bytes |
+| 8 | 8 | Page ID |
+| 16 | Variable | Payload, then zero padding to a block boundary |
+
+The reader checks that the stored ID matches the requested ID and that the payload uses exactly the encoded number of blocks. Padding is outside the checksum.
+
+## Filesystem assumptions
+
+Use a local Unix filesystem that supports exclusive advisory file locks, hard links, positional reads and writes, and file and directory sync. The device must honor sync requests. Other programs must respect the lock and keep the file and its directory in place.
+
+To create a file, the pager locks a temporary file in the same directory, writes both empty headers and syncs the file. It links the file at the requested path without replacing an existing file. It then removes the temporary name. An interrupted creation may leave a `.redwood-*.init` file. On every open, the pager syncs the database and its parent directory before it allows reuse. This also completes publication if a prior process stopped just before a sync.
+
+See the [pager test results](../results/pager.md) for the recovery cases exercised so far.
