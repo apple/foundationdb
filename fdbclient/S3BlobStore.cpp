@@ -1946,6 +1946,28 @@ TEST_CASE("/backup/s3/sse/emptyValueRejected") {
 	return Void();
 }
 
+TEST_CASE("/backup/s3/overwriteViaDelete/offByDefault") {
+	ASSERT_EQ(openTestEndpoint("")->knobs.overwrite_via_delete, 0);
+	return Void();
+}
+
+TEST_CASE("/backup/s3/overwriteViaDelete/setByURL") {
+	ASSERT_EQ(openTestEndpoint("&overwrite_via_delete=1")->knobs.overwrite_via_delete, 1);
+	return Void();
+}
+
+TEST_CASE("/backup/s3/overwriteViaDelete/setByShortName") {
+	ASSERT_EQ(openTestEndpoint("&ovd=1")->knobs.overwrite_via_delete, 1);
+	return Void();
+}
+
+TEST_CASE("/backup/s3/overwriteViaDelete/keptInResourceURL") {
+	std::string url =
+	    openTestEndpoint("&overwrite_via_delete=1")->getResourceURL("resource_name", "bucket=bucket_name");
+	ASSERT(url.find("ovd=1") != std::string::npos);
+	return Void();
+}
+
 TEST_CASE("/backup/s3/proxy/defaultsToPassedProxy") {
 	Reference<S3BlobStoreEndpoint> s3 = openTestEndpoint("", std::string("agent-proxy.example.com:3128"));
 	ASSERT_EQ(s3->proxyHost.orDefault(""), std::string("agent-proxy.example.com"));
