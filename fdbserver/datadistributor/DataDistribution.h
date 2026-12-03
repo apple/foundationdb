@@ -22,8 +22,10 @@
 #ifndef FDBSERVER_DATADISTRIBUTOR_DATA_DISTRIBUTION_H
 #define FDBSERVER_DATADISTRIBUTOR_DATA_DISTRIBUTION_H
 
+#include <memory>
+
 #include "fdbclient/BulkLoading.h"
-#include "fdbclient/NativeAPI.actor.h"
+#include "fdbclient/NativeAPI.h"
 #include "fdbserver/core/DataDistributorInterface.h"
 #include "fdbserver/core/Knobs.h"
 #include "fdbserver/core/MoveKeys.h"
@@ -34,10 +36,7 @@
 #include "DDTxnProcessor.h"
 #include "ShardsAffectedByTeamFailure.h"
 #include "DataDistributionTeam.h"
-#include "fdbclient/StorageWiggleMetrics.h"
 #include "fdbclient/DataDistributionConfig.h"
-#include <boost/heap/policies.hpp>
-#include <boost/heap/skew_heap.hpp>
 
 /////////////////////////////// Data //////////////////////////////////////
 #ifndef __INTEL_COMPILER
@@ -165,7 +164,7 @@ struct GetMetricsRequest {
 	KeyRange keys;
 	Promise<StorageMetrics> reply;
 	GetMetricsRequest() = default;
-	explicit(false) GetMetricsRequest(KeyRange const& keys) : keys(keys) {}
+	explicit GetMetricsRequest(KeyRange const& keys) : keys(keys) {}
 };
 
 struct GetTopKMetricsReply {
@@ -191,10 +190,10 @@ public:
 	double maxReadLoadPerKSecond = 0, minReadLoadPerKSecond = 0; // all returned shards won't exceed this read load
 
 	GetTopKMetricsRequest() = default;
-	explicit(false) GetTopKMetricsRequest(std::vector<KeyRange> const& keys,
-	                                      int topK = 1,
-	                                      double maxReadLoadPerKSecond = std::numeric_limits<double>::max(),
-	                                      double minReadLoadPerKSecond = 0)
+	explicit GetTopKMetricsRequest(std::vector<KeyRange> const& keys,
+	                               int topK = 1,
+	                               double maxReadLoadPerKSecond = std::numeric_limits<double>::max(),
+	                               double minReadLoadPerKSecond = 0)
 	  : topK(topK), keys(keys), maxReadLoadPerKSecond(maxReadLoadPerKSecond),
 	    minReadLoadPerKSecond(minReadLoadPerKSecond) {
 		ASSERT_GE(topK, 1);
@@ -255,7 +254,7 @@ FDB_BOOLEAN_PARAM(MoveKeyRangeOutPhysicalShard);
 class PhysicalShardCollection : public ReferenceCounted<PhysicalShardCollection> {
 public:
 	PhysicalShardCollection() : lastTransitionStartTime(now()), requireTransition(false) {}
-	explicit(false) PhysicalShardCollection(Reference<IDDTxnProcessor> db)
+	explicit PhysicalShardCollection(Reference<IDDTxnProcessor> db)
 	  : txnProcessor(db), lastTransitionStartTime(now()), requireTransition(false) {}
 
 	enum class PhysicalShardCreationTime { DDInit, DDRelocator };
@@ -525,16 +524,56 @@ private:
 	std::unordered_map<UID, int> busyMap; // <Storage Server ID, Task Count>
 };
 
-// Used to piggyback the data move priority when an unretryable error happens to the task datamove.
+// Used to piggyback the data move priority when a bulkload task's data move ends.
 // If the priority indicates the data move is a team unhealthy related data move, the bulkload engine
 // system trigger a new data move when terminate the error task.
 struct BulkLoadAck {
-	bool unretryableError = false;
+	// How the data move ended, from the bulkload engine's point of view. Exactly one outcome applies, so
+	// the engine cannot mistake one for another.
+	enum class Outcome {
+		// The move completed, or the task was superseded with nothing to report.
+		Completed = 0,
+		// Failed on a condition a later attempt can clear -- e.g. the destination team was momentarily
+		// unhealthy. The task must stay eligible for re-dispatch rather than be marked Error.
+		Retryable,
+		// No destination team could be found for long enough that re-attempting the same range is not
+		// worth it (see the BestTeamStuck path in dataDistributionRelocator). The engine's response is to
+		// narrow the range, and to mark Error only once the task is too narrow to split.
+		//
+		// Narrowing is a remedy for one of the reasons a team cannot be found: a destination team must be
+		// disjoint from src, src is the union of the owners of every shard the range spans, and so a range
+		// spanning enough of the fleet has no legal destination however often it is attempted. The
+		// relocator cannot distinguish that from the other reasons getTeamForBulkLoad returns nothing --
+		// every team unhealthy, or none with disk headroom -- which narrowing does not address. Splitting
+		// on those is wasted work rather than harmful: the children tile the parent and carry the same
+		// manifests, so nothing is lost, and the split count is bounded by the manifest count.
+		Unplaceable,
+		// Failed in a way neither a later attempt nor a narrower range can clear, so the task is marked
+		// Error and its data is never ingested. Reserve this for genuinely terminal conditions: a bulkload
+		// task's data lives only in the dump until some attempt succeeds, so calling a recoverable failure
+		// terminal drops that data with no other copy in the cluster.
+		Terminal,
+	};
+
+	Outcome outcome = Outcome::Completed;
 	int dataMovePriority = -1;
 
 	BulkLoadAck() = default;
-	BulkLoadAck(bool unretryableError, int dataMovePriority)
-	  : unretryableError(unretryableError), dataMovePriority(dataMovePriority) {}
+	BulkLoadAck(Outcome outcome, int dataMovePriority) : outcome(outcome), dataMovePriority(dataMovePriority) {}
+
+	static std::string toString(Outcome outcome) {
+		switch (outcome) {
+		case Outcome::Completed:
+			return "Completed";
+		case Outcome::Retryable:
+			return "Retryable";
+		case Outcome::Unplaceable:
+			return "Unplaceable";
+		case Outcome::Terminal:
+			return "Terminal";
+		}
+		UNREACHABLE();
+	}
 };
 
 struct DDBulkLoadEngineTask {
@@ -546,7 +585,35 @@ struct DDBulkLoadEngineTask {
 	DDBulkLoadEngineTask() = default;
 
 	DDBulkLoadEngineTask(BulkLoadTaskState coreState, Version commitVersion, Promise<BulkLoadAck> completeAck)
-	  : coreState(coreState), commitVersion(commitVersion), completeAck(completeAck) {}
+	  : coreState(coreState), commitVersion(commitVersion), completeAck(completeAck) {
+		// Replacement relocators share the placement budget only when an early split can preserve all data.
+		// For an indivisible task, exhausting the budget marks the task failed.
+		const auto range = coreState.getRange();
+		for (const auto& manifest : coreState.getManifests()) {
+			const auto boundary = manifest.getBeginKey();
+			if (range.begin < boundary && boundary < range.end) {
+				placementMisses = std::make_shared<int>(0);
+				break;
+			}
+		}
+	}
+
+	bool recordPlacementMiss(int relocatorMisses) {
+		constexpr int limit = 50;
+		if (!placementMisses) {
+			return relocatorMisses == limit;
+		}
+		if (*placementMisses == limit) {
+			return false;
+		}
+		return ++*placementMisses == limit;
+	}
+
+	void recordPlacementSuccess() {
+		if (placementMisses) {
+			*placementMisses = 0;
+		}
+	}
 
 	bool operator==(const DDBulkLoadEngineTask& rhs) const {
 		return coreState == rhs.coreState && commitVersion == rhs.commitVersion;
@@ -555,10 +622,13 @@ struct DDBulkLoadEngineTask {
 	std::string toString() const {
 		return coreState.toString() + ", [CommitVersion]: " + std::to_string(commitVersion);
 	}
+
+private:
+	std::shared_ptr<int> placementMisses;
 };
 
-inline bool bulkLoadIsEnabled(int bulkLoadModeValue) {
-	return SERVER_KNOBS->SHARD_ENCODE_LOCATION_METADATA && bulkLoadModeValue == 1;
+inline bool bulkLoadIsEnabled(int bulkLoadModeValue, bool shardEncodeLocationMetadata) {
+	return shardEncodeLocationMetadata && bulkLoadModeValue == 1;
 }
 
 inline bool bulkDumpIsEnabled(int bulkDumpModeValue) {
@@ -567,7 +637,7 @@ inline bool bulkDumpIsEnabled(int bulkDumpModeValue) {
 
 class BulkLoadTaskCollection : public ReferenceCounted<BulkLoadTaskCollection> {
 public:
-	explicit(false) BulkLoadTaskCollection(UID ddId) : ddId(ddId) {
+	explicit BulkLoadTaskCollection(UID ddId) : ddId(ddId) {
 		bulkLoadTaskMap.insert(allKeys, Optional<DDBulkLoadEngineTask>());
 	}
 
@@ -746,86 +816,6 @@ private:
 	UID ddId;
 	Optional<KeyRange> bulkLoadJobRange;
 	bool initialized = false;
-};
-
-#ifndef __INTEL_COMPILER
-#pragma endregion
-#endif
-
-/////////////////////////////// Perpetual Storage Wiggle //////////////////////////////////////
-#ifndef __INTEL_COMPILER
-#pragma region Perpetual Storage Wiggle
-#endif
-struct DDTeamCollectionInitParams;
-class DDTeamCollection;
-
-struct StorageWiggler : ReferenceCounted<StorageWiggler> {
-	static constexpr double MIN_ON_CHECK_DELAY_SEC = 5.0;
-	using State = StorageWigglerState::Value;
-	static constexpr State INVALID = StorageWigglerState::INVALID;
-	static constexpr State RUN = StorageWigglerState::RUN;
-	static constexpr State PAUSE = StorageWigglerState::PAUSE;
-
-	DDTeamCollection const* teamCollection;
-	StorageWiggleData wiggleData; // the wiggle related data persistent in database
-
-	StorageWiggleMetrics metrics;
-	AsyncVar<bool> stopWiggleSignal;
-	// data structures
-	using MetadataUIDP = std::pair<StorageMetadataType, UID>;
-	// min-heap
-	boost::heap::skew_heap<MetadataUIDP, boost::heap::mutable_<true>, boost::heap::compare<std::greater<MetadataUIDP>>>
-	    wiggle_pq;
-	std::unordered_map<UID, decltype(wiggle_pq)::handle_type> pq_handles;
-
-	State wiggleState = INVALID;
-	double lastStateChangeTs = 0.0; // timestamp describes when did the state change
-
-	explicit StorageWiggler(DDTeamCollection* collection) : teamCollection(collection), stopWiggleSignal(true) {};
-	// wiggle related actors will quit when this signal is set to true
-	void setStopSignal(bool value) { stopWiggleSignal.set(value); }
-	bool isStopped() const { return stopWiggleSignal.get(); }
-	// add server to wiggling queue
-	void addServer(const UID& serverId, const StorageMetadataType& metadata);
-	// remove server from wiggling queue
-	void removeServer(const UID& serverId);
-	// update metadata and adjust priority_queue
-	void updateMetadata(const UID& serverId, const StorageMetadataType& metadata);
-	bool contains(const UID& serverId) const { return pq_handles.contains(serverId); }
-	bool empty() const { return wiggle_pq.empty(); }
-
-	// It's guarantee that When a.metadata >= b.metadata, if !necessary(a) then !necessary(b)
-	bool necessary(const UID& serverId, const StorageMetadataType& metadata) const;
-
-	// try to return the next storage server that is necessary to wiggle
-	Optional<UID> getNextServerId(bool necessaryOnly = true);
-	// next check time to avoid busy loop
-	Future<Void> onCheck() const;
-	State getWiggleState() const { return wiggleState; }
-	void setWiggleState(State s) {
-		if (wiggleState != s) {
-			wiggleState = s;
-			lastStateChangeTs = g_network->now();
-		}
-	}
-	static std::string getWiggleStateStr(State s) { return StorageWigglerState::toString(s); }
-
-	// -- statistic update
-
-	// reset Statistic in database when perpetual wiggle is closed by user
-	Future<Void> resetStats();
-	// restore Statistic from database when the perpetual wiggle is opened
-	Future<Void> restoreStats();
-	// called when start wiggling a SS
-	Future<Void> startWiggle();
-	Future<Void> finishWiggle();
-	void updateFinishWiggleMetrics(double finishTime);
-	bool shouldStartNewRound() const { return metrics.last_round_finish >= metrics.last_round_start; }
-	bool shouldFinishRound() const {
-		if (wiggle_pq.empty())
-			return true;
-		return (wiggle_pq.top().first.createdTime >= metrics.last_round_start);
-	}
 };
 
 #ifndef __INTEL_COMPILER

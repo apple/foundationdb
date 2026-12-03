@@ -24,7 +24,7 @@
 #include <climits>
 
 #include "flow/flow.h"
-#include "fdbclient/NativeAPI.actor.h"
+#include "fdbclient/NativeAPI.h"
 #include "fdbclient/TaskBucket.h"
 #include "fdbclient/Notified.h"
 #include "fdbclient/KeyBackedTypes.h"
@@ -143,7 +143,7 @@ class FileBackupAgent : public BackupAgentBase {
 public:
 	FileBackupAgent();
 
-	explicit(false) FileBackupAgent(FileBackupAgent&& r) noexcept
+	FileBackupAgent(FileBackupAgent&& r) noexcept
 	  : subspace(r.subspace), config(r.config), lastRestorable(r.lastRestorable), taskBucket(std::move(r.taskBucket)),
 	    futureBucket(std::move(r.futureBucket)) {}
 
@@ -169,6 +169,21 @@ public:
 	enum ERestoreState { UNINITIALIZED = 0, QUEUED = 1, STARTING = 2, RUNNING = 3, COMPLETED = 4, ABORTED = 5 };
 	static StringRef restoreStateText(ERestoreState id);
 	static Key getPauseKey();
+
+	// Why a bulkload restore cannot honor these arguments, or empty if it can (always empty for rangefile).
+	static Optional<std::string> bulkLoadRestoreRefusal(Key tagName,
+	                                                    Standalone<VectorRef<KeyRangeRef>> ranges,
+	                                                    Key addPrefix,
+	                                                    Key removePrefix,
+	                                                    OnlyApplyMutationLogs onlyApplyMutationLogs,
+	                                                    Optional<std::string> encryptionKeyFileName,
+	                                                    bool useRangeFileRestore);
+
+	// True if a BulkLoad job runs over what a backup of these ranges records: partitioned-log workers record the whole
+	// keyspace, whatever the backup ranges. The transaction must be able to read system keys.
+	static Future<bool> isBackupUnderBulkLoadJob(Reference<ReadYourWritesTransaction> tr,
+	                                             MutationLogType mutationLogType,
+	                                             Standalone<VectorRef<KeyRangeRef>> ranges);
 
 	// restore() will
 	//   - make sure that url is readable and appears to be a complete backup
@@ -262,6 +277,14 @@ public:
 		                         [=](Reference<ReadYourWritesTransaction> tr) { return restoreStatus(tr, tagName); });
 	}
 
+	// As restoreStatus(), serialized as a JSON document. An empty tagName reports every restore tag, so
+	// the result is always one object with a "Restores" array rather than a document per tag.
+	Future<std::string> restoreStatusJSON(Reference<ReadYourWritesTransaction> tr, Key tagName);
+	Future<std::string> restoreStatusJSON(Database cx, Key tagName) {
+		return runRYWTransaction(
+		    cx, [=](Reference<ReadYourWritesTransaction> tr) { return restoreStatusJSON(tr, tagName); });
+	}
+
 	/** BACKUP METHODS **/
 
 	Future<Void> submitBackup(Reference<ReadYourWritesTransaction> tr,
@@ -311,6 +334,11 @@ public:
 			                    snapshotMode);
 		});
 	}
+
+	// Returns the tag of a runnable backup, other than excludeTag, whose container is at bc's location.
+	static Future<Optional<std::string>> findRunningBackupAtLocation(Reference<ReadYourWritesTransaction> tr,
+	                                                                 Reference<IBackupContainer> bc,
+	                                                                 std::string excludeTag);
 
 	Future<Void> discontinueBackup(Reference<ReadYourWritesTransaction> tr, Key tagName);
 	Future<Void> discontinueBackup(Database cx, Key tagName) {
@@ -393,7 +421,7 @@ public:
 	DatabaseBackupAgent();
 	explicit DatabaseBackupAgent(Database src);
 
-	explicit(false) DatabaseBackupAgent(DatabaseBackupAgent&& r) noexcept
+	DatabaseBackupAgent(DatabaseBackupAgent&& r) noexcept
 	  : subspace(r.subspace), states(r.states), config(r.config), errors(r.errors), ranges(r.ranges),
 	    tagNames(r.tagNames), sourceStates(r.sourceStates), sourceTagNames(r.sourceTagNames),
 	    taskBucket(std::move(r.taskBucket)), futureBucket(std::move(r.futureBucket)) {}
@@ -476,6 +504,10 @@ public:
 	                         WaitForDestUID = WaitForDestUID::False);
 
 	Future<std::string> getStatus(Database cx, int errorLimit, Key tagName);
+
+	// As getStatus(), serialized as a JSON document. The error list is not capped, since a consumer is
+	// not reading a terminal.
+	Future<std::string> getStatusJSON(Database cx, Key tagName);
 
 	Future<EnumState> getStateValue(Reference<ReadYourWritesTransaction> tr, UID logUid, Snapshot = Snapshot::False);
 	Future<EnumState> getStateValue(Database cx, UID logUid) {
@@ -976,9 +1008,9 @@ public:
 					           }
 					           return {}; // Not restorable until both complete
 				           }
-				           // Use the minimum of both as the effective first snapshot version
+				           // The log must cover either restore method before the backup can stop.
 				           Version effectiveFirstSnapshot =
-				               std::min(firstSnapshot.get().get(), bulkDumpSnapshot.get().get());
+				               std::max(firstSnapshot.get().get(), bulkDumpSnapshot.get().get());
 				           if (logVersion.present() && logVersion.get() > effectiveFirstSnapshot) {
 					           return std::max(logVersion.get() - 1, effectiveFirstSnapshot);
 				           }
@@ -1046,30 +1078,11 @@ void addDefaultBackupRanges(Standalone<VectorRef<KeyRangeRef>>& backupKeys);
 // Return a vector containing the key ranges in system key-space that should be backed up in a default backup.
 VectorRef<KeyRangeRef> const& getSystemBackupRanges();
 
-// Return a key-range map that can be used to check whether a system key is a candidate backup key (i.e. whether it is
-// part of any system backup ranges).
-KeyRangeMap<bool> const& systemBackupMutationMask();
-
 // Returns true if the given set of ranges exactly matches the set of ranges included in a default backup.
 template <class Container>
 bool isDefaultBackup(Container ranges) {
 	std::unordered_set<KeyRangeRef> uniqueRanges(ranges.begin(), ranges.end());
-	auto& systemBackupRanges = getSystemBackupRanges();
-
-	if (uniqueRanges.size() != systemBackupRanges.size() + 1) {
-		return false;
-	}
-
-	if (!uniqueRanges.contains(normalKeys)) {
-		return false;
-	}
-	for (auto range : getSystemBackupRanges()) {
-		if (!uniqueRanges.contains(range)) {
-			return false;
-		}
-	}
-
-	return true;
+	return uniqueRanges.size() == 1 && uniqueRanges.contains(normalKeys);
 }
 
 // Returns a key-range used to denote that a shared mutation stream belongs to the default backup set.

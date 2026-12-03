@@ -125,7 +125,7 @@ public:
 			data = (const uint8_t*)data + finishlen;
 
 			// End current part (and start new one)
-			co_await f->endCurrentPart(f.getPtr(), true);
+			co_await f->endCurrentPart(true);
 			p = f->m_parts.back().getPtr();
 		}
 
@@ -147,33 +147,48 @@ public:
 		return Void();
 	}
 
-	static Future<std::string> doPartUpload(AsyncFileBlobStoreWrite* f, Part* p) {
+	Future<std::string> doPartUpload(Part* p) {
 		p->finalizeChecksum();
-		std::string upload_id = co_await f->getUploadID();
-		std::string etag = co_await f->m_bstore->uploadPart(
-		    f->m_bucket, f->m_object, upload_id, p->number, &p->content, p->length, p->checksumString);
+		std::string upload_id = co_await getUploadID();
+		std::string etag = co_await m_bstore->uploadPart(
+		    m_bucket, m_object, upload_id, p->number, &p->content, p->length, p->checksumString);
 		co_return etag;
 	}
 
-	static Future<Void> doFinishUpload(AsyncFileBlobStoreWrite* f) {
+	Future<Void> doFinishUpload(int64_t totalSize) {
 		// If there is only 1 part then it has not yet been uploaded so just write the whole file at once.
-		if (f->m_parts.size() == 1) {
-			Reference<Part> part = f->m_parts.back();
+		if (m_parts.size() == 1) {
+			Reference<Part> part = m_parts.back();
 			part->finalizeChecksum();
-			co_await f->m_bstore->writeEntireFileFromBuffer(
-			    f->m_bucket, f->m_object, &part->content, part->length, part->checksumString);
+			try {
+				co_await m_bstore->writeEntireFileFromBuffer(
+				    m_bucket, m_object, &part->content, part->length, part->checksumString);
+				co_return;
+			} catch (Error& e) {
+				// The store rejects replacing an existing object with different content. Only a file that is rewritten
+				// in place is deleted and written again. For any other file a rewrite is expected to produce identical
+				// content, so the rejection is reported as the error.
+				if (e.code() != error_code_http_precondition_failed || !m_allowOverwriteViaDelete) {
+					throw;
+				}
+			}
+
+			TraceEvent("BlobStoreOverwriteViaDelete").detail("Bucket", m_bucket).detail("Object", m_object);
+			co_await m_bstore->deleteObject(m_bucket, m_object);
+			co_await m_bstore->writeEntireFileFromBuffer(
+			    m_bucket, m_object, &part->content, part->length, part->checksumString);
 			co_return;
 		}
 
 		// There are at least 2 parts.  End the last part (which could be empty)
-		co_await f->endCurrentPart(f);
+		co_await endCurrentPart();
 
 		IBlobStoreEndpoint::MultiPartSetT partSet;
 		std::vector<Reference<Part>>::iterator p;
 
 		// Wait for all the parts to be done to get their ETags, populate the partSet required to finish the object
 		// upload.
-		for (p = f->m_parts.begin(); p != f->m_parts.end(); ++p) {
+		for (p = m_parts.begin(); p != m_parts.end(); ++p) {
 			std::string tag = co_await (*p)->etag;
 			if ((*p)->length > 0) { // The last part might be empty and has to be omitted.
 				partSet[(*p)->number] = IBlobStoreEndpoint::PartInfo(tag, (*p)->checksumString);
@@ -182,14 +197,35 @@ public:
 
 		// No need to wait for the upload ID here because the above loop waited for all the parts and each part required
 		// the upload ID so it is ready
-		Optional<std::string> checksumSHA256 = co_await f->m_bstore->finishMultiPartUpload(
-		    f->m_bucket, f->m_object, f->m_upload_id.get(), partSet, f->m_cursor);
+		Optional<std::string> checksumSHA256;
+		bool overwriteRejected = false;
+		try {
+			checksumSHA256 =
+			    co_await m_bstore->finishMultiPartUpload(m_bucket, m_object, m_upload_id.get(), partSet, totalSize);
+		} catch (Error& e) {
+			// As for a single-part write, only a file that is rewritten in place is deleted and completed again.
+			if (e.code() != error_code_http_precondition_failed || !m_allowOverwriteViaDelete) {
+				throw;
+			}
+			overwriteRejected = true;
+		}
+
+		// The rejected completion leaves the uploaded parts in place, so completing again does not resend them.
+		if (overwriteRejected) {
+			TraceEvent("BlobStoreOverwriteViaDelete")
+			    .detail("Bucket", m_bucket)
+			    .detail("Object", m_object)
+			    .detail("Multipart", true);
+			co_await m_bstore->deleteObject(m_bucket, m_object);
+			checksumSHA256 =
+			    co_await m_bstore->finishMultiPartUpload(m_bucket, m_object, m_upload_id.get(), partSet, totalSize);
+		}
 
 		// Log the checksum if present - this is just a hash of the multipart structure, not the object content
 		if (checksumSHA256.present()) {
 			TraceEvent(SevDebug, "AsyncFileBlobStoreMultipartUploadChecksum")
-			    .detail("Bucket", f->m_bucket)
-			    .detail("Object", f->m_object)
+			    .detail("Bucket", m_bucket)
+			    .detail("Object", m_object)
 			    .detail("ChecksumSHA256", checksumSHA256.get())
 			    .detail("Note", "This is a hash of the multipart structure, not object content");
 		}
@@ -199,7 +235,7 @@ public:
 	Future<Void> sync() override {
 		// Only initiate the finish operation once, and also prevent further writing.
 		if (!m_finished.isValid()) {
-			m_finished = doFinishUpload(this);
+			m_finished = doFinishUpload(m_cursor);
 			m_cursor = -1; // Cause future write attempts to fail
 		}
 
@@ -237,6 +273,7 @@ private:
 	Reference<IBlobStoreEndpoint> m_bstore;
 	std::string m_bucket;
 	std::string m_object;
+	bool m_allowOverwriteViaDelete;
 
 	int64_t m_cursor;
 
@@ -247,24 +284,23 @@ private:
 	FlowLock m_concurrentUploads;
 
 	// End the current part and start uploading it, but also wait for a part to finish if too many are in transit.
-	static Future<Void> endCurrentPart(AsyncFileBlobStoreWrite* f, bool startNew = false) {
-		if (f->m_parts.back()->length == 0)
+	Future<Void> endCurrentPart(bool startNew = false) {
+		if (m_parts.back()->length == 0)
 			co_return;
 
 		// Wait for an upload slot to be available
-		co_await f->m_concurrentUploads.take();
+		co_await m_concurrentUploads.take();
 
 		// Do the upload, and if it fails forward errors to m_error and also stop if anything else sends an error to
 		// m_error Also, hold a releaser for the concurrent upload slot while all that is going on.
-		auto releaser = std::make_shared<FlowLock::Releaser>(f->m_concurrentUploads, 1);
-		f->m_parts.back()->etag =
-		    holdWhile(releaser, joinErrorGroup(doPartUpload(f, f->m_parts.back().getPtr()), f->m_error));
+		auto releaser = std::make_shared<FlowLock::Releaser>(m_concurrentUploads, 1);
+		m_parts.back()->etag = holdWhile(releaser, joinErrorGroup(doPartUpload(m_parts.back().getPtr()), m_error));
 
 		// Make a new part to write to
 		if (startNew) {
-			f->m_parts.push_back(makeReference<Part>(f->m_parts.size() + 1,
-			                                         f->m_bstore->knobs.multipart_min_part_size,
-			                                         f->m_bstore->knobs.enable_object_integrity_check));
+			m_parts.push_back(makeReference<Part>(m_parts.size() + 1,
+			                                      m_bstore->knobs.multipart_min_part_size,
+			                                      m_bstore->knobs.enable_object_integrity_check));
 		}
 	}
 
@@ -275,9 +311,12 @@ private:
 	}
 
 public:
-	AsyncFileBlobStoreWrite(Reference<IBlobStoreEndpoint> bstore, std::string bucket, std::string object)
-	  : m_bstore(bstore), m_bucket(bucket), m_object(object), m_cursor(0),
-	    m_concurrentUploads(bstore->knobs.concurrent_writes_per_file) {
+	AsyncFileBlobStoreWrite(Reference<IBlobStoreEndpoint> bstore,
+	                        std::string bucket,
+	                        std::string object,
+	                        bool allowOverwriteViaDelete = false)
+	  : m_bstore(bstore), m_bucket(bucket), m_object(object), m_allowOverwriteViaDelete(allowOverwriteViaDelete),
+	    m_cursor(0), m_concurrentUploads(bstore->knobs.concurrent_writes_per_file) {
 
 		// Add first part
 		m_parts.push_back(makeReference<Part>(
