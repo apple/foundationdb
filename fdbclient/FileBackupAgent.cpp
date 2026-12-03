@@ -4625,7 +4625,7 @@ struct BulkLoadRestoreTaskFunc : RestoreTaskFuncBase {
 					    cx,
 					    restore,
 					    "BulkLoad restore failed: bulkdump dataset incomplete; retry with --mode rangefile");
-					throw restore_missing_data();
+					throw restore_bulkload_failed();
 				}
 				TraceEvent("BulkLoadRestoreDatasetVerified")
 				    .detail("RestoreUID", restore.getUid())
