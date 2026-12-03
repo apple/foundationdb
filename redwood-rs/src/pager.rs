@@ -179,17 +179,20 @@ fn create(path: &Path, parent: &Path) -> io::Result<File> {
 // retirements merge. Size order avoids a linear search for a large record.
 #[derive(Default)]
 struct Free {
+    blocks: u64,
     by_start: BTreeMap<u64, u64>,
     by_size: BTreeSet<(u64, u64)>,
 }
 
 impl Free {
     fn insert(&mut self, start: u64, len: u64) {
+        self.blocks += len;
         self.by_start.insert(start, len);
         self.by_size.insert((len, start));
     }
 
     fn remove(&mut self, start: u64, len: u64) {
+        self.blocks -= len;
         self.by_start.remove(&start);
         self.by_size.remove(&(len, start));
     }
@@ -212,13 +215,33 @@ impl Free {
         self.insert(begin, end - begin);
     }
 
+    // For a stream of ordinary writes, favor runs of at least 32 KiB.
+    // Allow shorter fragments to coalesce until free blocks reach 20%
+    // of the file. Small files and multi-block records use best fit.
+    fn allocate(&mut self, needed: u64, next: u64, end: u64) -> Option<u64> {
+        if needed == 1 && (256..MAX_END).contains(&end) {
+            if let Some(&len) = self.by_start.get(&next) {
+                return Some(self.consume(next, len, 1));
+            }
+            if self.blocks < end / 5 {
+                let &(len, start) = self.by_size.range((8, 0)..).next()?;
+                return Some(self.consume(start, len, 1));
+            }
+        }
+        self.take(needed)
+    }
+
     fn take(&mut self, needed: u64) -> Option<u64> {
         let &(len, start) = self.by_size.range((needed, 0)..).next()?;
+        Some(self.consume(start, len, needed))
+    }
+
+    fn consume(&mut self, start: u64, len: u64, needed: u64) -> u64 {
         self.remove(start, len);
         if len > needed {
             self.insert(start + needed, len - needed);
         }
-        Some(start)
+        start
     }
 }
 
@@ -409,7 +432,8 @@ impl Pager {
             ));
         }
         let count = (payload.len() + HEADER).div_ceil(BLOCK) as u64;
-        let first = if let Some(block) = self.free.take(count) {
+        let next = (self.batch_start + self.batch.len() as u64) / BLOCK as u64;
+        let first = if let Some(block) = self.free.allocate(count, next, self.end) {
             block
         } else {
             if self.end + count > MAX_END {
@@ -531,6 +555,33 @@ mod tests {
         let id = pager.write(data).unwrap();
         pager.commit(id, pager.version() + 1, oldest).unwrap();
         id
+    }
+
+    #[test]
+    fn allocation_favors_long_runs_but_limits_skipped_space() {
+        let mut free = Free::default();
+        free.put(2, 3);
+        free.put(10, 18);
+        assert_eq!(free.allocate(1, 0, 400), Some(10));
+        for next in 11..18 {
+            assert_eq!(free.allocate(1, next, 400), Some(next));
+        }
+        // Defer the fragment unless the file is small, full or has
+        // enough free space to stop growing.
+        assert_eq!(free.blocks, 1);
+        assert_eq!(free.allocate(1, 18, 400), None);
+        assert_eq!(free.allocate(1, 18, 200), Some(2));
+        free.put(2, 3);
+        assert_eq!(free.allocate(1, 18, MAX_END), Some(2));
+        for i in 0..80 {
+            free.put(2 + 2 * i, 3 + 2 * i);
+        }
+        assert_eq!(free.blocks, 80);
+        assert_eq!(free.allocate(1, 0, 400), Some(2));
+        assert_eq!(free.blocks, 79);
+        assert_eq!(free.allocate(1, 0, 400), None);
+        free.put(5, 6);
+        assert_eq!(free.allocate(3, 0, 400), Some(4));
     }
 
     #[test]

@@ -4,12 +4,11 @@ import argparse
 import csv
 import math
 import os
-from pathlib import Path
-from statistics import median
 import subprocess
 import sys
 import tempfile
-
+from pathlib import Path
+from statistics import median
 
 TIMED = ("insert", "point", "forward", "reverse", "overwrite", "mixed")
 VERIFIED = ("updated", "reopen", "limits")
@@ -32,6 +31,7 @@ def run(engine, binary, directory, cpu):
         ["taskset", "-c", str(cpu), binary, *args],
         cwd=directory,
         capture_output=True,
+        check=False,
         text=True,
     )
     if result.returncode:

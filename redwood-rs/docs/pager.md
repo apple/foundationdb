@@ -34,7 +34,13 @@ The tree must retire each displaced page exactly once and pass the oldest retain
 
 At reopen, the tree enumerates the page IDs reachable from each distinct root. The pager sorts these IDs, checks bounds and rejects overlapping pages. The two trees can share the same page. Pages reachable only from the backup stay reserved until the next commit. Gaps in the combined list are free. Bytes past the committed file boundary are ignored and may be overwritten.
 
-This design avoids writing a free list on every commit. Reopening costs memory proportional to the number of live pages and time to walk the trees and sort the IDs. During normal operation the pager merges adjacent free runs and takes the smallest run that fits a write. It grows the file if no run fits. It does not shrink the file.
+This design avoids writing a free list on every commit. Reopening costs memory proportional to the number of live pages and time to walk the trees and sort the IDs. During normal operation the pager merges adjacent free runs. It does not shrink the file.
+
+### How the pager groups writes
+
+A batch of adjacent blocks can use one file write. Reusing many isolated blocks can break that batch into many small writes. For a file of at least 1 MiB, the pager first tries to extend the current batch into the next free block. If fewer than one fifth of the blocks are free, it looks for a free run of at least eight blocks (32 KiB). If there is no such run, it appends to the file. Short free runs can then merge with blocks freed by later commits.
+
+When at least one fifth of the blocks are free, the pager can use even a one-block run. Smaller files, files at the format limit and multi-block records use the smallest run that fits. This rule trades file space for fewer small writes. It does not bound the space held by snapshots or guarantee a maximum file size.
 
 ## File format 1
 
