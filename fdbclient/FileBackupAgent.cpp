@@ -811,7 +811,9 @@ Future<std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t>> getBulk
 //
 // The restore's queued tasks are dropped only when the tag's aborted flag is set, which is what
 // abortRestore() does for a runnable restore. ABORTED alone leaves them valid, so the task bucket re-runs the
-// failed bulkload task, resubmitting the job over and over.
+// failed bulkload task, resubmitting the job over and over. The tag is cancelled only while it still points
+// at this restore: submitRestore() repoints a tag at a newer uid, and a lingering task of this restore must
+// not flag that one.
 Future<Void> abortBulkLoadRestore(Database cx, RestoreConfig restore, std::string message) {
 	co_await restore.logError(cx, restore_bulkload_failed(), message);
 	auto abortTr = makeReference<ReadYourWritesTransaction>(cx);
@@ -823,7 +825,10 @@ Future<Void> abortBulkLoadRestore(Database cx, RestoreConfig restore, std::strin
 			restore.stateEnum().set(abortTr, ERestoreState::ABORTED);
 			restore.clearApplyMutationsKeys(abortTr);
 			std::string tagName = co_await restore.tag().getD(abortTr);
-			co_await makeRestoreTag(tagName).cancel(abortTr);
+			Optional<UidAndAbortedFlagT> tagState = co_await makeRestoreTag(tagName).get(abortTr);
+			if (tagState.present() && tagState.get().first == restore.getUid()) {
+				co_await makeRestoreTag(tagName).cancel(abortTr);
+			}
 			bool unlockDB = co_await restore.unlockDBAfterRestore().getD(abortTr, Snapshot::False, true);
 			if (unlockDB) {
 				co_await unlockDatabase(abortTr, restore.getUid());
