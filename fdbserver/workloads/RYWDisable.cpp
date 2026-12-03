@@ -48,33 +48,81 @@ struct RYWDisableWorkload : TestWorkload {
 	// Regression test for #14478: a getKey that runs past the end of the user keyspace must not conflict with
 	// system key writes, but writes in the user keyspace must still conflict.
 	Future<Void> getKeyConflictTest(Database cx) {
-		ReadYourWritesTransaction clearTr(cx);
-		clearTr.clear(normalKeys);
-		co_await clearTr.commit();
-
 		{
-			ReadYourWritesTransaction reader(cx);
-			reader.setOption(FDBTransactionOptions::READ_YOUR_WRITES_DISABLE);
-			Key key = co_await reader.getKey(firstGreaterOrEqual(""_sr));
-			ASSERT(key == normalKeys.end);
-			reader.set("rywdisable/test-key"_sr, ""_sr);
+			// Restart the scenario if the reader's commit outcome is unknown, since every attempt needs a clean user
+			// keyspace. A definite conflict means the regression is back, so it is not retried.
+			while (true) {
+				while (true) {
+					ReadYourWritesTransaction clearTr(cx);
+					Error err;
+					try {
+						clearTr.clear(normalKeys);
+						co_await clearTr.commit();
+						break;
+					} catch (Error& e) {
+						err = e;
+					}
+					co_await clearTr.onError(err);
+				}
 
-			ReadYourWritesTransaction systemWriter(cx);
-			systemWriter.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-			systemWriter.set("\xff\x02/rywdisable-test"_sr, ""_sr);
-			co_await systemWriter.commit();
+				ReadYourWritesTransaction reader(cx);
+				reader.setOption(FDBTransactionOptions::READ_YOUR_WRITES_DISABLE);
+				Key key = co_await reader.getKey(firstGreaterOrEqual(""_sr));
+				ASSERT(key == normalKeys.end);
+				reader.set("rywdisable/test-key"_sr, ""_sr);
 
-			co_await reader.commit();
+				ReadYourWritesTransaction systemWriter(cx);
+				while (true) {
+					Error err;
+					try {
+						// ACCESS_SYSTEM_KEYS is not a persistent option, so onError drops it.
+						systemWriter.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+						systemWriter.set("\xff\x02/rywdisable-test"_sr, ""_sr);
+						co_await systemWriter.commit();
+						break;
+					} catch (Error& e) {
+						err = e;
+					}
+					co_await systemWriter.onError(err);
+				}
+
+				try {
+					co_await reader.commit();
+					break;
+				} catch (Error& e) {
+					if (e.code() != error_code_commit_unknown_result) {
+						throw;
+					}
+				}
+			}
 
 			ReadYourWritesTransaction cleanup(cx);
-			cleanup.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-			cleanup.clear("\xff\x02/rywdisable-test"_sr);
-			co_await cleanup.commit();
+			while (true) {
+				Error err;
+				try {
+					cleanup.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+					cleanup.clear("\xff\x02/rywdisable-test"_sr);
+					co_await cleanup.commit();
+					break;
+				} catch (Error& e) {
+					err = e;
+				}
+				co_await cleanup.onError(err);
+			}
 		}
 
-		ReadYourWritesTransaction clearAgain(cx);
-		clearAgain.clear(normalKeys);
-		co_await clearAgain.commit();
+		while (true) {
+			ReadYourWritesTransaction clearAgain(cx);
+			Error err;
+			try {
+				clearAgain.clear(normalKeys);
+				co_await clearAgain.commit();
+				break;
+			} catch (Error& e) {
+				err = e;
+			}
+			co_await clearAgain.onError(err);
+		}
 
 		{
 			ReadYourWritesTransaction reader(cx);
@@ -84,8 +132,17 @@ struct RYWDisableWorkload : TestWorkload {
 			reader.set("rywdisable/test-key"_sr, ""_sr);
 
 			ReadYourWritesTransaction writer(cx);
-			writer.set("rywdisable/other-key"_sr, ""_sr);
-			co_await writer.commit();
+			while (true) {
+				Error err;
+				try {
+					writer.set("rywdisable/other-key"_sr, ""_sr);
+					co_await writer.commit();
+					break;
+				} catch (Error& e) {
+					err = e;
+				}
+				co_await writer.onError(err);
+			}
 
 			bool committed = true;
 			try {
