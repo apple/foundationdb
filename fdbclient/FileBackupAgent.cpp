@@ -462,6 +462,9 @@ public:
 	KeyBackedProperty<bool> bulkLoadComplete() { return configSpace.pack(__FUNCTION__sr); }
 	// Original BulkLoad mode before restore enabled it - used to restore state after completion/crash
 	KeyBackedProperty<int> originalBulkLoadMode() { return configSpace.pack(__FUNCTION__sr); }
+	// Set while this restore may own the live bulkload job. A job id is the dump job id, so it does not by itself
+	// distinguish this restore's job from another restore of the same backup.
+	KeyBackedProperty<bool> bulkLoadJobSubmitted() { return configSpace.pack(__FUNCTION__sr); }
 	// XXX: Remove restoreRange() once it is safe to remove. It has been changed to restoreRanges
 	KeyBackedProperty<KeyRange> restoreRange() { return configSpace.pack(__FUNCTION__sr); }
 	// XXX: Changed to restoreRangeSet. It can be removed.
@@ -4685,6 +4688,14 @@ struct BulkLoadRestoreTaskFunc : RestoreTaskFuncBase {
 				    .detail("RestoreUID", restore.getUid())
 				    .detail("BulkLoadJobId", bulkLoadJob.getJobId());
 
+				// Recorded before the submit so an abort landing mid-submit still finds the job to cancel.
+				co_await runRYWTransaction(cx, [&](Reference<ReadYourWritesTransaction> markerTr) -> Future<Void> {
+					markerTr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+					markerTr->setOption(FDBTransactionOptions::LOCK_AWARE);
+					restore.bulkLoadJobSubmitted().set(markerTr, true);
+					return Void();
+				});
+
 				// Submit BulkLoad job (must be lockAware since DB is locked during restore)
 				bool underBackup = false;
 				try {
@@ -7281,6 +7292,7 @@ Future<Void> cancelBulkLoadOfRestore(Database cx, UID restoreUid) {
 	RestoreConfig restore(restoreUid);
 	auto tr = makeReference<ReadYourWritesTransaction>(cx);
 	bool useRangeFileRestore = true;
+	bool submitted = false;
 	std::string bulkDumpJobId;
 	int originalBulkLoadMode = 0;
 	while (true) {
@@ -7291,29 +7303,57 @@ Future<Void> cancelBulkLoadOfRestore(Database cx, UID restoreUid) {
 			useRangeFileRestore = co_await restore.useRangeFileRestore().getD(tr, Snapshot::False, true);
 			bulkDumpJobId = co_await restore.bulkDumpJobId().getD(tr, Snapshot::False, "");
 			originalBulkLoadMode = co_await restore.originalBulkLoadMode().getD(tr, Snapshot::False, 0);
+			submitted = co_await restore.bulkLoadJobSubmitted().getD(tr, Snapshot::False, false);
 			break;
 		} catch (Error& e) {
 			err = e;
 		}
 		co_await tr->onError(err);
 	}
-	if (useRangeFileRestore || bulkDumpJobId.empty()) {
+	if (useRangeFileRestore || bulkDumpJobId.empty() || !submitted) {
 		co_return;
 	}
 
-	Error cancelError;
-	try {
-		co_await cancelBulkLoadJob(cx, UID::fromString(bulkDumpJobId));
-	} catch (Error& e) {
-		cancelError = e;
+	Optional<BulkLoadJobState> aliveJob;
+	{
+		Transaction jobTr(cx);
+		while (true) {
+			Error err;
+			try {
+				jobTr.setOption(FDBTransactionOptions::LOCK_AWARE);
+				aliveJob = co_await getSubmittedBulkLoadJob(&jobTr);
+				break;
+			} catch (Error& e) {
+				err = e;
+			}
+			co_await jobTr.onError(err);
+		}
 	}
-	// bulkload_task_outdated means the job now running is another one, which is not ours to cancel.
-	if (cancelError.isValid() && cancelError.code() != error_code_bulkload_task_outdated) {
-		throw cancelError;
+
+	// The cluster-wide mode is only ours to reset if we cancelled our own job.
+	if (aliveJob.present() && aliveJob.get().getJobId() == UID::fromString(bulkDumpJobId)) {
+		Error cancelError;
+		try {
+			co_await cancelBulkLoadJob(cx, aliveJob.get().getJobId());
+		} catch (Error& e) {
+			cancelError = e;
+		}
+		// A different job took over between the read and the cancel; it is not ours.
+		if (cancelError.isValid() && cancelError.code() != error_code_bulkload_task_outdated) {
+			throw cancelError;
+		}
+		if (!cancelError.isValid() && originalBulkLoadMode != 1) {
+			co_await setBulkLoadMode(cx, originalBulkLoadMode);
+		}
 	}
-	if (originalBulkLoadMode != 1) {
-		co_await setBulkLoadMode(cx, originalBulkLoadMode);
-	}
+
+	// Without this, re-running abort on this tag would cancel a later restore's job that has the same id.
+	co_await runRYWTransaction(cx, [&](Reference<ReadYourWritesTransaction> markerTr) -> Future<Void> {
+		markerTr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+		markerTr->setOption(FDBTransactionOptions::LOCK_AWARE);
+		restore.bulkLoadJobSubmitted().clear(markerTr);
+		return Void();
+	});
 }
 
 Future<ERestoreState> abortRestore(Database cx, Key tagName) {

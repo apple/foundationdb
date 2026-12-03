@@ -251,7 +251,8 @@ function test_bulkload_restore_abort {
   local delay
   for delay in 3 2 4 1; do
     clear_data "${local_build_dir}" "${local_scratch_dir}" || return 1
-    local cancelled_before
+    local cancelled_before mode_before
+    mode_before=$("${fdbcli}" -C "${cluster_file}" --exec "bulkload mode" 2>&1)
     cancelled_before=$("${fdbcli}" -C "${cluster_file}" --exec "bulkload history" 2>&1 | grep -c "exited with status Cancelled" || true)
 
     local cmd_args=("-t" "${abort_tag}" "-r" "${local_url}")
@@ -268,15 +269,20 @@ function test_bulkload_restore_abort {
       return 1
     fi
 
-    local history locks status
+    local history locks status mode_after
     history=$("${fdbcli}" -C "${cluster_file}" --exec "bulkload history" 2>&1)
     locks=$("${fdbcli}" -C "${cluster_file}" --exec "bulkload printlock" 2>&1)
     status=$("${fdbcli}" -C "${cluster_file}" --exec "bulkload status" 2>&1)
     local cancelled_after
     cancelled_after=$(grep -c "exited with status Cancelled" <<<"${history}" || true)
+    mode_after=$("${fdbcli}" -C "${cluster_file}" --exec "bulkload mode" 2>&1)
 
     if output_contains "${locks}" "Total 0 locked ranges" && output_contains "${status}" "No bulk loading job is running"; then
       if (( cancelled_after > cancelled_before )); then
+        if [[ "${mode_after}" != "${mode_before}" ]]; then
+          err "Abort left the bulkload mode as '${mode_after}', it was '${mode_before}' before the restore"
+          return 1
+        fi
         log "Abort ${delay}s into the restore cancelled its bulkload job and released the range lock"
         return 0
       fi
