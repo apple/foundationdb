@@ -105,6 +105,7 @@ BlobKnobs::BlobKnobs() {
 	enable_object_integrity_check = CLIENT_KNOBS->BLOBSTORE_ENABLE_OBJECT_INTEGRITY_CHECK;
 	global_connection_pool = CLIENT_KNOBS->BLOBSTORE_GLOBAL_CONNECTION_POOL;
 	aws_v4_header = CLIENT_KNOBS->HTTP_REQUEST_AWS_V4_HEADER;
+	overwrite_via_delete = 0;
 }
 
 bool BlobKnobs::set(StringRef name, int value) {
@@ -149,6 +150,7 @@ bool BlobKnobs::set(StringRef name, int value) {
 	TRY_PARAM(enable_object_integrity_check, eoic);
 	TRY_PARAM(global_connection_pool, gcp);
 	TRY_PARAM(aws_v4_header, v4);
+	TRY_PARAM(overwrite_via_delete, ovd);
 #undef TRY_PARAM
 	return false;
 }
@@ -191,6 +193,7 @@ std::string BlobKnobs::getURLParameters() const {
 	_CHECK_PARAM(max_delay_retryable_error, dre);
 	_CHECK_PARAM(max_delay_connection_failed, dcf);
 	_CHECK_PARAM(aws_v4_header, v4);
+	_CHECK_PARAM(overwrite_via_delete, ovd);
 #undef _CHECK_PARAM
 	return r;
 }
@@ -1025,6 +1028,11 @@ Future<Reference<HTTP::IncomingResponse>> doRequest_impl(Reference<IBlobStoreEnd
 			// This error code means the authentication header was not accepted, likely the account or key is wrong.
 			if (r && r->code == 401)
 				throw http_auth_failed();
+
+			// A 412 Precondition Failed gets its own error only for URLs that set overwrite_via_delete, so other URLs
+			// keep reporting a generic HTTP failure.
+			if (r && r->code == 412 && bstore->knobs.overwrite_via_delete)
+				throw http_precondition_failed();
 
 			// Recognize and throw specific errors
 			if (err.present()) {

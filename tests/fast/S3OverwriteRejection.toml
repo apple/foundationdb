@@ -1,0 +1,11 @@
+# This test checks how a blob store backup container writes files when the store rejects replacing an existing
+# object with different content, as a proxy in front of S3 might. See S3OverwriteRejectionWorkload.cpp for the cases.
+
+buggify = false
+
+[[test]]
+testTitle = 'S3OverwriteRejection'
+runFailureWorkloads = false
+
+    [[test.workload]]
+    testName = 'S3OverwriteRejection'

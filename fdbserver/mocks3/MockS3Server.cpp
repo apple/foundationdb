@@ -91,6 +91,22 @@ struct MockS3GlobalStorage {
 	bool persistenceEnabled = false;
 	bool persistenceLoaded = false;
 
+	// When set, a write that would replace an existing object with different content is rejected with a 412, as a
+	// proxy in front of S3 might do. Writing identical content is accepted.
+	bool rejectOverwrites = false;
+
+	bool wouldRejectOverwrite(const std::string& bucket, const std::string& object, const std::string& content) const {
+		if (!rejectOverwrites) {
+			return false;
+		}
+		auto bucketIter = buckets.find(bucket);
+		if (bucketIter == buckets.end()) {
+			return false;
+		}
+		auto objectIter = bucketIter->second.find(object);
+		return objectIter != bucketIter->second.end() && objectIter->second.content != content;
+	}
+
 	// Note: In FDB simulation, function-local statics are SHARED across all simulated processes
 	// because they all run on the same OS thread. This is exactly what we want for MockS3 storage.
 	MockS3GlobalStorage() = default;
@@ -100,6 +116,7 @@ struct MockS3GlobalStorage {
 	void clearStorage() {
 		buckets.clear();
 		multipartUploads.clear();
+		rejectOverwrites = false;
 		TraceEvent("MockS3GlobalStorageCleared").detail("Address", format("%p", this));
 	}
 
@@ -914,7 +931,14 @@ public:
 		            !combinedContent.empty() ? combinedContent.substr(0, std::min((size_t)20, combinedContent.size()))
 		                                     : "EMPTY");
 
-		// Create final object
+		// Create final object. A rejected completion leaves the upload in place.
+		if (getGlobalStorage().wouldRejectOverwrite(bucket, object, combinedContent)) {
+			self->sendError(response,
+			                HTTP::HTTP_STATUS_CODE_PRECONDITION_FAILED,
+			                "PreconditionFailed",
+			                "Object already exists with different content");
+			co_return;
+		}
 		ObjectData obj(combinedContent);
 		obj.headers = uploadIter->second.metadata;
 		getGlobalStorage().buckets[bucket][object] = std::move(obj);
@@ -1072,6 +1096,13 @@ public:
 		    .detail("ContentPreview", req->data.content.substr(0, std::min(100, (int)req->data.content.size())));
 
 		ObjectData obj(req->data.content);
+		if (getGlobalStorage().wouldRejectOverwrite(bucket, object, obj.content)) {
+			self->sendError(response,
+			                HTTP::HTTP_STATUS_CODE_PRECONDITION_FAILED,
+			                "PreconditionFailed",
+			                "Object already exists with different content");
+			co_return;
+		}
 		std::string etag = obj.etag;
 		getGlobalStorage().buckets[bucket][object] = std::move(obj);
 
@@ -1707,11 +1738,106 @@ TEST_CASE("/MockS3Server/multipartCompletionMetadata") {
 	co_return;
 }
 
+static Future<int> putObjectForTest(MockS3ServerImpl* server, std::string object, std::string content) {
+	auto request = makeReference<HTTP::IncomingRequest>();
+	request->data.content = content;
+	UnsentPacketQueue body;
+	auto response = makeReference<HTTP::OutgoingResponse>();
+	response->data.content = &body;
+	co_await MockS3ServerImpl::handlePutObject(server, request, response, "bucket", object);
+	co_return response->code;
+}
+
+static Future<int> deleteObjectForTest(MockS3ServerImpl* server, std::string object) {
+	auto request = makeReference<HTTP::IncomingRequest>();
+	UnsentPacketQueue body;
+	auto response = makeReference<HTTP::OutgoingResponse>();
+	response->data.content = &body;
+	co_await MockS3ServerImpl::handleDeleteObject(server, request, response, "bucket", object);
+	co_return response->code;
+}
+
+static Future<int> completeMultipartForTest(MockS3ServerImpl* server, std::string object, std::string uploadId) {
+	auto request = makeReference<HTTP::IncomingRequest>();
+	UnsentPacketQueue body;
+	auto response = makeReference<HTTP::OutgoingResponse>();
+	response->data.content = &body;
+	std::map<std::string, std::string> queryParams;
+	queryParams["uploadId"] = uploadId;
+	co_await MockS3ServerImpl::handleMultipartComplete(server, request, response, "bucket", object, queryParams);
+	co_return response->code;
+}
+
+TEST_CASE("/MockS3Server/rejectOverwrites") {
+	auto& storage = getGlobalStorage();
+	storage.clearStorage();
+	bool persistenceEnabled = storage.persistenceEnabled;
+	storage.persistenceEnabled = false;
+	MockS3ServerImpl server;
+	int code = 0;
+
+	// Overwriting is accepted until the mode is turned on.
+	code = co_await putObjectForTest(&server, "object", "a");
+	ASSERT_EQ(code, 200);
+	code = co_await putObjectForTest(&server, "object", "b");
+	ASSERT_EQ(code, 200);
+	ASSERT_EQ(storage.buckets.at("bucket").at("object").content, "b");
+
+	storage.rejectOverwrites = true;
+
+	// A new key, and an identical rewrite of an existing key, are accepted.
+	code = co_await putObjectForTest(&server, "other", "x");
+	ASSERT_EQ(code, 200);
+	code = co_await putObjectForTest(&server, "object", "b");
+	ASSERT_EQ(code, 200);
+
+	// Different content is rejected and the stored object is unchanged.
+	code = co_await putObjectForTest(&server, "object", "c");
+	ASSERT_EQ(code, 412);
+	ASSERT_EQ(storage.buckets.at("bucket").at("object").content, "b");
+
+	// The write is accepted after the object is deleted.
+	code = co_await deleteObjectForTest(&server, "object");
+	ASSERT_EQ(code, 204);
+	code = co_await putObjectForTest(&server, "object", "c");
+	ASSERT_EQ(code, 200);
+	ASSERT_EQ(storage.buckets.at("bucket").at("object").content, "c");
+
+	// Completing a multipart upload with different content is rejected and leaves the upload in place.
+	MockS3GlobalStorage::MultipartUpload different("bucket", "object");
+	different.parts[1] = { "etag", "d" };
+	std::string differentID = different.uploadId;
+	storage.multipartUploads[differentID] = std::move(different);
+	code = co_await completeMultipartForTest(&server, "object", differentID);
+	ASSERT_EQ(code, 412);
+	ASSERT_EQ(storage.buckets.at("bucket").at("object").content, "c");
+	ASSERT(storage.multipartUploads.contains(differentID));
+
+	// Completing it with identical content is accepted.
+	MockS3GlobalStorage::MultipartUpload identical("bucket", "object");
+	identical.parts[1] = { "etag", "c" };
+	std::string identicalID = identical.uploadId;
+	storage.multipartUploads[identicalID] = std::move(identical);
+	code = co_await completeMultipartForTest(&server, "object", identicalID);
+	ASSERT_EQ(code, 200);
+	ASSERT(!storage.multipartUploads.contains(identicalID));
+
+	// Clearing the storage turns the mode off.
+	storage.clearStorage();
+	ASSERT(!storage.rejectOverwrites);
+	storage.persistenceEnabled = persistenceEnabled;
+	co_return;
+}
+
 // Clear all MockS3 global storage - called at the start of each simulation test
 void clearMockS3Storage() {
 	getGlobalStorage().clearStorage();
 	// Note: Do NOT clear chaos server registry here - it must persist across tests
 	// like the simulator's httpHandlers map, to prevent duplicate registration attempts
+}
+
+void setMockS3RejectOverwrites(bool reject) {
+	getGlobalStorage().rejectOverwrites = reject;
 }
 
 // Enable persistence for MockS3 storage
