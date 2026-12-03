@@ -2749,6 +2749,9 @@ Future<int> queryBackup(const char* name,
 			fileSet = co_await getRestoreSetForQuery(bc, snapshotVersion, keyRangesFilter);
 			if (fileSet.present()) {
 				result["snapshot_version"] = fileSet.get().targetVersion;
+				if (!fileSet.get().bulkDumpJobId.empty()) {
+					result["bulkdump_job_id"] = fileSet.get().bulkDumpJobId;
+				}
 				for (const auto& rangeFile : fileSet.get().ranges) {
 					JsonBuilderObject object;
 					object["file_name"] = rangeFile.fileName;

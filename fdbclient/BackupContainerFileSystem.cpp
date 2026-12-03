@@ -941,7 +941,8 @@ public:
 
 		// Verify the job and use its actual bounds before computing restorability. Older
 		// descriptors recorded the job start as a point snapshot. Even a correctly bounded
-		// descriptor cannot protect an earlier snapshot from expiration if its job is missing.
+		// descriptor cannot protect an earlier snapshot from expiration if its job is missing. Snapshots that are
+		// skipped here keep the default snapshot type, so one ending before unreliableEndVersion shows as a range file.
 		for (auto& s : desc.snapshots) {
 			if (s.totalSize != 0 || s.endVersion < desc.unreliableEndVersion.orDefault(0)) {
 				continue;
