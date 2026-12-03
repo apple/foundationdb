@@ -26,6 +26,7 @@
 #include <string>
 #include <vector>
 
+#include "flow/Error.h"
 #include "flow/Optional.h"
 #include "flow/IAsyncFile.h"
 
