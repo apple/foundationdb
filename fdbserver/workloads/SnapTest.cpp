@@ -22,9 +22,12 @@
 #include "fdbclient/ManagementAPI.h"
 #include "fdbclient/NativeAPI.h"
 #include "fdbclient/ReadYourWrites.h"
+#include "fdbclient/RunRYWTransaction.h"
 #include "fdbclient/SystemData.h"
 #include "fdbclient/SimpleIni.h"
 #include "fdbserver/core/Knobs.h"
+#include "fdbserver/core/ServerDBInfo.h"
+#include "fdbserver/core/TLogInterface.h"
 #include "fdbserver/core/TesterInterface.h"
 #include "fdbserver/core/WorkerInterface.h"
 #include "fdbserver/core/FDBSimulationPolicy.h"
@@ -86,7 +89,7 @@ public: // workload functions
 		if (clientId != 0) {
 			return true;
 		}
-		if (testID == 1) {
+		if (testID == 1 || testID == 5 || testID == 6) {
 			return snapSucceeded;
 		}
 		return true;
@@ -105,6 +108,42 @@ public: // workload functions
 		// but note that the absence of machines is not considered an error from snapshot request point of view.
 		// Since snapshot restart tests rely on snapshot data, attrition fault injection is disabled for this workload.
 		out.insert("Attrition");
+	}
+
+	Future<Optional<Value>> readRecoveryMarker(Database cx, Optional<Value> replacement = {}) {
+		ReadYourWritesTransaction tr(cx);
+		while (true) {
+			Error err;
+			try {
+				tr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+				tr.setOption(FDBTransactionOptions::LOCK_AWARE);
+				auto flag = co_await tr.get(writeRecoveryKey);
+				if (flag.present() && replacement.present()) {
+					// Simulate a replacement DD taking ownership before the old request times out.
+					tr.set(writeRecoveryKey, replacement.get());
+					co_await tr.commit();
+				}
+				co_return flag;
+			} catch (Error& e) {
+				err = e;
+			}
+			co_await tr.onError(err);
+		}
+	}
+
+	Future<bool> probeTLogsReenabled(std::vector<TLogInterface> tlogs, size_t startIndex = 0) {
+		UID checkUID = deterministicRandom()->randomUniqueID();
+		for (size_t i = startIndex; i < tlogs.size(); ++i) {
+			ErrorOr<Void> disableReply =
+			    co_await tlogs[i].disablePopRequest.tryGetReply(TLogDisablePopRequest(checkUID));
+			if (disableReply.isError()) {
+				// operation_failed means ignorePopUid is still set on a live TLog; transport errors mean TLog changed
+				ASSERT(disableReply.getError().code() != error_code_operation_failed);
+				co_return false;
+			}
+			co_await tlogs[i].enablePopRequest.tryGetReply(TLogEnablePopRequest(checkUID));
+		}
+		co_return true;
 	}
 
 	Future<Void> _create_keys(Database cx, std::string prefix, bool even = true) {
@@ -291,6 +330,152 @@ public: // workload functions
 				}
 			}
 			ASSERT(testedFailure || snapFailed);
+		} else if (testID == 5) {
+			// Failing during TLog pop disable must clear writeRecoveryKey and immediately re-enable other TLogs
+			bool observedDisablePopFailure = false;
+			int retry = 0;
+			while (!observedDisablePopFailure) {
+				while (dbInfo->get().recoveryState < RecoveryState::FULLY_RECOVERED ||
+				       !dbInfo->get().distributor.present()) {
+					co_await dbInfo->onChange();
+				}
+				std::vector<TLogInterface> tlogs = dbInfo->get().logSystemConfig.allLocalLogs(false);
+				ASSERT(tlogs.size() >= 2);
+				UID blockerUID = deterministicRandom()->randomUniqueID();
+				ErrorOr<Void> blockReply =
+				    co_await tlogs[0].disablePopRequest.tryGetReply(TLogDisablePopRequest(blockerUID));
+				if (blockReply.isError()) {
+					++retry;
+					co_await delay(retry * SERVER_KNOBS->SNAP_MINIMUM_TIME_GAP);
+					continue;
+				}
+
+				// A retried client UID must not release a suspension held by another attempt.
+				ErrorOr<Void> snapRes = co_await errorOr(snapCreate(cx, "/bin/snap_create.sh"_sr, blockerUID));
+				auto unblock = co_await tlogs[0].enablePopRequest.tryGetReply(TLogEnablePopRequest(blockerUID));
+
+				if (!snapRes.isError()) {
+					++retry;
+					co_await delay(retry * SERVER_KNOBS->SNAP_MINIMUM_TIME_GAP);
+					continue;
+				}
+				Error err = snapRes.getError();
+				TraceEvent("SnapTestCleanupFailureError").error(err).detail("SnapUID", blockerUID);
+				if (err.code() == error_code_snap_disable_tlog_pop_failed) {
+					if (unblock.isError()) {
+						ASSERT_NE(unblock.getError().code(), error_code_operation_failed);
+						continue;
+					}
+					Optional<Value> writeFlag = co_await readRecoveryMarker(cx);
+					ASSERT(!writeFlag.present());
+					// Probe remaining TLogs immediately rather than retrying a snapshot, so auto-enable cannot mask
+					// leaks
+					if (co_await probeTLogsReenabled(tlogs, 1)) {
+						observedDisablePopFailure = true;
+						continue;
+					}
+				}
+				++retry;
+				co_await delay(retry * SERVER_KNOBS->SNAP_MINIMUM_TIME_GAP);
+			}
+			snapSucceeded = true;
+		} else if (testID == 6) {
+			// Timing out cancels ddSnapCreateCore; cleanup must still clear writeRecoveryKey and re-enable TLogs
+			// Run both cases before the consistency check disables simulated network faults.
+			int completed = 0;
+			int retry = 0;
+			while (completed < 2) {
+				while (dbInfo->get().recoveryState < RecoveryState::FULLY_RECOVERED ||
+				       !dbInfo->get().distributor.present()) {
+					co_await dbInfo->onChange();
+				}
+				ServerDBInfo info = dbInfo->get();
+				std::vector<TLogInterface> originalTLogs = info.logSystemConfig.allLocalLogs(false);
+				IPAddress ddIp = info.distributor.get().address().ip;
+				std::set<IPAddress> hardCriticalIps;
+				hardCriticalIps.insert(ddIp);
+				hardCriticalIps.insert(info.clusterInterface.address().ip);
+				for (const auto& tlog : originalTLogs) {
+					hardCriticalIps.insert(tlog.address().ip);
+				}
+				std::set<IPAddress> softCriticalIps = hardCriticalIps;
+				for (const auto& proxy : info.client.commitProxies) {
+					softCriticalIps.insert(proxy.address().ip);
+				}
+				for (const auto& proxy : info.client.grvProxies) {
+					softCriticalIps.insert(proxy.address().ip);
+				}
+				std::vector<StorageServerInterface> storageServers = co_await getStorageServers(cx);
+				Optional<IPAddress> targetIp;
+				for (const auto& ss : storageServers) {
+					if (!softCriticalIps.contains(ss.address().ip)) {
+						targetIp = ss.address().ip;
+						break;
+					}
+				}
+				if (!targetIp.present()) {
+					for (const auto& ss : storageServers) {
+						if (!hardCriticalIps.contains(ss.address().ip)) {
+							targetIp = ss.address().ip;
+							break;
+						}
+					}
+				}
+				ASSERT(targetIp.present());
+
+				double clogSeconds = SERVER_KNOBS->SNAP_CREATE_MAX_TIMEOUT + 10.0;
+				g_simulator->clogPair(ddIp, targetIp.get(), clogSeconds);
+				g_simulator->clogPair(targetIp.get(), ddIp, clogSeconds);
+
+				UID timeoutSnapUID = deterministicRandom()->randomUniqueID();
+				Future<ErrorOr<Void>> snapF = errorOr(snapCreate(cx, "/bin/snap_create.sh"_sr, timeoutSnapUID));
+				Optional<Value> replacement;
+				if (completed == 1) {
+					replacement = Value(deterministicRandom()->randomUniqueID().toString());
+				}
+				bool sawWriteRecoveryKey = false;
+				while (!snapF.isReady()) {
+					if (!sawWriteRecoveryKey && (co_await readRecoveryMarker(cx, replacement)).present()) {
+						sawWriteRecoveryKey = true;
+					}
+					co_await race(success(snapF), delay(0.1));
+				}
+				ErrorOr<Void> snapRes = snapF.get();
+				g_simulator->unclogPair(ddIp, targetIp.get());
+				g_simulator->unclogPair(targetIp.get(), ddIp);
+
+				Optional<Value> remaining = co_await readRecoveryMarker(cx);
+				if (replacement.present() && remaining == replacement) {
+					co_await runRYWTransaction(cx, [&](Reference<ReadYourWritesTransaction> cleanup) -> Future<Void> {
+						cleanup->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+						cleanup->clear(writeRecoveryKey);
+						return Void();
+					});
+				}
+
+				if (!snapRes.isError()) {
+					++retry;
+					co_await delay(retry * SERVER_KNOBS->SNAP_MINIMUM_TIME_GAP);
+					continue;
+				}
+				Error err = snapRes.getError();
+				TraceEvent("SnapTestTimeoutCleanupError")
+				    .error(err)
+				    .detail("SnapUID", timeoutSnapUID)
+				    .detail("SawWriteRecoveryKey", sawWriteRecoveryKey)
+				    .detail("ReplacedOwner", replacement.present());
+				if (err.code() == error_code_timed_out && sawWriteRecoveryKey) {
+					ASSERT(remaining == replacement);
+					if (co_await probeTLogsReenabled(originalTLogs)) {
+						++completed;
+						retry = 0;
+						continue;
+					}
+				}
+				++retry;
+				co_await delay(retry * SERVER_KNOBS->SNAP_MINIMUM_TIME_GAP);
+			}
+			snapSucceeded = true;
 		}
 		co_await delay(0.0);
 	}
