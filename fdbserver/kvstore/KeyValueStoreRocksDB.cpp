@@ -1446,7 +1446,12 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 
 		struct IngestAttemptResult {
 			bool ingested = false;
-			KeyRange range; // The keys the pending files cover. Set only when not ingested.
+			KeyRange range; // The keys the pending files cover.
+			// Set only when ingested:
+			int files = 0;
+			uint64_t fileBytes = 0;
+			int64_t keys = 0;
+			int level = -1; // The first level the files went into, from level 0 down; -1 if not found.
 		};
 
 		struct IngestPendingSSTFilesAction : TypedAction<Writer, IngestPendingSSTFilesAction> {
@@ -1461,10 +1466,12 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 		};
 
 		void action(IngestPendingSSTFilesAction& a) {
+			IngestAttemptResult result;
 			auto it = pendingSSTFiles.find(a.pathPrefix);
 			if (it == pendingSSTFiles.end()) {
 				// Nothing was written for this prefix, so there's nothing to ingest.
-				a.done.send(IngestAttemptResult{ true, KeyRange() });
+				result.ingested = true;
+				a.done.send(result);
 				return;
 			}
 			RocksDBRangeTransfer::IngestSSTFileSetBuilder& builder = it->second;
@@ -1475,10 +1482,15 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 				a.done.sendError(statusToError(s));
 				return;
 			}
+			const auto& files = builder.getFiles();
 			std::vector<std::string> paths;
-			paths.reserve(builder.getFiles().size());
-			for (const auto& file : builder.getFiles()) {
+			paths.reserve(files.size());
+			for (const auto& file : files) {
 				paths.push_back(file.path);
+			}
+			if (!files.empty()) {
+				result.range =
+				    KeyRange(KeyRangeRef(StringRef(files.front().firstKey), keyAfter(StringRef(files.back().lastKey))));
 			}
 			RocksDBRangeTransfer::IngestSSTOptions options;
 			options.verifyChecksums = false; // The files were just written on this server.
@@ -1487,9 +1499,7 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 			if (a.lastLevelOnly && s.IsTryAgain()) {
 				// RocksDB adds none of the files when at least one of them doesn't fit in the last level. The files
 				// stay pending, so the caller can split and try again.
-				const auto& files = builder.getFiles();
-				a.done.send(IngestAttemptResult{
-				    false, KeyRangeRef(StringRef(files.front().firstKey), keyAfter(StringRef(files.back().lastKey))) });
+				a.done.send(result);
 				return;
 			}
 			if (!s.ok()) {
@@ -1498,11 +1508,20 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 				a.done.sendError(statusToError(s));
 				return;
 			}
+			result.ingested = true;
+			result.files = files.size();
+			for (const auto& file : files) {
+				result.fileBytes += file.fileBytes;
+				result.keys += file.keyCount;
+			}
+			// With lastLevelOnly, RocksDB put every file in the last level, so there is nothing to look up.
+			result.level = a.lastLevelOnly ? db->NumberLevels(cf) - 1
+			                               : RocksDBRangeTransfer::firstLevelWithIngestedFiles(db, cf, files);
 			// The files are now part of the database.
 			pendingSSTFiles.erase(it);
 			// Pooled iterators hold snapshots taken before the files were ingested.
 			readIterPool->update();
-			a.done.send(IngestAttemptResult{ true, KeyRange() });
+			a.done.send(result);
 		}
 
 		struct OpenAction : TypedAction<Writer, OpenAction> {
@@ -2899,13 +2918,16 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 	}
 
 	// Retries the last level for up to ROCKSDB_INGEST_LAST_LEVEL_RETRY_SECONDS, waiting kLastLevelRetryFirstDelay and
-	// then twice as long each time. After a split it also tries at once. Returns the last attempt's result.
+	// then twice as long each time. After a split it also tries at once. Adds each try to `*attempts`. Returns the last
+	// attempt's result.
 	static Future<Writer::IngestAttemptResult> retryLastLevel(std::shared_ptr<SharedRocksDBState> sharedState,
 	                                                          Reference<IThreadPool> writeThread,
 	                                                          std::string pathPrefix,
-	                                                          CompactionWorker::SplitResult split) {
+	                                                          CompactionWorker::SplitResult split,
+	                                                          int* attempts) {
 		Writer::IngestAttemptResult result;
 		if (split == CompactionWorker::SplitResult::Split) {
+			++*attempts;
 			result = co_await ingestPendingSSTFilesAttempt(writeThread, pathPrefix, /*lastLevelOnly=*/true);
 			throwIfClosing(sharedState);
 		}
@@ -2916,6 +2938,7 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 			co_await delay(std::min(retryDelay, maxSeconds - (now() - start)));
 			throwIfClosing(sharedState);
 			retryDelay *= 2;
+			++*attempts;
 			result = co_await ingestPendingSSTFilesAttempt(writeThread, pathPrefix, /*lastLevelOnly=*/true);
 			throwIfClosing(sharedState);
 		}
@@ -2943,6 +2966,49 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 		}
 	}
 
+	// What one ingestPendingSSTFilesImpl() call did, for its trace event.
+	struct IngestStats {
+		double start = now();
+		int lastLevelAttempts = 0;
+		const char* splitResult = "NotTried";
+		double retrySeconds = 0;
+		double lockWaitSeconds = 0;
+		double levelZeroWaitSeconds = 0;
+		bool fallback = false;
+	};
+
+	static const char* splitResultName(CompactionWorker::SplitResult split) {
+		switch (split) {
+		case CompactionWorker::SplitResult::Split:
+			return "Split";
+		case CompactionWorker::SplitResult::NotSplit:
+			return "NotSplit";
+		case CompactionWorker::SplitResult::Blocked:
+			return "Blocked";
+		}
+		return "Unknown";
+	}
+
+	static void traceIngest(UID id,
+	                        const std::string& pathPrefix,
+	                        const Writer::IngestAttemptResult& result,
+	                        const IngestStats& stats) {
+		TraceEvent("RocksDBIngestPendingSST", id)
+		    .detail("PathPrefix", pathPrefix)
+		    .detail("Range", result.range)
+		    .detail("Files", result.files)
+		    .detail("FileBytes", result.fileBytes)
+		    .detail("Keys", result.keys)
+		    .detail("Level", result.level)
+		    .detail("Attempts", stats.lastLevelAttempts)
+		    .detail("SplitResult", stats.splitResult)
+		    .detail("Fallback", stats.fallback)
+		    .detail("RetrySeconds", stats.retrySeconds)
+		    .detail("LockWaitSeconds", stats.lockWaitSeconds)
+		    .detail("LevelZeroWaitSeconds", stats.levelZeroWaitSeconds)
+		    .detail("Duration", now() - stats.start);
+	}
+
 	// Ingests the pending SST files under `pathPrefix`. The goal is to ingest the files directly into the last level,
 	// so that they don't have to go through compaction. RocksDB returns TryAgain when the files don't fit in the last
 	// level, so this goes step by step and stops as soon as the files are ingested:
@@ -2962,18 +3028,22 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 	//   5. Remove the begin key, and ingest the files at whatever level RocksDB picks, often level 0. This always
 	//      works, but compaction rewrites those files later.
 	// The store can be closed and deleted while this waits, so this uses only its arguments, not the store.
-	static Future<Void> ingestPendingSSTFilesImpl(std::shared_ptr<SharedRocksDBState> sharedState,
+	static Future<Void> ingestPendingSSTFilesImpl(UID id,
+	                                              std::shared_ptr<SharedRocksDBState> sharedState,
 	                                              DB db,
 	                                              rocksdb::ColumnFamilyHandle* cf,
 	                                              Reference<IThreadPool> writeThread,
 	                                              Reference<IThreadPool> compactionThread,
 	                                              Reference<FlowLock> fallbackLock,
 	                                              std::string pathPrefix) {
+		IngestStats stats;
 		// Step 1.
+		stats.lastLevelAttempts = 1;
 		Writer::IngestAttemptResult result =
 		    co_await ingestPendingSSTFilesAttempt(writeThread, pathPrefix, /*lastLevelOnly=*/true);
 		throwIfClosing(sharedState);
 		if (result.ingested) {
+			traceIngest(id, pathPrefix, result, stats);
 			co_return;
 		}
 
@@ -2988,19 +3058,28 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 				factory->addIngestBeginKey(*beginKey);
 				split = co_await splitForIngest(compactionThread, result.range);
 				throwIfClosing(sharedState);
+				stats.splitResult = splitResultName(split);
 				if (split != CompactionWorker::SplitResult::Blocked) {
 					// Step 3.
-					result = co_await retryLastLevel(sharedState, writeThread, pathPrefix, split);
+					const double retryStart = now();
+					result =
+					    co_await retryLastLevel(sharedState, writeThread, pathPrefix, split, &stats.lastLevelAttempts);
+					stats.retrySeconds = now() - retryStart;
 				}
 			}
 			if (!result.ingested) {
 				// Step 4.
+				const double lockStart = now();
 				co_await fallbackLock->take();
 				FlowLock::Releaser releaser(*fallbackLock);
 				throwIfClosing(sharedState);
+				stats.lockWaitSeconds = now() - lockStart;
+				const double levelZeroStart = now();
 				co_await waitForLevelZeroRoom(sharedState, db, cf);
 				throwIfClosing(sharedState);
+				stats.levelZeroWaitSeconds = now() - levelZeroStart;
 				if (split != CompactionWorker::SplitResult::Blocked) {
+					++stats.lastLevelAttempts;
 					result = co_await ingestPendingSSTFilesAttempt(writeThread, pathPrefix, /*lastLevelOnly=*/true);
 					throwIfClosing(sharedState);
 				}
@@ -3010,7 +3089,8 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 						factory->removeIngestBeginKey(*beginKey);
 						beginKey.reset();
 					}
-					co_await ingestPendingSSTFilesAttempt(writeThread, pathPrefix, /*lastLevelOnly=*/false);
+					stats.fallback = true;
+					result = co_await ingestPendingSSTFilesAttempt(writeThread, pathPrefix, /*lastLevelOnly=*/false);
 				}
 			}
 		} catch (Error& e) {
@@ -3022,11 +3102,18 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 		if (beginKey) {
 			factory->removeIngestBeginKey(*beginKey);
 		}
+		traceIngest(id, pathPrefix, result, stats);
 	}
 
 	Future<Void> ingestPendingSSTFiles(std::string pathPrefix) override {
-		return ingestPendingSSTFilesImpl(
-		    sharedState, db, defaultFdbCF, writeThread, compactionThread, fallbackIngestLock, std::move(pathPrefix));
+		return ingestPendingSSTFilesImpl(id,
+		                                 sharedState,
+		                                 db,
+		                                 defaultFdbCF,
+		                                 writeThread,
+		                                 compactionThread,
+		                                 fallbackIngestLock,
+		                                 std::move(pathPrefix));
 	}
 
 	DB db = nullptr;

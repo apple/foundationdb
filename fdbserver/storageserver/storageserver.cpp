@@ -8449,7 +8449,10 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 		    .detail("TotalBytes", totalBytes)
 		    .detail("Duration", duration)
 		    .detail("Rate", static_cast<double>(totalBytes) / duration)
-		    .detail("FKID", fetchKeysID);
+		    .detail("FKID", fetchKeysID)
+		    .detail("SstIngestion", useSstIngestion)
+		    .detail("SstGroups", pendingSSTGroups)
+		    .detail("SkippedEmptyClears", skippedEmptyClears);
 
 		TraceEvent(SevDebug, "FKBeforeFinalCommit", data->thisServerID)
 		    .detail("FKID", interval.pairID)
@@ -8590,6 +8593,11 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 		    .detail("FKID", fetchKeysID)
 		    .errorUnsuppressed(e)
 		    .detail("Version", data->version.get());
+		if (!pendingSSTPathPrefix.empty() && !data->shuttingDown) {
+			// Send a request to delete the pending files; there's no need to wait for it. Any files it misses are
+			// deleted the next time the storage server starts.
+			data->storage.getKeyValueStore()->abortPendingSSTFiles(pendingSSTPathPrefix);
+		}
 		if (e.code() == error_code_actor_cancelled && !data->shuttingDown && shard->phase >= AddingShard::Fetching) {
 			if (shard->phase < AddingShard::FetchingCF) {
 				data->storage.clearRange(keys);
