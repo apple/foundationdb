@@ -4614,25 +4614,21 @@ struct BulkLoadRestoreTaskFunc : RestoreTaskFuncBase {
 
 				// Verify BulkDump dataset completeness before proceeding
 				bool datasetComplete = co_await verifyBulkDumpDatasetCompleteness(bcRef, bulkDumpJobId);
+				if (g_network->isSimulated() && CLIENT_KNOBS->BULKLOAD_RESTORE_SIM_INCOMPLETE_DATASET) {
+					datasetComplete = false;
+				}
 				if (!datasetComplete) {
 					// Dataset is incomplete - abort the restore permanently
-					TraceEvent(SevError, "BulkLoadRestoreDatasetIncomplete")
+					TraceEvent(SevWarnAlways, "BulkLoadRestoreDatasetIncomplete")
 					    .detail("RestoreUID", restore.getUid())
 					    .detail("BulkDumpJobId", bulkDumpJobId)
 					    .detail("BackupUrl", backupUrl)
 					    .detail("Action", "Aborting restore - bulkdump dataset is incomplete");
-					co_await restore.logError(
+					co_await abortBulkLoadRestore(
 					    cx,
-					    restore_missing_data(),
-					    "BulkLoad restore failed: bulkdump dataset incomplete; retry with --mode rangefile",
-					    nullptr);
-					// Abort the restore by setting state to ABORTED
-					auto abortTr = makeReference<ReadYourWritesTransaction>(cx);
-					abortTr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-					abortTr->setOption(FDBTransactionOptions::LOCK_AWARE);
-					restore.stateEnum().set(abortTr, ERestoreState::ABORTED);
-					co_await abortTr->commit();
-					throw restore_missing_data();
+					    restore,
+					    "BulkLoad restore failed: bulkdump dataset incomplete; retry with --mode rangefile");
+					throw restore_bulkload_failed();
 				}
 				TraceEvent("BulkLoadRestoreDatasetVerified")
 				    .detail("RestoreUID", restore.getUid())

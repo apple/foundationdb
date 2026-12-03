@@ -411,6 +411,12 @@ function test_bulkdump_bulkload {
   log "Testing encryption mismatches"
   test_encryption_mismatches "${local_build_dir}" "${local_scratch_dir}" "${local_url}" "${TAG}" "${local_encryption_key_file}" "${credentials}"
 
+  if [[ -z "${local_encryption_key_file}" ]]; then
+    if ! test_bulkdump_only_inspection "${local_build_dir}" "${local_scratch_dir}" "${local_url}" "${TAG}" "${credentials}"; then
+      return 1
+    fi
+  fi
+
   # Cleanup test data.
   if ! s3_cleanup_url "${local_build_dir}" "${local_scratch_dir}" "${edited_url}" "${credentials}"; then
     return 1
@@ -420,6 +426,47 @@ function test_bulkdump_bulkload {
     err "Found Severity=40 errors in logs"
     return 1
   fi
+}
+
+# describe and query on a container that holds only bulkdump snapshots. describe has to say what the snapshots
+# are, and query has to find a restore set in them: both once treated every snapshot as a range file snapshot.
+# $1 build directory, $2 scratch directory, $3 backup url, $4 tag, $5 blob credentials file
+function test_bulkdump_only_inspection {
+  local local_build_dir="${1}"
+  local local_scratch_dir="${2}"
+  local only_url="${3/test_bulkdump_bulkload/test_bulkdump_only}"
+  local only_tag="${4}_only"
+  local credentials="${5}"
+
+  if ! run_backup "${local_build_dir}" "${local_scratch_dir}" "${only_url}" "${only_tag}" "" "bulkdump" "${credentials}"; then
+    err "Failed bulkdump-only backup"
+    return 1
+  fi
+
+  local cmd_args=("-d" "${only_url}")
+  add_base_args cmd_args "${local_scratch_dir}/loopback_cluster/fdb.cluster" "${local_scratch_dir}" "backup"
+  add_common_optional_args cmd_args "${credentials}" "" ""
+  local output
+  output=$("${local_build_dir}"/bin/fdbbackup describe "${cmd_args[@]}" 2>&1) || true
+  if ! output_contains "${output}" "type=bulkdump" || output_contains "${output}" "type=rangefile"; then
+    err "describe did not label the bulkdump snapshot as bulkdump"
+    echo "${output}"
+    return 1
+  fi
+  output=$("${local_build_dir}"/bin/fdbbackup describe "${cmd_args[@]}" --json 2>&1) || true
+  if ! output_contains "${output}" '"Type":"bulkdump"'; then
+    err "describe --json did not label the bulkdump snapshot as bulkdump"
+    echo "${output}"
+    return 1
+  fi
+  if ! output=$("${local_build_dir}"/bin/fdbbackup query "${cmd_args[@]}" 2>&1) || ! output_contains "${output}" '"bulkdump_job_id"'; then
+    err "query found no restore set in a restorable bulkdump backup"
+    echo "${output}"
+    return 1
+  fi
+  log "describe and query handle a bulkdump-only backup"
+
+  s3_cleanup_url "${local_build_dir}" "${local_scratch_dir}" "$(echo "${only_url}" | sed -e "s/ctest/data\/ctest/")" "${credentials}" || true
 }
 
 # (test_encryption_mismatches now in tests_common.sh as test_encryption_mismatches_s3)
