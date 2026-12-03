@@ -6,8 +6,8 @@ This experimental engine implements Redwood's ordered key-value operations and s
 - [C++ specification](docs/cpp-spec.md) defines the storage contract and links to a fixed source revision.
 - [Rust file format](docs/pager.md) explains allocation, sync order, recovery and filesystem assumptions.
 - [Standalone commands](docs/cli.md) include an example that closes and reopens a store.
-- [Cold reads on one CPU](bench/cold.md) use [Linux direct I/O](docs/direct.md) in both engines. See the [initial measurements](results/cold-initial.md) and [read-path tests](results/reads.md).
-- [Warm single-core comparison](bench/README.md) describes the workloads and the pass criteria. See the [measurements](results/performance.md).
+- [Cold reads on one CPU](bench/cold.md) use [Linux direct I/O](docs/direct.md) in both engines. See the [final results](results/cold.md), [initial measurements](results/cold-initial.md) and [read-path tests](results/reads.md).
+- [Warm single-core comparison](bench/README.md) describes the workloads and the pass criteria. See the [original measurements](results/performance.md) and [retest](results/warm-after-cold.md).
 
 ## Run
 

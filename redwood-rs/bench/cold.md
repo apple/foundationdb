@@ -75,6 +75,38 @@ means at least one Rust median was slower. The summary also shows the ratio
 using each run’s reopen time plus query time. This second ratio does not
 affect the exit code. Check both when startup cost matters.
 
+## Check the recorded comparison
+
+To check the [final CSV](../results/cold.csv) without running the engines,
+run this command from the repository root. It checks all 24 runs against
+the driver's expected counts, independent checksums and minimum storage
+reads, then recomputes both tables.
+
+```sh
+PYTHONPATH=redwood-rs/bench python3 -B - <<'CHECK'
+import csv
+import cold
+
+expected = {p: cold.checksum(p) for p in cold.PHASES}
+with open("redwood-rs/results/cold.csv") as f:
+    rows = list(csv.DictReader(f))
+assert len(rows) == 24 * len(expected)
+assert len({r["cpu"] for r in rows}) == 1
+for size in ("4096", "8192"):
+    runs = {"cpp": [], "rust": []}
+    for pair in range(1, 7):
+        for engine in runs:
+            lines = []
+            for r in rows:
+                if (r["cpp_page_size"], r["pair"], r["engine"]) == (size, str(pair), engine):
+                    values = [r[field] for field in cold.Sample._fields]
+                    lines.append(",".join(["COLD", r["phase"], *values]))
+            runs[engine].append(cold.parse("\n".join(lines), expected))
+    print(f"C++ page size {size}", flush=True)
+    assert cold.summarize(runs) == 0
+CHECK
+```
+
 ## Limits
 
 The minimum for point reads averages 4 KiB per query. The random phase
