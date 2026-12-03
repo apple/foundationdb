@@ -30,6 +30,12 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#ifdef __linux__
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <numeric>
+#endif
 #include <string>
 #include <vector>
 
@@ -199,3 +205,161 @@ TEST_CASE(":/redwood/performance/compare") {
 	fmt::print("COMPARE,limits,1024,0,{}\n", hash);
 	co_await closeStore(store);
 }
+
+#ifdef __linux__
+namespace {
+constexpr int coldCount = 1 << 20;
+constexpr int coldCache = 8 << 20;
+
+std::array<uint8_t, 32> coldKey(uint32_t i) {
+	std::array<uint8_t, 32> key;
+	key.fill('/');
+	writeNumber(key.data() + 8, i / 256);
+	writeNumber(key.data() + 28, i);
+	return key;
+}
+
+std::array<uint8_t, 100> coldValue(uint32_t i) {
+	std::array<uint8_t, 100> value;
+	value.fill('v');
+	writeNumber(value.data(), i);
+	return value;
+}
+
+uint64_t readBytes() {
+	std::ifstream io("/proc/self/io");
+	std::string field;
+	uint64_t bytes;
+	while (io >> field >> bytes) {
+		if (field == "read_bytes:")
+			return bytes;
+	}
+	throw operation_failed();
+}
+
+void checkDirect(const std::string& path) {
+	bool found = false;
+	for (auto const& entry : std::filesystem::directory_iterator("/proc/self/fd")) {
+		std::error_code ec;
+		if (std::filesystem::equivalent(entry.path(), path, ec)) {
+			int fd = std::stoi(entry.path().filename().string());
+			int flags = fcntl(fd, F_GETFL);
+			ASSERT(flags >= 0 && (flags & O_DIRECT));
+			found = true;
+		}
+	}
+	ASSERT(found);
+}
+
+struct ColdPhase {
+	const char* name;
+	int queries;
+	int rows; // Negative for reverse.
+	int stride;
+	int jitter;
+};
+
+std::vector<int> probes(ColdPhase phase) {
+	std::vector<int> starts(phase.queries);
+	std::iota(starts.begin(), starts.end(), 0);
+	uint32_t state = 42;
+	if (phase.stride && phase.jitter) {
+		for (int i = phase.queries - 1; i > 0; --i)
+			std::swap(starts[i], starts[next(state) % (i + 1)]);
+	}
+	for (auto& i : starts)
+		i = i * phase.stride + (phase.jitter ? next(state) % phase.jitter : 0);
+	return starts;
+}
+
+uint64_t checkValue(uint64_t hash, StringRef value, int i) {
+	auto expected = coldValue(i);
+	ASSERT(value == refBytes(expected));
+	for (int j = 0; j < 4; ++j)
+		hash = mix(hash, value[j]);
+	return hash;
+}
+
+double elapsed(Clock::time_point start) {
+	return std::chrono::duration<double>(Clock::now() - start).count();
+}
+} // namespace
+
+// Mirrors examples/cold.rs. Close and reopen before every timed phase.
+TEST_CASE(":/redwood/performance/cold") {
+	struct Restore {
+		int size = SERVER_KNOBS->REDWOOD_DEFAULT_PAGE_SIZE;
+		~Restore() { setServerKnob("redwood_default_page_size", KnobValueRef::create(size)); }
+	} restore;
+	const char* size = std::getenv("REDWOOD_COMPARE_PAGE_SIZE");
+	int pageSize = size ? std::stoi(size) : restore.size;
+	ASSERT(pageSize == 4096 || pageSize == 8192);
+	setServerKnob("redwood_default_page_size", KnobValueRef::create(pageSize));
+	ASSERT(SERVER_KNOBS->REDWOOD_DEFAULT_PAGE_SIZE == pageSize);
+	ASSERT(SERVER_KNOBS->REDWOOD_KVSTORE_RANGE_PREFETCH);
+	std::string path = params.getDataDir() + "/cold.redwood-v1";
+	ASSERT(!std::filesystem::exists(path));
+	auto* store = keyValueStoreRedwoodV1(path, UID(), {}, coldCache);
+	co_await store->init();
+	for (int i = 0; i < coldCount; ++i) {
+		store->set(KeyValueRef(refBytes(coldKey(i)), refBytes(coldValue(i))));
+		if ((i + 1) % batch == 0)
+			co_await store->commit();
+	}
+	// Atomic creation publishes the filename on the first sync.
+	checkDirect(path);
+	co_await closeStore(store);
+
+	static constexpr ColdPhase phases[] = {
+		{ "point", 8192, 1, 128, 32 },
+		{ "forward", 4096, 64, 256, 96 },
+		{ "reverse", 4096, -64, 256, 96 },
+		{ "sweep", 1024, 1024, 1024, 0 },
+		{ "random", 16384, 1, 0, coldCount },
+	};
+	for (auto phase : phases) {
+		auto starts = probes(phase);
+		auto before = readBytes();
+		auto start = Clock::now();
+		store = keyValueStoreRedwoodV1(path, UID(), {}, coldCache);
+		co_await store->init();
+		double reopenSeconds = elapsed(start);
+		auto reopenBytes = readBytes() - before;
+		checkDirect(path);
+
+		uint64_t hash = offsetBasis;
+		int length = std::abs(phase.rows);
+		before = readBytes();
+		start = Clock::now();
+		for (int i : starts) {
+			auto lo = coldKey(i);
+			if (length == 1) {
+				auto value = co_await store->readValue(refBytes(lo));
+				ASSERT(value.present());
+				hash = checkValue(hash, value.get(), i);
+			} else {
+				auto hi = coldKey(i + length);
+				auto rows = co_await store->readRange(KeyRangeRef(refBytes(lo), refBytes(hi)), phase.rows);
+				ASSERT(rows.size() == length && rows.more);
+				for (int j = 0; j < length; ++j) {
+					int n = i + (phase.rows > 0 ? j : length - 1 - j);
+					ASSERT(rows[j].key == refBytes(coldKey(n)));
+					hash = checkValue(hash, rows[j].value, n);
+				}
+			}
+		}
+		double seconds = elapsed(start);
+		auto bytes = readBytes() - before;
+		fmt::print("COLD,{},{},{},{:.9f},{},{},{:.9f},{}\n",
+		           phase.name,
+		           phase.queries,
+		           phase.queries * length,
+		           seconds,
+		           bytes,
+		           hash,
+		           reopenSeconds,
+		           reopenBytes);
+		co_await closeStore(store);
+	}
+}
+#endif
