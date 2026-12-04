@@ -25,6 +25,7 @@
 #include <boost/lexical_cast.hpp>
 #include <fmt/ranges.h>
 
+#include "fdbclient/BackupAgent.h"
 #include "fdbclient/FDBOptions.g.h"
 #include "fdbclient/SystemData.h"
 #include "fdbrpc/simulator.h"
@@ -1046,9 +1047,17 @@ Future<Void> waitForQuietDatabase(Database cx,
 	Version version = co_await setPerpetualStorageWiggle(cx, false, LockAware::True);
 	printf("Set perpetual_storage_wiggle=0 Done.\n");
 
-	printf("Disabling backup worker ...\n");
-	co_await disableBackupWorker(cx);
-	printf("Disabled backup worker.\n");
+	if (phase == "End" && g_network->isSimulated() &&
+	    fdbSimulationPolicyState().backupAgents == FDBBackupAgentType::BackupToFile) {
+		// A pending backup can enable workers again after a forced disable
+		// clears their progress. Keep the worker configuration for active jobs.
+		FileBackupAgent agent;
+		co_await agent.checkAndDisableBackupWorkers(cx);
+	} else {
+		printf("Disabling backup worker ...\n");
+		co_await disableBackupWorker(cx);
+		printf("Disabled backup worker.\n");
+	}
 
 	co_await disableConsistencyScanInSim(cx, false);
 
