@@ -216,7 +216,15 @@ struct ChangeFeedsWorkload : TestWorkload {
 		state Key feedID = "stalledReader"_sr;
 		wait(updateChangeFeed(cx, feedID, ChangeFeedStatus::CHANGE_FEED_CREATE, range));
 		state Transaction tr(cx);
-		state Version begin = wait(tr.getReadVersion());
+		state Version begin;
+		loop {
+			try {
+				wait(store(begin, tr.getReadVersion()));
+				break;
+			} catch (Error& e) {
+				wait(tr.onError(e));
+			}
+		}
 		KeyRangeLocationInfo loc = wait(getKeyLocation_internal(
 		    cx, TenantInfo(), key, SpanContext(), {}, UseProvisionalProxies::False, Reverse::False, begin));
 		// Local streams bypass the transport byte limit.
