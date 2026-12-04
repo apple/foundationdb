@@ -20,6 +20,12 @@ The [pager](../src/pager.rs) sets the flag on creation and reopen. All database 
 
 Other platforms return `ErrorKind::Unsupported`. If the filesystem rejects the open or an I/O request, the pager returns the error. It never retries with a buffered descriptor. A filesystem can accept the flag without bypassing its cache. For a disk benchmark, check the filesystem and device as well as the descriptor flags.
 
+## Overlap scattered requests on one thread
+
+On 64-bit x86 Linux, the [transfer code](../src/disk.rs) uses native asynchronous I/O for a direct transfer with more than one file range. The caller submits the batch and waits for all completions. The kernel can process requests together. The caller keeps the aligned buffer until every request finishes. If a request fails, the caller destroys the queue before releasing the buffer.
+
+Single ranges use positional I/O. So do buffered transfers and AArch64 transfers. The store API waits for each batch in all modes. A commit still syncs data before it publishes a header. A failed speculative read leaves the page out of the cache. If the scan needs it, a normal read checks it again.
+
 ## Check the selected mode
 
 Run the [integration test](../tests/direct.rs) from `redwood-rs`. On Linux, set `TMPDIR` to an existing directory on the disk being tested. This example uses the current directory.

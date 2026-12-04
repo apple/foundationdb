@@ -4,6 +4,7 @@
 mod batch;
 #[cfg(test)]
 mod bounds_tests;
+mod disk;
 mod layout;
 mod page;
 mod pager;
@@ -195,7 +196,7 @@ impl Store {
         // free runs once, before the first possible allocation or retire.
         tree.pager
             .borrow_mut()
-            .recover_free(|p, id| tree::live_pages(p, id, false))?;
+            .recover_free(|p, id| tree::live_pages(p, id, Some(tree)))?;
         let id = tree.apply(self.current.root.id, self.batch.normalize())?;
         self.pins.retain(|_, w| w.strong_count() > 0);
         let oldest_pin = self
@@ -253,7 +254,7 @@ impl Snapshot {
     /// Check the entire tree from disk, including checksums, heights, child
     /// boundaries, cycles and key order. Return the number of live nodes.
     pub fn verify(&self) -> io::Result<usize> {
-        Ok(tree::live_pages(&self.tree.pager.borrow(), self.root.id, true)?.len())
+        Ok(tree::live_pages(&self.tree.pager.borrow(), self.root.id, None)?.len())
     }
 
     pub fn get_ref(&self, key: &[u8]) -> io::Result<Option<Value>> {
@@ -441,7 +442,7 @@ impl Scan<'_> {
         } else {
             slots.next()
         } {
-            if p.height == 2 && !slots.is_empty() && self.rows > 1 {
+            if p.height == 2 && !slots.is_empty() && self.rows > 1 && self.bytes >= 512 {
                 // Cap speculative work for wide key intervals with small
                 // limits. The row estimate is only a read-ahead hint.
                 let max = (slots.len() + 1)

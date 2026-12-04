@@ -12,7 +12,7 @@
 
 The [C++ pager](https://github.com/apple/foundationdb/blob/25d8e2c080fd4403e99638bad7ae538f2c0f6023/fdbserver/kvstore/VersionedBTree.cpp#L3647-L3722) saves a backup header and then replaces the primary header. The [standalone Rust pager](../src/pager.rs) alternates between two header slots. It uses a separate file format. It cannot open a C++ Redwood database. It does not implement page remapping or encryption.
 
-1. The tree writes new pages and lists the pages they replace. The pager batches adjacent writes. Unchanged pages stay in place. The new root is the address of the top page of the new tree.
+1. The tree writes new pages and lists the pages they replace. The pager groups adjacent writes and can submit several groups together. Unchanged pages stay in place. The new root is the address of the top page of the new tree.
 2. The pager writes the remaining batch and calls `File::sync_data`. A crash here leaves the current root intact.
 3. It writes the new root, version and file boundary to the other header slot. It calls `File::sync_data` again.
 4. After the second sync succeeds, the pager publishes the new root in memory. The former current slot becomes the backup.
@@ -87,11 +87,15 @@ Each row has the following fields in order.
 
 The first row stores the whole key. If two consecutive keys are `account/Alice` and `account/Bob`, the second row reuses 8 bytes and stores `Bob`. There is no compression across page boundaries. The reader expands the keys once per load.
 
+A normal leaf fits in one block. A large row can span blocks. Long keys with little shared text can also leave very few links in a branch. In that case, the writer can use up to four blocks to fit more links. It stops extending the branch at 128 links. Four very large links can still exceed this space so a split can keep two links on each side.
+
 ### How the pager groups reads
 
 Suppose a range crosses three leaves that occupy consecutive blocks. Reading one leaf at a time waits for storage three times. The [scan](../src/lib.rs) uses the child links in the parent to request all three blocks in one read. It can return the rows in either direction. It checks the ID, length and checksum of each block before decoding the page.
 
-The [tree](../src/tree.rs) groups up to 32 single-block leaves (128 KiB) from the same parent. It stops at a gap, a cached page or the end of the key interval. The cache budget and remaining row and byte limits can shorten the group. Decoded pages count against the shared cache. Grouping does not change the file format or require another thread.
+Now suppose updates move the middle leaf. The scan needs blocks 41, 90 and 43, in that order. The [tree](../src/tree.rs) finds missing pages in the interval. The pager sorts their addresses and joins adjacent blocks. In this case it still needs three reads. With [Linux native asynchronous I/O](direct.md), one thread can submit all three at once. The scan uses the decoded pages in key order.
+
+Each scan group contains up to 32 missing leaves under one parent. Each leaf can span several blocks. The group covers at most 1 MiB and at most one quarter of the cache budget in file bytes. Row and byte limits can shorten it. Decoded pages count against the cache. On a branch miss, the reader can also fetch nearby branches. Before a sparse update, the tree groups reads for leaves it must change. It skips leaves it can keep or discard whole. With direct I/O it can collect leaf IDs from several parents and read up to 64 pages per batch. During the first commit after reopen, it also groups reads of branch pages.
 
 A scan can reach a limit before it needs the last leaf in a group. If an early read fails, the scan loads any required page normally and reports errors from that read. Damage to a leaf outside the result need not fail a limited scan. [Regression tests](../tests/engine.rs) cover both cases.
 

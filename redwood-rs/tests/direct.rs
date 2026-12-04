@@ -102,3 +102,71 @@ mod linux {
         fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[test]
+fn sparse_updates_across_branches() -> std::io::Result<()> {
+    use redwood::{END, Snapshot};
+    use std::collections::BTreeMap;
+
+    fn check(s: &Snapshot, rows: &BTreeMap<Vec<u8>, Vec<u8>>) -> std::io::Result<()> {
+        s.verify()?;
+        let result = s.range_ref(b"", END, 256, usize::MAX)?;
+        assert!(!result.more);
+        assert!(
+            result
+                .iter()
+                .eq(rows.iter().map(|(k, v)| (k.as_slice(), v.as_slice())))
+        );
+        Ok(())
+    }
+
+    let dir = std::env::temp_dir().join(format!("redwood-sparse-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    let path = dir.join("db");
+    let open = || {
+        if cfg!(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )) {
+            Store::open_direct(&path, 128 << 10)
+        } else {
+            Store::open_with_cache(&path, 128 << 10)
+        }
+    };
+    let key = |i: u8| vec![i; 1100];
+    let mut store = open()?;
+    let mut rows = BTreeMap::new();
+    // One two-block leaf per even key. Long, distinct separators force
+    // additional branch levels. Reopen to start the update with a cold cache.
+    for i in (0..192).step_by(2) {
+        let value = vec![i; 5000];
+        store.set(&key(i), &value)?;
+        rows.insert(key(i), value);
+    }
+    store.commit()?;
+    let layout = store.snapshot().leaf_layout()?;
+    assert!(store.snapshot().verify()? as u64 > layout.leaves + 1);
+    drop(store);
+    let mut store = open()?;
+    let pinned = store.snapshot();
+    let original = rows.clone();
+
+    // Remove whole interior branches. Modify distant leaves on both sides,
+    // insert in gaps, and restore one key inside the cleared interval.
+    store.clear(&key(32), &key(144))?;
+    rows.retain(|k, _| !(32..144).contains(&k[0]));
+    for round in 0..3 {
+        for i in [190, 0, 177, 12, 160, 25, 144, 30, 80] {
+            let value = vec![i + round; 9000];
+            store.set(&key(i), &value)?;
+            rows.insert(key(i), value);
+        }
+        store.commit()?;
+        check(&store.snapshot(), &rows)?;
+    }
+    check(&pinned, &original)?;
+    drop(pinned);
+    drop(store);
+    check(&open()?.snapshot(), &rows)?;
+    std::fs::remove_dir_all(dir)
+}

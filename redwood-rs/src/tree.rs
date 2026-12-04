@@ -43,22 +43,25 @@ pub struct Tree {
 
 // Follow branch links before writes to rebuild allocation state. A full check also
 // reads each leaf. Check that each node occupies its assigned key interval.
-pub fn live_pages(pager: &Pager, root: u64, full: bool) -> io::Result<Vec<u64>> {
+pub fn live_pages(pager: &Pager, root: u64, recovering: Option<&Tree>) -> io::Result<Vec<u64>> {
     fn walk(
         pager: &Pager,
         id: u64,
         bounds: Row<'_>,
         height: u8,
-        full: bool,
+        recovering: Option<&Tree>,
         seen: &mut HashSet<u64>,
     ) -> io::Result<()> {
         if !seen.insert(id) {
             return Err(corrupt());
         }
-        if height == 1 && !full {
+        if height == 1 && recovering.is_some() {
             return Ok(());
         }
-        let p = Page::decode(pager.read(id)?)?;
+        let p = match recovering {
+            Some(tree) => tree.load_from(id, || pager.read(id))?,
+            None => Rc::new(Page::decode(pager.read(id)?)?),
+        };
         if (height != 0 && (p.height != height || p.key(0) != bounds.0))
             || p.key(p.len() - 1) >= bounds.1
         {
@@ -66,15 +69,27 @@ pub fn live_pages(pager: &Pager, root: u64, full: bool) -> io::Result<Vec<u64>> 
         }
         if p.height > 1 {
             for i in 0..p.len() {
+                if p.height > 2
+                    && let Some(tree) = recovering
+                {
+                    tree.prefetch_children(pager, &p, i..p.len());
+                }
                 let hi = p.upper(i, bounds.1);
-                walk(pager, p.child(i), (p.key(i), hi), p.height - 1, full, seen)?;
+                walk(
+                    pager,
+                    p.child(i),
+                    (p.key(i), hi),
+                    p.height - 1,
+                    recovering,
+                    seen,
+                )?;
             }
         }
         Ok(())
     }
     let mut seen = HashSet::new();
     if root != 0 {
-        walk(pager, root, (&[], END), 0, full, &mut seen)?;
+        walk(pager, root, (&[], END), 0, recovering, &mut seen)?;
     }
     Ok(seen.into_iter().collect())
 }
@@ -97,15 +112,27 @@ impl Tree {
         }
     }
     pub fn load(&self, id: u64) -> io::Result<Rc<Page>> {
+        self.load_from(id, || self.pager.borrow().read(id))
+    }
+    fn load_from(
+        &self,
+        id: u64,
+        read: impl FnOnce() -> io::Result<Vec<u8>>,
+    ) -> io::Result<Rc<Page>> {
         if let Some((p, bit)) = self.cache.borrow().map.get(&id) {
             bit.set(true);
             return Ok(p.clone());
         }
-        let p = Rc::new(Page::decode(self.pager.borrow().read(id)?)?);
+        let p = Rc::new(Page::decode(read()?)?);
         self.cache.borrow_mut().insert(id, p.clone());
         Ok(p)
     }
     pub fn child(&self, p: &Page, i: usize, hi: &[u8]) -> io::Result<Rc<Page>> {
+        // A branch fans out to many leaves. Fetch a few sibling branches
+        // on a miss to amortize seeks as a cold tree fills its cache.
+        if p.height > 2 && !self.cache.borrow().map.contains_key(&p.child(i)) {
+            self.prefetch_children(&self.pager.borrow(), p, i..p.len().min(i + 8));
+        }
         let next = self.load(p.child(i))?;
         if next.height != p.height - 1 || next.key(0) != p.key(i) || next.key(next.len() - 1) >= hi
         {
@@ -125,47 +152,58 @@ impl Tree {
         self.seek(self.child(&p, i, hi)?, key, hi)
     }
 
-    // Only group uncached, physically adjacent leaves within the requested
-    // interval. Stop at a gap or cached page. Each block is still validated
-    // separately and charged to the regular cache.
-    pub fn prefetch(&self, parent: &Page, i: usize, reverse: bool, max: usize) {
+    // The caller supplies child indices in demand order. Request only
+    // missing pages and leave room for their decoded keys and new nodes.
+    fn prefetch_children(
+        &self,
+        pager: &Pager,
+        parent: &Page,
+        indices: impl Iterator<Item = usize>,
+    ) {
+        self.prefetch_ids(pager, parent.height - 1, indices.map(|i| parent.child(i)));
+    }
+
+    fn prefetch_ids(&self, pager: &Pager, height: u8, pages: impl Iterator<Item = u64>) {
         let mut cache = self.cache.borrow_mut();
-        // Budget an extra block per leaf for its decoded key index.
-        let n = max.min(PREFETCH_BLOCKS).min(cache.limit / (2 * BLOCK));
-        if n < 2 {
-            return;
-        }
-        let id = parent.child(i);
-        if cache.map.contains_key(&id) {
-            return;
-        }
-        let mut prev = id;
-        let mut count = 1;
-        for j in 1..n {
-            let next = parent.child(if reverse { i - j } else { i + j });
-            let adjacent = if reverse {
-                Pager::adjacent(next, prev)
-            } else {
-                Pager::adjacent(prev, next)
-            };
-            if !adjacent || cache.map.contains_key(&next) {
+        let mut blocks = (cache.limit / (4 * BLOCK)).min(256);
+        let mut ids = [0; crate::disk::DEPTH];
+        let mut count = 0;
+        for id in pages {
+            if cache.map.contains_key(&id) {
+                if count == 0 {
+                    return;
+                }
+                continue;
+            }
+            let n = Pager::block_count(id);
+            if n > blocks {
                 break;
             }
-            prev = next;
+            blocks -= n;
+            ids[count] = id;
             count += 1;
+            if count == ids.len() {
+                break;
+            }
         }
-        if count > 1 {
-            self.pager
-                .borrow()
-                .prefetch(if reverse { prev } else { id }, count, |id, bytes| {
-                    if let Ok(page) = Page::decode(bytes.to_vec())
-                        && page.height == 1
-                        && page.cost() <= cache.limit
-                    {
-                        cache.insert(id, Rc::new(page));
-                    }
-                });
+        if count >= 2 {
+            pager.prefetch(&mut ids[..count], |id, bytes| {
+                if let Ok(page) = Page::decode(bytes.to_vec())
+                    && page.height == height
+                    && page.cost() <= cache.limit
+                {
+                    cache.insert(id, Rc::new(page));
+                }
+            });
         }
+    }
+
+    pub fn prefetch(&self, parent: &Page, i: usize, reverse: bool, max: usize) {
+        self.prefetch_children(
+            &self.pager.borrow(),
+            parent,
+            (0..max.min(PREFETCH_BLOCKS)).map(|j| if reverse { i - j } else { i + j }),
+        );
     }
 
     pub fn apply(&self, root: u64, c: Changes<'_>) -> io::Result<u64> {
@@ -179,7 +217,14 @@ impl Tree {
         } else {
             let p = self.load(root)?;
             height = p.height;
-            self.update(&p, root, END, &c.sets, &c.clears, &mut links)?;
+            self.update(
+                &p,
+                root,
+                END,
+                (&c.sets, &c.clears),
+                &mut links,
+                &mut VecDeque::new(),
+            )?;
         }
         while links.len() > 1 {
             height += 1;
@@ -254,9 +299,9 @@ impl Tree {
         p: &Page,
         id: u64,
         upper: &[u8],
-        mut sets: &[Row<'_>],
-        mut clears: &[Row<'_>],
+        (mut sets, mut clears): (&[Row<'_>], &[Row<'_>]),
         out: &mut Vec<Link>,
+        pending: &mut VecDeque<u64>,
     ) -> io::Result<()> {
         self.pager.borrow_mut().retire(id);
         if p.height == 1 {
@@ -285,33 +330,111 @@ impl Tree {
             rows.extend_from_slice(sets);
             return self.pack(1, &rows, out);
         }
-        let mut children = Vec::with_capacity(p.len());
-        for i in 0..p.len() {
-            let lo = p.key(i);
-            let hi = p.upper(i, upper);
-            let n = if sets.first().is_some_and(|s| s.0 < hi) {
-                sets.partition_point(|s| s.0 < hi)
-            } else {
-                0
-            };
-            while !clears.is_empty() && clears[0].1 <= lo {
-                clears = &clears[1..];
-            }
-            let m = clears.partition_point(|c| c.0 < hi);
+        let plan = plan(p, upper, sets, clears);
+        let mut children = Vec::with_capacity(plan.len());
+        for (i, action) in plan.iter().enumerate() {
             let child = p.child(i);
-            if n == 0 && m == 0 {
-                children.push(Link {
-                    first: lo.to_vec(),
+            match action {
+                Action::Keep => children.push(Link {
+                    first: p.key(i).to_vec(),
                     id: child.to_le_bytes(),
-                });
-            } else if n == 0 && clears[0].0 <= lo && clears[0].1 >= hi {
-                self.retire_subtree(child, p.height - 1)?;
-            } else {
-                let next = self.child(p, i, hi)?;
-                self.update(&next, child, hi, &sets[..n], &clears[..m], &mut children)?;
+                }),
+                Action::Remove => self.retire_subtree(child, p.height - 1)?,
+                Action::Modify(sets, clears) => {
+                    if p.height == 3 && pending.is_empty() {
+                        self.look_ahead(p, upper, &plan, i, pending)?;
+                    } else if p.height == 2 {
+                        let pager = self.pager.borrow();
+                        if pending.is_empty() {
+                            self.prefetch_children(&pager, p, modified(&plan, i));
+                        } else {
+                            self.prefetch_ids(&pager, 1, pending.iter().copied());
+                            debug_assert_eq!(pending.front(), Some(&child));
+                            pending.pop_front();
+                        }
+                    }
+                    let hi = p.upper(i, upper);
+                    let next = self.child(p, i, hi)?;
+                    self.update(&next, child, hi, (sets, clears), &mut children, pending)?;
+                }
             }
-            sets = &sets[n..];
         }
         self.branch(p.height, &children, out)
     }
+
+    // Sparse updates can touch few leaves under each branch. Collect an
+    // ordered window of modified leaf IDs across branch boundaries. Only
+    // the IDs live outside the cache. Stop at a parent boundary so the
+    // next window starts with a complete branch.
+    fn look_ahead(
+        &self,
+        p: &Page,
+        upper: &[u8],
+        actions: &[Action<'_>],
+        i: usize,
+        pending: &mut VecDeque<u64>,
+    ) -> io::Result<()> {
+        let limit = self.cache.borrow().limit;
+        if limit < 16 * BLOCK || !self.pager.borrow().direct() {
+            return Ok(());
+        }
+        let mut budget = limit / 8;
+        self.prefetch_children(&self.pager.borrow(), p, modified(actions, i).take(16));
+        for j in modified(actions, i).take(16) {
+            let Action::Modify(sets, clears) = actions[j] else {
+                unreachable!()
+            };
+            let hi = p.upper(j, upper);
+            let branch = self.child(p, j, hi)?;
+            let leaves = plan(&branch, hi, sets, clears);
+            pending.extend(modified(&leaves, 0).map(|k| branch.child(k)));
+            budget = budget.saturating_sub(branch.cost());
+            if budget == 0 || pending.len() >= crate::disk::DEPTH * 2 {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+enum Action<'a> {
+    Keep,
+    Remove,
+    Modify(&'a [Row<'a>], &'a [Row<'a>]),
+}
+
+fn modified<'a>(plan: &'a [Action<'a>], start: usize) -> impl Iterator<Item = usize> + 'a {
+    (start..plan.len()).filter(|&j| matches!(plan[j], Action::Modify(..)))
+}
+
+// A clear can span several children. Each set belongs to one child.
+fn plan<'a>(
+    p: &Page,
+    upper: &[u8],
+    mut sets: &'a [Row<'a>],
+    mut clears: &'a [Row<'a>],
+) -> Vec<Action<'a>> {
+    let mut plan = Vec::with_capacity(p.len());
+    for i in 0..p.len() {
+        let lo = p.key(i);
+        let hi = p.upper(i, upper);
+        let n = if sets.first().is_some_and(|s| s.0 < hi) {
+            sets.partition_point(|s| s.0 < hi)
+        } else {
+            0
+        };
+        while !clears.is_empty() && clears[0].1 <= lo {
+            clears = &clears[1..];
+        }
+        let m = clears.partition_point(|c| c.0 < hi);
+        plan.push(if n == 0 && m == 0 {
+            Action::Keep
+        } else if n == 0 && clears[0].0 <= lo && clears[0].1 >= hi {
+            Action::Remove
+        } else {
+            Action::Modify(&sets[..n], &clears[..m])
+        });
+        sets = &sets[n..];
+    }
+    plan
 }

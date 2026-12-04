@@ -2,7 +2,10 @@
 
 //! A node is a sorted sequence of (key, value) or (lower bound, child ID).
 //! Store prefix deltas on disk. Decode once into a contiguous, searchable arena.
-use crate::{batch::Row, pager::PAYLOAD_SIZE};
+use crate::{
+    batch::Row,
+    pager::{BLOCK, PAYLOAD_SIZE},
+};
 use std::{io, rc::Rc};
 
 pub const MAX_KEY: usize = 65535;
@@ -217,8 +220,16 @@ impl Page {
         for &(k, v) in rows {
             let common = prefix(prev, k);
             let cost = 6 + k.len() - common + v.len() + if v.len() >= 65535 { 4 } else { 0 };
+            // A long unshared suffix can leave very few links in one
+            // block. Grow branches toward 128 links, using at most four
+            // blocks. Narrow links still fill one block as before.
+            let budget = if height > 1 && n < 128 {
+                PAYLOAD_SIZE + 3 * BLOCK
+            } else {
+                PAYLOAD_SIZE
+            };
             if n >= (if height == 1 { 1 } else { 4 })
-                && (size + cost > PAYLOAD_SIZE || decoded + k.len() + v.len() > MAX_DECODED)
+                && (size + cost > budget || decoded + k.len() + v.len() > MAX_DECODED)
             {
                 break;
             }
@@ -262,6 +273,38 @@ impl Page {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn long_unshared_branch_keys_use_more_blocks() {
+        let id = 1u64.to_le_bytes();
+        for width in [4, 64, 128] {
+            let keys: Vec<_> = (0..512u32)
+                .map(|i| {
+                    let mut k = vec![0; width];
+                    k[..4].copy_from_slice(&i.to_be_bytes());
+                    k
+                })
+                .collect();
+            let rows: Vec<Row<'_>> = keys.iter().map(|k| (k.as_slice(), id.as_slice())).collect();
+            let branch = Page::pack(2, &rows);
+            let leaf = Page::pack(1, &rows);
+            assert!(leaf.encoded.len() <= PAYLOAD_SIZE);
+            assert!(branch.encoded.len() <= PAYLOAD_SIZE + 3 * BLOCK);
+            match width {
+                4 => {
+                    assert_eq!(branch.len(), leaf.len());
+                    assert!(branch.len() > 128);
+                }
+                64 => assert_eq!(branch.len(), 128),
+                128 => assert!(branch.len() < 128 && branch.len() >= 3 * leaf.len()),
+                _ => unreachable!(),
+            }
+            let p = Page::decode(branch.encoded).unwrap();
+            for (i, expected) in rows[..p.len()].iter().enumerate() {
+                assert_eq!(p.row(i), *expected);
+            }
+        }
+    }
+
     #[test]
     fn same_size_overwrite_keeps_index_and_old_values() {
         let p = Page::pack(1, &[(b"a", b"one"), (b"ab", b"two")]);

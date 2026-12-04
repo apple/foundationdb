@@ -2,6 +2,7 @@
 
 //! Copy-on-write page store. See docs/pager.md for the on-disk layout and sync order.
 
+use crate::disk::{DEPTH, Disk, Run};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
@@ -312,7 +313,8 @@ pub(crate) struct Pager {
     // Each entry records the first version that no longer needs these IDs.
     deferred: VecDeque<(u64, Vec<u64>)>,
     retired: Vec<u64>,
-    batch_start: u64,
+    runs: Vec<Run>,
+    disk: RefCell<Disk>,
     batch: BlockBuffer,
     read_buf: RefCell<BlockBuffer>,
     state: State,
@@ -368,7 +370,8 @@ impl Pager {
             free: Free::default(),
             deferred: VecDeque::new(),
             retired: Vec::new(),
-            batch_start: 0,
+            runs: Vec::new(),
+            disk: RefCell::new(Disk::new(flags != 0)),
             batch: BlockBuffer::default(),
             read_buf: RefCell::default(),
             state: State::Open,
@@ -452,51 +455,75 @@ impl Pager {
         check_id(id, self.end)?;
         let pos = start(id) * BLOCK as u64;
         let length = span(id) as usize * BLOCK;
-        let mut scratch;
-        let buf = if pos >= self.batch_start
-            && pos + length as u64 <= self.batch_start + self.batch.len as u64
-        {
-            let begin = (pos - self.batch_start) as usize;
-            &self.batch.bytes()[begin..begin + length]
-        } else {
-            scratch = self.read_buf.borrow_mut();
-            self.file.read_exact_at(scratch.resize(length), pos)?;
-            scratch.bytes()
-        };
+        let mut offset = 0;
+        for run in &self.runs {
+            if pos >= run.pos && pos + length as u64 <= run.pos + run.len as u64 {
+                let begin = offset + (pos - run.pos) as usize;
+                let buf = &self.batch.bytes()[begin..begin + length];
+                return Ok(Self::payload(id, buf)?.to_vec());
+            }
+            offset += run.len;
+        }
+        let mut scratch = self.read_buf.borrow_mut();
+        let buf = scratch.resize(length);
+        self.file.read_exact_at(buf, pos)?;
         Ok(Self::payload(id, buf)?.to_vec())
     }
 
-    /// Two consecutive single-block pages in file order.
-    pub(crate) fn adjacent(a: u64, b: u64) -> bool {
-        span(a) == 1 && span(b) == 1 && start(a) + 1 == start(b)
-    }
-
-    /// Speculative reads only. An unreadable or corrupt block stays out
-    /// of the cache. The normal demand read will report any error if a
-    /// scan actually needs that block.
-    pub(crate) fn prefetch(&self, first: u64, count: usize, mut visit: impl FnMut(u64, &[u8])) {
-        if !(2..=PREFETCH_BLOCKS).contains(&count)
-            || span(first) != 1
-            || check_id(first, self.end).is_err()
-            || start(first) + count as u64 > self.end
-        {
+    /// Read committed blocks only. Sort in disk order and combine neighbors.
+    /// Failure keeps the page out of cache. A required demand read reports
+    /// the error. Never serve data from an unverified speculative read.
+    pub(crate) fn prefetch(&self, ids: &mut [u64], mut visit: impl FnMut(u64, &[u8])) {
+        if !(2..=crate::disk::DEPTH).contains(&ids.len()) {
             return;
         }
+        ids.sort_unstable_by_key(|&id| start(id));
+        let mut runs: Vec<Run> = Vec::new();
+        let mut total = 0;
+        for &id in ids.iter() {
+            if check_id(id, self.end).is_err() {
+                return;
+            }
+            let len = span(id) as usize * BLOCK;
+            total += len;
+            if total > BATCH {
+                return;
+            }
+            let pos = start(id) * BLOCK as u64;
+            if let Some(last) = runs.last_mut()
+                && last.pos + last.len as u64 == pos
+            {
+                last.len += len;
+            } else {
+                runs.push(Run { pos, len });
+            }
+        }
         let mut scratch = self.read_buf.borrow_mut();
-        let buf = scratch.resize(count * BLOCK);
+        let buf = scratch.resize(total);
         if self
-            .file
-            .read_exact_at(buf, start(first) * BLOCK as u64)
+            .disk
+            .borrow_mut()
+            .transfer(&self.file, buf, &runs, false)
             .is_err()
         {
             return;
         }
-        for (i, block) in buf.as_chunks::<BLOCK>().0.iter().enumerate() {
-            let id = first + i as u64;
-            if let Ok(data) = Self::payload(id, block) {
+        let mut offset = 0;
+        for &id in ids.iter() {
+            let end = offset + span(id) as usize * BLOCK;
+            if let Ok(data) = Self::payload(id, &buf[offset..end]) {
                 visit(id, data);
             }
+            offset = end;
         }
+    }
+
+    pub(crate) fn direct(&self) -> bool {
+        self.disk.borrow().direct
+    }
+
+    pub(crate) fn block_count(id: u64) -> usize {
+        span(id) as usize
     }
 
     fn payload(id: u64, buf: &[u8]) -> io::Result<&[u8]> {
@@ -523,11 +550,17 @@ impl Pager {
 
     fn flush(&mut self) -> io::Result<()> {
         if self.batch.len != 0 {
-            if let Err(e) = self.file.write_all_at(self.batch.bytes(), self.batch_start) {
+            let buf = self.batch.resize(self.batch.len);
+            if let Err(e) = self
+                .disk
+                .get_mut()
+                .transfer(&self.file, buf, &self.runs, true)
+            {
                 self.state = State::Failed;
                 return Err(e);
             }
             self.batch.len = 0;
+            self.runs.clear();
         }
         Ok(())
     }
@@ -541,7 +574,10 @@ impl Pager {
             ));
         }
         let count = (payload.len() + HEADER).div_ceil(BLOCK) as u64;
-        let next = (self.batch_start + self.batch.len as u64) / BLOCK as u64;
+        let next = self
+            .runs
+            .last()
+            .map_or(0, |r| (r.pos + r.len as u64) / BLOCK as u64);
         let first = if let Some(block) = self.free.allocate(count, next, self.end) {
             block
         } else {
@@ -553,9 +589,18 @@ impl Pager {
         };
         let id = first | (count << START_BITS);
         let pos = first * BLOCK as u64;
-        if pos != self.batch_start + self.batch.len as u64 || self.batch.len >= BATCH {
+        if self.batch.len >= BATCH
+            || (first != next && (self.runs.len() >= DEPTH || !self.disk.get_mut().direct))
+        {
             self.flush()?;
-            self.batch_start = pos;
+        }
+        let len = count as usize * BLOCK;
+        if let Some(last) = self.runs.last_mut()
+            && first == next
+        {
+            last.len += len;
+        } else {
+            self.runs.push(Run { pos, len });
         }
         let offset = self.batch.len;
         let block = &mut self.batch.resize(offset + count as usize * BLOCK)[offset..];
