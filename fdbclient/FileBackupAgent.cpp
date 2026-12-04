@@ -371,6 +371,24 @@ KeyBackedTag::KeyBackedTag(std::string tagName, StringRef tagMapPrefix)
   : KeyBackedProperty<UidAndAbortedFlagT>(TagUidMap(tagMapPrefix).getProperty(tagName)), tagName(tagName),
     tagMapPrefix(tagMapPrefix) {}
 
+Future<MutationLogType> BackupConfig::getMutationLogType(Reference<ReadYourWritesTransaction> tr, Snapshot snapshot) {
+	// The caller may discard the config while the read is outstanding.
+	Subspace space = configSpace;
+	auto type = co_await mutationLogType().get(tr, snapshot);
+	if (type.present()) {
+		co_return type.get();
+	}
+
+	// 7.4 recorded the request at submission and the worker flag when it registered this UID.
+	// A queued request alone does not mean workers are saving this backup's logs.
+	KeyBackedProperty<bool> requested = space.pack("partitionedLogEnabled"_sr);
+	KeyBackedProperty<bool> registered = space.pack("backupWorkerEnabled"_sr);
+	auto wantsWorkers = requested.getD(tr, snapshot);
+	auto hasWorkers = registered.getD(tr, snapshot);
+	co_await (success(wantsWorkers) && success(hasWorkers));
+	co_return wantsWorkers.get() && hasWorkers.get() ? MutationLogType::PARTITIONED_LOG : MutationLogType::DEFAULT;
+}
+
 namespace {
 struct RunningBackup {
 	std::string tagName;
@@ -414,8 +432,8 @@ static Future<std::vector<RunningBackup>> getRunningBackups(Reference<ReadYourWr
 static Future<bool> anyBackupRunningWithLogType(Reference<ReadYourWritesTransaction> tr, MutationLogType logType) {
 	std::vector<RunningBackup> backups = co_await getRunningBackups(tr);
 	for (auto& backup : backups) {
-		Optional<MutationLogType> mutationLogType = co_await backup.config.mutationLogType().get(tr);
-		if (mutationLogType.orDefault(MutationLogType::DEFAULT) == logType) {
+		MutationLogType mutationLogType = co_await backup.config.getMutationLogType(tr);
+		if (mutationLogType == logType) {
 			co_return true;
 		}
 	}
@@ -3538,13 +3556,13 @@ struct BackupLogsDispatchTask : BackupTaskFuncBase {
 		EBackupState backupState;
 		Optional<std::string> tag;
 		Optional<Version> latestSnapshotEndVersion;
-		Optional<MutationLogType> mutationLogType;
+		MutationLogType mutationLogType;
 
 		co_await (store(stopWhenDone, config.stopWhenDone().getOrThrow(tr)) &&
 		          store(restorableVersion, config.getLatestRestorableVersion(tr)) &&
 		          store(backupState, config.stateEnum().getOrThrow(tr)) && store(tag, config.tag().get(tr)) &&
 		          store(latestSnapshotEndVersion, config.latestSnapshotEndVersion().get(tr)) &&
-		          store(mutationLogType, config.mutationLogType().get(tr)));
+		          store(mutationLogType, config.getMutationLogType(tr)));
 
 		// If restorable, update the last restorable version for this tag
 		if (restorableVersion.present() && tag.present()) {
@@ -3585,7 +3603,7 @@ struct BackupLogsDispatchTask : BackupTaskFuncBase {
 		// Priority 2 also puts them ahead of other backups' initial snapshot range tasks (priority 1).
 		int priority = latestSnapshotEndVersion.present() ? 2 : 0;
 
-		if (!mutationLogType.present() || mutationLogType.get() == MutationLogType::DEFAULT) {
+		if (mutationLogType == MutationLogType::DEFAULT) {
 			// Add the initial log range task to read/copy the mutations and the next logs dispatch task which will
 			// run after this batch is done
 			// read blog/ prefix and write those (param1, param2) into files
@@ -4290,13 +4308,13 @@ struct StartFullBackupTaskFunc : BackupTaskFuncBase {
 
 		auto tr = makeReference<ReadYourWritesTransaction>(cx);
 		BackupConfig config(task);
-		Future<Optional<MutationLogType>> mutationLogType;
+		Future<MutationLogType> mutationLogType;
 		while (true) {
 			Error err;
 			try {
 				tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
 				tr->setOption(FDBTransactionOptions::LOCK_AWARE);
-				mutationLogType = config.mutationLogType().get(tr);
+				mutationLogType = config.getMutationLogType(tr);
 				co_await mutationLogType;
 				break;
 			} catch (Error& e) {
@@ -4306,12 +4324,10 @@ struct StartFullBackupTaskFunc : BackupTaskFuncBase {
 		}
 
 		// Enable the appropriate backup worker type if not already enabled.
-		if (mutationLogType.get().present()) {
-			if (mutationLogType.get().get() == MutationLogType::PARTITIONED_LOG) {
-				co_await enableBackupWorker(cx);
-			} else if (mutationLogType.get().get() == MutationLogType::RANGE_PARTITIONED_LOG) {
-				co_await enableRangePartitionedBackupWorker(cx);
-			}
+		if (mutationLogType.get() == MutationLogType::PARTITIONED_LOG) {
+			co_await enableBackupWorker(cx);
+		} else if (mutationLogType.get() == MutationLogType::RANGE_PARTITIONED_LOG) {
+			co_await enableRangePartitionedBackupWorker(cx);
 		}
 
 		// Wait for backupPartitionListKey to appear before reading the backup's start version. Not strictly
@@ -4319,7 +4335,7 @@ struct StartFullBackupTaskFunc : BackupTaskFuncBase {
 		// via initNewSnapshot; by then workers are up via backupStartedKey/allWorkerStarted coordination, so
 		// snapshotBeginVersion >= PartitionMap version). But this keeps Params.beginVersion in backupStartedKey
 		// honest about when workers actually start capturing mutations.
-		if (mutationLogType.get().present() && mutationLogType.get().get() == MutationLogType::RANGE_PARTITIONED_LOG) {
+		if (mutationLogType.get() == MutationLogType::RANGE_PARTITIONED_LOG) {
 			while (true) {
 				Error err;
 				Future<Void> watchFuture;
@@ -4405,10 +4421,10 @@ struct StartFullBackupTaskFunc : BackupTaskFuncBase {
 
 				Future<Optional<Value>> started = tr->get(backupStartedKey);
 				Future<Optional<Value>> taskStarted = tr->get(config.allWorkerStarted().key);
-				mutationLogType = config.mutationLogType().get(tr);
+				mutationLogType = config.getMutationLogType(tr);
 				co_await (success(started) && success(taskStarted) && success(mutationLogType));
 
-				if (!mutationLogType.get().present() || mutationLogType.get().get() == MutationLogType::DEFAULT) {
+				if (mutationLogType.get() == MutationLogType::DEFAULT) {
 					co_return; // Skip if not using partitioned or range partitioned logs
 				}
 
@@ -4455,7 +4471,7 @@ struct StartFullBackupTaskFunc : BackupTaskFuncBase {
 
 		Future<std::vector<KeyRange>> backupRangesFuture = config.backupRanges().getOrThrow(tr);
 		Future<Key> destUidValueFuture = config.destUidValue().getOrThrow(tr);
-		Future<Optional<MutationLogType>> mutationLogType = config.mutationLogType().get(tr);
+		Future<MutationLogType> mutationLogType = config.getMutationLogType(tr);
 		Future<Optional<bool>> incrementalBackupOnly = config.incrementalBackupOnly().get(tr);
 		co_await (success(backupRangesFuture) && success(destUidValueFuture) && success(mutationLogType) &&
 		          success(incrementalBackupOnly));
@@ -4463,7 +4479,7 @@ struct StartFullBackupTaskFunc : BackupTaskFuncBase {
 		Key destUidValue = destUidValueFuture.get();
 
 		// Start logging the mutations for the specified ranges of the tag if needed
-		if (!mutationLogType.get().present() || mutationLogType.get().get() == MutationLogType::DEFAULT) {
+		if (mutationLogType.get() == MutationLogType::DEFAULT) {
 			for (auto& backupRange : backupRanges) {
 				config.startMutationLogs(tr, backupRange, destUidValue);
 			}
@@ -8618,8 +8634,7 @@ public:
 						co_await (
 						    store(latestRestorable, getTimestampedVersion(tr, config.getLatestRestorableVersion(tr))) &&
 						    store(bc, config.backupContainer().getOrThrow(tr)) &&
-						    store(mutationLogType,
-						          config.mutationLogType().getD(tr, Snapshot::False, MutationLogType::DEFAULT)));
+						    store(mutationLogType, config.getMutationLogType(tr)));
 						bc = fileBackup::getBackupContainerWithProxy(bc);
 
 						doc.setKey("Restorable", latestRestorable.present());
@@ -8870,8 +8885,7 @@ public:
 					}
 					statusText += format("Snapshot Mode: %s\n", snapshotModeText.c_str());
 
-					MutationLogType mutationLogType =
-					    co_await config.mutationLogType().getD(tr, Snapshot::False, MutationLogType::DEFAULT);
+					MutationLogType mutationLogType = co_await config.getMutationLogType(tr);
 					statusText += format("Mutation Log Type: %s\n", mutationLogTypeToString(mutationLogType).c_str());
 
 					// Check if backup is BulkLoad compatible (has bulkdump_data/).
