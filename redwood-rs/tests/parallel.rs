@@ -192,3 +192,48 @@ fn workers_return_in_order_and_join_on_errors_and_panics() -> io::Result<()> {
     assert_eq!(shared.run(1, 0, |_, reader| reader.verify())?, [0]);
     Ok(())
 }
+
+#[test]
+fn branch_directory_uses_the_pinned_version_and_skips_damaged_siblings() -> io::Result<()> {
+    let db = Db::new("branches");
+    let mut store = Store::open(&db.0)?;
+    let key = |i: u16| i.to_be_bytes();
+    for i in 0..320 {
+        store.set(&key(i), &[i as u8; 3000])?;
+    }
+    store.commit()?;
+    // 320 one-block leaves, two branch blocks and a root. The two branch
+    // blocks fit the shared directory allowance only with the aggregate budget.
+    assert_eq!(store.snapshot().leaf_layout()?.leaves, 320);
+    assert_eq!(store.snapshot().verify()?, 323);
+    let pinned = store.snapshot().share();
+    for i in 1..=4 {
+        store.set(&key(0), &[i; 3000])?;
+        store.commit()?;
+    }
+    assert!(store.snapshot_at(0).is_err());
+    drop(store);
+    pinned.run(4, 128 << 10, |worker, s| {
+        for i in (worker as u16..320).step_by(4) {
+            assert_eq!(s.get(&key(i))?.unwrap(), [i as u8; 3000]);
+        }
+        Ok(())
+    })?;
+    drop(pinned);
+
+    // The right branch survived every update. Its payload starts after
+    // two file headers, the original leaves, the left branch and a 16-byte header.
+    let mut data = std::fs::read(&db.0)?;
+    let offset = (2 + 320 + 1) * 4096 + 16;
+    assert_eq!(data[offset], 2);
+    data[offset] ^= 1;
+    std::fs::write(&db.0, data)?;
+    let latest = Store::open(&db.0)?.snapshot().share();
+    latest.run(4, 128 << 10, |_, s| {
+        s.prefetch_ranges(&[(&key(0), &key(0)), (&key(319), &key(319))])?;
+        assert_eq!(s.get(&key(0))?.unwrap(), [4; 3000]);
+        assert_eq!(s.get(&key(319)).unwrap_err().kind(), ErrorKind::InvalidData);
+        Ok(())
+    })?;
+    Ok(())
+}

@@ -7,6 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
 
 // Second-chance eviction. Readers can retain pages after eviction.
 struct Cache {
@@ -46,7 +47,53 @@ impl Cache {
     }
 }
 
+// Scoped to one immutable root. The first reader loads small indexes
+// during its first query. Local wrappers share the underlying page data.
+pub(crate) struct Directory {
+    workers: usize,
+    budget: usize,
+    pages: OnceLock<Vec<(u64, Page)>>,
+}
+
+impl Directory {
+    pub fn new(workers: usize, budget: usize) -> Self {
+        Self {
+            workers,
+            budget,
+            pages: OnceLock::new(),
+        }
+    }
+
+    fn load(&self, root: &Page, pager: &Pager) -> Vec<(u64, Page)> {
+        if root.height < 3 || root.len() > crate::disk::GROUP_DEPTH {
+            return Vec::new();
+        }
+        let mut ids: Vec<_> = (0..root.len()).map(|i| root.child(i)).collect();
+        let blocks: usize = ids.iter().map(|&id| Pager::block_count(id)).sum();
+        if blocks > (self.budget / (8 * BLOCK)).min(crate::disk::GROUP_DEPTH) {
+            return Vec::new();
+        }
+        let mut pages = Vec::new();
+        let mut remaining = self.budget / 3;
+        pager.prefetch(&mut ids, |id, bytes| {
+            // A missing or corrupt page falls back to a normal read.
+            // Every demand read still checks the parent key interval.
+            if let Ok(p) = Page::decode(bytes.to_vec())
+                && p.height + 1 == root.height
+            {
+                let cost = p.cost() + size_of::<Page>() * self.workers;
+                if cost <= remaining {
+                    remaining -= cost;
+                    pages.push((id, p));
+                }
+            }
+        });
+        pages
+    }
+}
+
 pub struct Tree {
+    pub(crate) directory: Option<Arc<Directory>>,
     pub pager: RefCell<Pager>,
     cache: RefCell<Cache>,
 }
@@ -112,6 +159,7 @@ struct Link {
 impl Tree {
     pub fn new(pager: Pager, limit: usize) -> Self {
         Self {
+            directory: None,
             pager: RefCell::new(pager),
             cache: RefCell::new(Cache {
                 map: HashMap::new(),
@@ -121,6 +169,29 @@ impl Tree {
             }),
         }
     }
+    pub fn load_root(&self, id: u64) -> io::Result<Rc<Page>> {
+        let Some(d) = &self.directory else {
+            return self.load(id);
+        };
+        let pager = self.pager.borrow();
+        let root = Rc::new(Page::decode(pager.read(id)?)?);
+        let pages = d.pages.get_or_init(|| d.load(&root, &pager));
+        let mut cache = self.cache.borrow_mut();
+        debug_assert!(cache.map.is_empty());
+        // Install pinned pages outside the eviction clock. Only these
+        // immutable readers use this path. Charge the shared storage
+        // once across all workers, plus one local wrapper per worker.
+        let mut shared = 0;
+        for (id, page) in pages {
+            shared += page.cost() + size_of::<Page>() * d.workers;
+            cache
+                .map
+                .insert(*id, (Rc::new(page.clone()), Cell::new(false)));
+        }
+        cache.limit = cache.limit.saturating_sub(shared.div_ceil(d.workers));
+        Ok(root)
+    }
+
     pub fn load(&self, id: u64) -> io::Result<Rc<Page>> {
         self.load_from(id, || self.pager.borrow().read(id))
     }

@@ -36,7 +36,10 @@ The driver [prepares](fragmented.md#change-the-file) one file with
 239,056 live rows. Every run uses this file. Each phase opens the
 store again, checks `O_DIRECT`, and shares the same committed view
 across its workers. The writer cache budget is zero. The reader
-caches split **2 MiB total** equally. Pinned pages, I/O buffers, and
+caches share **2 MiB total**. The first query can load a small
+[shared index](../docs/parallel.md#avoid-repeated-index-reads). Cold
+timings and byte counts include that work. Workers divide the rest
+of the budget equally. Pinned pages, I/O buffers, and
 thread overhead are additional.
 
 The [example](../examples/parallel.rs) divides each workload into eight

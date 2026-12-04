@@ -53,10 +53,18 @@ The [writer](../src/lib.rs) holds a weak reference to each past version. The sto
 
 ## Choose how to run work
 
-- `SharedSnapshot::run` starts 1 to 256 scoped workers. It divides the given cache budget among them. Each callback processes its own part of the input. For example, worker 0 can scan orders below 102 and worker 1 can scan the rest. A single range call still runs on one worker.
-- If you already have threads, send a cloned handle to each one. Call `reader(cache_bytes)` once per thread to keep a local cache across calls. Set each budget yourself.
-- Workers share the open file and use explicit offsets. They can overlap I/O. They do not share decoded pages or scratch buffers. Root pages, live views, buffers and the writer's cache use additional memory.
+- `SharedSnapshot::run` starts 1 to 256 scoped workers. It charges shared branch pages to the given cache budget and divides the rest among workers. Each callback processes its own part of the input. For example, worker 0 can scan orders below 102 and worker 1 can scan the rest. A single range call still runs on one worker.
+- If you already have threads, send a cloned handle to each one. Call `reader(cache_bytes)` once per thread to keep a local cache across calls. Set each budget yourself. These independent readers do not share an index.
+- Workers share the open file and use explicit offsets. They can overlap I/O. Each worker keeps its own leaf cache and scratch buffers. Root pages, live views, buffers and the writer's cache use additional memory.
 - Read-only handles cannot publish changes. Keep the writer on its original thread. To see a later commit, obtain a new shared snapshot.
 - `run` joins all workers. It returns results in worker order or the first I/O error in that order. A worker panic propagates to the caller. Return owned values, counts or digests. The zero-copy views stay on their worker.
+
+## Avoid repeated index reads
+
+Several workers can need the same branch page to find different leaves. With a small cache per worker, each may read that branch many times. A group started by `run` can keep one copy of the index pages just below the root.
+
+On the first lookup, one worker [loads the branches](../src/tree.rs) for the group. The others wait for that step. Each worker gets a local reference to the same immutable key index and encoded data. It can then look up a branch without waiting for the other workers. A group uses only the root and file boundary of its pinned version.
+
+This step applies when there is more than one worker and the root points to branches. Their file blocks must fit within 1 MiB and one eighth of the budget. The group keeps at most one third of the budget for decoded branches and local page wrappers. Missing pages use the normal read path. The usual height and key checks still apply. The shared pages expire with the group.
 
 See the [concurrent tests](../tests/parallel.rs) for pinned versions, page reuse, file locks and worker failure.

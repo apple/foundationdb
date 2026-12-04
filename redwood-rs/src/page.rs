@@ -6,7 +6,7 @@ use crate::{
     batch::Row,
     pager::{BLOCK, PAYLOAD_SIZE},
 };
-use std::{io, rc::Rc};
+use std::{io, sync::Arc};
 
 pub const MAX_KEY: usize = 65535;
 pub const MAX_VALUE: usize = 1 << 20;
@@ -54,8 +54,8 @@ impl Index {
 #[derive(Clone)]
 pub struct Page {
     pub height: u8,
-    index: Rc<Index>,
-    pub encoded: Vec<u8>,
+    index: Arc<Index>,
+    pub encoded: Arc<Vec<u8>>,
 }
 
 fn prefix(a: &[u8], b: &[u8]) -> usize {
@@ -93,6 +93,7 @@ impl Page {
         self.index.keys.capacity()
             + std::mem::size_of::<Slot>() * self.index.slots.capacity()
             + self.encoded.capacity()
+            + size_of::<Vec<u8>>()
             + std::mem::size_of::<Self>()
             + std::mem::size_of::<Index>()
     }
@@ -125,7 +126,8 @@ impl Page {
                 return None;
             }
             let next = updated.get_or_insert_with(|| self.clone());
-            next.encoded[slot.value.start as usize..slot.value.end as usize].copy_from_slice(value);
+            Arc::make_mut(&mut next.encoded)[slot.value.start as usize..slot.value.end as usize]
+                .copy_from_slice(value);
         }
         updated
     }
@@ -203,8 +205,8 @@ impl Page {
         }
         Ok(Self {
             height,
-            index: Rc::new(index),
-            encoded,
+            index: Arc::new(index),
+            encoded: Arc::new(encoded),
         })
     }
 
@@ -264,8 +266,8 @@ impl Page {
         }
         Self {
             height,
-            index: Rc::new(index),
-            encoded: out,
+            index: Arc::new(index),
+            encoded: Arc::new(out),
         }
     }
 }
@@ -298,7 +300,7 @@ mod tests {
                 128 => assert!(branch.len() < 128 && branch.len() >= 3 * leaf.len()),
                 _ => unreachable!(),
             }
-            let p = Page::decode(branch.encoded).unwrap();
+            let p = Page::decode(Arc::unwrap_or_clone(branch.encoded)).unwrap();
             for (i, expected) in rows[..p.len()].iter().enumerate() {
                 assert_eq!(p.row(i), *expected);
             }
@@ -309,9 +311,9 @@ mod tests {
     fn same_size_overwrite_keeps_index_and_old_values() {
         let p = Page::pack(1, &[(b"a", b"one"), (b"ab", b"two")]);
         let q = p.replace(&[(b"a", b"new"), (b"ab", b"new")]).unwrap();
-        assert!(Rc::ptr_eq(&p.index, &q.index));
+        assert!(Arc::ptr_eq(&p.index, &q.index));
         assert_eq!(p.row(0).1, b"one");
-        let decoded = Page::decode(q.encoded).unwrap();
+        let decoded = Page::decode(Arc::unwrap_or_clone(q.encoded)).unwrap();
         assert_eq!(decoded.row(0).1, b"new");
         assert_eq!(decoded.row(1).1, b"new");
         assert!(p.replace(&[(b"a", b"new"), (b"ab", b"longer")]).is_none());
@@ -325,7 +327,7 @@ mod tests {
             (b"aaaaaaaaaaaaab", b"1"),
             (b"aaaaaaaaaaaaac", b"2"),
         ];
-        let mut bytes = Page::pack(1, rows).encoded;
+        let mut bytes = Arc::unwrap_or_clone(Page::pack(1, rows).encoded);
         let p = Page::decode(bytes.clone()).unwrap();
         for (i, row) in rows.iter().enumerate() {
             assert_eq!(p.row(i), *row);

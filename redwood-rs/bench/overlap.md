@@ -28,12 +28,12 @@ done
 rmdir "$work"
 ```
 
-CPU 23 runs the writer in this example. A reader count of 0 means that CPU also runs the reads. All other counts use one extra CPU per reader. The program checks each thread's CPU assignment.
+CPU 23 runs the writer in this example. A reader count of 0 means that CPU also runs the reads. All other counts use one extra CPU per reader. A coordinator thread inherits the writer's CPU and calls [`SharedSnapshot::run`](../src/parallel.rs). It waits for the reader threads to finish. It issues no queries or mutations. The program checks each thread's CPU assignment.
 
 ## Work and checks
 
 1. Create 393,216 ordered rows in a fresh file. Each key has 32 bytes and each value has 100 bytes. Close the store. Require a file of at least 32 MiB.
-2. Start the total timer, reopen with [direct I/O](../docs/direct.md) and pin the current snapshot. The writer gets a 2 MiB cache. The readers split a separate 2 MiB budget equally. These budgets exclude other allocations.
+2. Start the total timer, reopen with [direct I/O](../docs/direct.md) and pin the current snapshot. The writer gets a 2 MiB cache. The readers use a separate 2 MiB total budget. Concurrent readers can share cached branch pages within that budget. These budgets exclude other allocations.
 3. Visit 2,048 groups of 192 rows in a fixed scattered order. In each group, the writer replaces row 64 and clears rows 65 and 66. It waits for a durable commit every 256 groups. Row numbers start at zero.
 4. The readers check the original keys and values of rows 64 through 67 in each group. The total work stays at 2,048 range reads. Require at least 4 MiB of aggregate reader storage reads from `/proc/thread-self/io`.
 5. Join the readers, close the store and stop the total timer. Reopen once more and compare every surviving row with the expected value. The 4,096 deleted keys must be absent.
@@ -45,6 +45,6 @@ Every run checks both digests. The old result covers 8,192 sampled rows and has 
 - `read_s` spans the first reader's start through the last reader's finish. It includes row validation.
 - `write_s` covers the mutations and all eight commits.
 - `overlap_s` is the intersection of those two elapsed-time intervals. A concurrent run fails unless **all** reader intervals and the writer interval share some time. This measures overlapping activity, including I/O waits.
-- `total_s` includes reopen, reader setup, joining and close. It excludes initial file creation and final validation.
+- `total_s` includes reopen, coordinator and reader setup, joining and close. It excludes initial file creation and final validation.
 
 Compare median total time and writer time separately. Concurrent reads can delay commits. The example verifies correctness and overlap without requiring a speedup. Device caches are outside its control.

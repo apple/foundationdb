@@ -253,7 +253,7 @@ impl Snapshot {
         if let Some(p) = self.root.page.get() {
             return Ok(Some(p.clone()));
         }
-        let p = self.tree.load(self.root.id)?;
+        let p = self.tree.load_root(self.root.id)?;
         let _ = self.root.page.set(p.clone());
         Ok(Some(p))
     }

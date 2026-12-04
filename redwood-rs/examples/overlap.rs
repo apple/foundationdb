@@ -120,25 +120,23 @@ fn main() -> io::Result<()> {
         (writes, vec![read(&shared.reader(CACHE), 0, 1)?])
     } else {
         thread::scope(|scope| -> io::Result<_> {
-            let mut handles = Vec::new();
-            for (i, &cpu) in cpus[1..].iter().enumerate() {
-                let (shared, ready) = (&shared, &ready);
-                handles.push(scope.spawn(move || -> io::Result<Sample> {
+            // The coordinator inherits the writer's CPU and waits in run()
+            // while the writer and reader callbacks do their timed work.
+            let coordinator = scope.spawn(|| {
+                check_cpu(cpus[0])?;
+                shared.run(n, CACHE, |i, s| {
+                    let cpu = cpus[i + 1];
                     pin(cpu)?;
                     check_cpu(cpu)?;
-                    let s = shared.reader(CACHE / n);
                     ready.wait(n + 1)?;
-                    let sample = read(&s, i, n)?;
+                    let sample = read(s, i, n)?;
                     check_cpu(cpu)?;
                     Ok(sample)
-                }));
-            }
+                })
+            });
             ready.wait(n + 1)?;
             let writes = write(&mut store)?;
-            let parts = handles
-                .into_iter()
-                .map(|h| h.join().unwrap())
-                .collect::<io::Result<Vec<_>>>()?;
+            let parts = coordinator.join().unwrap()?;
             Ok((writes, parts))
         })?
     };

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::tree::Directory;
 use crate::{ReadSource, Root, Snapshot, Tree, invalid};
 use std::cell::OnceCell;
 use std::io;
@@ -47,7 +48,7 @@ impl SharedSnapshot {
     }
 
     /// Run one callback per worker, with indices starting at zero.
-    /// Divide the total reader cache budget evenly. This budget is
+    /// Share a small index and divide the remaining reader cache. This budget is
     /// additional to the writer's cache. Use 1 to 256 workers.
     ///
     /// All threads join before return. Results or the first I/O error
@@ -63,6 +64,7 @@ impl SharedSnapshot {
         }
         // A callback may wait for its peers. If a spawn fails, release
         // the gate without running any callbacks and let the scope join.
+        let directory = (workers > 1).then(|| Arc::new(Directory::new(workers, cache_bytes)));
         let gate = Mutex::new(false);
         thread::scope(|scope| {
             let mut ready = gate.lock().unwrap();
@@ -70,11 +72,14 @@ impl SharedSnapshot {
             for i in 0..workers {
                 let bytes = cache_bytes / workers + usize::from(i < cache_bytes % workers);
                 let (f, gate) = (&f, &gate);
+                let directory = directory.clone();
                 threads.push(thread::Builder::new().spawn_scoped(scope, move || {
                     if !*gate.lock().unwrap() {
                         return Err(io::Error::other("reader startup cancelled"));
                     }
-                    f(i, &self.reader(bytes))
+                    let mut reader = self.reader(bytes);
+                    Rc::get_mut(&mut reader.tree).unwrap().directory = directory;
+                    f(i, &reader)
                 })?);
             }
             *ready = true;
