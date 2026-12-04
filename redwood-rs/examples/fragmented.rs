@@ -208,7 +208,13 @@ fn main() -> io::Result<()> {
         assert_eq!(arg, "--grouped");
         true
     });
-    load(path)?;
+    let stage = std::env::var("REDWOOD_FRAGMENT_STAGE").unwrap_or_else(|_| "all".into());
+    match stage.as_str() {
+        "all" => load(path)?,
+        "prepare" if !grouped => return load(path),
+        "read" if !grouped => assert!(path.is_file()),
+        _ => panic!("invalid REDWOOD_FRAGMENT_STAGE"),
+    }
     if grouped {
         println!("GROUP,64");
     }

@@ -1,9 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Independent model and parser checks. Synthetic timings only."""
 
+import hashlib
 import io
+import os
+import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import ExitStack, redirect_stderr
+from pathlib import Path
+from unittest.mock import patch
 
 import fragmented as f
 
@@ -90,3 +95,47 @@ class FragmentedTest(unittest.TestCase):
             self.assertEqual(f.summarize(comparison, f.GROUPED), 0)
             comparison["rust"][0]["random"] = samples["random"]._replace(seconds=2)
             self.assertEqual(f.summarize(comparison, f.GROUPED), 2)
+
+    def test_closed_file_copy(self):
+        # Simulate collapse_range and filefrag on hosts without ext4.
+        with ExitStack() as stack:
+            root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            src, dst = root / "source", root / "copy"
+            data = b"A" * (256 << 10) + b"B" * (256 << 10) + b"C"
+            src.write_bytes(data)
+
+            def collapse(fd, offset, length):
+                before = dst.read_bytes()
+                self.assertEqual(before[offset : offset + length], bytes(length))
+                os.pwrite(fd, before[offset + length :], offset)
+                os.ftruncate(fd, len(before) - length)
+
+            stack.enter_context(patch("os.fdatasync", os.fsync, create=True))
+            remove = stack.enter_context(
+                patch.object(f, "collapse", side_effect=collapse)
+            )
+            counts = stack.enter_context(
+                patch.object(f, "extent_count", side_effect=(1, 32))
+            )
+            self.assertEqual(
+                f.fragment(src, dst),
+                (1, 32, len(data), hashlib.sha256(data).hexdigest()),
+            )
+            self.assertEqual(dst.read_bytes(), data)
+            counts.side_effect = None
+            counts.return_value = 1
+            with self.assertRaises(FileExistsError):
+                f.fragment(src, dst)
+            dst.unlink()
+            with self.assertRaisesRegex(ValueError, "extents"):
+                f.fragment(src, dst)
+            dst.unlink()
+
+            def corrupt_copy(fd, offset, length):
+                collapse(fd, offset, length)
+                os.pwrite(fd, b"Z", 0)
+
+            remove.side_effect = corrupt_copy
+            with self.assertRaisesRegex(ValueError, "differs"):
+                f.fragment(src, dst)
+            self.assertEqual(src.read_bytes(), data)

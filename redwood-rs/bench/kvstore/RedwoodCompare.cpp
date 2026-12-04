@@ -633,7 +633,15 @@ Future<Void> run(const std::string path, bool grouped) {
 	setServerKnob("redwood_default_page_size", KnobValueRef::create(pageSize));
 	ASSERT(SERVER_KNOBS->REDWOOD_DEFAULT_PAGE_SIZE == pageSize);
 	ASSERT(SERVER_KNOBS->REDWOOD_KVSTORE_RANGE_PREFETCH);
-	co_await load(path);
+	const char* setting = std::getenv("REDWOOD_FRAGMENT_STAGE");
+	std::string stage = setting ? setting : "all";
+	ASSERT(stage == "all" || (!grouped && (stage == "prepare" || stage == "read")));
+	if (stage != "read")
+		co_await load(path);
+	else
+		ASSERT(std::filesystem::is_regular_file(path));
+	if (stage == "prepare")
+		co_return;
 	if (grouped)
 		fmt::print("GROUP,64\n");
 	static constexpr ColdPhase phases[] = {

@@ -145,3 +145,40 @@ records the five setup phases and layout for each run. Only the three read
 phases count toward the pass rule in this mode. The full forward and reverse
 sweeps run in the default mode. Run both modes to check the whole file and
 measure each durable write phase.
+
+## Read a file with fragmented filesystem extents
+
+A scan can jump between leaf offsets even if the filesystem stores the
+entire file in one region. Use `--extents` to test the effect of splitting
+the file itself across many regions. This mode needs
+[`filefrag`](https://man7.org/linux/man-pages/man8/filefrag.8.html) on
+`PATH` and a filesystem such as ext4 that supports
+[`FALLOC_FL_COLLAPSE_RANGE`](https://man7.org/linux/man-pages/man2/fallocate.2.html).
+
+```sh
+python3 redwood-rs/bench/fragmented.py build/bin/fdbserver_kvstore_test \
+  redwood-rs/target/release/examples/fragmented "$DISK" --cpu "$CPU" \
+  --extents --pairs 6 --cpp-page-size 4096 > extents-4096.csv
+```
+
+Each engine prepares and closes its own database. Within the temporary
+directory, the driver makes a separate copy. It writes 256 KiB chunks
+with 64 KiB of padding between chunks. It syncs the file, removes the
+padding from last to first, and syncs again. It requires the same byte
+length and SHA-256 as the original, and at least 32 filesystem extents in
+the copy. It only accepts input files up to 1 GiB. Free space must cover
+both files and the temporary padding.
+
+The driver starts a fresh process to read the copy. It records
+`extents_before`, `extents_after`, `file_bytes`, and the common `sha256`
+on the `after_reopen` CSV row. These fields compare two files **within**
+one engine run. C++ and Rust have different file layouts. File sizes
+and extent counts can differ. The count covers the entire file, including
+metadata and free space. It cannot identify which device sectors served
+an individual query.
+
+All eight serial read phases count toward the pass rule. The five write
+phases prepared the original file and appear in the CSV for context.
+The copy and its checks are outside the timers. Direct I/O and the minimum
+read-byte checks still apply. Device caches may remain warm. Run
+`--grouped` separately.
