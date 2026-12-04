@@ -1,0 +1,20 @@
+# Key selectors with offsets near INT_MIN/INT_MAX and near the key count, on a database split into many small shards
+# so that residual offsets must cross shard boundaries. SelectorCorrectness checks every result against a model.
+#
+# The sharded RocksDB engine is excluded because it does not cope with this many shards.
+[configuration]
+storageEngineExcludeTypes = [5]
+
+[[knobs]]
+min_shard_bytes = 10000
+allow_large_shard = false
+shard_bytes_per_sqrt_bytes = 0
+
+[[test]]
+testTitle = 'SelectorCorrectnessExtremeOffsets'
+
+    [[test.workload]]
+    testName = 'SelectorCorrectness'
+    maxKeySpace = 40000
+    minShards = 4
+    testDuration = 5.0
