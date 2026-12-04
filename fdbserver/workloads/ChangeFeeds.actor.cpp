@@ -210,10 +210,13 @@ struct ChangeFeedsWorkload : TestWorkload {
 		}
 	}
 
-	ACTOR static Future<Void> checkStreamReadyTimeout(Database cx) {
-		state Key key = "changeFeedMarker"_sr;
+	static Future<ChangeFeedVersionUpdateReply> probeVersion(const StorageServerInterface& ss, Version version) {
+		// A reboot retires this endpoint. Let the caller restart the check on a current replica.
+		return throwErrorOr(ss.changeFeedVersionUpdate.tryGetReply(ChangeFeedVersionUpdateRequest(version)));
+	}
+
+	ACTOR static Future<Void> checkStalledReader(Database cx, Key key, Key feedID) {
 		state KeyRange range = singleKeyRange(key);
-		state Key feedID = "stalledReader"_sr;
 		wait(updateChangeFeed(cx, feedID, ChangeFeedStatus::CHANGE_FEED_CREATE, range));
 		state Transaction tr(cx);
 		state Version begin;
@@ -234,7 +237,7 @@ struct ChangeFeedsWorkload : TestWorkload {
 		}
 		ASSERT(i < loc.locations->size());
 		state StorageServerInterface ss = loc.locations->getInterface(i);
-		wait(success(ss.changeFeedVersionUpdate.getReply(ChangeFeedVersionUpdateRequest(begin))));
+		wait(success(probeVersion(ss, begin)));
 		ChangeFeedStreamRequest req;
 		req.id = deterministicRandom()->randomUniqueID();
 		req.rangeID = feedID;
@@ -244,7 +247,7 @@ struct ChangeFeedsWorkload : TestWorkload {
 		req.canReadPopped = false;
 		req.replyBufferSize = 1;
 		state ReplyPromiseStream<ChangeFeedStreamReply> stalled = ss.changeFeedStream.getReplyStream(req);
-		state Future<ErrorOr<Void>> streamError = errorOr(stalled.onError());
+		state Future<Void> streamError = stalled.onError();
 		state Version resume;
 		loop {
 			ChangeFeedStreamReply reply = waitNext(stalled.getFuture());
@@ -257,16 +260,17 @@ struct ChangeFeedsWorkload : TestWorkload {
 		state Version first = wait(writeMarker(cx, key, "first"_sr));
 		// Keep the first reply queued and unacknowledged. The second write must then block the sender.
 		while (stalled.size() == 0) {
-			wait(delay(0.01));
+			wait(delay(0.01) || streamError);
 		}
 		state Version second = wait(writeMarker(cx, key, "second"_sr));
-		ChangeFeedVersionUpdateReply pinned =
-		    wait(ss.changeFeedVersionUpdate.getReply(ChangeFeedVersionUpdateRequest(second)));
+		state ChangeFeedVersionUpdateReply pinned = wait(probeVersion(ss, second));
+		ErrorOr<Void> stopped = wait(errorOr(streamError));
+		ASSERT(stopped.isError());
+		if (stopped.getError().code() != error_code_connection_failed) {
+			throw stopped.getError();
+		}
+		ChangeFeedVersionUpdateReply released = wait(probeVersion(ss, second));
 		ASSERT(pinned.version < second);
-		ErrorOr<Void> stopped = wait(streamError);
-		ASSERT(stopped.isError() && stopped.getError().code() == error_code_connection_failed);
-		ChangeFeedVersionUpdateReply released =
-		    wait(ss.changeFeedVersionUpdate.getReply(ChangeFeedVersionUpdateRequest(second)));
 		ASSERT(released.version >= second);
 
 		Promise<Version> end;
@@ -283,6 +287,29 @@ struct ChangeFeedsWorkload : TestWorkload {
 		}
 		ASSERT(count == 2);
 		return Void();
+	}
+
+	ACTOR static Future<Void> checkStreamReadyTimeout(Database cx) {
+		state int attempt = 0;
+		loop {
+			// Check both marker versions on a fresh feed if the previous attempt lost its replica.
+			state Key key = format("changeFeedMarker%d", attempt);
+			Key feedID = StringRef(format("stalledReader%d", attempt));
+			try {
+				wait(checkStalledReader(cx, key, feedID));
+				return Void();
+			} catch (Error& e) {
+				if (e.code() != error_code_wrong_shard_server && e.code() != error_code_unknown_change_feed &&
+				    e.code() != error_code_request_maybe_delivered && e.code() != error_code_broken_promise &&
+				    e.code() != error_code_connection_failed) {
+					throw;
+				}
+				TraceEvent("ChangeFeedStreamReadyTimeoutRetry").errorUnsuppressed(e).detail("Attempt", attempt);
+				cx->invalidateCache({}, key);
+				++attempt;
+				wait(delay(CLIENT_KNOBS->WRONG_SHARD_SERVER_DELAY));
+			}
+		}
 	}
 
 	ACTOR Future<Void> changeFeedClient(Database cx, ChangeFeedsWorkload* self) {
