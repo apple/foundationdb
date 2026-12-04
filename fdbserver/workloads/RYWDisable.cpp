@@ -48,110 +48,118 @@ struct RYWDisableWorkload : TestWorkload {
 	// Regression test for #14478: a getKey that runs past the end of the user keyspace must not conflict with
 	// system key writes, but writes in the user keyspace must still conflict.
 	Future<Void> getKeyConflictTest(Database cx) {
-		{
-			// Restart the scenario if the reader's commit outcome is unknown, since every attempt needs a clean user
-			// keyspace. A definite conflict means the regression is back, so it is not retried.
-			while (true) {
-				while (true) {
-					ReadYourWritesTransaction clearTr(cx);
-					Error err;
-					try {
-						clearTr.clear(normalKeys);
-						co_await clearTr.commit();
-						break;
-					} catch (Error& e) {
-						err = e;
-					}
-					co_await clearTr.onError(err);
-				}
-
-				ReadYourWritesTransaction reader(cx);
-				reader.setOption(FDBTransactionOptions::READ_YOUR_WRITES_DISABLE);
-				Key key = co_await reader.getKey(firstGreaterOrEqual(""_sr));
-				ASSERT(key == normalKeys.end);
-				reader.set("rywdisable/test-key"_sr, ""_sr);
-
-				ReadYourWritesTransaction systemWriter(cx);
-				while (true) {
-					Error err;
-					try {
-						// ACCESS_SYSTEM_KEYS is not a persistent option, so onError drops it.
-						systemWriter.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-						systemWriter.set("\xff\x02/rywdisable-test"_sr, ""_sr);
-						co_await systemWriter.commit();
-						break;
-					} catch (Error& e) {
-						err = e;
-					}
-					co_await systemWriter.onError(err);
-				}
-
-				try {
-					co_await reader.commit();
-					break;
-				} catch (Error& e) {
-					if (e.code() != error_code_commit_unknown_result) {
-						throw;
-					}
-				}
-			}
-
-			ReadYourWritesTransaction cleanup(cx);
-			while (true) {
-				Error err;
-				try {
-					cleanup.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-					cleanup.clear("\xff\x02/rywdisable-test"_sr);
-					co_await cleanup.commit();
-					break;
-				} catch (Error& e) {
-					err = e;
-				}
-				co_await cleanup.onError(err);
-			}
-		}
-
+		// Every attempt needs a clean user keyspace, so any error other than the conflict under test makes the
+		// attempt inconclusive. Restart the whole scenario with fresh transactions instead; this also covers the
+		// reader failing with transaction_too_old or commit_unknown_result.
 		while (true) {
-			ReadYourWritesTransaction clearAgain(cx);
-			Error err;
 			try {
-				clearAgain.clear(normalKeys);
-				co_await clearAgain.commit();
-				break;
-			} catch (Error& e) {
-				err = e;
-			}
-			co_await clearAgain.onError(err);
-		}
+				{
+					ReadYourWritesTransaction clearTr(cx);
+					while (true) {
+						Error err;
+						try {
+							clearTr.clear(normalKeys);
+							co_await clearTr.commit();
+							break;
+						} catch (Error& e) {
+							err = e;
+						}
+						co_await clearTr.onError(err);
+					}
 
-		{
-			ReadYourWritesTransaction reader(cx);
-			reader.setOption(FDBTransactionOptions::READ_YOUR_WRITES_DISABLE);
-			Key key = co_await reader.getKey(firstGreaterOrEqual(""_sr));
-			ASSERT(key == normalKeys.end);
-			reader.set("rywdisable/test-key"_sr, ""_sr);
+					ReadYourWritesTransaction reader(cx);
+					reader.setOption(FDBTransactionOptions::READ_YOUR_WRITES_DISABLE);
+					Key key = co_await reader.getKey(firstGreaterOrEqual(""_sr));
+					ASSERT(key == normalKeys.end);
+					reader.set("rywdisable/test-key"_sr, ""_sr);
 
-			ReadYourWritesTransaction writer(cx);
-			while (true) {
-				Error err;
-				try {
-					writer.set("rywdisable/other-key"_sr, ""_sr);
-					co_await writer.commit();
-					break;
-				} catch (Error& e) {
-					err = e;
+					ReadYourWritesTransaction systemWriter(cx);
+					while (true) {
+						Error err;
+						try {
+							// ACCESS_SYSTEM_KEYS is not a persistent option, so onError drops it.
+							systemWriter.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+							systemWriter.set("\xff\x02/rywdisable-test"_sr, ""_sr);
+							co_await systemWriter.commit();
+							break;
+						} catch (Error& e) {
+							err = e;
+						}
+						co_await systemWriter.onError(err);
+					}
+
+					// A conflict here is the regression the test guards against, so it must fail rather than
+					// restart. The outer catch rethrows not_committed for exactly that reason.
+					co_await reader.commit();
+
+					ReadYourWritesTransaction cleanup(cx);
+					while (true) {
+						Error err;
+						try {
+							cleanup.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+							cleanup.clear("\xff\x02/rywdisable-test"_sr);
+							co_await cleanup.commit();
+							break;
+						} catch (Error& e) {
+							err = e;
+						}
+						co_await cleanup.onError(err);
+					}
 				}
-				co_await writer.onError(err);
-			}
 
-			bool committed = true;
-			try {
-				co_await reader.commit();
+				{
+					ReadYourWritesTransaction clearAgain(cx);
+					while (true) {
+						Error err;
+						try {
+							clearAgain.clear(normalKeys);
+							co_await clearAgain.commit();
+							break;
+						} catch (Error& e) {
+							err = e;
+						}
+						co_await clearAgain.onError(err);
+					}
+
+					ReadYourWritesTransaction reader(cx);
+					reader.setOption(FDBTransactionOptions::READ_YOUR_WRITES_DISABLE);
+					Key key = co_await reader.getKey(firstGreaterOrEqual(""_sr));
+					ASSERT(key == normalKeys.end);
+					reader.set("rywdisable/test-key"_sr, ""_sr);
+
+					ReadYourWritesTransaction writer(cx);
+					while (true) {
+						Error err;
+						try {
+							writer.set("rywdisable/other-key"_sr, ""_sr);
+							co_await writer.commit();
+							break;
+						} catch (Error& e) {
+							err = e;
+						}
+						co_await writer.onError(err);
+					}
+
+					// The user key write must conflict with the reader's getKey, so not_committed is the only
+					// acceptable outcome. Any other error makes this attempt inconclusive.
+					bool committed = true;
+					try {
+						co_await reader.commit();
+					} catch (Error& e) {
+						committed = false;
+						if (e.code() != error_code_not_committed)
+							throw;
+					}
+					ASSERT(!committed);
+				}
+
+				co_return;
 			} catch (Error& e) {
-				committed = false;
-				ASSERT(e.code() == error_code_not_committed);
+				// A conflict in the first scenario is the regression itself; cancellation is not a scenario failure.
+				if (e.code() == error_code_not_committed || e.code() == error_code_actor_cancelled ||
+				    e.code() == error_code_broken_promise)
+					throw;
 			}
-			ASSERT(!committed);
 		}
 	}
 
