@@ -219,15 +219,20 @@ void decodeKeyServersValue(std::map<Tag, UID> const& tag_uid,
 	}
 
 	BinaryReader rd(value, IncludeVersion());
-	rd.checkpoint();
-	int srcLen, destLen;
-	rd >> srcLen;
-	rd.readBytes(srcLen * sizeof(Tag));
-	rd >> destLen;
-	rd.rewind();
+	bool tagEncoded = false;
+	if (rd.protocolVersion().hasKeyServerValueV2() && !rd.protocolVersion().hasShardEncodeLocationMetaData()) {
+		// Early V2 writers used the same protocol version for both UIDs and tags.
+		rd.checkpoint();
+		int srcLen, destLen;
+		rd >> srcLen;
+		rd.readBytes(srcLen * sizeof(Tag));
+		rd >> destLen;
+		rd.rewind();
+		tagEncoded = value.size() ==
+		             sizeof(ProtocolVersion) + sizeof(int) + srcLen * sizeof(Tag) + sizeof(int) + destLen * sizeof(Tag);
+	}
 
-	if (value.size() !=
-	    sizeof(ProtocolVersion) + sizeof(int) + srcLen * sizeof(Tag) + sizeof(int) + destLen * sizeof(Tag)) {
+	if (!tagEncoded) {
 		rd >> src >> dest;
 		if (rd.protocolVersion().hasShardEncodeLocationMetaData()) {
 			UID srcId, destId;
@@ -1965,6 +1970,26 @@ TEST_CASE("noSim/SystemData/compat/KeyServers") {
 
 	printf("ssi serdes test complete\n");
 
+	return Void();
+}
+
+TEST_CASE("noSim/SystemData/compat/KeyServers/UidLooksLikeTags") {
+	// Bytes 6..9 of the first UID look like a destination tag count of 14.
+	// Two source tags plus 14 destination tags occupy the same space as three UIDs.
+	const std::vector<UID> src{ UID(0x000ee8dea5979eed, 0x40ab35524ed30000), UID(1ULL << 60, 0) };
+	const std::map<Tag, UID> tags{ { Tag(0, 0), src[0] }, { Tag(0, 1), src[1] } };
+	std::vector<UID> decodedSrc, decodedDest;
+	decodeKeyServersValue(tags, keyServersValue(src, {}, UID(1, 1), UID()), decodedSrc, decodedDest);
+	ASSERT(decodedSrc == src && decodedDest.empty());
+
+	const std::vector<UID> dest{ UID(2, 2) };
+	BinaryWriter legacy(IncludeVersion(ProtocolVersion::withKeyServerValue()));
+	legacy << src << dest;
+	decodeKeyServersValue(tags, legacy.toValue(), decodedSrc, decodedDest);
+	ASSERT(decodedSrc == src && decodedDest == dest);
+
+	decodeKeyServersValue(tags, keyServersValue(std::vector<Tag>{ Tag(0, 0), Tag(0, 1) }), decodedSrc, decodedDest);
+	ASSERT(decodedSrc == src && decodedDest.empty());
 	return Void();
 }
 
