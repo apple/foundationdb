@@ -145,8 +145,23 @@ public:
 	ACTOR static Future<Void> doFinishUpload(AsyncFileS3BlobStoreWrite* f, int64_t totalSize) {
 		// If there is only 1 part then it has not yet been uploaded so just write the whole file at once.
 		if (f->m_parts.size() == 1) {
-			Reference<Part> part = f->m_parts.back();
+			state Reference<Part> part = f->m_parts.back();
 			part->finalizeMD5();
+			try {
+				wait(f->m_bstore->writeEntireFileFromBuffer(
+				    f->m_bucket, f->m_object, &part->content, part->length, part->md5string));
+				return Void();
+			} catch (Error& e) {
+				// The store rejects replacing an existing object with different content. Only a file that is rewritten
+				// in place is deleted and written again. For any other file a rewrite is expected to produce identical
+				// content, so the rejection is reported as the error.
+				if (e.code() != error_code_http_precondition_failed || !f->m_allowOverwriteViaDelete) {
+					throw;
+				}
+			}
+
+			TraceEvent("BlobStoreOverwriteViaDelete").detail("Bucket", f->m_bucket).detail("Object", f->m_object);
+			wait(f->m_bstore->deleteObject(f->m_bucket, f->m_object));
 			wait(f->m_bstore->writeEntireFileFromBuffer(
 			    f->m_bucket, f->m_object, &part->content, part->length, part->md5string));
 			return Void();
@@ -168,7 +183,28 @@ public:
 
 		// No need to wait for the upload ID here because the above loop waited for all the parts and each part required
 		// the upload ID so it is ready
-		wait(f->m_bstore->finishMultiPartUpload(f->m_bucket, f->m_object, f->m_upload_id.get(), partSet, totalSize));
+		state bool overwriteRejected = false;
+		try {
+			wait(
+			    f->m_bstore->finishMultiPartUpload(f->m_bucket, f->m_object, f->m_upload_id.get(), partSet, totalSize));
+		} catch (Error& e) {
+			// As for a single-part write, only a file that is rewritten in place is deleted and completed again.
+			if (e.code() != error_code_http_precondition_failed || !f->m_allowOverwriteViaDelete) {
+				throw;
+			}
+			overwriteRejected = true;
+		}
+
+		// The rejected completion leaves the uploaded parts in place, so completing again does not resend them.
+		if (overwriteRejected) {
+			TraceEvent("BlobStoreOverwriteViaDelete")
+			    .detail("Bucket", f->m_bucket)
+			    .detail("Object", f->m_object)
+			    .detail("Multipart", true);
+			wait(f->m_bstore->deleteObject(f->m_bucket, f->m_object));
+			wait(
+			    f->m_bstore->finishMultiPartUpload(f->m_bucket, f->m_object, f->m_upload_id.get(), partSet, totalSize));
+		}
 
 		return Void();
 	}
@@ -215,6 +251,7 @@ private:
 	Reference<S3BlobStoreEndpoint> m_bstore;
 	std::string m_bucket;
 	std::string m_object;
+	bool m_allowOverwriteViaDelete;
 
 	int64_t m_cursor;
 
@@ -253,9 +290,12 @@ private:
 	}
 
 public:
-	AsyncFileS3BlobStoreWrite(Reference<S3BlobStoreEndpoint> bstore, std::string bucket, std::string object)
-	  : m_bstore(bstore), m_bucket(bucket), m_object(object), m_cursor(0),
-	    m_concurrentUploads(bstore->knobs.concurrent_writes_per_file) {
+	AsyncFileS3BlobStoreWrite(Reference<S3BlobStoreEndpoint> bstore,
+	                          std::string bucket,
+	                          std::string object,
+	                          bool allowOverwriteViaDelete = false)
+	  : m_bstore(bstore), m_bucket(bucket), m_object(object), m_allowOverwriteViaDelete(allowOverwriteViaDelete),
+	    m_cursor(0), m_concurrentUploads(bstore->knobs.concurrent_writes_per_file) {
 
 		// Add first part
 		m_parts.push_back(makeReference<Part>(1, m_bstore->knobs.multipart_min_part_size));

@@ -206,7 +206,9 @@ Future<std::vector<std::string>> BackupContainerS3BlobStore::listURLs(Reference<
 }
 
 Future<Reference<IBackupFile>> BackupContainerS3BlobStore::writeFile(const std::string& path) {
-	Reference<IAsyncFile> f = makeReference<AsyncFileS3BlobStoreWrite>(m_bstore, m_bucket, dataPath(path));
+	// The metadata under properties/ is the only data a backup deliberately rewrites in place.
+	Reference<IAsyncFile> f = makeReference<AsyncFileS3BlobStoreWrite>(
+	    m_bstore, m_bucket, dataPath(path), /*allowOverwriteViaDelete*/ StringRef(path).startsWith("properties/"_sr));
 	if (usesEncryption() && !StringRef(path).startsWith("properties/"_sr)) {
 		f = makeReference<AsyncFileEncrypted>(f, AsyncFileEncrypted::Mode::APPEND_ONLY, encryptionBlockSize);
 	}

@@ -148,7 +148,7 @@ public:
 		    enable_read_cache, read_block_size, read_ahead_blocks, read_cache_blocks_per_file,
 		    max_send_bytes_per_second, max_recv_bytes_per_second, sdk_auth, enable_object_integrity_check,
 		    global_connection_pool, max_delay_retryable_error, max_delay_connection_failed, multipart_retry_delay_ms,
-		    aws_v4_header;
+		    aws_v4_header, overwrite_via_delete, round_robin_connect;
 
 		bool set(StringRef name, int value);
 		std::string getURLParameters() const;
@@ -192,7 +192,11 @@ public:
 				"enable_object_integrity_check (or eoic) Enable integrity check on GET requests (Default: false).",
 				"global_connection_pool (or gcp)       Enable shared connection pool between all blobstore instances.",
 				"aws_v4_header (or v4)                 Set 1 to sign requests with AWS V4 or 0 for V2. Defaults to the "
-				"HTTP_REQUEST_AWS_V4_HEADER knob."
+				"HTTP_REQUEST_AWS_V4_HEADER knob.",
+				"overwrite_via_delete (or ovd)         Set 1 to delete an object and write it again when the "
+				"blobstore rejects replacing it with an HTTP 412. Defaults to 0.",
+				"round_robin_connect (or rrc)          Set 1 to make new connections cycle through the resolved "
+				"addresses instead of picking one at random (Default: 0)."
 			};
 		}
 
