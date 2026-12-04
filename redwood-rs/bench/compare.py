@@ -14,7 +14,7 @@ TIMED = ("insert", "point", "forward", "reverse", "overwrite", "mixed")
 VERIFIED = ("updated", "reopen", "limits")
 
 
-def run(engine, binary, directory, cpu):
+def run(engine, binary, directory, cpu, direct=False):
     args = (
         [
             "--seed",
@@ -30,6 +30,7 @@ def run(engine, binary, directory, cpu):
     result = subprocess.run(
         ["taskset", "-c", str(cpu), binary, *args],
         cwd=directory,
+        env=dict(os.environ, REDWOOD_COMPARE_DIRECT="1" if direct else "0"),
         capture_output=True,
         check=False,
         text=True,
@@ -38,6 +39,8 @@ def run(engine, binary, directory, cpu):
         sys.stderr.write(result.stdout + result.stderr)
         result.check_returncode()
 
+    if direct and result.stdout.splitlines().count("DIRECT,verified") != 1:
+        raise ValueError(f"{engine} did not confirm direct I/O")
     phases = {}
     for line in result.stdout.splitlines():
         if not line.startswith("COMPARE,"):
@@ -62,6 +65,9 @@ def main():
     parser.add_argument("--cpu", type=int, required=True)
     parser.add_argument("--pairs", type=int, default=6)
     parser.add_argument("--cpp-page-size", type=int, choices=(4096, 8192), default=4096)
+    parser.add_argument(
+        "--direct", action="store_true", help="require O_DIRECT for both engines"
+    )
     args = parser.parse_args()
     os.environ["REDWOOD_COMPARE_PAGE_SIZE"] = str(args.cpp_page_size)
     if args.cpu not in os.sched_getaffinity(0) or args.pairs < 1:
@@ -70,6 +76,7 @@ def main():
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(
         ["cpp_page_size", "pair", "engine", "phase", "count", "seconds", "checksum"]
+        + (["direct"] if args.direct else [])
     )
     expected = {}
     elapsed = {name: {phase: [] for phase in TIMED} for name in ("cpp", "rust")}
@@ -78,7 +85,11 @@ def main():
         for engine in order:
             with tempfile.TemporaryDirectory(dir=args.disk.resolve()) as directory:
                 phases = run(
-                    engine, getattr(args, engine).resolve(), directory, args.cpu
+                    engine,
+                    getattr(args, engine).resolve(),
+                    directory,
+                    args.cpu,
+                    args.direct,
                 )
             for phase, (count, seconds, checksum) in phases.items():
                 writer.writerow(
@@ -91,6 +102,7 @@ def main():
                         f"{seconds:.9f}",
                         checksum,
                     ]
+                    + ([1] if args.direct else [])
                 )
                 sys.stdout.flush()
                 observed = (count, checksum)

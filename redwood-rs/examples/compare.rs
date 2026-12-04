@@ -1,4 +1,7 @@
 //! Replay the same workload as bench/kvstore/RedwoodCompare.cpp.
+#[allow(dead_code)]
+mod common;
+
 use redwood::Store;
 use std::io;
 use std::time::Instant;
@@ -30,7 +33,15 @@ fn main() -> io::Result<()> {
         .nth(1)
         .expect("pass a fresh database path");
     assert!(!std::path::Path::new(&path).exists());
-    let mut store = Store::open_with_cache(&path, CACHE)?;
+    let direct = std::env::var("REDWOOD_COMPARE_DIRECT").as_deref() == Ok("1");
+    let open = || {
+        if direct {
+            Store::open_direct(&path, CACHE)
+        } else {
+            Store::open_with_cache(&path, CACHE)
+        }
+    };
+    let mut store = open()?;
     let keys: Vec<_> = (0..=COUNT as u32)
         .map(|i| {
             let mut key = [b'/'; 32];
@@ -56,6 +67,9 @@ fn main() -> io::Result<()> {
         }
     }
     report("insert", start, COUNT, 0);
+    if direct {
+        common::check_direct(path.as_ref())?;
+    }
 
     for i in (0..COUNT).step_by(BATCH) {
         let rows = store
@@ -114,7 +128,11 @@ fn main() -> io::Result<()> {
         report(if mixed { "mixed" } else { "overwrite" }, start, ops, 0);
         if mixed {
             drop(store);
-            store = Store::open_with_cache(&path, CACHE)?;
+            store = open()?;
+            if direct {
+                common::check_direct(path.as_ref())?;
+                println!("DIRECT,verified");
+            }
         }
         let mut hash = BASIS;
         let mut size = 0;

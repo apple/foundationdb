@@ -73,6 +73,10 @@ void writeNumber(uint8_t* dest, uint32_t n) {
 		dest[j] = n >> (24 - 8 * j);
 }
 
+#ifdef __linux__
+void checkDirect(const std::string& path);
+#endif
+
 Future<Void> closeStore(IKeyValueStore* store) {
 	Future<Void> closed = store->onClosed();
 	store->close();
@@ -115,6 +119,12 @@ TEST_CASE(":/redwood/performance/compare") {
 			co_await store->commit();
 	}
 	report("insert", start, count, 0);
+#ifdef __linux__
+	const char* mode = std::getenv("REDWOOD_COMPARE_DIRECT");
+	bool direct = mode && std::string(mode) == "1";
+	if (direct)
+		checkDirect(path);
+#endif
 
 	// Visit all pages before timing point and range reads.
 	for (int i = 0; i < count; i += batch) {
@@ -169,6 +179,12 @@ TEST_CASE(":/redwood/performance/compare") {
 			co_await closeStore(store);
 			store = keyValueStoreRedwoodV1(path, UID(), {}, cacheBytes);
 			co_await store->init();
+#ifdef __linux__
+			if (direct) {
+				checkDirect(path);
+				fmt::print("DIRECT,verified\n");
+			}
+#endif
 		}
 		hash = offsetBasis;
 		int size = 0;
@@ -362,4 +378,227 @@ TEST_CASE(":/redwood/performance/cold") {
 		co_await closeStore(store);
 	}
 }
+#endif
+
+#ifdef __linux__
+#include "RedwoodLayout.h"
+
+namespace fragmented {
+constexpr int groups = count / 256;
+constexpr int cache = 2 << 20;
+constexpr uint32_t missing = 1u << 28;
+constexpr uint32_t empty = 1u << 29;
+constexpr uint32_t reopened = 1u << 30;
+constexpr uint32_t overwritten = 1u << 31;
+
+// Each stripe ends with a long clear. All other groups contain a short clear.
+uint32_t tag(int i) {
+	int group = i / 256;
+	int slot = i % 256;
+	if (group % 64 >= 60)
+		return group % 64 == 60 && slot == 0 ? empty : missing;
+	if (slot >= 128 && slot < 136)
+		return slot == 128 ? empty : missing;
+	if (slot == 64 + group % 32)
+		return overwritten;
+	return slot == 224 ? reopened : 0;
+}
+
+uint64_t verify(uint64_t h, int i, Optional<ValueRef> value, int prefix = 100) {
+	uint32_t status = tag(i);
+	auto expected = coldValue(i | status);
+	ASSERT(value.present() == (status != missing));
+	if (value.present())
+		ASSERT(value.get() == refBytes(expected).substr(0, status == empty ? 0 : std::min(100, prefix)));
+	for (int j = 0; j < 4; ++j)
+		h = mix(h, expected[j]);
+	return h;
+}
+
+uint64_t writeBytes() {
+	std::ifstream io("/proc/self/io");
+	std::string field;
+	uint64_t bytes;
+	while (io >> field >> bytes) {
+		if (field == "write_bytes:")
+			return bytes;
+	}
+	throw operation_failed();
+}
+
+struct Timer {
+	uint64_t read = readBytes();
+	uint64_t written = writeBytes();
+	Clock::time_point start = Clock::now();
+
+	void finish(const char* name, int ops, int rows = 0, uint64_t hash = 0) const {
+		double seconds = elapsed(start);
+		fmt::print("FRAG,{},{},{},{:.9f},{},{},{}\n",
+		           name,
+		           ops,
+		           rows,
+		           seconds,
+		           readBytes() - read,
+		           writeBytes() - written,
+		           hash);
+	}
+};
+
+Future<Void> layout(IKeyValueStore* store, const char* stage) {
+	auto info = co_await redwoodLeafLayout(store);
+	fmt::print("LAYOUT,{},{},{},{},{}\n", stage, info.leaves, info.blocks, info.runs, info.remapped);
+}
+
+Future<IKeyValueStore*> open(const std::string& path, const char* name) {
+	auto before = readBytes();
+	auto start = Clock::now();
+	auto* store = keyValueStoreRedwoodV1(path, UID(), {}, cache);
+	co_await store->init();
+	double seconds = elapsed(start);
+	fmt::print("REOPEN,{},{:.9f},{}\n", name, seconds, readBytes() - before);
+	checkDirect(path);
+	co_return store;
+}
+
+Future<Void> load(const std::string& path) {
+	ASSERT(!std::filesystem::exists(path));
+	auto* store = keyValueStoreRedwoodV1(path, UID(), {}, cache);
+	co_await store->init();
+	Timer timer;
+	for (int i = 0; i < count; ++i) {
+		if (i % 256 != 16)
+			store->set(KeyValueRef(refBytes(coldKey(i)), refBytes(coldValue(i))));
+		if ((i + 1) % batch == 0)
+			co_await store->commit();
+	}
+	timer.finish("insert", count - groups);
+	checkDirect(path);
+	co_await layout(store, "before");
+
+	auto order = probes({ "groups", groups, 1, 256, 1 });
+	timer = Timer();
+	for (int base : order) {
+		int i = base + 16;
+		store->set(KeyValueRef(refBytes(coldKey(i)), refBytes(coldValue(i))));
+	}
+	co_await store->commit();
+	timer.finish("fill", groups);
+
+	timer = Timer();
+	for (int base : order) {
+		int i = base + 64 + (base / 256) % 32;
+		store->set(KeyValueRef(refBytes(coldKey(i)), refBytes(coldValue(i | overwritten))));
+	}
+	co_await store->commit();
+	timer.finish("overwrite", groups);
+
+	timer = Timer();
+	int n = 0;
+	for (int base : order) {
+		int group = (base / 256) % 64;
+		if (group > 60)
+			continue;
+		int begin = group == 60 ? base : base + 128;
+		int end = begin + (group == 60 ? 1024 : 8);
+		store->clear(KeyRangeRef(refBytes(coldKey(begin)), refBytes(coldKey(end))));
+		store->set(KeyValueRef(refBytes(coldKey(begin)), ValueRef()));
+		n += 2;
+	}
+	co_await store->commit();
+	timer.finish("clear", n);
+	co_await closeStore(store);
+
+	store = co_await open(path, "after_reopen");
+	timer = Timer();
+	n = 0;
+	for (int base : order) {
+		if ((base / 256) % 64 < 60) {
+			int i = base + 224;
+			store->set(KeyValueRef(refBytes(coldKey(i)), refBytes(coldValue(i | reopened))));
+			++n;
+		}
+	}
+	co_await store->commit();
+	timer.finish("after_reopen", n);
+	co_await closeStore(store);
+
+	// Inspect a recovered layout in isolation from the read phases.
+	store = keyValueStoreRedwoodV1(path, UID(), {}, cache);
+	co_await store->init();
+	checkDirect(path);
+	co_await layout(store, "after");
+	co_await closeStore(store);
+}
+
+Future<Void> query(const std::string& path, ColdPhase phase) {
+	auto starts = probes(phase);
+	std::string name(phase.name);
+	if (name == "reverse_sweep")
+		std::reverse(starts.begin(), starts.end());
+	auto* store = co_await open(path, phase.name);
+	int returned = 0;
+	uint64_t hash = offsetBasis;
+	int length = std::abs(phase.rows);
+	Timer timer;
+	for (int q = 0; q < phase.queries; ++q) {
+		int i = starts[q];
+		auto lo = coldKey(i);
+		if (length == 1) {
+			int prefix = name == "prefix" ? (q % 3 == 0 ? 0 : (q % 3 == 1 ? 4 : 128)) : 100;
+			Optional<Value> value;
+			if (name == "prefix")
+				value = co_await store->readValuePrefix(refBytes(lo), prefix);
+			else
+				value = co_await store->readValue(refBytes(lo));
+			hash = verify(hash, i, value.present() ? Optional<ValueRef>(value.get()) : Optional<ValueRef>(), prefix);
+			returned += value.present();
+		} else {
+			int bytes = name == "limited" ? 133 : 1 << 30;
+			int limit = name == "limited" && q % 2 ? -length : phase.rows;
+			auto hi = coldKey(i + length);
+			auto rows = co_await store->readRange(KeyRangeRef(refBytes(lo), refBytes(hi)), limit, bytes);
+			int seen = 0;
+			for (int j = 0; j < length && bytes > 0; ++j) {
+				int k = i + (limit < 0 ? length - 1 - j : j);
+				if (tag(k) == missing)
+					continue;
+				ASSERT(seen < rows.size() && rows[seen].key == refBytes(coldKey(k)));
+				hash = verify(hash, k, rows[seen].value);
+				bytes -= rows[seen].expectedSize();
+				++seen;
+			}
+			ASSERT(seen == rows.size() && rows.more == (seen == length || bytes <= 0));
+			returned += seen;
+		}
+	}
+	timer.finish(phase.name, phase.queries, returned, hash);
+	co_await closeStore(store);
+}
+} // namespace fragmented
+
+TEST_CASE(":/redwood/performance/fragmented") {
+	struct Restore {
+		int size = SERVER_KNOBS->REDWOOD_DEFAULT_PAGE_SIZE;
+		~Restore() { setServerKnob("redwood_default_page_size", KnobValueRef::create(size)); }
+	} restore;
+	const char* size = std::getenv("REDWOOD_COMPARE_PAGE_SIZE");
+	int pageSize = size ? std::stoi(size) : restore.size;
+	ASSERT(pageSize == 4096 || pageSize == 8192);
+	setServerKnob("redwood_default_page_size", KnobValueRef::create(pageSize));
+	ASSERT(SERVER_KNOBS->REDWOOD_DEFAULT_PAGE_SIZE == pageSize);
+	ASSERT(SERVER_KNOBS->REDWOOD_KVSTORE_RANGE_PREFETCH);
+	std::string path = params.getDataDir() + "/fragmented.redwood-v1";
+	co_await fragmented::load(path);
+	static constexpr ColdPhase phases[] = {
+		{ "point", 2048, 1, 128, 32 },   { "forward", 1024, 64, 256, 96 },         { "reverse", 1024, -64, 256, 96 },
+		{ "sweep", 256, 1024, 1024, 0 }, { "reverse_sweep", 256, -1024, 1024, 0 }, { "random", 4096, 1, 0, count },
+		{ "prefix", 16384, 1, 0, 256 },  { "limited", 1024, 64, 256, 96 },
+	};
+	for (auto phase : phases)
+		co_await fragmented::query(path, phase);
+}
+#endif
+
+#ifdef __linux__
+#include "RedwoodShapes.inc"
 #endif

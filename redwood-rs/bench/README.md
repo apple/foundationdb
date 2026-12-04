@@ -32,9 +32,27 @@ Both engines use 4 KiB pages and a 256 MiB page cache budget. Add
 The budget excludes other allocations and the OS cache. On Linux, C++ normally
 [opens an unbuffered file](https://github.com/apple/foundationdb/blob/25d8e2c080fd4403e99638bad7ae538f2c0f6023/fdbserver/kvstore/VersionedBTree.cpp#L2196-L2203)
 with [kernel asynchronous I/O](https://github.com/apple/foundationdb/blob/25d8e2c080fd4403e99638bad7ae538f2c0f6023/fdbrpc/Net2FileSystem.cpp#L322-L336).
-[Rust](../src/pager.rs) uses buffered file I/O. Both wait for durable commits.
+[Rust](../src/pager.rs) uses buffered file I/O by default. Both wait for durable commits.
 The ratio therefore includes the effects of two storage designs, runtimes and
 file formats. It does not isolate the effect of the programming language.
+
+### Require direct I/O for both engines
+
+On a filesystem that supports direct I/O, use the same build and add
+`--direct`. Each binary checks the database descriptor for `O_DIRECT`
+after loading the data and after reopening the file. These checks run
+outside the timers. The driver requires confirmation from both programs
+and adds a `direct` column with value 1 to the CSV.
+
+```sh
+python3 redwood-rs/bench/compare.py build/bin/fdbserver_kvstore_test \
+  redwood-rs/target/release/examples/compare "$DISK" --cpu "$CPU" \
+  --direct --pairs 3 --cpp-page-size 4096 > warm-direct-4096.csv
+```
+
+Repeat with `--cpp-page-size 8192` and a separate CSV. The engine caches
+still hold the data. Use the [cold](cold.md) and [fragmented](fragmented.md)
+workloads for direct reads with a smaller cache.
 
 ## Workload
 
