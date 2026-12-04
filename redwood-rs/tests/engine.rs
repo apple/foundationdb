@@ -279,9 +279,13 @@ fn speculative_reads_respect_limits_and_report_required_corruption() -> io::Resu
     std::fs::write(&db.0, &damaged)?;
     let check = |s: Store| -> io::Result<()> {
         let snap = s.snapshot();
-        let first = snap.range_ref(b"", END, 64, 1)?;
+        let first = snap.range_ref(b"", END, 64, 512)?;
         assert_eq!(first.len(), 1);
         assert!(first.more);
+        // Duplicate points, an overlapping range and a damaged leaf.
+        // A hint cannot turn the damaged leaf into a valid cache entry.
+        snap.prefetch_ranges(&[(&[1], &[1]), (&[1], &[1]), (&[0], &[6])])?;
+        assert!(snap.prefetch_ranges(&[(END, b"")]).is_err());
         let reverse = snap.range_ref(b"", END, -62, usize::MAX)?;
         assert!(reverse.iter().map(|(k, _)| k[0]).eq((2..64).rev()));
         assert!(snap.range_ref(b"", END, 2, usize::MAX).is_err());
@@ -294,5 +298,37 @@ fn speculative_reads_respect_limits_and_report_required_corruption() -> io::Resu
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     check(Store::open_direct(&db.0, 1 << 20)?)?;
+    Ok(())
+}
+
+#[test]
+fn grouped_hints_exceeding_cache_budget_keep_the_same_results() -> io::Result<()> {
+    let db = Db::new();
+    let mut s = db.open(0);
+    // Long shared keys make the decoded leaves larger than their file blocks.
+    let keys: Vec<_> = (0..400u16)
+        .map(|i| {
+            let mut k = vec![42; 1200];
+            k.extend_from_slice(&i.to_be_bytes());
+            k
+        })
+        .collect();
+    for (i, k) in keys.iter().enumerate() {
+        s.set(k, &[i as u8; 300])?;
+    }
+    s.commit()?;
+    drop(s);
+    for limit in [0, 16 << 10, 64 << 10, 1 << 20] {
+        let s = db.open(limit).snapshot();
+        let ranges: Vec<_> = keys.iter().rev().map(|k| (k.as_slice(), END)).collect();
+        s.prefetch_ranges(&ranges)?;
+        let rows = s.range_ref(b"", END, -401, usize::MAX)?;
+        assert!(!rows.more);
+        assert_eq!(rows.len(), keys.len());
+        for (i, (k, v)) in (0..keys.len()).rev().zip(rows.iter()) {
+            assert_eq!(k, keys[i]);
+            assert_eq!(v, [i as u8; 300]);
+        }
+    }
     Ok(())
 }

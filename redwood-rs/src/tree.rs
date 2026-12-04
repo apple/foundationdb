@@ -18,6 +18,10 @@ struct Cache {
 
 impl Cache {
     fn insert(&mut self, id: u64, page: Rc<Page>) {
+        self.insert_for(id, page, |_| false);
+    }
+
+    fn insert_for(&mut self, id: u64, page: Rc<Page>, requested: impl Fn(u64) -> bool) {
         if let Some((old, _)) = self.map.get(&id) {
             self.used -= old.cost();
         } else {
@@ -25,9 +29,13 @@ impl Cache {
         }
         self.used += page.cost();
         self.map.insert(id, (page, Cell::new(false)));
+        // Prefer the current read group for two clock passes. If the
+        // group itself exceeds the budget, evict normally.
+        let mut protected = self.clock.len() * 2;
         while self.used > self.limit {
             let victim = self.clock.pop_front().unwrap();
-            if self.map[&victim].1.replace(false) {
+            protected = protected.saturating_sub(1);
+            if self.map[&victim].1.replace(false) || (protected > 0 && requested(victim)) {
                 self.clock.push_back(victim);
             } else {
                 self.used -= self.map.remove(&victim).unwrap().0.cost();
@@ -204,6 +212,80 @@ impl Tree {
             parent,
             (0..max.min(PREFETCH_BLOCKS)).map(|j| if reverse { i - j } else { i + j }),
         );
+    }
+
+    // Visit one level at a time. Merge the requests for a shared child,
+    // but keep their separate key bounds when descending into that page.
+    // Bound both the number of links and the bytes of speculative I/O.
+    pub fn prefetch_ranges(&self, root: &Page, ranges: &[Row<'_>]) {
+        let budget = self.cache.borrow().limit;
+        let limit = (budget / (2 * BLOCK)).min(256);
+        if root.height == 1 || limit < 2 {
+            return;
+        }
+        fn collect<'a>(p: &Page, range: Row<'a>, out: &mut Vec<(u64, Row<'a>)>, limit: usize) {
+            let (begin, end) = range;
+            let first = p.route(begin);
+            let last = if begin == end {
+                first + 1
+            } else {
+                p.bound(end, false)
+            };
+            for i in (first..last).take(limit - out.len()) {
+                out.push((p.child(i), range));
+            }
+        }
+        let mut requests = Vec::new();
+        for &range in ranges.iter().take(limit) {
+            collect(root, range, &mut requests, limit);
+        }
+        let mut seen = HashSet::new();
+        for height in (1..root.height).rev() {
+            let mut missing = Vec::new();
+            let mut blocks = limit;
+            {
+                let cache = self.cache.borrow();
+                for &(id, _) in &requests {
+                    if !seen.insert(id) {
+                        continue;
+                    }
+                    if let Some((_, bit)) = cache.map.get(&id) {
+                        bit.set(true);
+                    } else if Pager::block_count(id) <= blocks {
+                        blocks -= Pager::block_count(id);
+                        missing.push(id);
+                    }
+                }
+            }
+            // Each transfer accepts up to 64 offsets. All offsets combined
+            // fit in the read buffer.
+            for ids in missing.chunks_mut(crate::disk::DEPTH) {
+                self.pager.borrow().prefetch(ids, |id, bytes| {
+                    if let Ok(p) = Page::decode(bytes.to_vec())
+                        && p.height == height
+                        && p.cost() <= budget
+                    {
+                        self.cache
+                            .borrow_mut()
+                            .insert_for(id, Rc::new(p), |k| seen.contains(&k));
+                    }
+                });
+            }
+            if height == 1 {
+                break;
+            }
+            let mut next = Vec::new();
+            for (id, range) in requests {
+                // Never force a read of an evicted or damaged speculative
+                // page. The regular walk still checks inherited bounds.
+                if let Some((p, _)) = self.cache.borrow().map.get(&id)
+                    && p.height == height
+                {
+                    collect(p, range, &mut next, limit);
+                }
+            }
+            requests = next;
+        }
     }
 
     pub fn apply(&self, root: u64, c: Changes<'_>) -> io::Result<u64> {

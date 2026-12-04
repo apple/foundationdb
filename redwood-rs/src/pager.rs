@@ -474,7 +474,7 @@ impl Pager {
     /// Failure keeps the page out of cache. A required demand read reports
     /// the error. Never serve data from an unverified speculative read.
     pub(crate) fn prefetch(&self, ids: &mut [u64], mut visit: impl FnMut(u64, &[u8])) {
-        if !(2..=crate::disk::DEPTH).contains(&ids.len()) {
+        if !(1..=crate::disk::DEPTH).contains(&ids.len()) {
             return;
         }
         ids.sort_unstable_by_key(|&id| start(id));

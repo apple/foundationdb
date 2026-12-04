@@ -530,6 +530,22 @@ Future<Void> load(const std::string& path) {
 	co_await closeStore(store);
 }
 
+int checkRange(uint64_t& hash, int i, int limit, int bytes, const RangeResult& rows) {
+	int length = std::abs(limit);
+	int seen = 0;
+	for (int j = 0; j < length && bytes > 0; ++j) {
+		int k = i + (limit < 0 ? length - 1 - j : j);
+		if (tag(k) == missing)
+			continue;
+		ASSERT(seen < rows.size() && rows[seen].key == refBytes(coldKey(k)));
+		hash = verify(hash, k, rows[seen].value);
+		bytes -= rows[seen].expectedSize();
+		++seen;
+	}
+	ASSERT(seen == rows.size() && rows.more == (seen == length || bytes <= 0));
+	return seen;
+}
+
 Future<Void> query(const std::string& path, ColdPhase phase) {
 	auto starts = probes(phase);
 	std::string name(phase.name);
@@ -557,26 +573,56 @@ Future<Void> query(const std::string& path, ColdPhase phase) {
 			int limit = name == "limited" && q % 2 ? -length : phase.rows;
 			auto hi = coldKey(i + length);
 			auto rows = co_await store->readRange(KeyRangeRef(refBytes(lo), refBytes(hi)), limit, bytes);
-			int seen = 0;
-			for (int j = 0; j < length && bytes > 0; ++j) {
-				int k = i + (limit < 0 ? length - 1 - j : j);
-				if (tag(k) == missing)
-					continue;
-				ASSERT(seen < rows.size() && rows[seen].key == refBytes(coldKey(k)));
-				hash = verify(hash, k, rows[seen].value);
-				bytes -= rows[seen].expectedSize();
-				++seen;
-			}
-			ASSERT(seen == rows.size() && rows.more == (seen == length || bytes <= 0));
-			returned += seen;
+			returned += checkRange(hash, i, limit, bytes, rows);
 		}
 	}
 	timer.finish(phase.name, phase.queries, returned, hash);
 	co_await closeStore(store);
 }
-} // namespace fragmented
 
-TEST_CASE(":/redwood/performance/fragmented") {
+Future<Void> groupedQuery(const std::string& path, ColdPhase phase) {
+	constexpr int depth = 64;
+	ASSERT(phase.queries % depth == 0);
+	auto starts = probes(phase);
+	auto* store = co_await open(path, phase.name);
+	int length = std::abs(phase.rows);
+	int returned = 0;
+	uint64_t hash = offsetBasis;
+	Timer timer;
+	for (int base = 0; base < phase.queries; base += depth) {
+		std::array<std::array<uint8_t, 32>, depth> lo, hi;
+		// Keep keys and futures alive until all requests in this group finish.
+		// Launch all requests before the first wait. Check in submission order.
+		if (length == 1) {
+			std::array<Future<Optional<Value>>, depth> results;
+			for (int j = 0; j < depth; ++j) {
+				lo[j] = coldKey(starts[base + j]);
+				results[j] = store->readValue(refBytes(lo[j]));
+			}
+			for (int j = 0; j < depth; ++j) {
+				auto value = co_await results[j];
+				hash = verify(
+				    hash, starts[base + j], value.present() ? Optional<ValueRef>(value.get()) : Optional<ValueRef>());
+				returned += value.present();
+			}
+		} else {
+			std::array<Future<RangeResult>, depth> results;
+			for (int j = 0; j < depth; ++j) {
+				lo[j] = coldKey(starts[base + j]);
+				hi[j] = coldKey(starts[base + j] + length);
+				results[j] = store->readRange(KeyRangeRef(refBytes(lo[j]), refBytes(hi[j])), phase.rows);
+			}
+			for (int j = 0; j < depth; ++j) {
+				auto rows = co_await results[j];
+				returned += checkRange(hash, starts[base + j], phase.rows, 1 << 30, rows);
+			}
+		}
+	}
+	timer.finish(phase.name, phase.queries, returned, hash);
+	co_await closeStore(store);
+}
+
+Future<Void> run(const std::string path, bool grouped) {
 	struct Restore {
 		int size = SERVER_KNOBS->REDWOOD_DEFAULT_PAGE_SIZE;
 		~Restore() { setServerKnob("redwood_default_page_size", KnobValueRef::create(size)); }
@@ -587,15 +633,32 @@ TEST_CASE(":/redwood/performance/fragmented") {
 	setServerKnob("redwood_default_page_size", KnobValueRef::create(pageSize));
 	ASSERT(SERVER_KNOBS->REDWOOD_DEFAULT_PAGE_SIZE == pageSize);
 	ASSERT(SERVER_KNOBS->REDWOOD_KVSTORE_RANGE_PREFETCH);
-	std::string path = params.getDataDir() + "/fragmented.redwood-v1";
-	co_await fragmented::load(path);
+	co_await load(path);
+	if (grouped)
+		fmt::print("GROUP,64\n");
 	static constexpr ColdPhase phases[] = {
 		{ "point", 2048, 1, 128, 32 },   { "forward", 1024, 64, 256, 96 },         { "reverse", 1024, -64, 256, 96 },
 		{ "sweep", 256, 1024, 1024, 0 }, { "reverse_sweep", 256, -1024, 1024, 0 }, { "random", 4096, 1, 0, count },
 		{ "prefix", 16384, 1, 0, 256 },  { "limited", 1024, 64, 256, 96 },
 	};
-	for (auto phase : phases)
-		co_await fragmented::query(path, phase);
+	for (auto phase : phases) {
+		if (!grouped) {
+			co_await query(path, phase);
+		} else {
+			std::string name(phase.name);
+			if (name == "random" || name == "forward" || name == "reverse")
+				co_await groupedQuery(path, phase);
+		}
+	}
+}
+} // namespace fragmented
+
+TEST_CASE(":/redwood/performance/fragmented") {
+	co_await fragmented::run(params.getDataDir() + "/fragmented.redwood-v1", false);
+}
+
+TEST_CASE(":/redwood/performance/grouped") {
+	co_await fragmented::run(params.getDataDir() + "/grouped.redwood-v1", true);
 }
 #endif
 

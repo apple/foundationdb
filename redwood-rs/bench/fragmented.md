@@ -117,3 +117,31 @@ There is one outstanding application request. The engines may issue several
 I/O requests for it. The results include scheduling, file layout, and
 recovery costs on this filesystem. They do not measure background cleanup
 over a long production workload.
+
+## Submit 64 reads together on one CPU
+
+Use `--grouped` with the same builds to measure a batch of independent
+requests. This matches the [default number of concurrent scans and seeks](https://github.com/apple/foundationdb/blob/25d8e2c080fd4403e99638bad7ae538f2c0f6023/fdbserver/kvstore/VersionedBTree.cpp#L11016-L11017)
+in Redwood’s C++ set test. That test [runs separate loops](https://github.com/apple/foundationdb/blob/25d8e2c080fd4403e99638bad7ae538f2c0f6023/fdbserver/kvstore/VersionedBTree.cpp#L11144-L11163).
+Here the next group starts only after both the reads and the checks for the
+previous group finish.
+
+```sh
+python3 redwood-rs/bench/fragmented.py build/bin/fdbserver_kvstore_test \
+  redwood-rs/target/release/examples/fragmented "$DISK" --cpu "$CPU" \
+  --grouped --pairs 6 --cpp-page-size 4096 > grouped-4096.csv
+```
+
+The three measured phases are `forward`, `reverse`, and `random`. They
+use the same file preparation, probes, result checks, I/O thresholds, and
+checksums as the default mode. C++ submits 64 requests before it waits for
+any result. Rust passes the 64 requests to `Snapshot::prefetch_ranges`
+and then reads the results. Both programs check results in submission
+order. The timer includes all prefetch work and waits. The test limits
+application requests per group. The device queue depth can differ.
+
+The driver adds `group_size` to the CSV. Six pairs yield 96 rows. It
+records the five setup phases and layout for each run. Only the three read
+phases count toward the pass rule in this mode. The full forward and reverse
+sweeps run in the default mode. Run both modes to check the whole file and
+measure each durable write phase.

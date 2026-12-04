@@ -257,6 +257,22 @@ impl Snapshot {
         Ok(tree::live_pages(&self.tree.pager.borrow(), self.root.id, None)?.len())
     }
 
+    /// Hint that the next reads will cover these half-open key ranges.
+    /// Equal bounds request a single key. One thread batches missing
+    /// pages across requests. The cache may omit or evict pages. Call the
+    /// normal read methods to get results and check for I/O errors.
+    pub fn prefetch_ranges(&self, ranges: &[(&[u8], &[u8])]) -> io::Result<()> {
+        for &(begin, end) in ranges {
+            check_range(begin, end)?;
+        }
+        if !ranges.is_empty()
+            && let Some(root) = self.top()?
+        {
+            self.tree.prefetch_ranges(&root, ranges);
+        }
+        Ok(())
+    }
+
     pub fn get_ref(&self, key: &[u8]) -> io::Result<Option<Value>> {
         let Some(root) = self.top()? else {
             return Ok(None);

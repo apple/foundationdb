@@ -159,14 +159,65 @@ fn query(path: &Path, phase: Phase) -> io::Result<()> {
     timer.finish(name, queries, count, hash)
 }
 
+fn grouped_query(path: &Path, phase: Phase) -> io::Result<()> {
+    const DEPTH: usize = 64;
+    let (name, queries, width, _, _) = phase;
+    assert_eq!(queries % DEPTH, 0);
+    let ids = starts(phase);
+    let store = reopen(path, name)?;
+    let mut hash = BASIS;
+    let mut count = 0;
+    let timer = Timer::new()?;
+    for group in ids.as_chunks::<DEPTH>().0 {
+        let s = store.snapshot();
+        let bounds: [_; DEPTH] = std::array::from_fn(|j| {
+            let i = group[j];
+            let lo = key(i);
+            let hi = if width == 1 {
+                lo
+            } else {
+                key(i + width.unsigned_abs() as usize)
+            };
+            (lo, hi)
+        });
+        let ranges: [_; DEPTH] =
+            std::array::from_fn(|j| (bounds[j].0.as_slice(), bounds[j].1.as_slice()));
+        s.prefetch_ranges(&ranges)?;
+        for (&i, (lo, hi)) in group.iter().zip(ranges) {
+            if width == 1 {
+                let v = s.get_ref(lo)?;
+                hash = verify(hash, i, v.as_deref(), 100);
+                count += usize::from(v.is_some());
+            } else {
+                let rows = s.range_ref(lo, hi, width, 1 << 30)?;
+                let (n, h) = verify_scan(hash, i, width, 1 << 30, rows.iter(), rows.more);
+                count += n;
+                hash = h;
+            }
+        }
+    }
+    timer.finish(name, queries, count, hash)
+}
+
 fn main() -> io::Result<()> {
     let path = std::env::args_os()
         .nth(1)
         .expect("pass a fresh database path");
     let path = Path::new(&path);
+    let grouped = std::env::args_os().nth(2).is_some_and(|arg| {
+        assert_eq!(arg, "--grouped");
+        true
+    });
     load(path)?;
+    if grouped {
+        println!("GROUP,64");
+    }
     for phase in PHASES {
-        query(path, phase)?;
+        if !grouped {
+            query(path, phase)?;
+        } else if matches!(phase.0, "random" | "forward" | "reverse") {
+            grouped_query(path, phase)?;
+        }
     }
     Ok(())
 }

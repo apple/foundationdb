@@ -69,3 +69,24 @@ class FragmentedTest(unittest.TestCase):
                 seconds=1.01
             )
             self.assertEqual(f.summarize(comparison, self.expected), 2)
+
+    def test_groups_of_64_preserve_the_original_read_results(self):
+        expected = f.expected_results(grouped=True)
+        for phase in f.GROUPED:
+            self.assertEqual(expected[phase], self.expected[phase])
+            self.assertEqual(expected[phase][0] % 64, 0)
+        output = "\n".join(
+            line
+            for line in self.output.splitlines()
+            if line.startswith("LAYOUT,") or line.split(",")[1] in expected
+        )
+        for marker in ("", "GROUP,32\n", "GROUP,64\nGROUP,64\n"):
+            with self.assertRaises(ValueError):
+                f.parse(marker + output, expected, grouped=True)
+        samples, _ = f.parse("GROUP,64\n" + output, expected, grouped=True)
+        comparison = {"cpp": [samples], "rust": [samples.copy()]}
+        comparison["rust"][0]["insert"] = samples["insert"]._replace(seconds=3)
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(f.summarize(comparison, f.GROUPED), 0)
+            comparison["rust"][0]["random"] = samples["random"]._replace(seconds=2)
+            self.assertEqual(f.summarize(comparison, f.GROUPED), 2)

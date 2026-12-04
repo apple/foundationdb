@@ -12,6 +12,7 @@ from pathlib import Path
 from statistics import median
 from typing import NamedTuple
 
+GROUPED = ("forward", "reverse", "random")
 COUNT = 1 << 18
 GROUPS = COUNT // 256
 WRITES = {
@@ -73,11 +74,13 @@ def probes(name):
         yield reversed(rows) if width < 0 or (name == "limited" and q % 2) else rows
 
 
-def expected_results():
+def expected_results(grouped=False):
     """Expected counts, checksum, and minimum storage reads/writes per phase."""
     expected = {p: (n, 0, 0, 0, 4096) for p, n in WRITES.items()}
     data = model()
     for name, (queries, width, _, _) in READS.items():
+        if grouped and name not in GROUPED:
+            continue
         count = payload = 0
         h = 14695981039346656037
         for query in probes(name):
@@ -126,7 +129,10 @@ def positive_time(field):
     return seconds
 
 
-def parse(output, expected):
+def parse(output, expected, grouped=False):
+    markers = [line for line in output.splitlines() if line.startswith("GROUP,")]
+    if markers != (["GROUP,64"] if grouped else []):
+        raise ValueError(f"Unexpected request group size: {markers}")
     samples, opens, layouts = {}, {}, {}
     for line in output.splitlines():
         if line.startswith("LAYOUT,"):
@@ -167,7 +173,7 @@ def parse(output, expected):
             samples[phase] = s
     if (
         set(samples) != set(expected)
-        or set(opens) != set(READS) | {"after_reopen"}
+        or set(opens) != set(GROUPED if grouped else READS) | {"after_reopen"}
         or set(layouts) != {"before", "after"}
     ):
         raise ValueError("Missing or unexpected measurement")
@@ -207,6 +213,11 @@ def main():
     parser.add_argument("--cpu", type=int, required=True)
     parser.add_argument("--pairs", type=int, default=6)
     parser.add_argument("--cpp-page-size", type=int, choices=(4096, 8192), default=4096)
+    parser.add_argument(
+        "--grouped",
+        action="store_true",
+        help="measure batches of 64 independent cold reads",
+    )
     args = parser.parse_args()
     if (
         sys.platform != "linux"
@@ -215,7 +226,7 @@ def main():
     ):
         parser.error("Select Linux, an allowed CPU and a positive number of pairs")
 
-    expected = expected_results()
+    expected = expected_results(args.grouped)
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(
         [
@@ -230,6 +241,7 @@ def main():
             "runs",
             "remapped",
         ]
+        + (["group_size"] if args.grouped else [])
     )
     samples = {"cpp": [], "rust": []}
     for pair in range(args.pairs):
@@ -243,10 +255,15 @@ def main():
                         "--data-dir",
                         str(Path(d) / "data"),
                         "--filter",
-                        ":/redwood/performance/fragmented",
+                        (
+                            ":/redwood/performance/grouped"
+                            if args.grouped
+                            else ":/redwood/performance/fragmented"
+                        ),
                     ]
                     if engine == "cpp"
                     else [str(Path(d) / "store")]
+                    + (["--grouped"] if args.grouped else [])
                 )
                 result = subprocess.run(
                     [
@@ -267,7 +284,7 @@ def main():
                 if result.returncode:
                     sys.stderr.write(result.stdout + result.stderr)
                     result.check_returncode()
-                data, layouts = parse(result.stdout, expected)
+                data, layouts = parse(result.stdout, expected, args.grouped)
             samples[engine].append(data)
             for phase, sample in data.items():
                 writer.writerow(
@@ -280,9 +297,10 @@ def main():
                         *sample,
                         *layouts.get(phase, ("",) * 4),
                     ]
+                    + ([64 if phase in GROUPED else 1] if args.grouped else [])
                 )
             sys.stdout.flush()
-    return summarize(samples, expected)
+    return summarize(samples, GROUPED if args.grouped else expected)
 
 
 if __name__ == "__main__":
