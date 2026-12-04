@@ -851,6 +851,19 @@ Future<Void> abortBulkLoadRestore(Database cx, RestoreConfig restore, std::strin
 	}
 }
 
+// Progress of the bulkdump job running for this backup. The cluster runs one bulkdump job at a time, so the job in
+// flight may be another backup's or an operator's, and reporting it as this backup's snapshot would be wrong.
+Future<Optional<BulkDumpProgress>> getBulkDumpProgressOfBackup(Database cx, UID backupUid) {
+	Optional<BulkDumpProgress> progress = co_await getBulkDumpProgress(cx);
+	if (progress.present()) {
+		Optional<BulkDumpOwnerInfo> owner = co_await getBulkDumpOwner(cx, progress.get().jobId);
+		if (!owner.present() || owner.get().ownerType != "backup" || owner.get().ownerUID != backupUid) {
+			co_return Optional<BulkDumpProgress>();
+		}
+	}
+	co_return progress;
+}
+
 // Monitor BulkLoad job completion and update restore progress counters
 // restoreUid is used to update the RestoreConfig progress
 //
@@ -8637,6 +8650,9 @@ public:
 						doc.setKey("MutationLogType", mutationLogTypeToString(mutationLogType));
 					}
 
+					Optional<int> snapshotModeOpt = co_await config.snapshotMode().get(tr);
+					int snapshotModeValue = snapshotModeOpt.present() ? snapshotModeOpt.get() : 0;
+
 					if (backupState == EBackupState::STATE_RUNNING_DIFFERENTIAL ||
 					    backupState == EBackupState::STATE_RUNNING) {
 						int64_t snapshotInterval{ 0 };
@@ -8701,12 +8717,14 @@ public:
 							snapshot.setKey("LastDispatch", dispatchDoc);
 						}
 
-						doc.setKey("CurrentSnapshot", snapshot);
+						// These fields belong to the rangefile snapshot loop; a bulkdump-only backup never updates
+						// them, so they would read as a snapshot stuck at its start.
+						if (snapshotModeValue != 1) {
+							doc.setKey("CurrentSnapshot", snapshot);
+						}
 					}
 
 					// Add snapshot mode information
-					Optional<int> snapshotModeOpt = co_await config.snapshotMode().get(tr);
-					int snapshotModeValue = snapshotModeOpt.present() ? snapshotModeOpt.get() : 0;
 					std::string snapshotModeText;
 					switch (snapshotModeValue) {
 					case 0:
@@ -8733,7 +8751,8 @@ public:
 
 					// If using bulkdump mode, get bulkdump progress
 					if (snapshotModeValue == 1 || snapshotModeValue == 2) {
-						Optional<BulkDumpProgress> bulkDumpProgressOpt = co_await getBulkDumpProgress(cx);
+						Optional<BulkDumpProgress> bulkDumpProgressOpt =
+						    co_await getBulkDumpProgressOfBackup(cx, config.getUid());
 						if (bulkDumpProgressOpt.present()) {
 							BulkDumpProgress bdProgress = bulkDumpProgressOpt.get();
 							JsonBuilderObject bdDoc;
@@ -8919,7 +8938,8 @@ public:
 						          timeKeeperEpochsFromVersion(snapshotTargetEndVersion, tr)));
 
 						if (showBulkDump) {
-							Optional<BulkDumpProgress> bulkDumpProgressOpt = co_await getBulkDumpProgress(cx);
+							Optional<BulkDumpProgress> bulkDumpProgressOpt =
+							    co_await getBulkDumpProgressOfBackup(cx, uidAndAbortedFlag.get().first);
 							statusText += "\nBulkDump Snapshot:\n";
 							if (bulkDumpProgressOpt.present()) {
 								BulkDumpProgress bdProgress = bulkDumpProgressOpt.get();
