@@ -18,10 +18,10 @@ struct Cache {
 
 impl Cache {
     fn insert(&mut self, id: u64, page: Rc<Page>) {
-        self.insert_for(id, page, |_| false);
+        self.insert_for(id, page, |_, _| false);
     }
 
-    fn insert_for(&mut self, id: u64, page: Rc<Page>, requested: impl Fn(u64) -> bool) {
+    fn insert_for(&mut self, id: u64, page: Rc<Page>, requested: impl Fn(u64, &Page) -> bool) {
         if let Some((old, _)) = self.map.get(&id) {
             self.used -= old.cost();
         } else {
@@ -35,7 +35,9 @@ impl Cache {
         while self.used > self.limit {
             let victim = self.clock.pop_front().unwrap();
             protected = protected.saturating_sub(1);
-            if self.map[&victim].1.replace(false) || (protected > 0 && requested(victim)) {
+            if self.map[&victim].1.replace(false)
+                || (protected > 0 && requested(victim, &self.map[&victim].0))
+            {
                 self.clock.push_back(victim);
             } else {
                 self.used -= self.map.remove(&victim).unwrap().0.cost();
@@ -219,7 +221,7 @@ impl Tree {
     // Bound both the number of links and the bytes of speculative I/O.
     pub fn prefetch_ranges(&self, root: &Page, ranges: &[Row<'_>]) {
         let budget = self.cache.borrow().limit;
-        let limit = (budget / (2 * BLOCK)).min(256);
+        let limit = (budget / (2 * BLOCK)).min(crate::disk::GROUP_DEPTH);
         if root.height == 1 || limit < 2 {
             return;
         }
@@ -234,6 +236,19 @@ impl Tree {
             for i in (first..last).take(limit - out.len()) {
                 out.push((p.child(i), range));
             }
+        }
+        // A small directory of leaf links is useful across many groups.
+        // Read it together on the first large batch. Limit the encoded
+        // size to one eighth of the cache to leave room for decoded keys.
+        if root.height == 3
+            && ranges.len() >= root.len()
+            && root.len() <= crate::disk::DEPTH
+            && (0..root.len())
+                .map(|i| Pager::block_count(root.child(i)))
+                .sum::<usize>()
+                <= limit / 4
+        {
+            self.prefetch_children(&self.pager.borrow(), root, 0..root.len());
         }
         let mut requests = Vec::new();
         for &range in ranges.iter().take(limit) {
@@ -257,17 +272,17 @@ impl Tree {
                     }
                 }
             }
-            // Each transfer accepts up to 64 offsets. All offsets combined
-            // fit in the read buffer.
-            for ids in missing.chunks_mut(crate::disk::DEPTH) {
-                self.pager.borrow().prefetch(ids, |id, bytes| {
+            // Sort all the missing pages together so adjacent blocks
+            // from different queries can share a single read.
+            if !missing.is_empty() {
+                self.pager.borrow().prefetch(&mut missing, |id, bytes| {
                     if let Ok(p) = Page::decode(bytes.to_vec())
                         && p.height == height
                         && p.cost() <= budget
                     {
                         self.cache
                             .borrow_mut()
-                            .insert_for(id, Rc::new(p), |k| seen.contains(&k));
+                            .insert_for(id, Rc::new(p), |k, p| p.height > 1 || seen.contains(&k));
                     }
                 });
             }

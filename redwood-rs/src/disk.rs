@@ -5,6 +5,8 @@
 use std::{fs::File, io, os::unix::fs::FileExt};
 
 pub(crate) const DEPTH: usize = 64;
+// A group of independent requests can cover more pages than one scan.
+pub(crate) const GROUP_DEPTH: usize = 256;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Run {
@@ -134,10 +136,24 @@ mod linux {
             runs: &[Run],
             write: bool,
         ) -> io::Result<()> {
-            assert!(runs.len() <= DEPTH);
-            let mut requests = [Request::default(); DEPTH];
-            let mut events = [Event::default(); DEPTH];
-            let mut ptrs = [ptr::null_mut(); DEPTH];
+            if runs.len() > DEPTH {
+                self.batch::<GROUP_DEPTH>(file, buf, runs, write)
+            } else {
+                self.batch::<DEPTH>(file, buf, runs, write)
+            }
+        }
+
+        fn batch<const N: usize>(
+            &mut self,
+            file: &File,
+            buf: &mut [u8],
+            runs: &[Run],
+            write: bool,
+        ) -> io::Result<()> {
+            assert!(runs.len() <= N);
+            let mut requests = [Request::default(); N];
+            let mut events = [Event::default(); N];
+            let mut ptrs = [ptr::null_mut(); N];
             let mut remaining = buf;
             for (i, r) in runs.iter().enumerate() {
                 // split_at_mut checks the lengths and prevents aliasing between
@@ -180,10 +196,12 @@ mod linux {
                 if n == 0 {
                     return Err(io::Error::other("empty AIO submission"));
                 }
-                // A short submission accepts only the first n requests.
+                // The queue guarantees room for DEPTH requests. For a
+                // larger group, drain the accepted prefix and resubmit
+                // the rest if the kernel returns a short submission.
                 let mut left = n as usize;
                 while left > 0 {
-                    // SAFETY: left <= n <= DEPTH. The kernel writes at most
+                    // SAFETY: left <= n <= N. The kernel writes at most
                     // left events. A null timeout waits for completion.
                     let got = unsafe {
                         syscall(

@@ -99,6 +99,12 @@ Each scan group contains up to 32 missing leaves under one parent. Each leaf can
 
 A scan can reach a limit before it needs the last leaf in a group. If an early read fails, the scan loads any required page normally and reports errors from that read. Damage to a leaf outside the result need not fail a limited scan. [Regression tests](../tests/engine.rs) cover both cases.
 
+### Prepare a group of independent reads
+
+Call `Snapshot::prefetch_ranges` with pairs of lower and upper keys. Equal keys request a point. Other pairs cover a half-open range. For example, `(b"A", b"D")` covers A through C for single-letter keys. Read the values with the usual snapshot methods.
+
+The [tree](../src/tree.rs) walks one level at a time. It skips duplicate requests for the same page. Each level can fetch up to 256 blocks and use up to half the cache budget in file bytes. With a small index and a large group, it can first fetch the whole level above the leaves. During the group, the cache gives index pages and requested leaves priority. The budget still applies. The hint can omit pages or fetch pages the caller never uses. Normal reads check child bounds and report errors.
+
 ## Filesystem assumptions
 
 Use a local Unix filesystem that supports exclusive advisory file locks, hard links, positional reads and writes, and file and directory sync. The device must honor sync requests. Other programs must respect the lock and keep the file and its directory in place.
