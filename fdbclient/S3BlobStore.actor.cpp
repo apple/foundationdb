@@ -131,6 +131,7 @@ S3BlobStoreEndpoint::BlobKnobs::BlobKnobs() {
 	enable_object_integrity_check = CLIENT_KNOBS->BLOBSTORE_ENABLE_OBJECT_INTEGRITY_CHECK;
 	global_connection_pool = CLIENT_KNOBS->BLOBSTORE_GLOBAL_CONNECTION_POOL;
 	aws_v4_header = CLIENT_KNOBS->HTTP_REQUEST_AWS_V4_HEADER;
+	overwrite_via_delete = 0;
 }
 
 bool S3BlobStoreEndpoint::BlobKnobs::set(StringRef name, int value) {
@@ -175,6 +176,7 @@ bool S3BlobStoreEndpoint::BlobKnobs::set(StringRef name, int value) {
 	TRY_PARAM(enable_object_integrity_check, eoic);
 	TRY_PARAM(global_connection_pool, gcp);
 	TRY_PARAM(aws_v4_header, v4);
+	TRY_PARAM(overwrite_via_delete, ovd);
 #undef TRY_PARAM
 	return false;
 }
@@ -218,6 +220,7 @@ std::string S3BlobStoreEndpoint::BlobKnobs::getURLParameters() const {
 	_CHECK_PARAM(max_delay_retryable_error, dre);
 	_CHECK_PARAM(max_delay_connection_failed, dcf);
 	_CHECK_PARAM(aws_v4_header, v4);
+	_CHECK_PARAM(overwrite_via_delete, ovd);
 #undef _CHECK_PARAM
 	return r;
 }
@@ -1410,6 +1413,11 @@ ACTOR Future<Reference<HTTP::IncomingResponse>> doRequest_impl(Reference<S3BlobS
 
 			if (r && r->code == 401)
 				throw http_auth_failed();
+
+			// A 412 Precondition Failed gets its own error only for URLs that set overwrite_via_delete, so other URLs
+			// keep reporting a generic HTTP failure.
+			if (r && r->code == 412 && bstore->knobs.overwrite_via_delete)
+				throw http_precondition_failed();
 
 			// Recognize and throw specific errors
 			if (err.present()) {
@@ -2779,6 +2787,28 @@ TEST_CASE("/backup/s3/sse/emptyValueRejected") {
 	} catch (Error& e) {
 		ASSERT_EQ(e.code(), error_code_backup_invalid_url);
 	}
+	return Void();
+}
+
+TEST_CASE("/backup/s3/overwriteViaDelete/offByDefault") {
+	ASSERT_EQ(openTestEndpoint("")->knobs.overwrite_via_delete, 0);
+	return Void();
+}
+
+TEST_CASE("/backup/s3/overwriteViaDelete/setByURL") {
+	ASSERT_EQ(openTestEndpoint("&overwrite_via_delete=1")->knobs.overwrite_via_delete, 1);
+	return Void();
+}
+
+TEST_CASE("/backup/s3/overwriteViaDelete/setByShortName") {
+	ASSERT_EQ(openTestEndpoint("&ovd=1")->knobs.overwrite_via_delete, 1);
+	return Void();
+}
+
+TEST_CASE("/backup/s3/overwriteViaDelete/keptInResourceURL") {
+	std::string url =
+	    openTestEndpoint("&overwrite_via_delete=1")->getResourceURL("resource_name", "bucket=bucket_name");
+	ASSERT(url.find("ovd=1") != std::string::npos);
 	return Void();
 }
 
