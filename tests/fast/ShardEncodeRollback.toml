@@ -129,7 +129,6 @@ testTitle = 'ShardEncodeRollbackVerify'
 # concurrent churn workloads in ShardEncodeRollbackVerify have exited.
 [[test]]
 testTitle = 'ShardEncodeRollbackFinal'
-disabledFailureInjectionWorkloads = 'RandomMoveKeys'
 
     [[test.workload]]
     testName = 'CheckMetadataEncoding'

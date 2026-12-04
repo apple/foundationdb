@@ -73,7 +73,6 @@ testTitle = 'ShardEncodeConfigRollbackTrigger'
 
 [[test]]
 testTitle = 'ShardEncodeConfigRollbackVerify'
-disabledFailureInjectionWorkloads = 'RandomMoveKeys'
 
     # Phase 3: config is now original (set in the prior block). Stress the
     # rewrite with traffic, DD restarts, and TLog recovery.
@@ -112,7 +111,6 @@ disabledFailureInjectionWorkloads = 'RandomMoveKeys'
 # rollback fully drained.
 [[test]]
 testTitle = 'ShardEncodeConfigRollbackFinal'
-disabledFailureInjectionWorkloads = 'RandomMoveKeys'
 
     [[test.workload]]
     testName = 'CheckMetadataEncoding'
