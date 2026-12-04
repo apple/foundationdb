@@ -4,11 +4,13 @@
 mod batch;
 #[cfg(test)]
 mod bounds_tests;
+mod layout;
 mod page;
 mod pager;
 mod tree;
 
 use batch::Batch;
+pub use layout::LeafLayout;
 use page::Page;
 pub use page::{END, MAX_KEY, MAX_VALUE};
 use pager::Pager;

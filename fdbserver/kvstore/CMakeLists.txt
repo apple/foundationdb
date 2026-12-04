@@ -34,6 +34,7 @@ endif()
 
 option(REDWOOD_COMPARE "Include the standalone Redwood comparison in the kvstore test runner" OFF)
 if(REDWOOD_COMPARE)
+  set_property(SOURCE VersionedBTree.cpp APPEND PROPERTY COMPILE_DEFINITIONS REDWOOD_COMPARE)
   target_sources(fdbserver_kvstore_test PRIVATE
     ${CMAKE_SOURCE_DIR}/redwood-rs/bench/kvstore/RedwoodCompare.cpp)
 endif()

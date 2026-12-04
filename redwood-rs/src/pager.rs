@@ -375,6 +375,11 @@ impl Pager {
         })
     }
 
+    pub(crate) fn block_range(&self, id: u64) -> io::Result<std::ops::Range<u64>> {
+        check_id(id, self.end)?;
+        Ok(start(id)..start(id) + span(id))
+    }
+
     pub(crate) fn root(&self) -> u64 {
         self.current.root
     }
