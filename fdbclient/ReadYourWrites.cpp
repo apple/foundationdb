@@ -28,6 +28,7 @@
 #include "fdbclient/StatusClient.h"
 #include "fdbclient/MonitorLeader.h"
 #include "flow/CoroUtils.h"
+#include "flow/UnitTest.h"
 #include "flow/Util.h"
 
 struct ReadYourWritesTransaction::RYWState {
@@ -314,6 +315,10 @@ public:
 		if (result.readThroughEnd && read.end.offset > 0)
 			rangeEnd = ryw->getMaxReadKey();
 
+		if (result.readThrough.present()) {
+			// The next reverse page excludes this boundary, even when this page returned no rows.
+			rangeBegin = std::min(rangeBegin, result.readThrough.get());
+		}
 		if (result.size()) {
 			rangeBegin = std::min(rangeBegin, result.end()[-1].key);
 			if (read.end.offset > 0 && rangeEnd <= result[0].key) {
@@ -404,7 +409,8 @@ public:
 	                                        KeyRef const& maxKey,
 	                                        bool* readToBegin,
 	                                        bool* readThroughEnd,
-	                                        int* actualOffset) {
+	                                        int* actualOffset,
+	                                        Arena& arena) {
 		// If the key indicated by `key` can be determined without reading unknown data from the snapshot, then
 		// it.kv().key is the resolved key. If the indicated key is determined to be "off the beginning or end" of the
 		// database, it points to the first or last segment in the DB,
@@ -427,15 +433,18 @@ public:
 		// Invariant: it.beginKey() <= keykey && keykey <= it.endKey() && (key.isBackward() ? it.beginKey() != keykey :
 		// it.endKey() != keykey) Maintaining this invariant, we transform the key selector toward firstGreaterOrEqual
 		// form until we reach an unknown range or the result
+
+		// A dependent write can coalesce to an absent value (for example CompareAndClear) while still being typed as
+		// a KV segment. Only segments that actually have a value count as keys.
 		while (key.offset > 1 && !it.is_unreadable() && !it.is_unknown_range() && it.endKey() < maxKey) {
-			if (it.is_kv())
+			if (it.is_kv() && it.kv(arena) != nullptr)
 				--key.offset;
 			++it;
 			keykey = it.beginKey();
 			keyNeedsCopy = true;
 		}
 		while (key.offset < 1 && !it.is_unreadable() && !it.is_unknown_range() && it.beginKey() != allKeys.begin) {
-			if (it.is_kv()) {
+			if (it.is_kv() && it.kv(arena) != nullptr) {
 				++key.offset;
 				if (key.offset == 1) {
 					keykey = it.beginKey();
@@ -561,7 +570,22 @@ public:
 		return singleEmpty;
 	}
 
-	static void setRequestLimits(GetRangeLimits& requestLimit, int64_t additionalRows, int offset, int requestCount) {
+	static int getClearLimit(int beginOffset, int endOffset, int requestCount) {
+		int64_t clearLimit = requestCount ? 1 << std::min(requestCount, 20) : 0;
+		// Skipping local clears must not move either wire selector outside its signed offset range.
+		if (beginOffset < 1) {
+			clearLimit = std::min(clearLimit, int64_t(beginOffset) - std::numeric_limits<int>::min());
+		}
+		if (endOffset > 1) {
+			clearLimit = std::min(clearLimit, int64_t(std::numeric_limits<int>::max()) - endOffset);
+		}
+		return clearLimit;
+	}
+
+	static void setRequestLimits(GetRangeLimits& requestLimit,
+	                             int64_t additionalRows,
+	                             int64_t offset,
+	                             int requestCount) {
 		requestLimit.minRows =
 		    (int)std::min(std::max(1 + additionalRows, (int64_t)offset), (int64_t)std::numeric_limits<int>::max());
 		if (requestLimit.hasRowLimit()) {
@@ -595,7 +619,7 @@ public:
 		Iter itEnd(*pit);
 		RangeResult result;
 		int64_t additionalRows = 0;
-		int itemsPastEnd = 0;
+		int64_t itemsPastEnd = 0;
 		int requestCount = 0;
 		bool readToBegin = false;
 		bool readThroughEnd = false;
@@ -603,8 +627,10 @@ public:
 		int actualEndOffset = end.offset;
 		// state UID randomID = nondeterministicRandom()->randomUniqueID();
 
-		resolveKeySelectorFromCache(begin, it, ryw->getMaxReadKey(), &readToBegin, &readThroughEnd, &actualBeginOffset);
-		resolveKeySelectorFromCache(end, itEnd, ryw->getMaxReadKey(), &readToBegin, &readThroughEnd, &actualEndOffset);
+		resolveKeySelectorFromCache(
+		    begin, it, ryw->getMaxReadKey(), &readToBegin, &readThroughEnd, &actualBeginOffset, ryw->arena);
+		resolveKeySelectorFromCache(
+		    end, itEnd, ryw->getMaxReadKey(), &readToBegin, &readThroughEnd, &actualEndOffset, ryw->arena);
 
 		if (actualBeginOffset >= actualEndOffset && begin.getKey() >= end.getKey()) {
 			co_return RangeResultRef(false, false);
@@ -627,9 +653,9 @@ public:
 			}
 
 			resolveKeySelectorFromCache(
-			    begin, it, ryw->getMaxReadKey(), &readToBegin, &readThroughEnd, &actualBeginOffset);
+			    begin, it, ryw->getMaxReadKey(), &readToBegin, &readThroughEnd, &actualBeginOffset, ryw->arena);
 			resolveKeySelectorFromCache(
-			    end, itEnd, ryw->getMaxReadKey(), &readToBegin, &readThroughEnd, &actualEndOffset);
+			    end, itEnd, ryw->getMaxReadKey(), &readToBegin, &readThroughEnd, &actualEndOffset, ryw->arena);
 		}
 
 		//TraceEvent("RYWSelectorsStartForward", randomID).detail("ByteLimit", limits.bytes).detail("RowLimit", limits.rows);
@@ -677,7 +703,7 @@ public:
 				co_return RangeResultRef(readToBegin, readThroughEnd);
 			}
 
-			if (limits.isReached() && itemsPastEnd >= 1 - end.offset)
+			if (limits.isReached() && itemsPastEnd >= 1 - int64_t(end.offset))
 				break;
 
 			if (it == itEnd && ((!it.is_unreadable() && !it.is_unknown_range()) ||
@@ -686,14 +712,14 @@ public:
 
 			if (it.is_unknown_range()) {
 				if (limits.hasByteLimit() && limits.hasSatisfiedMinRows() && !result.empty() &&
-				    itemsPastEnd >= 1 - end.offset) {
+				    itemsPastEnd >= 1 - int64_t(end.offset)) {
 					result.more = true;
 					break;
 				}
 
 				Iter ucEnd(it);
 				int singleClears = 0;
-				int clearLimit = requestCount ? 1 << std::min(requestCount, 20) : 0;
+				int clearLimit = getClearLimit(begin.offset, end.offset, requestCount);
 				if (it.beginKey() < itEnd.beginKey())
 					singleClears = std::min(skipUncached(ucEnd, itEnd, buggify() ? 0 : clearLimit + 100), clearLimit);
 
@@ -702,10 +728,10 @@ public:
 					Key k = ucEnd.endKey().toStandaloneStringRef();
 					read_end = KeySelector(firstGreaterOrEqual(k), k.arena());
 					if (end.offset < 1)
-						additionalRows += 1 - end.offset; // extra for items past end
+						additionalRows += 1 - int64_t(end.offset); // extra for items past end
 				} else if (end.offset < 1) {
 					read_end = KeySelector(firstGreaterOrEqual(end.getKey()), end.arena());
-					additionalRows += 1 - end.offset;
+					additionalRows += 1 - int64_t(end.offset);
 				} else {
 					read_end = end;
 					if (end.offset > 1) {
@@ -741,7 +767,7 @@ public:
 				}
 
 				GetRangeLimits requestLimit = limits;
-				setRequestLimits(requestLimit, additionalRows, 2 - read_begin.offset, requestCount);
+				setRequestLimits(requestLimit, additionalRows, 2 - int64_t(read_begin.offset), requestCount);
 				requestCount++;
 
 				ASSERT(!requestLimit.hasRowLimit() || requestLimit.rows > 0);
@@ -761,9 +787,9 @@ public:
 
 				// TODO: Is there a more efficient way to deal with invalidation?
 				resolveKeySelectorFromCache(
-				    begin, it, ryw->getMaxReadKey(), &readToBegin, &readThroughEnd, &actualBeginOffset);
+				    begin, it, ryw->getMaxReadKey(), &readToBegin, &readThroughEnd, &actualBeginOffset, ryw->arena);
 				resolveKeySelectorFromCache(
-				    end, itEnd, ryw->getMaxReadKey(), &readToBegin, &readThroughEnd, &actualEndOffset);
+				    end, itEnd, ryw->getMaxReadKey(), &readToBegin, &readThroughEnd, &actualEndOffset, ryw->arena);
 			} else if (it.is_kv()) {
 				KeyValueRef const* start = it.kv(ryw->arena);
 				if (start == nullptr) {
@@ -901,7 +927,7 @@ public:
 		Iter itEnd(*pit);
 		RangeResult result;
 		int64_t additionalRows = 0;
-		int itemsPastBegin = 0;
+		int64_t itemsPastBegin = 0;
 		int requestCount = 0;
 		bool readToBegin = false;
 		bool readThroughEnd = false;
@@ -909,9 +935,10 @@ public:
 		int actualEndOffset = end.offset;
 		// state UID randomID = nondeterministicRandom()->randomUniqueID();
 
-		resolveKeySelectorFromCache(end, it, ryw->getMaxReadKey(), &readToBegin, &readThroughEnd, &actualEndOffset);
 		resolveKeySelectorFromCache(
-		    begin, itEnd, ryw->getMaxReadKey(), &readToBegin, &readThroughEnd, &actualBeginOffset);
+		    end, it, ryw->getMaxReadKey(), &readToBegin, &readThroughEnd, &actualEndOffset, ryw->arena);
+		resolveKeySelectorFromCache(
+		    begin, itEnd, ryw->getMaxReadKey(), &readToBegin, &readThroughEnd, &actualBeginOffset, ryw->arena);
 
 		if (actualBeginOffset >= actualEndOffset && begin.getKey() >= end.getKey()) {
 			co_return RangeResultRef(false, false);
@@ -933,9 +960,10 @@ public:
 				co_return RangeResultRef(readToBegin, readThroughEnd);
 			}
 
-			resolveKeySelectorFromCache(end, it, ryw->getMaxReadKey(), &readToBegin, &readThroughEnd, &actualEndOffset);
 			resolveKeySelectorFromCache(
-			    begin, itEnd, ryw->getMaxReadKey(), &readToBegin, &readThroughEnd, &actualBeginOffset);
+			    end, it, ryw->getMaxReadKey(), &readToBegin, &readThroughEnd, &actualEndOffset, ryw->arena);
+			resolveKeySelectorFromCache(
+			    begin, itEnd, ryw->getMaxReadKey(), &readToBegin, &readThroughEnd, &actualBeginOffset, ryw->arena);
 		}
 
 		//TraceEvent("RYWSelectorsStartReverse", randomID).detail("ByteLimit", limits.bytes).detail("RowLimit", limits.rows);
@@ -978,31 +1006,31 @@ public:
 				break;
 			}
 
-			if (itemsPastBegin >= begin.offset - 1 && !it.is_unreadable() && !it.is_unknown_range() &&
+			if (itemsPastBegin >= int64_t(begin.offset) - 1 && !it.is_unreadable() && !it.is_unknown_range() &&
 			    it.beginKey() < itEnd.beginKey()) {
 				if (begin.isFirstGreaterOrEqual())
 					break;
 				co_return RangeResultRef(readToBegin, readThroughEnd);
 			}
 
-			if (limits.isReached() && itemsPastBegin >= begin.offset - 1)
+			if (limits.isReached() && itemsPastBegin >= int64_t(begin.offset) - 1)
 				break;
 
 			if (end.isFirstGreaterOrEqual() && end.getKey() == it.beginKey()) {
-				if (itemsPastBegin >= begin.offset - 1 && it == itEnd)
+				if (itemsPastBegin >= int64_t(begin.offset) - 1 && it == itEnd)
 					break;
 				--it;
 			}
 
 			if (it.is_unknown_range()) {
-				if (limits.hasByteLimit() && !result.empty() && itemsPastBegin >= begin.offset - 1) {
+				if (limits.hasByteLimit() && !result.empty() && itemsPastBegin >= int64_t(begin.offset) - 1) {
 					result.more = true;
 					break;
 				}
 
 				Iter ucEnd(it);
 				int singleClears = 0;
-				int clearLimit = requestCount ? 1 << std::min(requestCount, 20) : 0;
+				int clearLimit = getClearLimit(begin.offset, end.offset, requestCount);
 				if (it.beginKey() > itEnd.beginKey())
 					singleClears =
 					    std::min(skipUncachedBack(ucEnd, itEnd, buggify() ? 0 : clearLimit + 100), clearLimit);
@@ -1033,7 +1061,7 @@ public:
 					read_end = end;
 				} else if (end.offset < 1) {
 					read_end = KeySelector(firstGreaterOrEqual(end.getKey()), end.arena());
-					additionalRows += 1 - end.offset;
+					additionalRows += 1 - int64_t(end.offset);
 				} else {
 					read_end = end;
 					ucEnd = it;
@@ -1075,9 +1103,9 @@ public:
 
 				// TODO: Is there a more efficient way to deal with invalidation?
 				resolveKeySelectorFromCache(
-				    end, it, ryw->getMaxReadKey(), &readToBegin, &readThroughEnd, &actualEndOffset);
+				    end, it, ryw->getMaxReadKey(), &readToBegin, &readThroughEnd, &actualEndOffset, ryw->arena);
 				resolveKeySelectorFromCache(
-				    begin, itEnd, ryw->getMaxReadKey(), &readToBegin, &readThroughEnd, &actualBeginOffset);
+				    begin, itEnd, ryw->getMaxReadKey(), &readToBegin, &readThroughEnd, &actualBeginOffset, ryw->arena);
 			} else {
 				KeyValueRef const* end = it.is_kv() ? it.kv(ryw->arena) : nullptr;
 				if (end != nullptr) {
@@ -1383,6 +1411,14 @@ public:
 				co_return;
 			}
 
+			auto& flushedRanges = ryw->nativeWriteRanges;
+			if (!flushedRanges.empty()) {
+				// Commit appends the remaining conflicts and sorts the native array in place. Keep the flushed
+				// descriptors in a separate array; their key bytes already belong to the retained arena.
+				VectorRef<KeyRangeRef> saved;
+				saved.append(flushedRanges.arena(), flushedRanges.begin(), flushedRanges.size());
+				flushedRanges.contents() = saved;
+			}
 			ryw->writeRangeToNativeTransaction(KeyRangeRef(StringRef(), allKeys.end));
 
 			auto conflictRanges = ryw->readConflicts.ranges();
@@ -2098,9 +2134,9 @@ RangeResult ReadYourWritesTransaction::getWriteConflictRangeIntersecting(KeyRang
 	} else {
 		for (const auto& range : tr.writeConflictRanges())
 			writeConflicts.insert(range.withPrefix(writeConflictRangeKeysRange.begin, result.arena()), "1"_sr);
-		for (const auto& range : nativeWriteRanges)
-			writeConflicts.insert(range.withPrefix(writeConflictRangeKeysRange.begin, result.arena()), "1"_sr);
 	}
+	for (const auto& range : nativeWriteRanges)
+		writeConflicts.insert(range.withPrefix(writeConflictRangeKeysRange.begin, result.arena()), "1"_sr);
 
 	for (const auto& k : versionStampKeys) {
 		KeyRange range;
@@ -2184,6 +2220,7 @@ void ReadYourWritesTransaction::atomicOp(const KeyRef& key, const ValueRef& oper
 		addWriteConflict = AddConflictRange::False;
 		if (!options.readYourWritesDisabled) {
 			writeRangeToNativeTransaction(range);
+			nativeWriteRanges = tr.writeConflictRanges();
 			rywState->writes.addUnmodifiedAndUnreadableRange(range);
 		}
 		// k is the unversionstamped key provided by the user.  If we've filled in a minimum bound
@@ -2743,4 +2780,100 @@ void ReadYourWritesTransaction::debugTrace(BaseTraceEvent&& event) {
 
 void ReadYourWritesTransaction::debugPrint(std::string const& message) {
 	debugMessages.push_back(message);
+}
+
+TEST_CASE("/fdbclient/ReadYourWrites/writeConflictRangesAfterVersionstampedKey") {
+	auto db = DatabaseContext::create(
+	    makeReference<AsyncVar<ClientDBInfo>>(), Never(), LocalityData(), EnableLocalityLoadBalance::False);
+	ReadYourWritesTransaction tr(db);
+	tr.clear(KeyRangeRef("a"_sr, "c"_sr));
+	tr.atomicOp("b0123456789\x01\x00\x00\x00"_sr, "v"_sr, MutationRef::SetVersionstampedKey);
+	tr.setVersion(100);
+
+	auto ranges = tr.getWriteConflictRangeIntersecting(writeConflictRangeKeysRange);
+	ASSERT_EQ(ranges.size(), 2);
+	ASSERT_EQ(ranges[0], KeyValueRef(writeConflictRangeKeysRange.begin.withSuffix("a"_sr), "1"_sr));
+	ASSERT_EQ(ranges[1], KeyValueRef(writeConflictRangeKeysRange.begin.withSuffix("c"_sr), "0"_sr));
+	return Void();
+}
+
+TEST_CASE("/fdbclient/ReadYourWrites/resolveKeySelectorSkipsClearedKey") {
+	Arena arena;
+	SnapshotCache cache(&arena);
+	WriteMap writes(&arena);
+
+	Standalone<VectorRef<KeyValueRef>> values;
+	values.push_back_deep(values.arena(), KeyValueRef("a"_sr, "v"_sr));
+	cache.insert(KeyRangeRef("a"_sr, allKeys.end), values);
+
+	// CompareAndClear leaves b absent: b must not count as a key when resolving the selector.
+	writes.mutate("b"_sr, MutationRef::CompareAndClear, "x"_sr, true);
+
+	RYWIterator it(&cache, &writes);
+	KeySelector selector = lastLessThan("c"_sr);
+	bool readToBegin = false;
+	bool readThroughEnd = false;
+	int actualOffset = selector.offset;
+	RYWImpl::resolveKeySelectorFromCache(
+	    selector, it, allKeys.end, &readToBegin, &readThroughEnd, &actualOffset, arena);
+
+	ASSERT(selector.isFirstGreaterOrEqual());
+	ASSERT(selector.getKey() == "a"_sr);
+
+	return Void();
+}
+
+TEST_CASE("/fdbclient/ReadYourWrites/resolveKeySelectorSkipsClearedKeyForward") {
+	Arena arena;
+	SnapshotCache cache(&arena);
+	WriteMap writes(&arena);
+
+	Standalone<VectorRef<KeyValueRef>> values;
+	values.push_back_deep(values.arena(), KeyValueRef("a"_sr, "v"_sr));
+	values.push_back_deep(values.arena(), KeyValueRef("c"_sr, "v"_sr));
+	values.push_back_deep(values.arena(), KeyValueRef("d"_sr, "v"_sr));
+	cache.insert(KeyRangeRef("a"_sr, allKeys.end), values);
+
+	writes.mutate("b"_sr, MutationRef::CompareAndClear, "x"_sr, true);
+
+	RYWIterator it(&cache, &writes);
+	// The second existing key after a is d: the cleared b must not count.
+	KeySelector selector = firstGreaterThan("a"_sr) + 1;
+	bool readToBegin = false;
+	bool readThroughEnd = false;
+	int actualOffset = selector.offset;
+	RYWImpl::resolveKeySelectorFromCache(
+	    selector, it, allKeys.end, &readToBegin, &readThroughEnd, &actualOffset, arena);
+
+	ASSERT(selector.isFirstGreaterOrEqual());
+	ASSERT(selector.getKey() == "d"_sr);
+
+	return Void();
+}
+
+TEST_CASE("/fdbclient/ReadYourWrites/rangeRequestOffsetBounds") {
+	constexpr int minOffset = std::numeric_limits<int>::min();
+	constexpr int maxOffset = std::numeric_limits<int>::max();
+	for (int offset : { minOffset, minOffset + 1, minOffset + 2 }) {
+		GetRangeLimits limits(1);
+		RYWImpl::setRequestLimits(limits, 0, 2 - int64_t(offset), 0);
+		ASSERT_EQ(limits.rows, maxOffset);
+		ASSERT_EQ(limits.minRows, maxOffset);
+	}
+	GetRangeLimits byteLimited(GetRangeLimits::ROW_LIMIT_UNLIMITED, 16);
+	RYWImpl::setRequestLimits(byteLimited, 1 - int64_t(minOffset), 1, 0);
+	ASSERT_EQ(byteLimited.rows, GetRangeLimits::ROW_LIMIT_UNLIMITED);
+	ASSERT_EQ(byteLimited.minRows, maxOffset);
+	GetRangeLimits ordinary(10);
+	RYWImpl::setRequestLimits(ordinary, 3, 2, 0);
+	ASSERT_EQ(ordinary.rows, 13);
+	ASSERT_EQ(ordinary.minRows, 4);
+
+	ASSERT_EQ(RYWImpl::getClearLimit(0, 2, 0), 0);
+	ASSERT_EQ(RYWImpl::getClearLimit(0, 2, 3), 8);
+	ASSERT_EQ(RYWImpl::getClearLimit(minOffset, 2, 3), 0);
+	ASSERT_EQ(RYWImpl::getClearLimit(0, maxOffset, 3), 0);
+	ASSERT_EQ(RYWImpl::getClearLimit(minOffset + 1, maxOffset - 1, 3), 1);
+	ASSERT_EQ(RYWImpl::getClearLimit(0, 2, 30), 1 << 20);
+	return Void();
 }

@@ -121,6 +121,15 @@ inline bool excludesFromTLogRecruitmentDueToLowDisk(const Standalone<VectorRef<S
 	return hasWorkerIssue(issues, "exclude_from_tlog_recruitment_low_disk"_sr);
 }
 
+template <class CandidateWorkers>
+int countCandidateWorkers(const CandidateWorkers& candidateWorkers) {
+	int count = 0;
+	for (const auto& [key, workers] : candidateWorkers) {
+		count += workers.size();
+	}
+	return count;
+}
+
 struct RecruitWorkersInfo : ReferenceCounted<RecruitWorkersInfo> {
 	RecruitFromConfigurationRequest req;
 	RecruitFromConfigurationReply rep;
@@ -409,6 +418,10 @@ public:
 		logServerSet.clear();
 
 		if (!bCompleted) {
+			TraceEvent(SevWarn, "RecruitmentFailed", id)
+			    .detail("RecruitingRole", "SeedStorage")
+			    .detail("Policy", policy->info())
+			    .detail("Candidates", countCandidateWorkers(fitness_workers));
 			throw no_more_servers();
 		}
 
@@ -708,6 +721,21 @@ public:
 		}
 
 		if (fieldsWithMin.size() < minFields) {
+			int zones = 0;
+			for (const auto& [fieldValue, zonesAndWorkers] : field_zones) {
+				zones += zonesAndWorkers.first.size();
+			}
+
+			TraceEvent(SevWarn, "RecruitmentFailed", id)
+			    .detail("RecruitingRole", "TLog")
+			    .detail("GroupKey", field.toString())
+			    .detail("RequiredGroups", minFields)
+			    .detail("RequiredZonesPerGroup", minPerField)
+			    .detail("Groups", field_zones.size())
+			    .detail("GroupsWithEnoughZones", fieldsWithMin.size())
+			    .detail("Zones", zones)
+			    .detail("Candidates", countCandidateWorkers(fitness_workers));
+
 			throw no_more_servers();
 		}
 
@@ -960,6 +988,12 @@ public:
 		}
 
 		if (resultSet.size() < required) {
+			TraceEvent(SevWarn, "RecruitmentFailed", id)
+			    .detail("RecruitingRole", "TLog")
+			    .detail("Required", required)
+			    .detail("ZonesFound", resultSet.size())
+			    .detail("Candidates", countCandidateWorkers(fitness_workers));
+
 			throw no_more_servers();
 		}
 
@@ -1124,6 +1158,12 @@ public:
 			for (auto& object : logServerMap->getObjects()) {
 				tLocalities.push_back(object->interf.locality);
 			}
+
+			TraceEvent(SevWarn, "RecruitmentFailed", id)
+			    .detail("RecruitingRole", "TLog")
+			    .detail("Policy", policy->info())
+			    .detail("Required", required)
+			    .detail("Candidates", tLocalities.size());
 
 			logServerSet->clear();
 			logServerSet.clear();
@@ -1400,6 +1440,13 @@ public:
 			                                  (satelliteFallback ? region.satelliteTLogUsableDcsFallback
 			                                                     : region.satelliteTLogUsableDcs)) {
 				if (satelliteFallback || region.satelliteTLogUsableDcsFallback == 0) {
+					TraceEvent(SevWarn, "RecruitmentFailed", id)
+					    .detail("RecruitingRole", "SatelliteTLog")
+					    .detail("Satellites", region.satellites.size())
+					    .detail("UsableDcs", region.satelliteTLogUsableDcs)
+					    .detail("UsableDcsFallback", region.satelliteTLogUsableDcsFallback)
+					    .detail("TriedFallback", satelliteFallback);
+
 					throw no_more_servers();
 				} else {
 					if (!goodRecruitmentTime.isReady()) {
@@ -1526,6 +1573,11 @@ public:
 			                         std::max(recruitment::GoodFit, std::get<0>(fitness_workers.begin()->first)),
 			                         std::get<1>(fitness_workers.begin()->first));
 		}
+
+		TraceEvent(SevWarn, "RecruitmentFailed", id)
+		    .detail("RecruitingRole", Role::get(role).roleName)
+		    .detail("DcId", dcId)
+		    .detail("CheckStable", checkStable);
 
 		throw no_more_servers();
 	}
@@ -3199,6 +3251,14 @@ public:
 		    disconnectedServers; // Similar to the above list, but the servers experiencing connection issue.
 
 		bool degradedSatellite = false; // Indicates that the entire satellite DC is degraded.
+
+		int unhealthyServerCount() const {
+			// A peer can be reported as both degraded and disconnected.
+			return disconnectedServers.size() +
+			       std::count_if(degradedServers.begin(), degradedServers.end(), [this](const NetworkAddress& addr) {
+				       return !disconnectedServers.contains(addr);
+			       });
+		}
 	};
 
 	// Returns true if and only if addr1 and addr2 are located in the same DC
@@ -3423,13 +3483,14 @@ public:
 	// transaction system in the primary data center.
 	bool shouldTriggerRecoveryDueToDegradedServers() {
 		const bool ccExcluded = id_worker[clusterControllerProcessId].priorityInfo.isExcluded;
+		const int unhealthyServerCount = degradationInfo.unhealthyServerCount();
 		TraceEvent(SevInfo, "ShouldTriggerRecoveryDueToDegradedServers")
 		    .detail("DegradedServersSize", degradationInfo.degradedServers.size())
 		    .detail("DisconnectedServersSize", degradationInfo.disconnectedServers.size())
+		    .detail("UnhealthyServerCount", unhealthyServerCount)
 		    .detail("CCExcluded", ccExcluded);
 
-		if (degradationInfo.degradedServers.size() + degradationInfo.disconnectedServers.size() >
-		    SERVER_KNOBS->CC_MAX_EXCLUSION_DUE_TO_HEALTH) {
+		if (unhealthyServerCount > SERVER_KNOBS->CC_MAX_EXCLUSION_DUE_TO_HEALTH) {
 			return false;
 		}
 
@@ -3466,7 +3527,7 @@ public:
 			return true;
 		}
 
-		int degradedServerSize = degradationInfo.degradedServers.size() + degradationInfo.disconnectedServers.size();
+		int degradedServerSize = degradationInfo.unhealthyServerCount();
 		if (degradedServerSize < SERVER_KNOBS->CC_FAILOVER_DUE_TO_HEALTH_MIN_DEGRADATION ||
 		    degradedServerSize > SERVER_KNOBS->CC_FAILOVER_DUE_TO_HEALTH_MAX_DEGRADATION) {
 			return false;

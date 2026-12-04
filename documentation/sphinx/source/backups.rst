@@ -170,7 +170,17 @@ Here is a complete list of valid parameters:
 
  *max_delay_connection_failed (or *dcf*) - Max seconds to delay before retry again when seeing an connection failure.
 
+ *aws_v4_header* (or *v4*) - Set 1 to sign requests with AWS Signature Version 4, or 0 to use Version 2.  Overrides the ``HTTP_REQUEST_AWS_V4_HEADER`` knob for this URL. The URL is saved with the backup, so each backup can use its own value.
+
+ *overwrite_via_delete* (or *ovd*) - Set 1 to delete an object and write it again when the blobstore rejects replacing it with HTTP status 412, as a proxy in front of the blobstore can do for a write that would replace an existing object with different content.  Applies only to the metadata files under ``properties/`` that a backup rewrites in place.  Any other rejected overwrite is reported as an error.  Defaults to 0.
+
+ *round_robin_connect* (or *rrc*) - Set 1 to make new connections cycle through the addresses the endpoint hostname resolves to, instead of picking one at random.  Useful when the hostname resolves to several backends, such as a Kubernetes headless Service, because with few connections a random choice can leave a backend with none.  DNS is still resolved for every new connection.  This spreads connections, not requests, and has no effect when the hostname resolves to a single address or when connecting through an HTTP proxy.  Default 0.
+
  *header* - Add an additional HTTP header to each blob store REST API request.  Can be specified multiple times.  Format is *header=<FieldName>:<FieldValue>* where both strings are non-empty.
+
+ *server_side_encryption* (or *sse*) - Value of the *x-amz-server-side-encryption* header sent on requests that create objects, for example *AES256* or *aws:kms*.  Overrides the ``BLOBSTORE_ENCRYPTION_TYPE`` knob for this URL.  Use *sse=none* to send no server-side encryption header even when the knob is set.  The URL is saved with the backup, so each backup can use its own value.
+
+ *proxy* - Proxy to use for this URL, as *host:port* or *IP:port*.  Overrides the ``--proxy`` option of ``fdbbackup``, ``backup_agent``, and ``fdbserver``, and the proxy environment variables.  Use *proxy=none* to connect directly even when a proxy is configured.  The URL is saved with the backup, so each backup can use its own proxy.
 
  *sdk_auth* (or *sa*) - Use the AWS SDK to do credentials and authentication. This supports all aws authentication types, including credential-less iam role-based authentication in aws. Experimental, and only works if FDB was compiled with BUILD_AWS_BACKUP=ON. When this parameter is set, all other credential parts of the backup url can be ignored.
  
@@ -288,7 +298,7 @@ The following options apply to most subcommands:
 ``start``
 ---------
 
-The ``start`` subcommand is used to start a backup.  If there is already a backup in progress, the command will fail and the current backup will be unaffected.  Otherwise, a backup is started. If the wait option is used, the command will wait for the backup to complete; otherwise, it returns immediately.
+The ``start`` subcommand is used to start a backup.  If there is already a backup in progress on the tag, or a backup on another tag is running at the same location (for a blob store URL, the same host, port, bucket, prefix, and backup name, regardless of credentials and other URL parameters), the command will fail and the current backup will be unaffected.  Otherwise, a backup is started. If the wait option is used, the command will wait for the backup to complete; otherwise, it returns immediately.
 
 ::
 
@@ -329,7 +339,7 @@ The ``modify`` subcommand is used to modify parameters of a running backup.  All
    user@host$ fdbbackup modify [-t <TAG>] [-d <BACKUP_URL>] [-s <DURATION>] [--active-snapshot-interval <DURATION>] [--verify-uid <UID>]
 
 ``-d <BACKUP_URL>``
-  Sets a new Backup URL for the backup to write to.  This is most likely to be used to change only URL parameters or account information.  However, it can also be used to start writing to a new destination mid-backup.  The new old location will cease gaining any additional restorability, while the new location will not be restorable until a new snapshot begins and completes.  Full restorability would be regained, however, if the contents of the two destinations were to be combined by the user.
+  Sets a new Backup URL for the backup to write to.  This is most likely to be used to change only URL parameters or account information.  However, it can also be used to start writing to a new destination mid-backup.  The new old location will cease gaining any additional restorability, while the new location will not be restorable until a new snapshot begins and completes.  Full restorability would be regained, however, if the contents of the two destinations were to be combined by the user.  The new location cannot be one that a backup on another tag is running at.
 
 ``-s <DURATION>`` or ``--snapshot-interval <DURATION>``  
   Sets a new duration for backup snapshots, in seconds.
@@ -495,7 +505,7 @@ The ``cleanup`` subcommand will list orphaned backups and DRs and optionally rem
 
 .. program:: fdbrestore
 
-The ``fdbrestore`` command line tool is used to control restore tasks.  Note that a restore operation will not clear the target key ranges, for safety reasons, so you must manually clear the ranges to be restored prior to starting the restore.
+The ``fdbrestore`` command line tool is used to control restore tasks.  Note that a restore operation will not clear the target key ranges up front, for safety reasons, so you must manually clear the ranges to be restored prior to starting the restore; starting a restore from range files into a range that already contains keys fails with ``restore_destination_not_empty`` (restores under the validation prefix are exempt). While the restore runs, it clears the key span of each block of a snapshot (range) file in the same transaction that writes the block's keys, so any key inside that span that is not in the backup is removed.
 
 .. warning:: It is your responsibility to ensure that no clients are accessing the database while it is being restored. During the restore process the database is in an inconsistent state, and writes that happen during the restore process might be partially or completely overwritten by restored data.
 
@@ -560,10 +570,7 @@ The ``start`` command will start a new restore on the specified (or default) tag
   Ignore mutation log files during the restore to speedup the process. Because only range files are restored, this option gives an inconsistent snapshot in most cases and is not recommended to use.
 
 ``--user-data``
-  Restore only the user keyspace. This option should NOT be used alongside --system-metadata (below) and CANNOT be used alongside other specified key ranges.
-
-``--system-metadata``
-  Restore only the relevant system keyspace. This option should NOT be used alongside --user-data (above) and CANNOT be used alongside other specified key ranges.
+  Restore only the user keyspace. This option CANNOT be used alongside other specified key ranges.
 
 .. program:: fdbrestore abort
 

@@ -27,6 +27,7 @@
 #include "flow/IConnection.h"
 #include "flow/Trace.h"
 #include "flow/CoroUtils.h"
+#include "flow/UnitTest.h"
 #include "flow/genericactors.h"
 
 #include "md5/md5.h"
@@ -35,8 +36,10 @@
 
 #include <boost/algorithm/string.hpp>
 #include <boost/url/parse_query.hpp>
+#include <algorithm>
 #include <climits>
 #include <limits>
+#include <unordered_map>
 
 IBlobStoreEndpoint::ConnectionPoolData::~ConnectionPoolData() {
 	// In simulation, explicitly close all pooled connections before destruction.
@@ -104,6 +107,9 @@ BlobKnobs::BlobKnobs() {
 	sdk_auth = false;
 	enable_object_integrity_check = CLIENT_KNOBS->BLOBSTORE_ENABLE_OBJECT_INTEGRITY_CHECK;
 	global_connection_pool = CLIENT_KNOBS->BLOBSTORE_GLOBAL_CONNECTION_POOL;
+	aws_v4_header = CLIENT_KNOBS->HTTP_REQUEST_AWS_V4_HEADER;
+	overwrite_via_delete = 0;
+	round_robin_connect = 0;
 }
 
 bool BlobKnobs::set(StringRef name, int value) {
@@ -147,6 +153,9 @@ bool BlobKnobs::set(StringRef name, int value) {
 	TRY_PARAM(sdk_auth, sa);
 	TRY_PARAM(enable_object_integrity_check, eoic);
 	TRY_PARAM(global_connection_pool, gcp);
+	TRY_PARAM(aws_v4_header, v4);
+	TRY_PARAM(overwrite_via_delete, ovd);
+	TRY_PARAM(round_robin_connect, rrc);
 #undef TRY_PARAM
 	return false;
 }
@@ -188,6 +197,9 @@ std::string BlobKnobs::getURLParameters() const {
 	_CHECK_PARAM(global_connection_pool, gcp);
 	_CHECK_PARAM(max_delay_retryable_error, dre);
 	_CHECK_PARAM(max_delay_connection_failed, dcf);
+	_CHECK_PARAM(aws_v4_header, v4);
+	_CHECK_PARAM(overwrite_via_delete, ovd);
+	_CHECK_PARAM(round_robin_connect, rrc);
 #undef _CHECK_PARAM
 	return r;
 }
@@ -260,10 +272,46 @@ std::string IBlobStoreEndpoint::getResourceURL(std::string resource, std::string
 		params.append(v);
 	}
 
+	if (serverSideEncryption.present()) {
+		if (!params.empty()) {
+			params.append("&");
+		}
+		params.append("sse=");
+		params.append(serverSideEncryption.get());
+	}
+
+	if (proxyParameter.present()) {
+		if (!params.empty()) {
+			params.append("&");
+		}
+		params.append("proxy=");
+		params.append(proxyParameter.get());
+	}
+
 	if (!params.empty())
 		r.append("?").append(params);
 
 	return r;
+}
+
+// Parses a proxy given as host:port, IP:port, or either with an http:// prefix. Throws a std::string if invalid.
+static void parseProxy(const std::string& proxy, Optional<std::string>& proxyHost, Optional<std::string>& proxyPort) {
+	StringRef proxyRef(proxy);
+	if (proxy.find("://") != std::string::npos) {
+		StringRef proxyPrefix = proxyRef.eat("://");
+		if (proxyPrefix != "http"_sr) {
+			throw format("Invalid proxy URL prefix '%s'. Either don't use a prefix, or use http://",
+			             proxyPrefix.toString().c_str());
+		}
+	}
+	std::string proxyBody = proxyRef.eat().toString();
+	if (!Hostname::isHostname(proxyBody) && !NetworkAddress::parseOptional(proxyBody).present()) {
+		throw format("'%s' is not a valid value for proxy. Format should be either IP:port or host:port.",
+		             proxyBody.c_str());
+	}
+	StringRef p(proxyBody);
+	proxyHost = p.eat(":").toString();
+	proxyPort = p.eat().toString();
 }
 
 Reference<IBlobStoreEndpoint> IBlobStoreEndpoint::fromString(const std::string& url,
@@ -280,24 +328,9 @@ Reference<IBlobStoreEndpoint> IBlobStoreEndpoint::fromString(const std::string& 
 		if (prefix != "blobstore"_sr)
 			throw format("Invalid blobstore URL prefix '%s'", prefix.toString().c_str());
 
-		Optional<std::string> proxyHost, proxyPort;
+		BlobStoreEndpointParams params;
 		if (proxy.present()) {
-			StringRef proxyRef(proxy.get());
-			if (proxy.get().find("://") != std::string::npos) {
-				StringRef proxyPrefix = proxyRef.eat("://");
-				if (proxyPrefix != "http"_sr) {
-					throw format("Invalid proxy URL prefix '%s'. Either don't use a prefix, or use http://",
-					             proxyPrefix.toString().c_str());
-				}
-			}
-			std::string proxyBody = proxyRef.eat().toString();
-			if (!Hostname::isHostname(proxyBody) && !NetworkAddress::parseOptional(proxyBody).present()) {
-				throw format("'%s' is not a valid value for proxy. Format should be either IP:port or host:port.",
-				             proxyBody.c_str());
-			}
-			StringRef p(proxyBody);
-			proxyHost = p.eat(":").toString();
-			proxyPort = p.eat().toString();
+			parseProxy(proxy.get(), params.proxyHost, params.proxyPort);
 		}
 
 		Optional<StringRef> cred;
@@ -317,14 +350,13 @@ Reference<IBlobStoreEndpoint> IBlobStoreEndpoint::fromString(const std::string& 
 		if (host.empty())
 			throw std::string("host cannot be empty");
 
-		StringRef service = h.eat();
+		params.host = host.toString();
+		params.service = h.eat().toString();
 
 		std::string region;
 		std::string gcsProjectId;
 		std::string provider = "s3";
 
-		BlobKnobs knobs;
-		HTTP::Headers extraHeaders;
 		std::string query = t.toString();
 		auto parsedQuery = boost::urls::parse_query(query);
 		if (!parsedQuery) {
@@ -350,7 +382,7 @@ Reference<IBlobStoreEndpoint> IBlobStoreEndpoint::fromString(const std::string& 
 					             originalValue.toString().c_str(),
 					             name.toString().c_str());
 				}
-				std::string& fieldValue = extraHeaders[headerFieldName.toString()];
+				std::string& fieldValue = params.extraHeaders[headerFieldName.toString()];
 				// RFC 2616 section 4.2 says header field names can repeat but only if it is valid to concatenate
 				// their values with comma separation
 				if (!fieldValue.empty()) {
@@ -376,11 +408,37 @@ Reference<IBlobStoreEndpoint> IBlobStoreEndpoint::fromString(const std::string& 
 				continue;
 			}
 
+			// Server-side encryption type for this URL, overriding the BLOBSTORE_ENCRYPTION_TYPE knob
+			if (name == "server_side_encryption"_sr || name == "sse"_sr) {
+				if (value.empty()) {
+					throw std::string("'server_side_encryption' (or 'sse') parameter cannot be empty.  Use sse=none to "
+					                  "send no server-side encryption header.");
+				}
+				params.serverSideEncryption = value.toString();
+				continue;
+			}
+
+			// Proxy for this URL, overriding the proxy passed in (such as the agent's --proxy). "none" connects
+			// directly.
+			if (name == "proxy"_sr) {
+				if (value.empty()) {
+					throw std::string("'proxy' parameter cannot be empty.  Use proxy=none to connect directly.");
+				}
+				params.proxyParameter = value.toString();
+				if (params.proxyParameter.get() == "none") {
+					params.proxyHost.reset();
+					params.proxyPort.reset();
+				} else {
+					parseProxy(params.proxyParameter.get(), params.proxyHost, params.proxyPort);
+				}
+				continue;
+			}
+
 			// See if the parameter is a knob
 			// First try setting a dummy value (all knobs are currently numeric) just to see if this parameter is
 			// known. If it is, then we will set it to a good value or throw below, so the dummy set has no bad
 			// side effects.
-			bool known = knobs.set(name, 0);
+			bool known = params.knobs.set(name, 0);
 
 			// If the parameter is not known then throw unless there is an ignored_parameters set to add it to
 			if (!known) {
@@ -400,19 +458,15 @@ Reference<IBlobStoreEndpoint> IBlobStoreEndpoint::fromString(const std::string& 
 				throw format("%s is not a valid value for %s", s.c_str(), name.toString().c_str());
 
 			// It should not be possible for this set to fail now since the dummy set above had to have worked.
-			ASSERT(knobs.set(name, ivalue));
+			ASSERT(params.knobs.set(name, ivalue));
 		}
 
 		if (resourceFromURL != nullptr)
 			*resourceFromURL = resource.toString();
 
-		if (provider == "gcs") {
-			return makeReference<GCSBlobStoreEndpoint>(
-			    host.toString(), service.toString(), proxyHost, proxyPort, cred, gcsProjectId, knobs, extraHeaders);
-		}
-
-		return makeReference<S3BlobStoreEndpoint>(
-		    host.toString(), service.toString(), region, proxyHost, proxyPort, cred, knobs, extraHeaders);
+		if (provider == "gcs")
+			return makeReference<GCSBlobStoreEndpoint>(params, cred, gcsProjectId);
+		return makeReference<S3BlobStoreEndpoint>(params, region, cred);
 
 	} catch (std::string& err) {
 		if (error != nullptr)
@@ -655,6 +709,149 @@ Future<Void> IBlobStoreEndpoint::writeEntireFile(std::string const& bucket,
 	return writeEntireFile_impl(Reference<IBlobStoreEndpoint>::addRef(this), bucket, object, content);
 }
 
+// Picks the next of the resolved addresses for host:service in rotation, as an alternative to
+// INetworkConnections::pickOneAddress, which picks uniformly at random. With few long-lived connections to a name that
+// resolves to one address per backend, random choice can leave a backend with no connection at all.
+//
+// Uses the same address family preference as pickOneAddress. Addresses are sorted because a resolver may return the
+// same records in a different order each time, which would otherwise break the rotation. The counter is kept per
+// host:service and starts at a random offset so separate processes don't all begin on the same backend.
+//
+// Precondition: resolved is not empty. Runs on the network thread, which serializes access to the counters.
+static NetworkAddress pickRoundRobinAddress(const std::string& host,
+                                            const std::string& service,
+                                            const std::vector<NetworkAddress>& resolved) {
+	ASSERT(!resolved.empty());
+	std::vector<NetworkAddress> v4, v6;
+	for (const NetworkAddress& a : resolved) {
+		(a.isV6() ? v6 : v4).push_back(a);
+	}
+	std::vector<NetworkAddress>& candidates =
+	    (!v4.empty() && FLOW_KNOBS->RESOLVE_PREFER_IPV4_ADDR) ? v4 : (!v6.empty() ? v6 : v4);
+	std::sort(candidates.begin(), candidates.end());
+
+	// The position of the next pick. It is reduced modulo the candidate count on use because the count can change
+	// between resolutions.
+	static std::unordered_map<std::string, size_t> nextIndex;
+	const std::string key = host + ":" + service;
+	auto it = nextIndex.find(key);
+	if (it == nextIndex.end()) {
+		it = nextIndex.emplace(key, deterministicRandom()->randomInt(0, (int)candidates.size())).first;
+	}
+	const size_t index = it->second % candidates.size();
+	it->second = (index + 1) % candidates.size();
+	return candidates[index];
+}
+
+// Consecutive picks visit every address once per round and then repeat the same sequence.
+TEST_CASE("/backup/blobstore/roundRobin/cyclesThroughAllAddresses") {
+	std::vector<NetworkAddress> resolved;
+	for (int i = 1; i <= 3; ++i) {
+		resolved.push_back(NetworkAddress::parse("10.0.0." + std::to_string(i) + ":443"));
+	}
+	const std::string host = "cycles.test.invalid";
+
+	std::vector<NetworkAddress> firstRound;
+	firstRound.reserve(resolved.size());
+	for (size_t i = 0; i < resolved.size(); ++i) {
+		firstRound.push_back(pickRoundRobinAddress(host, "443", resolved));
+	}
+	// Each address was chosen exactly once, whatever the random starting offset was.
+	std::vector<NetworkAddress> sorted = firstRound;
+	std::sort(sorted.begin(), sorted.end());
+	ASSERT(sorted == resolved);
+
+	for (int round = 0; round < 3; ++round) {
+		for (size_t i = 0; i < resolved.size(); ++i) {
+			ASSERT(pickRoundRobinAddress(host, "443", resolved) == firstRound[i]);
+		}
+	}
+	return Void();
+}
+
+// The resolver may return the records in any order. The rotation must not depend on it.
+TEST_CASE("/backup/blobstore/roundRobin/independentOfResolutionOrder") {
+	std::vector<NetworkAddress> resolved;
+	for (int i = 1; i <= 4; ++i) {
+		resolved.push_back(NetworkAddress::parse("10.0.1." + std::to_string(i) + ":443"));
+	}
+	const std::string host = "order.test.invalid";
+
+	std::vector<NetworkAddress> expected;
+	expected.reserve(resolved.size());
+	for (size_t i = 0; i < resolved.size(); ++i) {
+		expected.push_back(pickRoundRobinAddress(host, "443", resolved));
+	}
+	for (int round = 0; round < 10; ++round) {
+		std::vector<NetworkAddress> shuffled = resolved;
+		deterministicRandom()->randomShuffle(shuffled);
+		for (size_t i = 0; i < shuffled.size(); ++i) {
+			ASSERT(pickRoundRobinAddress(host, "443", shuffled) == expected[i]);
+		}
+	}
+	return Void();
+}
+
+// A single address is always chosen, and picking for one name doesn't advance the rotation of another.
+TEST_CASE("/backup/blobstore/roundRobin/singleAddressAndIndependentCounters") {
+	const NetworkAddress only = NetworkAddress::parse("10.0.2.1:443");
+	for (int i = 0; i < 5; ++i) {
+		ASSERT(pickRoundRobinAddress("single.test.invalid", "443", { only }) == only);
+	}
+
+	std::vector<NetworkAddress> resolved = { NetworkAddress::parse("10.0.3.1:443"),
+		                                     NetworkAddress::parse("10.0.3.2:443") };
+	NetworkAddress first = pickRoundRobinAddress("a.test.invalid", "443", resolved);
+	for (int i = 0; i < 7; ++i) {
+		pickRoundRobinAddress("b.test.invalid", "443", resolved);
+	}
+	ASSERT(pickRoundRobinAddress("a.test.invalid", "443", resolved) != first);
+	return Void();
+}
+
+// Same family preference as pickOneAddress: IPv6 unless RESOLVE_PREFER_IPV4_ADDR, and never a mix.
+TEST_CASE("/backup/blobstore/roundRobin/addressFamilyPreference") {
+	std::vector<NetworkAddress> mixed = { NetworkAddress::parse("10.0.4.1:443"),
+		                                  NetworkAddress::parse("10.0.4.2:443"),
+		                                  NetworkAddress::parse("[2001:db8::1]:443"),
+		                                  NetworkAddress::parse("[2001:db8::2]:443") };
+	for (int i = 0; i < 8; ++i) {
+		ASSERT_EQ(pickRoundRobinAddress("family.test.invalid", "443", mixed).isV6(),
+		          !FLOW_KNOBS->RESOLVE_PREFER_IPV4_ADDR);
+	}
+
+	// Without an address of the preferred family, the other family is used.
+	std::vector<NetworkAddress> onlyV4 = { NetworkAddress::parse("10.0.5.1:443"),
+		                                   NetworkAddress::parse("10.0.5.2:443") };
+	std::vector<NetworkAddress> onlyV6 = { NetworkAddress::parse("[2001:db8::3]:443"),
+		                                   NetworkAddress::parse("[2001:db8::4]:443") };
+	ASSERT(!pickRoundRobinAddress("familyv4.test.invalid", "443", onlyV4).isV6());
+	ASSERT(pickRoundRobinAddress("familyv6.test.invalid", "443", onlyV6).isV6());
+	return Void();
+}
+
+// Opens a connection to host:service using pickRoundRobinAddress. DNS is still resolved for every new connection, so
+// backends that come and go are picked up.
+static Future<Reference<IConnection>> connectRoundRobin(std::string host, std::string service, bool isTLS) {
+	std::vector<NetworkAddress> resolved = co_await INetworkConnections::net()->resolveTCPEndpoint(host, service);
+	NetworkAddress addr = pickRoundRobinAddress(host, service, resolved);
+	addr.fromHostname = true;
+	if (isTLS) {
+		addr.flags = NetworkAddress::FLAG_TLS;
+	}
+	TraceEvent("BlobStoreRoundRobinConnect")
+	    .suppressFor(60)
+	    .detail("Host", host)
+	    .detail("Address", addr)
+	    .detail("Resolved", resolved.size());
+
+	// Send the hostname for SNI on TLS, as INetworkConnections::connect does.
+	if (addr.isTLS()) {
+		co_return co_await INetworkConnections::net()->connectExternalWithHostname(addr, host);
+	}
+	co_return co_await INetworkConnections::net()->connectExternal(addr);
+}
+
 Future<IBlobStoreEndpoint::ReusableConnection> connect_impl(Reference<IBlobStoreEndpoint> b, bool* reusingConn) {
 	// First try to get a connection from the pool
 	*reusingConn = false;
@@ -688,7 +885,7 @@ Future<IBlobStoreEndpoint::ReusableConnection> connect_impl(Reference<IBlobStore
 			fprintf(stderr, "ERROR: Port can't be empty when using HTTP proxy.\n");
 			throw connection_failed();
 		}
-		service = b->knobs.secure_connection ? "https" : "http";
+		service = b->defaultService();
 	}
 	bool isTLS = b->knobs.isTLS();
 	Reference<IConnection> conn;
@@ -700,6 +897,8 @@ Future<IBlobStoreEndpoint::ReusableConnection> connect_impl(Reference<IBlobStore
 			service = b->proxyPort.get();
 			conn = co_await INetworkConnections::net()->connect(host, service, false);
 		}
+	} else if (b->knobs.round_robin_connect) {
+		conn = co_await connectRoundRobin(host, service, isTLS);
 	} else {
 		conn = co_await INetworkConnections::net()->connect(host, service, isTLS);
 	}
@@ -980,6 +1179,11 @@ Future<Reference<HTTP::IncomingResponse>> doRequest_impl(Reference<IBlobStoreEnd
 			// This error code means the authentication header was not accepted, likely the account or key is wrong.
 			if (r && r->code == 401)
 				throw http_auth_failed();
+
+			// A 412 Precondition Failed gets its own error only for URLs that set overwrite_via_delete, so other URLs
+			// keep reporting a generic HTTP failure.
+			if (r && r->code == 412 && bstore->knobs.overwrite_via_delete)
+				throw http_precondition_failed();
 
 			// Recognize and throw specific errors
 			if (err.present()) {
