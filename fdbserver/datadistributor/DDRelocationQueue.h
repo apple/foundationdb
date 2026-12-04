@@ -377,6 +377,7 @@ public:
 
 	// Schedules cancellation of a data move.
 	void enqueueCancelledDataMove(UID dataMoveId, KeyRange range, const DDEnabledState* ddEnabledState);
+	void dequeueDataMoveOnSuccess(UID dataMoveId, const KeyRangeRef& keys);
 
 	void refreshCounter();
 
