@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Standalone, single-threaded Redwood prototype. Uses a distinct on-disk format.
+//! Standalone Redwood prototype with one writer and optional concurrent readers. Uses a distinct on-disk format.
 mod batch;
 #[cfg(test)]
 mod bounds_tests;
@@ -8,19 +8,22 @@ mod disk;
 mod layout;
 mod page;
 mod pager;
+mod parallel;
 mod tree;
 
 use batch::Batch;
 pub use layout::LeafLayout;
 use page::Page;
 pub use page::{END, MAX_KEY, MAX_VALUE};
-use pager::Pager;
+use pager::{Pager, ReadSource};
+pub use parallel::SharedSnapshot;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::io;
 use std::ops::Deref;
 use std::path::Path;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
+use std::sync::{Arc, Weak};
 use tree::Tree;
 
 fn invalid(msg: &'static str) -> io::Error {
@@ -39,12 +42,13 @@ fn check_range(begin: &[u8], end: &[u8]) -> io::Result<()> {
 pub struct Store {
     current: Snapshot,
     history: BTreeMap<i64, Snapshot>,
-    pins: BTreeMap<i64, Weak<Root>>,
+    pins: BTreeMap<i64, Weak<ReadSource>>,
     batch: Batch,
     failed: bool,
 }
 
 struct Root {
+    source: Arc<ReadSource>,
     version: i64,
     id: u64,
     page: OnceCell<Rc<Page>>,
@@ -100,6 +104,7 @@ impl Store {
         let root = Rc::new(Root {
             version,
             id: pager.root(),
+            source: Arc::new(pager.read_source()),
             page: OnceCell::new(),
         });
         let current = Snapshot {
@@ -210,6 +215,7 @@ impl Store {
         let root = Rc::new(Root {
             version,
             id,
+            source: Arc::new(tree.pager.borrow().read_source()),
             page: OnceCell::new(),
         });
         let next = Snapshot {
@@ -217,7 +223,8 @@ impl Store {
             root,
         };
         let old = std::mem::replace(&mut self.current, next);
-        self.pins.insert(old.version(), Rc::downgrade(&old.root));
+        self.pins
+            .insert(old.version(), Arc::downgrade(&old.root.source));
         if old.version() >= keep {
             self.history.insert(old.version(), old);
         }

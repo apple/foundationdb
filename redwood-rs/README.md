@@ -1,10 +1,11 @@
 # Standalone Redwood in Rust
 
-This experimental engine implements Redwood's ordered key-value operations and snapshot reads in a single Rust process. It runs on one thread. It uses a **new file format** and cannot read or write C++ Redwood files. It has no FoundationDB server dependency and no external Rust crates.
+This experimental engine implements Redwood's ordered key-value operations and snapshot reads in a single Rust process. The writer runs on one thread. You can read a committed version on several threads. It uses a **new file format** and cannot read or write C++ Redwood files. It has no FoundationDB server dependency and no external Rust crates.
 
 - [How C++ Redwood works](docs/how-it-works.md) follows three orders through a commit, a scan and recovery.
 - [C++ specification](docs/cpp-spec.md) defines the storage contract and links to a fixed source revision.
 - [Rust file format](docs/pager.md) explains allocation, sync order, recovery and filesystem assumptions.
+- [Parallel readers](docs/parallel.md) shows how to split reads across workers while the writer commits.
 - [Standalone commands](docs/cli.md) include an example that closes and reopens a store.
 - [Single-thread performance report](results/single-thread.md) covers matched direct I/O on ordered and fragmented files, warm reads, grouped requests and durable writes.
 - [Cold reads on one CPU](bench/cold.md) use [Linux direct I/O](docs/direct.md) in both engines. See the [first cold comparison](results/cold.md), [initial measurements](results/cold-initial.md) and [read-path tests](results/reads.md).
@@ -73,4 +74,4 @@ The supported key space ends before five `ff` bytes. Keys may contain up to 65,5
 
 Each public call waits for its I/O. Buffered I/O is the default. On Linux, `Store::open_direct` requests `O_DIRECT`. On x86-64 Linux, one thread can submit several direct reads or writes together. It has no Flow adapter, parallel commits, encryption, simulation integration or automatic migration. The cost of the first commit after open grows with the number of live pages. The file reuses freed space but does not shrink. Sparse leaves can remain after clears. Corruption of the newest root header can cause recovery to select an older commit. See the [recovery limits](docs/pager.md#commit-and-recovery).
 
-The [milestone results](results/) distinguish model tests, process termination, simulated file damage and measured comparisons with the real C++ engine. Single-core results apply to the workloads and machine tested. Multithreading is a separate step after single-thread verification.
+The [milestone results](results/) distinguish model tests, process termination, simulated file damage and measured comparisons with the real C++ engine. Single-core results apply to the workloads and machine tested.

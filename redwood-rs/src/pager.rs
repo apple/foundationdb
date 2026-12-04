@@ -9,6 +9,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) const BLOCK: usize = 4096;
@@ -299,13 +300,34 @@ impl Free {
 }
 
 enum State {
+    ReadOnly,
     Open,
     Writable,
     Failed,
 }
 
+// Immutable data a reader needs. Keep the same descriptor and lock,
+// even if the writer closes. All file access uses explicit offsets.
+pub(crate) struct ReadSource {
+    file: Arc<File>,
+    current: Meta,
+    direct: bool,
+}
+
+impl ReadSource {
+    pub fn reader(&self) -> Pager {
+        Pager::new(
+            self.file.clone(),
+            self.current,
+            None,
+            self.direct,
+            State::ReadOnly,
+        )
+    }
+}
+
 pub(crate) struct Pager {
-    file: File,
+    file: Arc<File>,
     current: Meta,
     backup: Option<Meta>,
     end: u64,
@@ -362,7 +384,31 @@ impl Pager {
         // linking the file but before syncing it. Finish before reusing pages.
         file.sync_all()?;
         File::open(parent)?.sync_all()?;
-        Ok(Self {
+        Ok(Self::new(
+            Arc::new(file),
+            current,
+            backup,
+            flags != 0,
+            State::Open,
+        ))
+    }
+
+    pub(crate) fn read_source(&self) -> ReadSource {
+        ReadSource {
+            file: self.file.clone(),
+            current: self.current,
+            direct: self.direct(),
+        }
+    }
+
+    fn new(
+        file: Arc<File>,
+        current: Meta,
+        backup: Option<Meta>,
+        direct: bool,
+        state: State,
+    ) -> Self {
+        Self {
             file,
             current,
             backup,
@@ -371,11 +417,11 @@ impl Pager {
             deferred: VecDeque::new(),
             retired: Vec::new(),
             runs: Vec::new(),
-            disk: RefCell::new(Disk::new(flags != 0)),
+            disk: RefCell::new(Disk::new(direct)),
             batch: BlockBuffer::default(),
             read_buf: RefCell::default(),
-            state: State::Open,
-        })
+            state,
+        }
     }
 
     pub(crate) fn block_range(&self, id: u64) -> io::Result<std::ops::Range<u64>> {
@@ -977,7 +1023,7 @@ mod tests {
         let mut pager = db.open();
         let old = replace(&mut pager, b"good", u64::MAX);
         let id = pager.write(b"bad").unwrap();
-        let locked = std::mem::replace(&mut pager.file, File::open(&db.0).unwrap());
+        let locked = std::mem::replace(&mut pager.file, Arc::new(File::open(&db.0).unwrap()));
         assert!(pager.commit(id, 2, u64::MAX).is_err());
         pager.file = locked;
         assert_eq!(pager.read(old).unwrap(), b"good");
