@@ -1,6 +1,6 @@
 # Single-thread performance
 
-**Rust reached at least C++ median throughput for 94 of 94 comparisons.** Each of 47 phases ran against the C++ default of 8 KiB and again at 4 KiB. The table gives the lowest and highest Rust/C++ throughput ratios across phases. Higher is faster. A ratio of 1 means equal time for equal work.
+**Rust met the C++ median throughput target in all 94 comparisons before we added threads.** Each of 47 phases ran against the C++ default of 8 KiB and again at 4 KiB. The table gives the lowest and highest Rust/C++ throughput ratios across phases. Higher is faster. A ratio of 1 means equal time for equal work.
 
 | Workload and detailed results | Phases | Pairs per size | C++ 8 KiB | C++ 4 KiB |
 | --- | ---: | ---: | ---: | ---: |
@@ -10,6 +10,8 @@
 | [Low and high prefix sharing, empty and multi-block values](shapes.md) | 12 | 6 | 1.05–2.14× | 1.06–3.37× |
 | [Fragmented points and ranges, 64 requests per group](grouped.md) | 3 | 6 | 1.13–1.41× | 1.14–1.81× |
 | [Fragmented tree and filesystem, eight reads after reopen](extents.md) | 8 | 3 | 1.14–3.33× | 1.07–3.58× |
+
+The [final build](retest-shared.md) also passed all 94 comparisons on one core. Rust won 366 of 372 paired phase timings in that run. Its narrowest median lead was 2.9% for point reads on the fragmented ext4 file with 4 KiB C++ pages. See the [multi-thread report](multi-thread.md) for scaling on this build.
 
 ## What changed
 
