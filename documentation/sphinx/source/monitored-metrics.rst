@@ -1103,3 +1103,40 @@ results.
 Severity=“30”
 
 **How we alert** - We receive a daily summary of all notable warnings.
+
+*Intermittent transaction log disk delays*
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+An occasional slow write can delay commits even when average disk latency
+looks normal. To investigate these delays, set
+``--knob-enable-slow-tlog-detection 1`` on all servers. This experimental
+check is off by default. It requires synchronized clocks, distinct machine
+IDs and Linux kernel asynchronous I/O (KAIO) on the transaction log (TLog).
+
+The cluster controller polls current TLogs and commit proxies once a minute.
+It uses the estimated 99.9th percentile of completed operations in each
+UTC minute. It emits ``SuspectedSlowTLogDisk`` when all three conditions
+hold within a rolling 30-minute window for one TLog.
+
+* In at least three minutes, time until durable exceeds 100 ms and is more
+  than ten times the slowest reporting TLog on other machines in the same
+  data center. At least two other machines must report.
+* In at least two of those minutes, write or sync latency in the TLog
+  process exceeds 50 ms.
+* In at least two of the slow minutes, commit proxies on at least two
+  other machines wait more than 100 ms for replies from that TLog. These
+  minutes can differ from the minutes with slow local I/O.
+
+The comparisons allow for the percentile sketch's 0.5% relative error
+on each estimate. Missing reports contribute no evidence.
+A change to the monitored workers,
+roles or log recruitment clears the window. The first match for a machine
+is a warning. Further slow minutes that meet the rule produce informational
+events until three hours pass without a matching window. Controller
+replacement clears both the window and the warning history.
+
+Use this event to investigate. KAIO timings cover all files in the process,
+and sparse traffic can make a percentile reflect very few operations.
+Check client latency, host load and disk health before taking action.
+The detector does not trigger recovery or exclude a process. A complete
+stall can leave no completed operations to measure.

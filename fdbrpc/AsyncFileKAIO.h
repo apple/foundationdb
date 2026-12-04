@@ -31,6 +31,7 @@
 #include <type_traits>
 #include "linux_kaio.h"
 #include "flow/Knobs.h"
+#include "fdbrpc/SlowTLogMetrics.h"
 #include "fdbrpc/Stats.h"
 #include "crc32/crc32c.h"
 #include "flow/genericactors.h"
@@ -431,7 +432,9 @@ public:
 
 		fsync = map(fsync, [=](Void r) mutable {
 			KAIOLogEvent(logFile, id, OpLogEntry::SYNC, OpLogEntry::COMPLETE);
-			getMetrics().syncLatencySample.addMeasurement(timer() - start_time);
+			const double latency = timer() - start_time;
+			getMetrics().syncLatencySample.addMeasurement(latency);
+			slow_tlog::record(slow_tlog::Metric::Sync, latency);
 			return r;
 		});
 
@@ -849,9 +852,14 @@ private:
 				case IO_CMD_PREAD:
 					getMetrics().readLatencySample.addMeasurement(currentTime - iob->startTime);
 					break;
-				case IO_CMD_PWRITE:
-					getMetrics().writeLatencySample.addMeasurement(currentTime - iob->startTime);
+				case IO_CMD_PWRITE: {
+					const double latency = currentTime - iob->startTime;
+					getMetrics().writeLatencySample.addMeasurement(latency);
+					if (events[i].result == iob->nbytes && !iob->owner->failed) {
+						slow_tlog::record(slow_tlog::Metric::Write, latency);
+					}
 					break;
+				}
 				}
 
 				iob->setResult(events[i].result);
