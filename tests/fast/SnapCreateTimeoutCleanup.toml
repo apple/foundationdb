@@ -1,0 +1,23 @@
+[configuration]
+# Simulated snapshot only supports a single-region source cluster.
+generateFearless=false
+datacenters=1
+machineCount=16
+processesPerMachine=1
+storageEngineExcludeTypes=[3,4,5]
+logAntiQuorum=0
+tenantModes = ['disabled']
+encryptModes = ['disabled']
+
+[[knobs]]
+enable_read_lock_on_range = false
+snap_create_max_timeout = 5.0
+max_storage_snapshot_fault_tolerance = 0
+
+[[test]]
+testTitle="SnapCreateTimeoutCleanup"
+
+    [[test.workload]]
+    testName="SnapTest"
+    numSnaps=1
+    testID=6
