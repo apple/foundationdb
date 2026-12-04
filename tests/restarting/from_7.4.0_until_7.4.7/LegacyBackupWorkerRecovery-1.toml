@@ -1,0 +1,26 @@
+# A 7.4 worker can discard logs while idle before it sees the new backup.
+[configuration]
+tenantModes = ['disabled']
+encryptModes = ['disabled']
+storageEngineExcludeTypes = [3, 4, 5]
+generateFearless = false
+datacenters = 1
+
+[[test]]
+testTitle = 'StartPartitionedBackup'
+simBackupAgents = 'BackupToFile'
+clearAfterTest = false
+runConsistencyCheck = false
+
+    [[test.workload]]
+    testName = 'BackupAndRestorePartitionedCorrectness'
+    backupAfter = 0.0
+    stopDifferentialAfter = 1800.0
+    abortAndRestartAfter = 0.0
+    backupRangesCount = -1
+    allowPauses = false
+    encrypted = false
+
+    [[test.workload]]
+    testName = 'SaveAndKill'
+    testDuration = 300.0
