@@ -1,0 +1,34 @@
+testClass = "Backup"
+
+# Deletes a mutation log file under a running snapshot and checks that the next snapshot uses the initial interval.
+
+# Many small shards spread a snapshot's range files over its interval, so a log file can be deleted under it.
+[[knobs]]
+min_shard_bytes = 10000
+shard_bytes_per_sqrt_bytes = 0
+
+[[test]]
+testTitle = 'BackupLogGap'
+clearAfterTest = false
+simBackupAgents = 'BackupToFile'
+
+    [[test.workload]]
+    testName = 'Cycle'
+    nodeCount = 30000
+    transactionsPerSecond = 2500.0
+    testDuration = 30.0
+
+    [[test.workload]]
+    testName = 'BackupLogGap'
+    backupAfter = 10.0
+
+    [[test.workload]]
+    testName = 'RandomClogging'
+    testDuration = 90.0
+
+    [[test.workload]]
+    testName = 'Attrition'
+    machinesToKill = 10
+    machinesToLeave = 3
+    reboot = true
+    testDuration = 90.0
