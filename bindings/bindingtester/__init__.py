@@ -23,9 +23,11 @@ import sys
 import os
 import util
 
-sys.path[:0] = [
-    os.path.join(os.path.dirname(__file__), "..", "..", "bindings", "python")
-]
+USE_INSTALLED_PYTHON = os.environ.get("FDB_BINDINGTESTER_USE_INSTALLED_PYTHON") == "1"
+if not USE_INSTALLED_PYTHON:
+    sys.path[:0] = [
+        os.path.join(os.path.dirname(__file__), "..", "..", "bindings", "python")
+    ]
 
 from fdb import LATEST_API_VERSION
 

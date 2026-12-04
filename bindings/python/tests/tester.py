@@ -26,7 +26,8 @@ import struct
 import sys
 import threading
 
-sys.path[:0] = [os.path.join(os.path.dirname(__file__), "..")]
+if os.environ.get("FDB_BINDINGTESTER_USE_INSTALLED_PYTHON") != "1":
+    sys.path[:0] = [os.path.join(os.path.dirname(__file__), "..")]
 import fdb
 
 fdb.api_version(int(sys.argv[2]))

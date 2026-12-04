@@ -36,6 +36,7 @@ from functools import reduce
 
 from bindingtester import FDB_API_VERSION
 from bindingtester import Result
+from bindingtester import USE_INSTALLED_PYTHON
 
 from bindingtester import util
 from bindingtester.tests import Test, InstructionSet
@@ -78,9 +79,16 @@ API_VERSIONS = [
     800,
 ]
 
-assert (
-    API_VERSIONS[-1] == FDB_API_VERSION
-), "Bindingtester API version list must be updated to include all supported versions"
+if USE_INSTALLED_PYTHON:
+    if FDB_API_VERSION not in API_VERSIONS:
+        raise RuntimeError(
+            "The installed FoundationDB Python binding has API version %d, "
+            "which this binding tester does not support" % FDB_API_VERSION
+        )
+else:
+    assert (
+        API_VERSIONS[-1] == FDB_API_VERSION
+    ), "Bindingtester API version list must be updated to include all supported versions"
 
 fdb.api_version(FDB_API_VERSION)
 
@@ -430,10 +438,8 @@ class TestRunner(object):
             thread.insert_operations(self.db, subspace)
 
     def _run_tester(self, test):
-        params = test.cmd.split(" ") + [
-            self.args.instruction_prefix,
-            str(self.args.api_version),
-        ]
+        command = test.cmd.split(" ") if isinstance(test.cmd, str) else test.cmd
+        params = [*command, self.args.instruction_prefix, str(self.args.api_version)]
         if self.args.cluster_file is not None:
             params += [self.args.cluster_file]
 
