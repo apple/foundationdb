@@ -4,7 +4,7 @@
 Release Notes
 #############
 
-Unreleased
+7.4.11
 ==========
 
 AVX enabled release.
