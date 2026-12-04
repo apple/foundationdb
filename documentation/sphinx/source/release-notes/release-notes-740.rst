@@ -4,14 +4,12 @@
 Release Notes
 #############
 
-7.4.10
-======
+Unreleased
+==========
 
 AVX enabled release.
 
-* Update to RocksDB 8.11.5 again. This contains a disk format change (originally made in RocksDB 9.0) such that it cannot be downgraded back to RocksDB 8.11.4 or lower, and no other changes. This new disk format is fully forwards and backwards compatible with RocksDB 9+ (for how FDB uses it). Note that RocksDB-9.7.3 was used in FoundationDB-7.4.0, downgraded to RocksDB-8.11.5 in FoundationDB-7.4.6, and then to RocksDB-8.11.4 in FoundationDB-7.4.7. All 7.4 releases before FoundationDB-7.4.7 were considered pre-stable-release, apologies for the confusion. `(PR #14042) <https://github.com/apple/foundationdb/pull/14042>`_, `(PR #14554) <https://github.com/apple/foundationdb/pull/14554>`_
-
-If you use the RocksDB storage engine, and care about the possibility of rolling-back a deployment, this FoundationDB release is meant to be useful as a step to the new RocksDB disk format. Once you have upgraded to FDB 7.4.9 and have confidence in that version, this FDB 7.4.10 release should have identical behavior in all respects, but cannot be downgraded back.
+* Reverted to RocksDB 8.11.4, undoing the RocksDB 8.11.5 disk format update from FoundationDB 7.4.10. RocksDB 8.11.4 cannot read data written in the 8.11.5 format, so clusters using a RocksDB storage engine that have run FoundationDB 7.4.10 cannot upgrade to this release. `(PR #14738) <https://github.com/apple/foundationdb/pull/14738>`_
 
 ============  =======  ========================
 FoundationDB  RocksDB  Can Downgrade FDB
@@ -22,10 +20,20 @@ FoundationDB  RocksDB  Can Downgrade FDB
 7.4.7         8.11.4   TO 7.3.x
 7.4.9         8.11.4   TO 7.3.x, 7.4.7, 7.4.8
 7.4.10        8.11.5   TO 7.4.0 - 7.4.6
+7.4.11        8.11.4   TO 7.3.x, 7.4.7 - 7.4.9
 8.0.0         11.1.2   TO 7.4.10, 7.4.0 - 7.4.6
 ============  =======  ========================
 
 See also :ref:`note about encrypted backups <enc-backup-stable>` in release 7.4.7 below.
+
+7.4.10
+======
+
+AVX enabled release.
+
+* Update to RocksDB 8.11.5 again. This contains a disk format change (originally made in RocksDB 9.0) such that it cannot be downgraded back to RocksDB 8.11.4 or lower, and no other changes. This new disk format is fully forwards and backwards compatible with RocksDB 9+ (for how FDB uses it). Note that RocksDB-9.7.3 was used in FoundationDB-7.4.0, downgraded to RocksDB-8.11.5 in FoundationDB-7.4.6, and then to RocksDB-8.11.4 in FoundationDB-7.4.7. All 7.4 releases before FoundationDB-7.4.7 were considered pre-stable-release, apologies for the confusion. `(PR #14042) <https://github.com/apple/foundationdb/pull/14042>`_, `(PR #14554) <https://github.com/apple/foundationdb/pull/14554>`_
+
+If you use the RocksDB storage engine, and care about the possibility of rolling-back a deployment, this FoundationDB release is meant to be useful as a step to the new RocksDB disk format. Once you have upgraded to FDB 7.4.9 and have confidence in that version, this FDB 7.4.10 release should have identical behavior in all respects, but cannot be downgraded back.
 
 7.4.9
 =====
