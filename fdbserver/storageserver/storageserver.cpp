@@ -7439,7 +7439,7 @@ Future<Void> bulkLoadFetchKeyValueFileToLoad(StorageServer* data,
 Future<Void> tryGetRangeForBulkLoadFromSST(PromiseStream<RangeResult> results,
                                            KeyRange keys,
                                            std::string sstFilePath,
-                                           bool lastOne) {
+                                           bool lastFile) {
 	Key beginKey = keys.begin;
 	Key endKey = keys.end;
 	try {
@@ -7453,11 +7453,22 @@ Future<Void> tryGetRangeForBulkLoadFromSST(PromiseStream<RangeResult> results,
 		}
 		// TODO(BulkLoad): this can be a slow task. We will make this as async call.
 		reader->open(abspath(sstFilePath));
+		// Sample once per fetch so larger ranges are no more likely to fail. When possible, fail on
+		// the second batch to exercise resuming within the same SST after partial progress.
+		const bool injectError = lastFile && g_network->isSimulated() && SERVER_KNOBS->BULKLOAD_SIM_FAILURE_INJECTION &&
+		                         deterministicRandom()->random01() < 0.1;
 		while (true) {
 			// TODO(BulkLoad): this is a blocking call. We will make this as async call.
 			RangeResult rep = reader->getRange(KeyRangeRef(beginKey, endKey));
+			if (injectError && (!rep.more || beginKey != keys.begin)) {
+				CODE_PROBE(beginKey != keys.begin && !rep.empty(), "bulk load read error after partial SST fetch");
+				TraceEvent(SevWarnAlways, "TryGetRangeForBulkLoadInjectError")
+				    .detail("ReadBegin", beginKey)
+				    .detail("Rows", rep.size());
+				throw operation_failed();
+			}
 			if (!rep.more) {
-				if (lastOne) {
+				if (lastFile) {
 					rep.more = false;
 					results.send(rep);
 					results.sendError(end_of_stream());
