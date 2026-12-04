@@ -346,6 +346,8 @@ var (
 	ErrRestMaxBaseCipherLen = Error{Code: 1532}
 	// Requested resource was not found
 	ErrResourceNotFound = Error{Code: 1533}
+	// HTTP request rejected because a precondition failed
+	ErrHTTPPreconditionFailed = Error{Code: 1534}
 	// Invalid API call
 	ErrClientInvalidOperation = Error{Code: 2000}
 	// Commit with incomplete read
