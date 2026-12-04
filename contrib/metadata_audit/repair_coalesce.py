@@ -28,7 +28,7 @@ Options:
     --key-prefix HEX  For keyServers: only process keys with this prefix (hex)
 """
 
-import fdb
+from metadata_bindings import fdb
 import argparse
 import sys
 import struct
