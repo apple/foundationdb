@@ -62,14 +62,15 @@ ACTOR Future<std::pair<Standalone<VectorRef<KeyValueRef>>, Version>> readDatabas
 
 ACTOR Future<Standalone<VectorRef<MutationsAndVersionRef>>> readMutations(Database cx,
                                                                           Key rangeID,
-                                                                          Promise<Version> end) {
-	state Version begin = 0;
+                                                                          Promise<Version> end,
+                                                                          Version begin = 0,
+                                                                          KeyRange range = normalKeys) {
 	state Standalone<VectorRef<MutationsAndVersionRef>> output;
 	loop {
 		try {
 			state Reference<ChangeFeedData> results = makeReference<ChangeFeedData>();
 			state Future<Void> stream =
-			    cx->getChangeFeedStream(results, rangeID, begin, std::numeric_limits<Version>::max(), normalKeys);
+			    cx->getChangeFeedStream(results, rangeID, begin, std::numeric_limits<Version>::max(), range);
 			loop {
 				choose {
 					when(Standalone<VectorRef<MutationsAndVersionRef>> res = waitNext(results->mutations.getFuture())) {
@@ -167,15 +168,20 @@ bool compareData(Standalone<VectorRef<KeyValueRef>> source, Standalone<VectorRef
 struct ChangeFeedsWorkload : TestWorkload {
 	static constexpr auto NAME = "ChangeFeeds";
 	double testDuration;
+	bool testStreamReadyTimeout;
 	Future<Void> client;
 
 	ChangeFeedsWorkload(WorkloadContext const& wcx) : TestWorkload(wcx) {
 		testDuration = getOption(options, "testDuration"_sr, 10.0);
+		testStreamReadyTimeout = getOption(options, "testStreamReadyTimeout"_sr, false);
 	}
 
 	Future<Void> setup(Database const& cx) override { return Void(); }
 	Future<Void> start(Database const& cx) override {
 		if (clientId == 0) {
+			if (testStreamReadyTimeout) {
+				return timeoutError(checkStreamReadyTimeout(cx->clone()), testDuration);
+			}
 			client = changeFeedClient(cx->clone(), this);
 			return delay(testDuration);
 		}
@@ -186,6 +192,125 @@ struct ChangeFeedsWorkload : TestWorkload {
 		return true;
 	}
 	void getMetrics(std::vector<PerfMetric>& m) override {}
+
+	ACTOR static Future<Version> writeMarker(Database cx, Key key, Value value) {
+		state Transaction tr(cx);
+		loop {
+			try {
+				tr.setOption(FDBTransactionOptions::AUTOMATIC_IDEMPOTENCY);
+				tr.set(key, value);
+				// Recovering a successful commit sets the versionstamp but leaves getCommittedVersion() unset.
+				state Future<Standalone<StringRef>> versionstamp = tr.getVersionstamp();
+				wait(tr.commit());
+				Standalone<StringRef> stamp = wait(versionstamp);
+				return BinaryReader::fromStringRef<Versionstamp>(stamp, Unversioned()).version;
+			} catch (Error& e) {
+				wait(tr.onError(e));
+			}
+		}
+	}
+
+	static Future<ChangeFeedVersionUpdateReply> probeVersion(const StorageServerInterface& ss, Version version) {
+		// A reboot retires this endpoint. Let the caller restart the check on a current replica.
+		return throwErrorOr(ss.changeFeedVersionUpdate.tryGetReply(ChangeFeedVersionUpdateRequest(version)));
+	}
+
+	ACTOR static Future<Void> checkStalledReader(Database cx, Key key, Key feedID) {
+		state KeyRange range = singleKeyRange(key);
+		wait(updateChangeFeed(cx, feedID, ChangeFeedStatus::CHANGE_FEED_CREATE, range));
+		state Transaction tr(cx);
+		state Version begin;
+		loop {
+			try {
+				wait(store(begin, tr.getReadVersion()));
+				break;
+			} catch (Error& e) {
+				wait(tr.onError(e));
+			}
+		}
+		KeyRangeLocationInfo loc = wait(getKeyLocation_internal(
+		    cx, TenantInfo(), key, SpanContext(), {}, UseProvisionalProxies::False, Reverse::False, begin));
+		// Local streams bypass the transport byte limit.
+		int i = 0;
+		while (i < loc.locations->size() && loc.locations->getInterface(i).changeFeedStream.getEndpoint().isLocal()) {
+			++i;
+		}
+		ASSERT(i < loc.locations->size());
+		state StorageServerInterface ss = loc.locations->getInterface(i);
+		wait(success(probeVersion(ss, begin)));
+		ChangeFeedStreamRequest req;
+		req.id = deterministicRandom()->randomUniqueID();
+		req.rangeID = feedID;
+		req.range = range;
+		req.begin = begin;
+		req.end = MAX_VERSION;
+		req.canReadPopped = false;
+		req.replyBufferSize = 1;
+		state ReplyPromiseStream<ChangeFeedStreamReply> stalled = ss.changeFeedStream.getReplyStream(req);
+		state Future<Void> streamError = stalled.onError();
+		state Version resume;
+		loop {
+			ChangeFeedStreamReply reply = waitNext(stalled.getFuture());
+			if (reply.atLatestVersion) {
+				resume = reply.mutations.back().version + 1;
+				break;
+			}
+		}
+
+		state Version first = wait(writeMarker(cx, key, "first"_sr));
+		// Keep the first reply queued and unacknowledged. The second write must then block the sender.
+		while (stalled.size() == 0) {
+			wait(delay(0.01) || streamError);
+		}
+		state Version second = wait(writeMarker(cx, key, "second"_sr));
+		state ChangeFeedVersionUpdateReply pinned = wait(probeVersion(ss, second));
+		ErrorOr<Void> stopped = wait(errorOr(streamError));
+		ASSERT(stopped.isError());
+		if (stopped.getError().code() != error_code_connection_failed) {
+			throw stopped.getError();
+		}
+		ChangeFeedVersionUpdateReply released = wait(probeVersion(ss, second));
+		ASSERT(pinned.version < second);
+		ASSERT(released.version >= second);
+
+		Promise<Version> end;
+		end.send(second);
+		Standalone<VectorRef<MutationsAndVersionRef>> replay = wait(readMutations(cx, feedID, end, resume, range));
+		int count = 0;
+		for (const auto& row : replay) {
+			for (const auto& m : row.mutations) {
+				ASSERT(m.type == MutationRef::SetValue && m.param1 == key);
+				ASSERT(row.version == (count == 0 ? first : second));
+				ASSERT(m.param2 == (count == 0 ? "first"_sr : "second"_sr));
+				++count;
+			}
+		}
+		ASSERT(count == 2);
+		return Void();
+	}
+
+	ACTOR static Future<Void> checkStreamReadyTimeout(Database cx) {
+		state int attempt = 0;
+		loop {
+			// Check both marker versions on a fresh feed if the previous attempt lost its replica.
+			state Key key = format("changeFeedMarker%d", attempt);
+			Key feedID = StringRef(format("stalledReader%d", attempt));
+			try {
+				wait(checkStalledReader(cx, key, feedID));
+				return Void();
+			} catch (Error& e) {
+				if (e.code() != error_code_wrong_shard_server && e.code() != error_code_unknown_change_feed &&
+				    e.code() != error_code_request_maybe_delivered && e.code() != error_code_broken_promise &&
+				    e.code() != error_code_connection_failed) {
+					throw;
+				}
+				TraceEvent("ChangeFeedStreamReadyTimeoutRetry").errorUnsuppressed(e).detail("Attempt", attempt);
+				cx->invalidateCache({}, key);
+				++attempt;
+				wait(delay(CLIENT_KNOBS->WRONG_SHARD_SERVER_DELAY));
+			}
+		}
+	}
 
 	ACTOR Future<Void> changeFeedClient(Database cx, ChangeFeedsWorkload* self) {
 		// Enable change feeds for a key range
