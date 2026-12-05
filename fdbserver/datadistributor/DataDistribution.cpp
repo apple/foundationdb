@@ -56,6 +56,8 @@
 #include "flow/Buggify.h"
 #include "flow/Error.h"
 #include "flow/Platform.h"
+#include "flow/ProcessEvents.h"
+#include "flow/ScopeExit.h"
 #include "flow/TxnCounters.h"
 #include "flow/Trace.h"
 #include "flow/UnitTest.h"
@@ -4064,6 +4066,12 @@ Future<Void> auditStorageCore(Reference<DataDistributor> self,
                               int currentRetryCount) {
 	ASSERT(auditID.isValid());
 	std::shared_ptr<DDAudit> audit = getAuditFromAuditMap(self, auditType, auditID);
+	const bool rangeDigest = auditType == AuditType::RangeDigest;
+	bool dispatched = false;
+	auto stillCurrent = [&] {
+		return !rangeDigest || (auditExistInAuditMap(self, auditType, auditID) &&
+		                        getAuditFromAuditMap(self, auditType, auditID) == audit);
+	};
 
 	MoveKeyLockInfo lockInfo;
 	lockInfo.myOwner = self->lock.myOwner;
@@ -4079,6 +4087,14 @@ Future<Void> auditStorageCore(Reference<DataDistributor> self,
 		// start of a generation only; tasks scheduled later within it are not re-checked.
 		co_await checkAuditRunningUnderLock(
 		    self->txnProcessor->context(), auditType, auditID, self->ddId, lockInfo, self->context->isDDEnabled());
+		if (!stillCurrent()) {
+			co_return;
+		}
+		// takeMoveKeysLock installs a fresh myOwner on every acquisition.
+		if (rangeDigest && (self->lock.myOwner != lockInfo.myOwner || !self->context->isDDEnabled())) {
+			throw movekeys_conflict();
+		}
+		dispatched = true;
 		loadAndDispatchAudit(self, audit);
 		TraceEvent(SevInfo, "DDAuditStorageCoreScheduled", self->ddId)
 		    .detail("Context", audit->getDDAuditContext())
@@ -4172,6 +4188,14 @@ Future<Void> auditStorageCore(Reference<DataDistributor> self,
 				audit->coreState.digest = summary.root.bytes();
 				audit->coreState.kvCount = summary.kvCount;
 				audit->coreState.byteCount = summary.byteCount;
+				// A simulation can hold this exact publication while the move-keys lock changes hands.
+				if (g_network->isSimulated()) {
+					Future<Void> barrier;
+					ProcessEvents::trigger("BeforeRangeDigestPublish"_sr, &barrier, success());
+					if (barrier.isValid()) {
+						co_await barrier;
+					}
+				}
 				TraceEvent(SevInfo, "DDAuditStorageRangeDigestRoot", self->ddId)
 				    .detail("AuditID", audit->coreState.id)
 				    .detail("Root", summary.root.toHex())
@@ -4194,6 +4218,9 @@ Future<Void> auditStorageCore(Reference<DataDistributor> self,
 		                           "AuditStorageCore",
 		                           lockInfo,
 		                           self->context->isDDEnabled());
+		if (!stillCurrent()) {
+			co_return;
+		}
 		TraceEvent(SevVerbose, "DDAuditStorageCoreSetResult", self->ddId)
 		    .detail("Context", audit->getDDAuditContext())
 		    .detail("AuditState", audit->coreState.toString())
@@ -4226,7 +4253,14 @@ Future<Void> auditStorageCore(Reference<DataDistributor> self,
 	    .detail("RetryCount", audit->retryCount)
 	    .detail("AuditType", auditType)
 	    .detail("Range", audit->coreState.range);
-	if (err.code() == error_code_movekeys_conflict) {
+	if (!stillCurrent()) {
+		co_return;
+	}
+	// This DD can regain the lock without rerunning audit initialization. Retry only where
+	// there are no outstanding tasks. The next generation checks ownership and durable phase.
+	const bool retryLock = rangeDigest && err.code() == error_code_movekeys_conflict &&
+	                       (!dispatched || audit->coreState.getPhase() == AuditPhase::Complete);
+	if (err.code() == error_code_movekeys_conflict && !retryLock) {
 		removeAuditFromAuditMap(self, audit->coreState.getType(), audit->coreState.id); // remove audit
 		// Silently exit
 	} else if (err.code() == error_code_audit_storage_task_outdated) {
@@ -4235,10 +4269,15 @@ Future<Void> auditStorageCore(Reference<DataDistributor> self,
 		removeAuditFromAuditMap(self, audit->coreState.getType(), audit->coreState.id);
 		// Silently exit
 	} else if (err.code() == error_code_audit_storage_cancelled) {
-		// If this audit is cancelled, the place where cancelling
-		// this audit does removeAuditFromAuditMap
-	} else if (audit->retryCount < SERVER_KNOBS->AUDIT_RETRY_COUNT_MAX && err.code() != error_code_not_implemented) {
-		audit->retryCount++;
+		// A missing record on retry has no local cancel request to retire its slot.
+		if (rangeDigest) {
+			removeAuditFromAuditMap(self, auditType, auditID);
+		}
+	} else if (retryLock ||
+	           (audit->retryCount < SERVER_KNOBS->AUDIT_RETRY_COUNT_MAX && err.code() != error_code_not_implemented)) {
+		if (!retryLock) {
+			audit->retryCount++;
+		}
 		audit->actors.clear(true);
 		TraceEvent(SevVerbose, "DDAuditStorageCoreRetry", self->ddId)
 		    .detail("AuditID", auditID)
@@ -4246,7 +4285,18 @@ Future<Void> auditStorageCore(Reference<DataDistributor> self,
 		    .detail("AuditStorageCoreGeneration", currentRetryCount)
 		    .detail("RetryCount", audit->retryCount)
 		    .detail("Contains", self->audits.contains(auditType) && self->audits[auditType].contains(auditID));
-		co_await delay(0.1);
+		if (rangeDigest) {
+			// Publication may have failed after computing the root. Rebuild it from
+			// persisted progress once the next generation has confirmed this ID is Running.
+			audit->coreState.setPhase(AuditPhase::Running);
+			audit->coreState.digest.clear();
+			audit->coreState.kvCount = 0;
+			audit->coreState.byteCount = 0;
+		}
+		co_await delay(retryLock ? SERVER_KNOBS->DD_ENABLED_CHECK_DELAY : 0.1);
+		if (!stillCurrent()) {
+			co_return;
+		}
 		TraceEvent(SevVerbose, "DDAuditStorageCoreRetryAfterWait", self->ddId)
 		    .detail("AuditID", auditID)
 		    .detail("AuditType", auditType)
@@ -4298,7 +4348,9 @@ Future<Void> auditStorageCore(Reference<DataDistributor> self,
 			// For this case, the client should be able to be timed out
 			// A zombie audit will be either: (1) resumed by the next DD; (2) removed by client
 		}
-		removeAuditFromAuditMap(self, audit->coreState.getType(), audit->coreState.id); // remove audit
+		if (stillCurrent()) {
+			removeAuditFromAuditMap(self, auditType, auditID);
+		}
 	}
 }
 
@@ -5797,6 +5849,16 @@ Future<Void> doAuditLocationMetadata(Reference<DataDistributor> self,
 }
 
 Future<Void> dataDistributor_impl(DataDistributorInterface di, Reference<DataDistributor> self) {
+	// RangeDigest can retry until this DD regains the lock. After launch and initialization
+	// stop, detach its entries before cancellation can run callbacks.
+	ScopeExit stopRangeDigests([&] {
+		auto digests = self->audits.extract(AuditType::RangeDigest);
+		if (!digests.empty()) {
+			for (auto& [id, audit] : digests.mapped()) {
+				audit->cancel();
+			}
+		}
+	});
 	Future<Void> collection = actorCollection(self->addActor.getFuture());
 	PromiseStream<GetMetricsListRequest> getShardMetricsList;
 	Database cx;

@@ -26,6 +26,7 @@
 #include "fdbclient/ReadYourWrites.h"
 #include "fdbclient/Knobs.h"
 #include "flow/CoroUtils.h"
+#include "flow/ProcessEvents.h"
 #include <fmt/format.h>
 
 void clearAuditProgressMetadata(Transaction* tr, AuditType auditType, UID auditId) {
@@ -488,6 +489,13 @@ static Future<Void> checkAuditRunningImpl(Database cx,
 				    .detail("AuditDDID", state.ddId)
 				    .detail("CallerDDID", ddId);
 				throw audit_storage_task_outdated();
+			}
+			if (g_network->isSimulated() && lock.present() && type == AuditType::RangeDigest) {
+				Error injected;
+				ProcessEvents::trigger("RangeDigestLockedRead"_sr, &injected, success());
+				if (injected.isValid()) {
+					throw injected;
+				}
 			}
 			co_return;
 		} catch (Error& e) {
