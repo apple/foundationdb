@@ -18,7 +18,9 @@
  * limitations under the License.
  */
 
-#include "fdbclient/FDBOptions.g.h"
+#include <algorithm>
+
+#include "fdbrpc/Replication.h"
 #include "fdbrpc/simulator.h"
 #include "fdbclient/StorageServerInterface.h"
 #include "fdbclient/ManagementAPI.h"
@@ -29,6 +31,7 @@
 #include "fdbserver/core/ServerDBInfo.h"
 #include "fdbserver/core/QuietDatabase.h"
 #include "flow/DeterministicRandom.h"
+#include "flow/UnitTest.h"
 
 struct MoveKeysWorkload : FailureInjectionWorkload {
 	static constexpr auto NAME = "RandomMoveKeys";
@@ -59,23 +62,7 @@ struct MoveKeysWorkload : FailureInjectionWorkload {
 
 	Future<Void> start(Database const& cx) override {
 		if (enabled) {
-			// Get the database configuration so as to use proper team size
-			Transaction tr(cx);
-			while (true) {
-				tr.setOption(FDBTransactionOptions::READ_SYSTEM_KEYS);
-				tr.setOption(FDBTransactionOptions::READ_LOCK_AWARE);
-				Error err;
-				try {
-					RangeResult res = co_await tr.getRange(configKeys, 1000);
-					ASSERT(res.size() < 1000);
-					for (int i = 0; i < res.size(); i++)
-						configuration.set(res[i].key, res[i].value);
-					break;
-				} catch (Error& e) {
-					err = e;
-				}
-				co_await tr.onError(err);
-			}
+			configuration = co_await getDatabaseConfiguration(cx, false);
 
 			int oldMode = co_await setDDMode(cx, 0);
 			TraceEvent("RMKStartModeSetting").log();
@@ -99,44 +86,34 @@ struct MoveKeysWorkload : FailureInjectionWorkload {
 		return KeyRangeRef(doubleToTestKey(pos), doubleToTestKey(pos + len));
 	}
 
-	std::vector<StorageServerInterface> getRandomTeam(std::vector<StorageServerInterface> storageServers,
-	                                                  int teamSize) {
-		if (storageServers.size() < teamSize) {
-			TraceEvent(SevWarnAlways, "LessThanThreeStorageServers").log();
-			throw operation_failed();
+	static std::vector<StorageServerInterface> getRandomTeam(LocalityMap<StorageServerInterface>& candidates,
+	                                                         DatabaseConfiguration const& configuration) {
+		std::vector<StorageServerInterface*> selected;
+		if (candidates.size() < configuration.storageTeamSize ||
+		    !candidates.selectReplicas(configuration.storagePolicy, selected) ||
+		    selected.size() != configuration.storageTeamSize) {
+			TraceEvent(SevWarnAlways, "RandomMoveKeysTeamSelectionFailed")
+			    .detail("TargetTeamSize", configuration.storageTeamSize)
+			    .detail("Candidates", candidates.size())
+			    .detail("TeamSelected", selected.size());
+			return {};
 		}
 
-		deterministicRandom()->randomShuffle(storageServers);
-
-		std::set<StorageServerInterface> t;
-		std::set<Optional<Standalone<StringRef>>> machines;
-		std::set<Optional<Standalone<StringRef>>> dataHalls;
-		while (t.size() < teamSize && !storageServers.empty()) {
-			auto s = storageServers.back();
-			storageServers.pop_back();
-			if (!machines.contains(s.locality.zoneId()) &&
-			    (!s.locality.dataHallId().present() || !dataHalls.contains(s.locality.dataHallId()))) {
-				machines.insert(s.locality.zoneId());
-				dataHalls.insert(s.locality.dataHallId());
-				t.insert(s);
-			}
+		std::vector<StorageServerInterface> team;
+		team.reserve(selected.size());
+		for (const auto* server : selected) {
+			team.push_back(*server);
 		}
-
-		if (t.size() < teamSize) {
-			TraceEvent(SevWarnAlways, "LessThanUniqueMachines")
-			    .detail("TargetTeamSize", teamSize)
-			    .detail("TeamSelected", t.size());
-			throw operation_failed();
-		}
-
-		return std::vector<StorageServerInterface>(t.begin(), t.end());
+		std::sort(team.begin(), team.end());
+		return team;
 	}
 
 	Future<Void> doMoveKeys(Database cx,
 	                        MoveKeysWorkload* self,
 	                        KeyRange keys,
 	                        std::vector<StorageServerInterface> destinationTeam,
-	                        MoveKeysLock lock) {
+	                        MoveKeysLock lock,
+	                        bool shardEncodeLocationMetadata) {
 		TraceInterval relocateShardInterval("RelocateShard");
 		FlowLock fl1(1);
 		FlowLock fl2(1);
@@ -159,8 +136,9 @@ struct MoveKeysWorkload : FailureInjectionWorkload {
 		try {
 			Promise<Void> signal;
 			DDEnabledState ddEnabledState;
+			ddEnabledState.setShardEncodeLocationMetadata(shardEncodeLocationMetadata);
 			std::unique_ptr<MoveKeysParams> params;
-			if (SERVER_KNOBS->SHARD_ENCODE_LOCATION_METADATA) {
+			if (ddEnabledState.shardEncodeLocationMetadata()) {
 				UID dataMoveId =
 				    newDataMoveId(deterministicRandom()->randomUInt64(),
 				                  AssignEmptyRange(false),
@@ -250,15 +228,25 @@ struct MoveKeysWorkload : FailureInjectionWorkload {
 			Error err;
 			try {
 				MoveKeysLock lock = co_await takeMoveKeysLock(cx, UID());
+				// DD may have migrated the metadata before we acquired this lock.
+				const auto config = co_await getDatabaseConfiguration(cx, false);
+				const bool shardEncodeLocationMetadata =
+				    config.shardMetadataFormatIsEncoded().orDefault(SERVER_KNOBS->SHARD_ENCODE_LOCATION_METADATA);
 				std::vector<StorageServerInterface> storageServers = co_await getStorageServers(cx);
 				eliminateDuplicates(storageServers);
+				LocalityMap<StorageServerInterface> candidates;
+				for (auto& server : storageServers) {
+					candidates.add(server.locality, &server);
+				}
 
 				while (true) {
 					co_await poisson(&lastTime, self->meanDelay);
 
 					KeyRange keys = self->getRandomKeys();
-					std::vector<StorageServerInterface> team =
-					    self->getRandomTeam(storageServers, self->configuration.storageTeamSize);
+					auto team = getRandomTeam(candidates, self->configuration);
+					if (team.empty()) {
+						throw operation_failed();
+					}
 
 					// update both inFlightActors and inFlight key range maps, cancelling deleted RelocateShards
 					std::vector<KeyRange> ranges;
@@ -267,7 +255,8 @@ struct MoveKeysWorkload : FailureInjectionWorkload {
 					inFlight.insert(keys, team);
 					for (int r = 0; r < ranges.size(); r++) {
 						auto& rTeam = inFlight.rangeContaining(ranges[r].begin)->value();
-						inFlightActors.insert(ranges[r], self->doMoveKeys(cx, self, ranges[r], rTeam, lock));
+						inFlightActors.insert(
+						    ranges[r], self->doMoveKeys(cx, self, ranges[r], rTeam, lock, shardEncodeLocationMetadata));
 					}
 				}
 			} catch (Error& e) {
@@ -286,3 +275,28 @@ struct MoveKeysWorkload : FailureInjectionWorkload {
 
 WorkloadFactory<MoveKeysWorkload> MoveKeysWorkloadFactory;
 FailureInjectorFactory<MoveKeysWorkload> MoveKeysFailureInjectionFactory;
+
+TEST_CASE("/fdbserver/workloads/RandomMoveKeys/storagePolicy") {
+	std::vector<StorageServerInterface> servers;
+	servers.reserve(3);
+	LocalityMap<StorageServerInterface> candidates;
+	for (int i = 3; i > 0; --i) {
+		auto& server = servers.emplace_back(UID(i, 1));
+		server.locality.set(LocalityData::keyZoneId, Key(std::to_string(i)));
+		server.locality.set(LocalityData::keyDataHallId, Key("hall"_sr));
+		candidates.add(server.locality, &server);
+	}
+
+	DatabaseConfiguration configuration;
+	configuration.storageTeamSize = 3;
+	configuration.storagePolicy = makeReference<PolicyAcross>(3, "data_hall", makeReference<PolicyOne>());
+	ASSERT(MoveKeysWorkload::getRandomTeam(candidates, configuration).empty());
+
+	configuration.storagePolicy = makeReference<PolicyAcross>(3, "zoneid", makeReference<PolicyOne>());
+	const auto team = MoveKeysWorkload::getRandomTeam(candidates, configuration);
+	ASSERT_EQ(team.size(), 3);
+	for (int i = 0; i < 3; ++i) {
+		ASSERT_EQ(team[i].id(), UID(i + 1, 1));
+	}
+	return Void();
+}
