@@ -60,6 +60,10 @@
 #include <unordered_map>
 #include <vector>
 
+#ifdef REDWOOD_COMPARE
+#include "../../redwood-rs/bench/kvstore/RedwoodLayout.h"
+#endif
+
 using namespace std::string_view_literals;
 
 // Older simulated Redwood files derived the test-only XOR secret from the pager filename after erasing the directory
@@ -4908,6 +4912,9 @@ public:
 };
 
 class VersionedBTree {
+#ifdef REDWOOD_COMPARE
+	friend Future<RedwoodLeafLayout> redwoodLeafLayout(IKeyValueStore* store);
+#endif
 public:
 	// The first possible internal record possible in the tree
 	static RedwoodRecordRef dbBegin;
@@ -7817,6 +7824,9 @@ RedwoodRecordRef VersionedBTree::dbBegin(""_sr);
 RedwoodRecordRef VersionedBTree::dbEnd("\xff\xff\xff\xff\xff"_sr);
 
 class KeyValueStoreRedwood : public IKeyValueStore {
+#ifdef REDWOOD_COMPARE
+	friend Future<RedwoodLeafLayout> redwoodLeafLayout(IKeyValueStore* store);
+#endif
 public:
 	KeyValueStoreRedwood(std::string filename,
 	                     UID logID,
@@ -8141,6 +8151,10 @@ private:
 		return forwardError(f, m_errorPromise);
 	}
 };
+
+#ifdef REDWOOD_COMPARE
+#include "../../redwood-rs/bench/kvstore/RedwoodLayout.inc"
+#endif
 
 IKeyValueStore* keyValueStoreRedwoodV1(std::string const& filename,
                                        UID logID,

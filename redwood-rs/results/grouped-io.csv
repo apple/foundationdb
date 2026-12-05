@@ -1,0 +1,7 @@
+build,phase,pread64,pwrite64,aio_read_batches,aio_read_runs,aio_write_batches,aio_write_runs
+initial,forward,1,0,64,2752,0,0
+initial,reverse,1,0,64,2752,0,0
+initial,random,22,0,86,3851,0,0
+batched,forward,1,0,17,2581,0,0
+batched,reverse,1,0,17,2581,0,0
+batched,random,1,0,65,3810,0,0
