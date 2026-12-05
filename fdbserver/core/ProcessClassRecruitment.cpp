@@ -24,18 +24,20 @@ namespace recruitment {
 
 namespace {
 
-// Commit proxies, GRV proxies, masters, and resolvers must share fallback fitness.
-Fitness transactionRoleFitness(ProcessClass::ClassType type, ProcessClass::ClassType preferredClass) {
+Fitness statelessRoleFitness(ProcessClass::ClassType type,
+                             ProcessClass::ClassType preferredClass,
+                             ProcessClass::ClassType okayClass) {
 	if (type == preferredClass) {
 		return BestFit;
+	}
+	if (type == okayClass) {
+		return OkayFit;
 	}
 	switch (type) {
 	case ProcessClass::StatelessClass:
 		return GoodFit;
 	case ProcessClass::UnsetClass:
 		return UnsetFit;
-	case ProcessClass::TransactionClass:
-		return OkayFit;
 	case ProcessClass::CoordinatorClass:
 	case ProcessClass::TesterClass:
 	case ProcessClass::BlobWorkerClass:
@@ -82,30 +84,15 @@ Fitness machineClassFitness(ProcessClass const& processClass, ClusterRole role) 
 			return NeverAssign;
 		}
 	case CommitProxy:
-		return transactionRoleFitness(type, ProcessClass::CommitProxyClass);
+		return statelessRoleFitness(type, ProcessClass::CommitProxyClass, ProcessClass::TransactionClass);
 	case GrvProxy:
-		return transactionRoleFitness(type, ProcessClass::GrvProxyClass);
+		return statelessRoleFitness(type, ProcessClass::GrvProxyClass, ProcessClass::TransactionClass);
 	case Master:
-		return transactionRoleFitness(type, ProcessClass::MasterClass);
+		return statelessRoleFitness(type, ProcessClass::MasterClass, ProcessClass::TransactionClass);
 	case Resolver:
-		return transactionRoleFitness(type, ProcessClass::ResolutionClass);
+		return statelessRoleFitness(type, ProcessClass::ResolutionClass, ProcessClass::TransactionClass);
 	case LogRouter:
-		switch (type) {
-		case ProcessClass::LogRouterClass:
-			return BestFit;
-		case ProcessClass::StatelessClass:
-			return GoodFit;
-		case ProcessClass::UnsetClass:
-			return UnsetFit;
-		case ProcessClass::TransactionClass:
-			return OkayFit;
-		case ProcessClass::CoordinatorClass:
-		case ProcessClass::TesterClass:
-		case ProcessClass::BlobWorkerClass:
-			return NeverAssign;
-		default:
-			return WorstFit;
-		}
+		return statelessRoleFitness(type, ProcessClass::LogRouterClass, ProcessClass::TransactionClass);
 	case Backup:
 		switch (type) {
 		case ProcessClass::BackupClass:
@@ -148,73 +135,13 @@ Fitness machineClassFitness(ProcessClass const& processClass, ClusterRole role) 
 			return WorstFit;
 		}
 	case DataDistributor:
-		switch (type) {
-		case ProcessClass::DataDistributorClass:
-			return BestFit;
-		case ProcessClass::StatelessClass:
-			return GoodFit;
-		case ProcessClass::UnsetClass:
-			return UnsetFit;
-		case ProcessClass::MasterClass:
-			return OkayFit;
-		case ProcessClass::CoordinatorClass:
-		case ProcessClass::TesterClass:
-		case ProcessClass::BlobWorkerClass:
-			return NeverAssign;
-		default:
-			return WorstFit;
-		}
+		return statelessRoleFitness(type, ProcessClass::DataDistributorClass, ProcessClass::MasterClass);
 	case Ratekeeper:
-		switch (type) {
-		case ProcessClass::RatekeeperClass:
-			return BestFit;
-		case ProcessClass::StatelessClass:
-			return GoodFit;
-		case ProcessClass::UnsetClass:
-			return UnsetFit;
-		case ProcessClass::MasterClass:
-			return OkayFit;
-		case ProcessClass::CoordinatorClass:
-		case ProcessClass::TesterClass:
-		case ProcessClass::BlobWorkerClass:
-			return NeverAssign;
-		default:
-			return WorstFit;
-		}
+		return statelessRoleFitness(type, ProcessClass::RatekeeperClass, ProcessClass::MasterClass);
 	case ConsistencyScan:
-		switch (type) {
-		case ProcessClass::ConsistencyScanClass:
-			return BestFit;
-		case ProcessClass::StatelessClass:
-			return GoodFit;
-		case ProcessClass::UnsetClass:
-			return UnsetFit;
-		case ProcessClass::MasterClass:
-			return OkayFit;
-		case ProcessClass::CoordinatorClass:
-		case ProcessClass::TesterClass:
-		case ProcessClass::BlobWorkerClass:
-			return NeverAssign;
-		default:
-			return WorstFit;
-		}
+		return statelessRoleFitness(type, ProcessClass::ConsistencyScanClass, ProcessClass::MasterClass);
 	case BlobManager:
-		switch (type) {
-		case ProcessClass::BlobManagerClass:
-			return BestFit;
-		case ProcessClass::StatelessClass:
-			return GoodFit;
-		case ProcessClass::UnsetClass:
-			return UnsetFit;
-		case ProcessClass::MasterClass:
-			return OkayFit;
-		case ProcessClass::CoordinatorClass:
-		case ProcessClass::TesterClass:
-		case ProcessClass::BlobWorkerClass:
-			return NeverAssign;
-		default:
-			return WorstFit;
-		}
+		return statelessRoleFitness(type, ProcessClass::BlobManagerClass, ProcessClass::MasterClass);
 	case BlobWorker:
 		switch (type) {
 		case ProcessClass::BlobWorkerClass:
@@ -233,22 +160,7 @@ Fitness machineClassFitness(ProcessClass const& processClass, ClusterRole role) 
 			return NeverAssign;
 		}
 	case EncryptKeyProxy:
-		switch (type) {
-		case ProcessClass::EncryptKeyProxyClass:
-			return BestFit;
-		case ProcessClass::StatelessClass:
-			return GoodFit;
-		case ProcessClass::UnsetClass:
-			return UnsetFit;
-		case ProcessClass::MasterClass:
-			return OkayFit;
-		case ProcessClass::CoordinatorClass:
-		case ProcessClass::TesterClass:
-		case ProcessClass::BlobWorkerClass:
-			return NeverAssign;
-		default:
-			return WorstFit;
-		}
+		return statelessRoleFitness(type, ProcessClass::EncryptKeyProxyClass, ProcessClass::MasterClass);
 	default:
 		return NeverAssign;
 	}
