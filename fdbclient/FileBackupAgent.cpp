@@ -2573,6 +2573,7 @@ struct BackupSnapshotDispatchTask : BackupTaskFuncBase {
 		static TaskParam<int64_t> shardsBehind() { return __FUNCTION__sr; }
 		// Set by Execute, used by Finish
 		static TaskParam<bool> snapshotFinished() { return __FUNCTION__sr; }
+		static TaskParam<bool> stopAfterBatch() { return __FUNCTION__sr; }
 		// Set by Execute, used by Finish
 		static TaskParam<Version> nextDispatchVersion() { return __FUNCTION__sr; }
 	} Params;
@@ -2668,6 +2669,7 @@ struct BackupSnapshotDispatchTask : BackupTaskFuncBase {
 		Version snapshotTargetEndVersion{ 0 };
 		int64_t snapshotIntervalSeconds{ 0 };
 		Optional<Version> latestSnapshotEndVersion;
+		bool stopWhenDone{ false };
 		std::vector<KeyRange> backupRanges;
 		Optional<Key> snapshotBatchFutureKey;
 		Reference<TaskFuture> snapshotBatchFuture;
@@ -2688,7 +2690,18 @@ struct BackupSnapshotDispatchTask : BackupTaskFuncBase {
 				          && store(snapshotBatchFutureKey, config.snapshotBatchFuture().get(tr)) &&
 				          store(snapshotBatchSize, config.snapshotBatchSize().get(tr)) &&
 				          store(latestSnapshotEndVersion, config.latestSnapshotEndVersion().get(tr)) &&
+				          store(stopWhenDone, config.stopWhenDone().getOrThrow(tr)) &&
 				          store(recentReadVersion, tr->getReadVersion()) && taskBucket->keepRunning(tr, task));
+
+				// A discontinue can arrive after the manifest launched this snapshot but before
+				// logs covered the previous one. For default logs the restore point advances
+				// only after the log copy batch is durable.
+				bool stopAfterBatch = false;
+				if (stopWhenDone && latestSnapshotEndVersion.present()) {
+					const auto logType = co_await config.mutationLogType().get(tr);
+					stopAfterBatch = logType.present() && logType.get() == MutationLogType::DEFAULT &&
+					                 (co_await config.getLatestRestorableVersion(tr)).present();
+				}
 
 				// If the snapshot batch future key does not exist, this is the first execution of this dispatch
 				// task so
@@ -2719,6 +2732,11 @@ struct BackupSnapshotDispatchTask : BackupTaskFuncBase {
 					ASSERT(snapshotBatchSize.present());
 					// Batch future key exists in the config so create future from it
 					snapshotBatchFuture = makeReference<TaskFuture>(futureBucket, snapshotBatchFutureKey.get());
+				}
+
+				if (stopAfterBatch) {
+					Params.stopAfterBatch().set(task, true);
+					co_return;
 				}
 
 				break;
@@ -3143,10 +3161,12 @@ struct BackupSnapshotDispatchTask : BackupTaskFuncBase {
 		    .detail("ShardsBehind", Params.shardsBehind().getOrDefault(task, 0))
 		    .detail("NextDispatchVersion", Params.nextDispatchVersion().getOrDefault(task, -1));
 
-		// If the snapshot is finished, the next task is to write a snapshot manifest, otherwise it's another
-		// snapshot dispatch task. In either case, the task should wait for snapshotBatchFuture. The snapshot done
-		// key, passed to the current task, is also passed on.
-		if (snapshotFinished) {
+		// Each continuation waits for the current batch of range tasks.
+		if (Params.stopAfterBatch().getOrDefault(task, false)) {
+			// A retried dispatch may have already queued ranges. Let them drain before the backup finalizer runs.
+			std::vector<Reference<TaskFuture>> batch{ snapshotBatchFuture };
+			co_await snapshotFinishedFuture->join(tr, taskBucket, std::move(batch));
+		} else if (snapshotFinished) {
 			TraceEvent("FileBackupSnapshotDispatchAddingManifestTask").detail("BackupUID", config.getUid());
 			co_await addSnapshotManifestTask(
 			    tr, taskBucket, task, TaskCompletionKey::signal(snapshotFinishedFuture), snapshotBatchFuture);

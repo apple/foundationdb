@@ -270,3 +270,89 @@ struct BackupWorkload : TestWorkload {
 };
 
 WorkloadFactory<BackupWorkload> BackupWorkloadFactory;
+
+// Discontinue after the first manifest is durable but before the first log batch makes it restorable.
+class BackupDiscontinueAfterSnapshotWorkload : public TestWorkload {
+public:
+	static constexpr auto NAME = "BackupDiscontinueAfterSnapshot";
+
+	explicit BackupDiscontinueAfterSnapshotWorkload(WorkloadContext const& wcx) : TestWorkload(wcx) {}
+	Future<Void> start(Database const& cx) override {
+		if (clientId == 0) {
+			return run(cx);
+		}
+		return Void();
+	}
+	Future<bool> check(Database const&) override { return true; }
+	void getMetrics(std::vector<PerfMetric>&) override {}
+
+private:
+	static Future<Void> run(Database cx) {
+		FileBackupAgent agent;
+		Key tag = "discontinue"_sr;
+		Key key = "key"_sr;
+		Standalone<VectorRef<KeyRangeRef>> ranges;
+		ranges.push_back_deep(ranges.arena(), singleKeyRange(key));
+		auto tr = makeReference<ReadYourWritesTransaction>(cx);
+		tr->set(key, "initial"_sr);
+		co_await tr->commit();
+		co_await agent.submitBackup(
+		    cx, "file://simfdb/backups/"_sr, {}, 0, 120, tag.toString(), ranges, StopWhenDone::False);
+
+		auto tagged = co_await makeBackupTag(tag.toString()).getOrThrow(cx.getReference());
+		BackupConfig config(tagged.first);
+		while (!(co_await config.firstSnapshotEndVersion().get(cx.getReference())).present()) {
+			co_await delay(0.1);
+		}
+
+		// The new value can only be recovered from the first snapshot if the pending log batch is preserved.
+		tr->reset();
+		tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+		Version first = co_await config.firstSnapshotEndVersion().getOrThrow(tr);
+		Version target = co_await config.snapshotTargetEndVersion().getOrThrow(tr);
+		auto restorable = co_await config.getLatestRestorableVersion(tr);
+		ASSERT(!restorable.present());
+		tr->set(key, "changed"_sr);
+		co_await agent.discontinueBackup(tr, tag);
+		co_await tr->commit();
+		Version stop = tr->getCommittedVersion();
+
+		Reference<IBackupContainer> container;
+		auto state = co_await agent.waitBackup(cx, tag.toString(), StopWhenDone::True, &container);
+		ASSERT(state == EBackupState::STATE_COMPLETED);
+		tr->reset();
+		Version completed = co_await tr->getReadVersion();
+		auto tasks = co_await agent.getTaskCount(cx);
+		bool futuresEmpty = co_await agent.futureBucket->isEmpty(cx);
+		ASSERT(tasks == 0 && futuresEmpty);
+		auto desc = co_await container->describeBackup();
+		ASSERT(desc.maxRestorableVersion.present() && desc.maxRestorableVersion.get() >= stop);
+		auto restored = co_await agent.restore(cx,
+		                                       cx,
+		                                       tag,
+		                                       Key(container->getURL()),
+		                                       {},
+		                                       ranges,
+		                                       WaitForComplete::True,
+		                                       stop,
+		                                       Verbose::False,
+		                                       "restored/"_sr);
+		ASSERT(restored == stop);
+		tr->reset();
+		auto value = co_await tr->get("restored/key"_sr);
+		ASSERT(value.present() && value.get() == "changed"_sr);
+		TraceEvent("BackupDiscontinueAfterSnapshotResult")
+		    .detail("BackupUID", config.getUid())
+		    .detail("FirstSnapshotEndVersion", first)
+		    .detail("StopVersion", stop)
+		    .detail("RestoredVersion", restored)
+		    .detail("CompletedAt", completed)
+		    .detail("Target", target)
+		    .detail("SnapshotCount", desc.snapshots.size());
+		ASSERT(completed < target);
+		ASSERT(desc.snapshots.size() == 1);
+		co_return;
+	}
+};
+
+WorkloadFactory<BackupDiscontinueAfterSnapshotWorkload> BackupDiscontinueAfterSnapshotWorkloadFactory;
