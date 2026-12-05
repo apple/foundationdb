@@ -4,20 +4,6 @@
 Release Notes
 #############
 
-7.4.11
-======
-
-AVX enabled release.
-
-* Reverted to RocksDB 8.11.4, undoing the RocksDB 8.11.5 disk format update from FoundationDB 7.4.10. RocksDB 8.11.4 cannot read data written in the 8.11.5 format, so clusters using a RocksDB storage engine that have run FoundationDB 7.4.10 cannot upgrade to this release. `(PR #14738) <https://github.com/apple/foundationdb/pull/14738>`_
-* Fixed ``Tuple::getInt`` rejecting a complete integer that is followed by 128 or more bytes in the tuple, which failed with ``internal_error``. A file restore hit this when decoding its list of backup files and could not make progress. `(PR #14734) <https://github.com/apple/foundationdb/pull/14734>`_
-* The commit proxy's admission control for key-location requests (``KEY_LOCATION_MAX_QUEUE_SIZE``) now applies to all of them. Before, every client request was exempt, so after a cluster bounce the key-location requests from all clients could saturate commit proxy CPU on a large, busy cluster and leave it in a metastable state. Rejected requests get ``commit_proxy_memory_limit_exceeded``, which clients retry. `(PR #14693) <https://github.com/apple/foundationdb/pull/14693>`_
-* Fixed a client memory leak when setting watches on many distinct keys. Watch reference-count entries are now removed once no watch uses them. `(PR #14523) <https://github.com/apple/foundationdb/pull/14523>`_
-* Added opt-in changes that speed up cluster recovery with mTLS, each behind a new knob that is off by default: TLS handshakes on non-blocking worker threads (``TLS_HANDSHAKE_NONBLOCKING_WORKERS``), not counting TLS handshake timeouts and disconnects toward throttling (``TLS_THROTTLE_IGNORE_TIMEOUTS_AND_DISCONNECTS``), not counting TLS handshake overload or cancelled connection attempts as connect failures (``TLS_HANDSHAKE_TIMEOUT_IS_NOT_CONNECT_FAILURE``, ``CANCELLED_CONNECT_IS_NOT_CONNECT_FAILURE``), spreading out client reconnects after a cluster restart (``CLIENT_SKIP_AVAILABLE_PEER_PROBE``, ``CLIENT_FAILED_PEER_PROBE_JITTER``), and learning the leader during the candidacy delay (``MONITOR_LEADER_DURING_CANDIDACY_DELAY``). `(PR #14578) <https://github.com/apple/foundationdb/pull/14578>`_
-* Added the ``overwrite_via_delete`` (or ``ovd``) blobstore URL parameter for backups. With ``ovd=1``, when the blobstore rejects replacing an object with HTTP status 412 (as a proxy in front of S3 can do when the new content differs), the metadata files under ``properties/`` that a backup rewrites in place are deleted and written again. Any other rejected overwrite fails with the new error ``http_precondition_failed`` (1534). Defaults to 0, which keeps the previous behavior. `(PR #14705) <https://github.com/apple/foundationdb/pull/14705>`_
-* Added the ``round_robin_connect`` (or ``rrc``) blobstore URL parameter. With ``rrc=1``, new blob store connections cycle through the addresses the endpoint hostname resolves to instead of picking one at random, so a backup's few connections are spread across backends such as the pods behind a Kubernetes headless Service. DNS is still resolved for every new connection. Defaults to 0, and has no effect when connecting through an HTTP proxy. `(PR #14704) <https://github.com/apple/foundationdb/pull/14704>`_
-* Updated ``fdb-kubernetes-monitor``: it retries loading its configuration while the ``fdbserver`` binary is missing, empty or not executable, can be configured to always use the shared binaries (useful for compatible version upgrades without recreating pods), and exposes the staged and running ``fdbserver`` versions in a pod annotation for the operator. Its Go toolchain and dependencies now match ``main``. `(PR #14555) <https://github.com/apple/foundationdb/pull/14555>`_
-
 ============  =======  ========================
 FoundationDB  RocksDB  Can Downgrade FDB
 ============  =======  ========================
@@ -32,6 +18,20 @@ FoundationDB  RocksDB  Can Downgrade FDB
 ============  =======  ========================
 
 See also :ref:`note about encrypted backups <enc-backup-stable>` in release 7.4.7 below.
+
+7.4.11
+======
+
+AVX enabled release.
+
+* Reverted to RocksDB 8.11.4, undoing the RocksDB 8.11.5 disk format update from FoundationDB 7.4.10. RocksDB 8.11.4 cannot read data written in the 8.11.5 format, so clusters using a RocksDB storage engine that have run FoundationDB 7.4.10 cannot upgrade to this release. `(PR #14738) <https://github.com/apple/foundationdb/pull/14738>`_
+* Fixed ``Tuple::getInt`` rejecting a complete integer that is followed by 128 or more bytes in the tuple, which failed with ``internal_error``. A file restore hit this when decoding its list of backup files and could not make progress. `(PR #14734) <https://github.com/apple/foundationdb/pull/14734>`_
+* The commit proxy's admission control for key-location requests (``KEY_LOCATION_MAX_QUEUE_SIZE``) now applies to all of them. Before, every client request was exempt, so after a cluster bounce the key-location requests from all clients could saturate commit proxy CPU on a large, busy cluster and leave it in a metastable state. Rejected requests get ``commit_proxy_memory_limit_exceeded``, which clients retry. `(PR #14693) <https://github.com/apple/foundationdb/pull/14693>`_
+* Fixed a client memory leak when setting watches on many distinct keys. Watch reference-count entries are now removed once no watch uses them. `(PR #14523) <https://github.com/apple/foundationdb/pull/14523>`_
+* Added opt-in changes that speed up cluster recovery with mTLS, each behind a new knob that is off by default: TLS handshakes on non-blocking worker threads (``TLS_HANDSHAKE_NONBLOCKING_WORKERS``), not counting TLS handshake timeouts and disconnects toward throttling (``TLS_THROTTLE_IGNORE_TIMEOUTS_AND_DISCONNECTS``), not counting TLS handshake overload or cancelled connection attempts as connect failures (``TLS_HANDSHAKE_TIMEOUT_IS_NOT_CONNECT_FAILURE``, ``CANCELLED_CONNECT_IS_NOT_CONNECT_FAILURE``), spreading out client reconnects after a cluster restart (``CLIENT_SKIP_AVAILABLE_PEER_PROBE``, ``CLIENT_FAILED_PEER_PROBE_JITTER``), and learning the leader during the candidacy delay (``MONITOR_LEADER_DURING_CANDIDACY_DELAY``). `(PR #14578) <https://github.com/apple/foundationdb/pull/14578>`_
+* Added the ``overwrite_via_delete`` (or ``ovd``) blobstore URL parameter for backups. With ``ovd=1``, when the blobstore rejects replacing an object with HTTP status 412 (as a proxy in front of S3 can do when the new content differs), the metadata files under ``properties/`` that a backup rewrites in place are deleted and written again. Any other rejected overwrite fails with the new error ``http_precondition_failed`` (1534). Defaults to 0, which keeps the previous behavior. `(PR #14705) <https://github.com/apple/foundationdb/pull/14705>`_
+* Added the ``round_robin_connect`` (or ``rrc``) blobstore URL parameter. With ``rrc=1``, new blob store connections cycle through the addresses the endpoint hostname resolves to instead of picking one at random, so a backup's few connections are spread across backends such as the pods behind a Kubernetes headless Service. DNS is still resolved for every new connection. Defaults to 0, and has no effect when connecting through an HTTP proxy. `(PR #14704) <https://github.com/apple/foundationdb/pull/14704>`_
+* Updated ``fdb-kubernetes-monitor``: it retries loading its configuration while the ``fdbserver`` binary is missing, empty or not executable, can be configured to always use the shared binaries (useful for compatible version upgrades without recreating pods), and exposes the staged and running ``fdbserver`` versions in a pod annotation for the operator. Its Go toolchain and dependencies now match ``main``. `(PR #14555) <https://github.com/apple/foundationdb/pull/14555>`_
 
 7.4.10
 ======
