@@ -1135,6 +1135,11 @@ Future<Void> fetchShardMetrics_impl(DataDistributionTracker* self, GetMetricsReq
 }
 
 Future<Void> fetchShardMetrics(DataDistributionTracker* self, GetMetricsRequest req) {
+	// A waiting caller can tear down the tracker from the reply callback.
+	// Let the dispatcher register this fetch before waking the caller.
+	if (req.reply.getFutureReferenceCount() > 0) {
+		co_await delay(0, TaskPriority::DataDistribution);
+	}
 	if (auto const res = co_await timeout(
 	        fetchShardMetrics_impl(self, req), SERVER_KNOBS->DD_SHARD_METRICS_TIMEOUT, TaskPriority::DataDistribution);
 	    !res.present()) {
@@ -2065,6 +2070,36 @@ TEST_CASE("/DataDistributor/Tracker/FetchTopK") {
 	ASSERT(reply.shardMetrics.empty());
 	ASSERT(reply.maxReadLoad == -1);
 	ASSERT(reply.minReadLoad == -1);
+}
+
+TEST_CASE("/DataDistributor/Tracker/RetireDuringMetricsReply") {
+	KeyRangeMap<ShardTrackedData> shards;
+	StorageMetrics metrics;
+	metrics.bytes = 123;
+	ShardTrackedData shard;
+	shard.stats = makeReference<AsyncVar<Optional<ShardMetrics>>>();
+	shard.stats->set(ShardMetrics(metrics, now(), 1));
+	shards.insert(allKeys, shard);
+
+	auto tracker = makeReference<DataDistributionTracker>();
+	tracker->shards = &shards;
+	PromiseStream<GetMetricsRequest> requests;
+	// During initial shard sizing, a caller can queue a request and begin waiting for its reply.
+	auto startTracker = [](DataDistributionTracker* tracker, FutureStream<GetMetricsRequest> stream) -> Future<Void> {
+		co_await delay(0);
+		co_await DataDistributionTrackerImpl::serveGetMetricsReqs(tracker, stream);
+	};
+	auto service = startTracker(tracker.getPtr(), requests.getFuture());
+	auto first = co_await requests.getReply(GetMetricsRequest(allKeys));
+	ASSERT_EQ(first.bytes, metrics.bytes);
+
+	// A metrics reply can cause a relocator error and cancel the service on this stack.
+	service = Future<Void>();
+	tracker.clear();
+	auto late = requests.getReply(GetMetricsRequest(allKeys));
+	co_await delay(0);
+	ASSERT(!late.isReady());
+	ASSERT(!requests.isEmpty());
 }
 
 TEST_CASE("/DataDistributor/Tracker/CrossesCriticalSystemBoundary") {
