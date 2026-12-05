@@ -308,6 +308,7 @@ void ClientKnobs::initialize(Randomize randomize, IsSimulated isSimulated) {
 	init( RESTORE_DISPATCH_TX_SIZE,      4 * 1024 * 1024 ); if( randomize && buggify() ) RESTORE_DISPATCH_TX_SIZE = 1 * 1024;
 	init( RESTORE_DISPATCH_BATCH_SIZE,           30000 ); if( randomize && buggify() ) RESTORE_DISPATCH_BATCH_SIZE = 20;
 	init (RESTORE_PARTITIONED_BATCH_VERSION_SIZE, 10000000); // each step restores 10s worth of data
+	init( RESTORE_PARTITIONED_LOG_FILE_PAGE_SIZE,   1000 ); if( randomize && buggify() ) RESTORE_PARTITIONED_LOG_FILE_PAGE_SIZE = 2;
 	init( RESTORE_WRITE_TX_SIZE,            256 * 1024 );
 	init( RESTORE_RANGE_READ_BEFORE_CLEAR,                        true ); if( randomize && buggify() ) RESTORE_RANGE_READ_BEFORE_CLEAR = false;
 	init( RESTORE_RANGE_DISABLE_RYW,              true ); if( randomize && buggify() ) RESTORE_RANGE_DISABLE_RYW = false;

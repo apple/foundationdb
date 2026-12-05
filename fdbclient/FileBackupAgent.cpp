@@ -811,6 +811,12 @@ Future<std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t>> getBulk
 // outside isRunnable(), which makes abortRestore() return before reaching its unlockDatabase() call -- so
 // this must release the lock itself, or a failed restore leaves the database locked with no route out
 // through the restore API. The commit retries because an unpersisted ABORTED loses both properties.
+//
+// The restore's queued tasks are dropped only when the tag's aborted flag is set, which is what
+// abortRestore() does for a runnable restore. ABORTED alone leaves them valid, so the task bucket re-runs the
+// failed bulkload task, resubmitting the job over and over. The tag is cancelled only while it still points
+// at this restore: submitRestore() repoints a tag at a newer uid, and a lingering task of this restore must
+// not flag that one.
 Future<Void> abortBulkLoadRestore(Database cx, RestoreConfig restore, std::string message) {
 	co_await restore.logError(cx, restore_bulkload_failed(), message);
 	auto abortTr = makeReference<ReadYourWritesTransaction>(cx);
@@ -821,6 +827,11 @@ Future<Void> abortBulkLoadRestore(Database cx, RestoreConfig restore, std::strin
 			abortTr->setOption(FDBTransactionOptions::LOCK_AWARE);
 			restore.stateEnum().set(abortTr, ERestoreState::ABORTED);
 			restore.clearApplyMutationsKeys(abortTr);
+			std::string tagName = co_await restore.tag().getD(abortTr);
+			Optional<UidAndAbortedFlagT> tagState = co_await makeRestoreTag(tagName).get(abortTr);
+			if (tagState.present() && tagState.get().first == restore.getUid()) {
+				co_await makeRestoreTag(tagName).cancel(abortTr);
+			}
 			// No live job of this restore remains, so a later abort on this tag must not match another
 			// restore's job with the same id.
 			restore.bulkLoadJobSubmitted().clear(abortTr);
@@ -6409,6 +6420,7 @@ struct RestoreDispatchPartitionedTaskFunc : RestoreTaskFuncBase {
 		std::vector<Future<Key>> addTaskFutures;
 		int i = 0;
 		int blocksDispatched = 0;
+		int logFilesSelected = 0;
 		// need to process all range files, keep using the same RestoreRangeTaskFunc as non-partitioned restore.
 		// this can be done first, because they are not overlap within a restore uid
 		// each task will read the file, restore those key to their original keys after clear that range
@@ -6468,24 +6480,66 @@ struct RestoreDispatchPartitionedTaskFunc : RestoreTaskFuncBase {
 			    beginRangeBlock));
 		} else {
 			// Log files are only needed after all snapshot blocks in this window have been dispatched.
-			// Include files starting before beginVersion if their end overlaps this window.
-			Optional<RestoreConfig::RestoreFile> beginLogInclude = Optional<RestoreConfig::RestoreFile>{};
-			// because of the encoding of RestoreFile, we use greaterThanOrEqual(end + 1) instead of greaterThan(end)
-			// because RestoreFile::pack has the version at the most significant position, and keyAfter(end) does not
-			// result in a end+1
-			Optional<RestoreConfig::RestoreFile> endLogExclude = co_await restore.logFileSet().seekGreaterOrEqual(
-			    tr, RestoreConfig::RestoreFile({ endVersion + 1, "", false }));
-			RestoreConfig::FileSetT::RangeResultType logFiles =
-			    co_await restore.logFileSet().getRange(tr, beginLogInclude, endLogExclude, fileLimit);
-			int64_t maxTagID = 0;
+			// The set is ordered by begin version, so a file that overlaps the window can start before beginVersion
+			// and the whole window's files must be read regardless of how many there are. Silently dropping any of
+			// them loses mutations.
+			// RestoreFile::pack has the version first and real file names are non-empty, so these pivots sort before
+			// every file with that version.
+			auto pivot = [](Version v) { return RestoreConfig::RestoreFile({ v, "", false }); };
+			int pageSize = std::max(1, CLIENT_KNOBS->RESTORE_PARTITIONED_LOG_FILE_PAGE_SIZE);
+
+			// Files starting at or before beginVersion: walk backwards until every tag has produced a file ending at
+			// or before beginVersion. Within a tag, files are contiguous and their end versions do not decrease
+			// with their begin versions, so no earlier file of that tag can overlap the window. Log files of
+			// different epochs do not overlap in version space, so a tag id closed by a newer epoch's file cannot
+			// have an older-epoch file overlapping the window either. If the tag count is unknown the walk reaches
+			// the start of the set.
 			std::vector<RestoreConfig::RestoreFile> logs;
-			for (const auto& f : logFiles.results) {
-				if (f.endVersion > beginVersion) {
-					// skip all files whose endVersion is smaller or equal to beginVersion
-					logs.push_back(f);
-					maxTagID = std::max(maxTagID, f.tagId);
+			std::set<int64_t> closedTags;
+			Optional<RestoreConfig::RestoreFile> backwardEnd = pivot(beginVersion + 1);
+			bool moreBackward = true;
+			while (moreBackward) {
+				RestoreConfig::FileSetT::RangeResultType page = co_await restore.logFileSet().getRange(
+				    tr, Optional<RestoreConfig::RestoreFile>{}, backwardEnd, pageSize, Snapshot::False, Reverse::True);
+				moreBackward = page.more && !page.results.empty();
+				for (const auto& f : page.results) {
+					if (f.endVersion > beginVersion) {
+						if (!closedTags.contains(f.tagId)) {
+							logs.push_back(f);
+						}
+					} else {
+						closedTags.insert(f.tagId);
+					}
+					if (f.totalTags > 0 && closedTags.size() >= static_cast<size_t>(f.totalTags)) {
+						moreBackward = false;
+						break;
+					}
+				}
+				if (!page.results.empty()) {
+					backwardEnd = page.results.back();
 				}
 			}
+			std::reverse(logs.begin(), logs.end());
+
+			// Files starting inside the window.
+			Optional<RestoreConfig::RestoreFile> forwardBegin = pivot(beginVersion + 1);
+			Optional<RestoreConfig::RestoreFile> forwardEnd = pivot(endVersion + 1);
+			bool moreForward = true;
+			while (moreForward) {
+				RestoreConfig::FileSetT::RangeResultType page =
+				    co_await restore.logFileSet().getRange(tr, forwardBegin, forwardEnd, pageSize);
+				moreForward = page.more && !page.results.empty();
+				logs.insert(logs.end(), page.results.begin(), page.results.end());
+				if (!page.results.empty()) {
+					forwardBegin = page.results.back();
+					forwardBegin.get().fileName += '\x00';
+				}
+			}
+			int64_t maxTagID = 0;
+			for (const auto& f : logs) {
+				maxTagID = std::max(maxTagID, f.tagId);
+			}
+			logFilesSelected = logs.size();
 			addTaskFutures.push_back(
 			    RestoreLogDataPartitionedTaskFunc::addTask(tr,
 			                                               taskBucket,
@@ -6518,6 +6572,7 @@ struct RestoreDispatchPartitionedTaskFunc : RestoreTaskFuncBase {
 		    .detail("ApplyLag", applyLag)
 		    .detail("Decision", ranges.empty() ? "dispatch_batch_complete" : "dispatch_range_chunk")
 		    .detail("BlocksDispatched", blocksDispatched)
+		    .detail("LogFiles", logFilesSelected)
 		    .detail("TaskLimit", taskBatchSize)
 		    .detail("TransactionBytes", tr->getApproximateSize());
 
