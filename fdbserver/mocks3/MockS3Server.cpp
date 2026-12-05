@@ -107,6 +107,39 @@ struct MockS3GlobalStorage {
 		return objectIter != bucketIter->second.end() && objectIter->second.content != content;
 	}
 
+	// S3 conditional writes: "If-None-Match: *" fails with 412 if the object exists, and "If-Match: <etag>" fails with
+	// 412 if the ETag differs or with 404 if the object does not exist. Returns 0 when the write may proceed.
+	int checkWritePreconditions(const std::string& bucket,
+	                            const std::string& object,
+	                            const HTTP::Headers& headers) const {
+		const ObjectData* existing = nullptr;
+		auto bucketIter = buckets.find(bucket);
+		if (bucketIter != buckets.end()) {
+			auto objectIter = bucketIter->second.find(object);
+			if (objectIter != bucketIter->second.end()) {
+				existing = &objectIter->second;
+			}
+		}
+		auto ifNoneMatch = headers.find("If-None-Match");
+		if (ifNoneMatch != headers.end() && ifNoneMatch->second == "*" && existing != nullptr) {
+			return HTTP::HTTP_STATUS_CODE_PRECONDITION_FAILED;
+		}
+		auto ifMatch = headers.find("If-Match");
+		if (ifMatch != headers.end()) {
+			if (existing == nullptr) {
+				return HTTP::HTTP_STATUS_CODE_NOT_FOUND;
+			}
+			auto unquoted = [](const std::string& etag) {
+				return etag.size() >= 2 && etag.front() == '"' && etag.back() == '"' ? etag.substr(1, etag.size() - 2)
+				                                                                     : etag;
+			};
+			if (unquoted(ifMatch->second) != unquoted(existing->etag)) {
+				return HTTP::HTTP_STATUS_CODE_PRECONDITION_FAILED;
+			}
+		}
+		return 0;
+	}
+
 	// Note: In FDB simulation, function-local statics are SHARED across all simulated processes
 	// because they all run on the same OS thread. This is exactly what we want for MockS3 storage.
 	MockS3GlobalStorage() = default;
@@ -1096,6 +1129,19 @@ public:
 		    .detail("ContentPreview", req->data.content.substr(0, std::min(100, (int)req->data.content.size())));
 
 		ObjectData obj(req->data.content);
+		// No co_await between this check and the store below, so the compare-and-swap is atomic.
+		int precondition = getGlobalStorage().checkWritePreconditions(bucket, object, req->data.headers);
+		if (precondition == HTTP::HTTP_STATUS_CODE_NOT_FOUND) {
+			self->sendError(response, HTTP::HTTP_STATUS_CODE_NOT_FOUND, "NoSuchKey", "Object not found");
+			co_return;
+		}
+		if (precondition != 0) {
+			self->sendError(response,
+			                HTTP::HTTP_STATUS_CODE_PRECONDITION_FAILED,
+			                "PreconditionFailed",
+			                "At least one of the pre-conditions you specified did not hold");
+			co_return;
+		}
 		if (getGlobalStorage().wouldRejectOverwrite(bucket, object, obj.content)) {
 			self->sendError(response,
 			                HTTP::HTTP_STATUS_CODE_PRECONDITION_FAILED,
@@ -1738,9 +1784,13 @@ TEST_CASE("/MockS3Server/multipartCompletionMetadata") {
 	co_return;
 }
 
-static Future<int> putObjectForTest(MockS3ServerImpl* server, std::string object, std::string content) {
+static Future<int> putObjectForTest(MockS3ServerImpl* server,
+                                    std::string object,
+                                    std::string content,
+                                    HTTP::Headers headers = HTTP::Headers()) {
 	auto request = makeReference<HTTP::IncomingRequest>();
 	request->data.content = content;
+	request->data.headers = headers;
 	UnsentPacketQueue body;
 	auto response = makeReference<HTTP::OutgoingResponse>();
 	response->data.content = &body;
@@ -1766,6 +1816,60 @@ static Future<int> completeMultipartForTest(MockS3ServerImpl* server, std::strin
 	queryParams["uploadId"] = uploadId;
 	co_await MockS3ServerImpl::handleMultipartComplete(server, request, response, "bucket", object, queryParams);
 	co_return response->code;
+}
+
+TEST_CASE("/MockS3Server/conditionalPut") {
+	auto& storage = getGlobalStorage();
+	storage.clearStorage();
+	bool persistenceEnabled = storage.persistenceEnabled;
+	storage.persistenceEnabled = false;
+	MockS3ServerImpl server;
+	int code = 0;
+	HTTP::Headers ifNoneMatch{ { "If-None-Match", "*" } };
+
+	// If-None-Match: * creates the object once and then refuses to replace it.
+	code = co_await putObjectForTest(&server, "object", "a", ifNoneMatch);
+	ASSERT_EQ(code, 200);
+	code = co_await putObjectForTest(&server, "object", "b", ifNoneMatch);
+	ASSERT_EQ(code, 412);
+	ASSERT_EQ(storage.buckets.at("bucket").at("object").content, "a");
+
+	// If-Match replaces the object only while the caller holds its current ETag, quoted or not.
+	std::string etagA = storage.buckets.at("bucket").at("object").etag;
+	code = co_await putObjectForTest(&server, "object", "b", HTTP::Headers{ { "If-Match", etagA } });
+	ASSERT_EQ(code, 200);
+	ASSERT_EQ(storage.buckets.at("bucket").at("object").content, "b");
+	code = co_await putObjectForTest(&server, "object", "c", HTTP::Headers{ { "If-Match", etagA } });
+	ASSERT_EQ(code, 412);
+	ASSERT_EQ(storage.buckets.at("bucket").at("object").content, "b");
+	std::string etagB = storage.buckets.at("bucket").at("object").etag;
+	code = co_await putObjectForTest(
+	    &server, "object", "c", HTTP::Headers{ { "If-Match", etagB.substr(1, etagB.size() - 2) } });
+	ASSERT_EQ(code, 200);
+	ASSERT_EQ(storage.buckets.at("bucket").at("object").content, "c");
+
+	// If-Match on a missing object is a 404 and creates nothing.
+	code = co_await putObjectForTest(&server, "missing", "x", HTTP::Headers{ { "If-Match", etagA } });
+	ASSERT_EQ(code, 404);
+	ASSERT(!storage.buckets.at("bucket").contains("missing"));
+
+	// Two writers holding the same ETag: the first wins, and the second then holds a stale one.
+	std::string etagC = storage.buckets.at("bucket").at("object").etag;
+	Future<int> first = putObjectForTest(&server, "object", "first", HTTP::Headers{ { "If-Match", etagC } });
+	Future<int> second = putObjectForTest(&server, "object", "second", HTTP::Headers{ { "If-Match", etagC } });
+	int firstCode = co_await first;
+	int secondCode = co_await second;
+	ASSERT_EQ(firstCode, 200);
+	ASSERT_EQ(secondCode, 412);
+	ASSERT_EQ(storage.buckets.at("bucket").at("object").content, "first");
+
+	// Unconditional writes are unaffected.
+	code = co_await putObjectForTest(&server, "object", "d");
+	ASSERT_EQ(code, 200);
+
+	storage.clearStorage();
+	storage.persistenceEnabled = persistenceEnabled;
+	co_return;
 }
 
 TEST_CASE("/MockS3Server/rejectOverwrites") {
