@@ -665,7 +665,7 @@ struct WriteDuringReadWorkload : TestWorkload {
 						for (int j = i; j < end; j++) {
 							if (deterministicRandom()->random01() < self->initialKeyDensity) {
 								Key key = self->getKeyForIndex(j);
-								if (key.size() <= getMaxWriteKeySize(key, false)) {
+								if (key.size() <= getMaxKeySize(key)) {
 									Value value = self->getRandomValue();
 									value =
 									    value.substr(0, std::min<int>(value.size(), CLIENT_KNOBS->VALUE_SIZE_LIMIT));
@@ -911,10 +911,9 @@ struct WriteDuringReadWorkload : TestWorkload {
 									if (!noConflict) {
 										KeyRangeRef conflict(
 										    range.begin.substr(
-										        0,
-										        std::min<int>(range.begin.size(), getMaxClearKeySize(range.begin) + 1)),
+										        0, std::min<int>(range.begin.size(), getMaxKeySize(range.begin) + 1)),
 										    range.end.substr(
-										        0, std::min<int>(range.end.size(), getMaxClearKeySize(range.end) + 1)));
+										        0, std::min<int>(range.end.size(), getMaxKeySize(range.end) + 1)));
 										self->addedConflicts.insert(conflict, true);
 									}
 									self->memoryDatabase.erase(self->memoryDatabase.lower_bound(range.begin),
@@ -927,7 +926,7 @@ struct WriteDuringReadWorkload : TestWorkload {
 									if (noConflict)
 										tr.setOption(FDBTransactionOptions::NEXT_WRITE_NO_WRITE_CONFLICT_RANGE);
 									tr.clear(key);
-									if (!noConflict && key.size() <= getMaxClearKeySize(key)) {
+									if (!noConflict && key.size() <= getMaxKeySize(key)) {
 										self->addedConflicts.insert(key, true);
 									}
 									self->memoryDatabase.erase(key);
@@ -991,10 +990,9 @@ struct WriteDuringReadWorkload : TestWorkload {
 										tr.clear(range);
 										KeyRangeRef conflict(
 										    range.begin.substr(
-										        0,
-										        std::min<int>(range.begin.size(), getMaxClearKeySize(range.begin) + 1)),
+										        0, std::min<int>(range.begin.size(), getMaxKeySize(range.begin) + 1)),
 										    range.end.substr(
-										        0, std::min<int>(range.end.size(), getMaxClearKeySize(range.end) + 1)));
+										        0, std::min<int>(range.end.size(), getMaxKeySize(range.end) + 1)));
 										self->addedConflicts.insert(conflict, true);
 										self->memoryDatabase.erase(self->memoryDatabase.lower_bound(range.begin),
 										                           self->memoryDatabase.lower_bound(range.end));
@@ -1035,7 +1033,7 @@ struct WriteDuringReadWorkload : TestWorkload {
 											tr.setOption(FDBTransactionOptions::NEXT_WRITE_NO_WRITE_CONFLICT_RANGE);
 										tr.atomicOp(key, value, opType);
 										//TraceEvent("WDRAtomicOpSuccess").detail("Key", key).detail("Value", value.size());
-										if (!noConflict && key.size() <= getMaxWriteKeySize(key, self->useSystemKeys)) {
+										if (!noConflict && key.size() <= getMaxKeySize(key)) {
 											self->addedConflicts.insert(key, true);
 										}
 										Optional<Value> existing = self->memoryGet(&self->memoryDatabase, key);
@@ -1054,7 +1052,7 @@ struct WriteDuringReadWorkload : TestWorkload {
 									if (noConflict)
 										tr.setOption(FDBTransactionOptions::NEXT_WRITE_NO_WRITE_CONFLICT_RANGE);
 									tr.set(key, value);
-									if (!noConflict && key.size() <= getMaxWriteKeySize(key, self->useSystemKeys)) {
+									if (!noConflict && key.size() <= getMaxKeySize(key)) {
 										self->addedConflicts.insert(key, true);
 									}
 									//TraceEvent("WDRSetSuccess").detail("Key", key).detail("Value", value.size());
