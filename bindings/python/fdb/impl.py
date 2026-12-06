@@ -850,7 +850,6 @@ class Future(_FDBBase, metaclass=abc.ABCMeta):
     def add_done_callback(self, fn: Callable[[Future], None]) -> None:
         self.on_ready(lambda f: self.call_soon_threadsafe(fn, f))
 
-    @abc.abstractmethod
     def remove_done_callback(self, fn: Callable[[Future], None]) -> None:
         raise NotImplementedError()
 
@@ -1556,16 +1555,6 @@ else:
                 raise Exception("Unable to locate the FoundationDB API shared library!")
         else:
             raise Exception("Unable to locate the FoundationDB API shared library!")
-
-
-class IFoundationDBKey(Protocol):
-    def as_foundationdb_key(self) -> bytes:
-        pass
-
-
-class IFoundationDBValue(Protocol):
-    def as_foundationdb_value(self) -> bytes:
-        pass
 
 
 def keyToBytes(k: Union[bytes, IFoundationDBKey]) -> bytes:
