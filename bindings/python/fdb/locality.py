@@ -86,7 +86,7 @@ def get_boundary_keys(
 
 @_impl.transactional
 def get_addresses_for_key(
-    tr: Union[_impl.Transaction, _impl.TransactionRead], key: bytes
+    tr: Union[_impl.Database, _impl.Transaction, _impl.TransactionRead], key: bytes
 ) -> _impl.FutureStringArray:
     keyBytes = _impl.keyToBytes(key)
     return _impl.FutureStringArray(
