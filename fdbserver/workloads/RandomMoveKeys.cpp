@@ -138,7 +138,8 @@ struct MoveKeysWorkload : FailureInjectionWorkload {
 	                        std::vector<StorageServerInterface> destinationTeam,
 	                        MoveKeysLock lock) {
 		TraceInterval relocateShardInterval("RelocateShard");
-		FlowLock fl1(1);
+		// Cleaning up a conflicting encoded move takes a second permit while startMoveShards holds the first.
+		FlowLock fl1(2);
 		FlowLock fl2(1);
 		std::string desc;
 		for (int s = 0; s < destinationTeam.size(); s++)
