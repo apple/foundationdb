@@ -2549,17 +2549,23 @@ Future<Void> updatedChangingDatacenters(ClusterControllerData* self) {
 		if (!self->desiredDcIds.get().present()) {
 			self->changingDcIds.set(std::make_pair(false, self->desiredDcIds.get()));
 		} else {
-			auto& worker = self->id_worker[self->clusterControllerProcessId];
-			uint8_t newFitness = ClusterControllerPriorityInfo::calculateDCFitness(
-			    worker.details.interf.locality.dcId(), self->desiredDcIds.get().get());
-			self->changingDcIds.set(
-			    std::make_pair(worker.priorityInfo.dcFitness > newFitness, self->desiredDcIds.get()));
-
-			TraceEvent("UpdateChangingDatacenter", self->id)
-			    .detail("OldFitness", worker.priorityInfo.dcFitness)
-			    .detail("NewFitness", newFitness);
-			if (worker.priorityInfo.dcFitness > newFitness) {
-				worker.priorityInfo.dcFitness = newFitness;
+			auto controller = self->id_worker.find(self->clusterControllerProcessId);
+			Optional<uint8_t> improvedFitness;
+			if (controller != self->id_worker.end()) {
+				const auto& worker = controller->second;
+				uint8_t newFitness = ClusterControllerPriorityInfo::calculateDCFitness(
+				    worker.details.interf.locality.dcId(), self->desiredDcIds.get().get());
+				TraceEvent("UpdateChangingDatacenter", self->id)
+				    .detail("OldFitness", worker.priorityInfo.dcFitness)
+				    .detail("NewFitness", newFitness);
+				if (worker.priorityInfo.dcFitness > newFitness) {
+					improvedFitness = newFitness;
+				}
+			}
+			self->changingDcIds.set(std::make_pair(improvedFitness.present(), self->desiredDcIds.get()));
+			if (improvedFitness.present()) {
+				auto& worker = controller->second;
+				worker.priorityInfo.dcFitness = improvedFitness.get();
 				if (!worker.reply.isSet()) {
 					worker.reply.send(RegisterWorkerReply(worker.details.processClass, worker.priorityInfo));
 				}
@@ -2619,7 +2625,11 @@ Future<Void> updatedChangedDatacenters(ClusterControllerData* self) {
 			if (self->changedDcIds.get().second.present()) {
 				TraceEvent("UpdateChangedDatacenter", self->id).detail("CCFirst", self->changedDcIds.get().first);
 				if (!self->changedDcIds.get().first) {
-					auto& worker = self->id_worker[self->clusterControllerProcessId];
+					auto controller = self->id_worker.find(self->clusterControllerProcessId);
+					if (controller == self->id_worker.end()) {
+						continue;
+					}
+					auto& worker = controller->second;
 					uint8_t newFitness = ClusterControllerPriorityInfo::calculateDCFitness(
 					    worker.details.interf.locality.dcId(), self->changedDcIds.get().second.get());
 					if (worker.priorityInfo.dcFitness != newFitness) {
@@ -5426,6 +5436,37 @@ TEST_CASE("/fdbserver/clustercontroller/proxyRecruitmentSpansFitnessLevels") {
 	ASSERT_EQ(dedicatedCount, 2); // both dedicated processes used first
 	ASSERT_EQ(statelessCount, 1); // remainder filled from stateless
 	return Void();
+}
+
+TEST_CASE("/fdbserver/clustercontroller/datacenterPriorityBeforeControllerRegistration") {
+	const Key dcId = "dc1"_sr;
+	auto data = makeRecruitmentTestData(dcId);
+	data.clusterControllerProcessId = Key("controller"_sr);
+	auto workers = addRecruitmentTestWorkers(data, dcId, ProcessClass::StatelessClass, "worker"_sr, 1);
+	const auto pid = workers.front().locality.processId();
+	const std::vector<Optional<Key>> priorities = { dcId };
+	const auto fitness = ClusterControllerPriorityInfo::calculateDCFitness(dcId, priorities);
+	data.id_worker.at(pid).priorityInfo.dcFitness = fitness + 1;
+	data.id_worker.at(pid).priorityInfo.processClassFitness = recruitment::BestFit;
+	data.desiredDcIds.set(priorities);
+
+	auto onChanging = data.changingDcIds.onChange();
+	auto changing = updatedChangingDatacenters(&data);
+	co_await onChanging;
+	// The priority notifications can wake the test inline, before the worker updates.
+	co_await delay(0);
+	ASSERT(!data.id_worker.contains(data.clusterControllerProcessId));
+	ASSERT(!data.changingDcIds.get().first);
+	ASSERT(data.changingDcIds.get().second == data.desiredDcIds.get());
+	ASSERT_EQ(data.id_worker.at(pid).priorityInfo.dcFitness, fitness);
+
+	auto onChanged = data.changedDcIds.onChange();
+	auto changed = updatedChangedDatacenters(&data);
+	co_await onChanged;
+	co_await delay(0);
+	ASSERT(!data.id_worker.contains(data.clusterControllerProcessId));
+	ASSERT(data.changedDcIds.get() == data.changingDcIds.get());
+	co_return;
 }
 
 // Regression test for NonDeterministicRecruitment: findWorkersForConfiguration() recruits the
