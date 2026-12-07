@@ -189,8 +189,11 @@ Future<grpc::Status> exclude(Reference<IDatabase> db, const ExcludeRequest* req,
 		Future<bool> future_workers = utils::getWorkersProcessData(db, &workers);
 		Future<Void> future_server_interfaces = utils::getStorageServerInterfaces(db, &server_interfaces);
 
-		co_await future_workers;
+		const bool workersDecoded = co_await future_workers;
 		co_await future_server_interfaces;
+		if (!workersDecoded) {
+			co_return grpc::Status(grpc::StatusCode::ABORTED, "Error decoding worker process classes");
+		}
 
 		bool force = req->force();
 		bool waitForAllExcluded = !req->no_wait();
@@ -238,7 +241,10 @@ Future<grpc::Status> exclude(Reference<IDatabase> db, const ExcludeRequest* req,
 		try {
 			co_await excludeServersAndLocalities(db, exclusionAddresses, exclusionLocalities, markFailed, force);
 		} catch (Error& e) {
-			co_return grpc::Status(grpc::StatusCode::INTERNAL, fmt::format("error: ", e.name()));
+			if (e.code() == error_code_actor_cancelled) {
+				throw;
+			}
+			co_return grpc::Status(grpc::StatusCode::INTERNAL, fmt::format("Error excluding processes: {}", e.name()));
 		}
 
 		std::set<NetworkAddress> notExcludedServers =
@@ -281,6 +287,9 @@ Future<grpc::Status> exclude(Reference<IDatabase> db, const ExcludeRequest* req,
 
 		co_return grpc::Status::OK;
 	} catch (const Error& e) {
+		if (e.code() == error_code_actor_cancelled) {
+			throw;
+		}
 		co_return grpc::Status(grpc::StatusCode::INTERNAL,
 		                       fmt::format("Error getting worker information: {}", e.what()));
 	}
