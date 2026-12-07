@@ -34,6 +34,30 @@
 
 struct ServerDBInfo;
 
+class QueueMetricsSmoother {
+	Optional<int64_t> instanceID;
+	int64_t durableBytes{ 0 };
+	Smoother smoothDurableBytes;
+	Smoother smoothInputBytes;
+	Smoother verySmoothDurableBytes;
+	Smoother smoothFreeSpace;
+	Smoother smoothTotalSpace;
+
+public:
+	QueueMetricsSmoother();
+	bool update(int64_t newInstanceID,
+	            int64_t newDurableBytes,
+	            int64_t inputBytes,
+	            const StorageBytes& storageBytes,
+	            Smoother& smoothTotalDurableBytes);
+
+	double getSmoothFreeSpace() const { return smoothFreeSpace.smoothTotal(); }
+	double getSmoothTotalSpace() const { return smoothTotalSpace.smoothTotal(); }
+	double getSmoothDurableBytes() const { return smoothDurableBytes.smoothTotal(); }
+	double getSmoothInputBytesRate() const { return smoothInputBytes.smoothRate(); }
+	double getVerySmoothDurableBytesRate() const { return verySmoothDurableBytes.smoothRate(); }
+};
+
 class StorageQueueInfo {
 	uint64_t totalWriteCosts{ 0 };
 	int totalWriteOps{ 0 };
@@ -41,8 +65,7 @@ class StorageQueueInfo {
 	TransactionTagMap<TransactionCommitCostEstimation> tagCostEst;
 
 	UID ratekeeperID;
-	Smoother smoothFreeSpace, smoothTotalSpace;
-	Smoother smoothDurableBytes, smoothInputBytes, verySmoothDurableBytes;
+	QueueMetricsSmoother queueMetrics;
 	Smoother smoothDurableVersion, smoothLatestVersion;
 
 public:
@@ -57,36 +80,33 @@ public:
 	StorageQueueInfo(const UID& id, const LocalityData& locality);
 	StorageQueueInfo(const UID& rateKeeperID, const UID& id, const LocalityData& locality);
 	UpdateCommitCostRequest refreshCommitCost(double elapsed);
-	int64_t getStorageQueueBytes() const { return lastReply.bytesInput - smoothDurableBytes.smoothTotal(); }
+	int64_t getStorageQueueBytes() const { return lastReply.bytesInput - queueMetrics.getSmoothDurableBytes(); }
 	int64_t getDurabilityLag() const { return smoothLatestVersion.smoothTotal() - smoothDurableVersion.smoothTotal(); }
 	void update(StorageQueuingMetricsReply const&, Smoother& smoothTotalDurableBytes);
 	void addCommitCost(TransactionTagRef tagName, TransactionCommitCostEstimation const& cost);
 
-	double getSmoothFreeSpace() const { return smoothFreeSpace.smoothTotal(); }
-	double getSmoothTotalSpace() const { return smoothTotalSpace.smoothTotal(); }
-	double getSmoothDurableBytes() const { return smoothDurableBytes.smoothTotal(); }
-	double getSmoothInputBytesRate() const { return smoothInputBytes.smoothRate(); }
-	double getVerySmoothDurableBytesRate() const { return verySmoothDurableBytes.smoothRate(); }
+	double getSmoothFreeSpace() const { return queueMetrics.getSmoothFreeSpace(); }
+	double getSmoothTotalSpace() const { return queueMetrics.getSmoothTotalSpace(); }
+	double getSmoothDurableBytes() const { return queueMetrics.getSmoothDurableBytes(); }
+	double getSmoothInputBytesRate() const { return queueMetrics.getSmoothInputBytesRate(); }
+	double getVerySmoothDurableBytesRate() const { return queueMetrics.getVerySmoothDurableBytesRate(); }
 
 	Version getLatestVersion() const { return lastReply.version; }
-	Optional<double> getTagThrottlingRatio(int64_t storageTargetBytes, int64_t storageSpringBytes) const;
 };
 
 class TLogQueueInfo {
-	Smoother smoothDurableBytes, smoothInputBytes, verySmoothDurableBytes;
-	Smoother smoothFreeSpace;
-	Smoother smoothTotalSpace;
+	QueueMetricsSmoother queueMetrics;
 
 public:
 	TLogQueuingMetricsReply lastReply;
 	bool valid;
 	UID id;
 
-	double getSmoothFreeSpace() const { return smoothFreeSpace.smoothTotal(); }
-	double getSmoothTotalSpace() const { return smoothTotalSpace.smoothTotal(); }
-	double getSmoothDurableBytes() const { return smoothDurableBytes.smoothTotal(); }
-	double getSmoothInputBytesRate() const { return smoothInputBytes.smoothRate(); }
-	double getVerySmoothDurableBytesRate() const { return verySmoothDurableBytes.smoothRate(); }
+	double getSmoothFreeSpace() const { return queueMetrics.getSmoothFreeSpace(); }
+	double getSmoothTotalSpace() const { return queueMetrics.getSmoothTotalSpace(); }
+	double getSmoothDurableBytes() const { return queueMetrics.getSmoothDurableBytes(); }
+	double getSmoothInputBytesRate() const { return queueMetrics.getSmoothInputBytesRate(); }
+	double getVerySmoothDurableBytesRate() const { return queueMetrics.getVerySmoothDurableBytesRate(); }
 
 	explicit TLogQueueInfo(UID id);
 	Version getLastCommittedVersion() const { return lastReply.v; }
@@ -131,18 +151,6 @@ class Ratekeeper {
 
 		double lastUpdateTime{ 0.0 };
 		double lastTagPushTime{ 0.0 };
-		Version version{ 0 };
-	};
-
-	struct VersionInfo {
-		int64_t totalTransactions;
-		int64_t batchTransactions;
-		double created;
-
-		VersionInfo(int64_t totalTransactions, int64_t batchTransactions, double created)
-		  : totalTransactions(totalTransactions), batchTransactions(batchTransactions), created(created) {}
-
-		VersionInfo() : totalTransactions(0), batchTransactions(0), created(0.0) {}
 	};
 
 	UID id;
@@ -170,26 +178,8 @@ class Ratekeeper {
 	RatekeeperLimits batchLimits;
 
 	Deque<double> actualTpsHistory;
-	Version maxVersion;
-	double unblockedAssignmentTime;
-	std::map<Version, Ratekeeper::VersionInfo> version_transactions;
-	std::map<Version, std::pair<double, Optional<double>>> version_recovery;
 	Optional<Key> remoteDC;
 	Optional<UID> ssHighWriteQueue;
-
-	double getRecoveryDuration(Version ver) const {
-		auto it = version_recovery.lower_bound(ver);
-		double recoveryDuration = 0;
-		while (it != version_recovery.end()) {
-			if (it->second.second.present()) {
-				recoveryDuration += it->second.second.get() - it->second.first;
-			} else {
-				recoveryDuration += now() - it->second.first;
-			}
-			++it;
-		}
-		return recoveryDuration;
-	}
 
 	Ratekeeper(UID id, Database db);
 
@@ -209,10 +199,8 @@ class Ratekeeper {
 	Future<Void> monitorHotShards(Reference<AsyncVar<ServerDBInfo> const> dbInfo);
 	Future<Void> handleReportCommitCostEstimationReqs(RatekeeperInterface rkInterf);
 	Future<Void> handleGetSSVersionLagReqs(RatekeeperInterface rkInterf);
-	Future<Void> handleGetRateInfoReqs(RatekeeperInterface rkInterf, Version* recoveryVersion, bool* lastLimited);
+	Future<Void> handleGetRateInfoReqs(RatekeeperInterface rkInterf, bool* lastLimited);
 	Future<Void> handleDBInfoChanges(Reference<AsyncVar<ServerDBInfo> const> dbInfo,
-	                                 bool* recovering,
-	                                 Version* recoveryVersion,
 	                                 std::vector<TLogInterface>* tlogInterfs,
 	                                 std::vector<Future<Void>>* tlogTrackers,
 	                                 Promise<Void>* err);

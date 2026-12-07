@@ -74,10 +74,14 @@ Behavior:
 
 ### `StorageReplication`
 
-Source event:
+Source events from the current data distributor:
+- `TotalDataInFlight`
 - `MovingData`
 
 Fields used:
+- `HighestPrimaryTeamPriority`
+- `HighestRemoteTeamPriority`
+- `HighestTeamPriority` for compatibility with older data distributors
 - `InQueue`
 - `InFlight`
 - `PriorityTeamUnhealthy`
@@ -86,10 +90,15 @@ Fields used:
 - `PriorityTeam0Left`
 
 Behavior:
-- Returns `OUTAGE` if any `PriorityTeam0Left > 0`.
-- Returns `CRITICAL_INTERVENTION_REQUIRED` if any `PriorityTeam1Left > 0` and the configured storage team size is 3.
-- Returns `SELF_HEALING` if data movement is queued or in flight to restore replication.
+- Uses live storage team priorities for replication severity. Relocation counts can change before or after team health changes.
+- Uses the data distributor's current primary and remote team collections, so the regional roles follow failover.
+- Returns `METRICS_MISSING` if an event contains only one of the two regional priority fields.
+- Returns `OUTAGE` if a team in the primary region has no replicas left, even when the remote priority is `-1` (unknown).
+- Otherwise, returns `METRICS_MISSING` if a required team summary is unknown. A database with one region treats the absent remote region as healthy.
+- Returns `CRITICAL_INTERVENTION_REQUIRED` if a team in the remote region has no replicas left. It also returns this level if a team in either region has one replica left and the configured storage team size is 3.
+- Returns `SELF_HEALING` if a team is unhealthy or data movement is queued or in flight to restore replication.
 - Returns `HEALTHY` otherwise.
+- During an upgrade, an older data distributor's combined `HighestTeamPriority` retains the existing conservative scoring because it cannot identify the affected region.
 
 ### `RecoveryState`
 
@@ -103,6 +112,19 @@ Behavior:
 - Returns `OUTAGE` if recovery state is below `RecoveryState::ACCEPTING_COMMITS`.
 - Returns `SELF_HEALING` if recovery is at or above `ACCEPTING_COMMITS` but below `FULLY_RECOVERED`.
 - Returns `HEALTHY` at `FULLY_RECOVERED`.
+
+### `CoordinatorReachability`
+
+Source:
+- `GetLeaderRequest` sent directly to each coordinator configured in the cluster connection string
+
+Fields used:
+- none; this factor checks whether each coordinator replies before the probe timeout
+
+Behavior:
+- Returns `INTERVENTION_REQUIRED` if any configured coordinator is missing or unreachable.
+- Returns `HEALTHY` if every configured coordinator replies.
+- Returns `METRICS_MISSING` if no coordinator list is available.
 
 ### `ProcessErrors`
 
@@ -162,6 +184,7 @@ Fields:
 - `FactorTLogSpace`: same enum
 - `FactorStorageReplication`: same enum
 - `FactorRecoveryState`: same enum
+- `FactorCoordinatorReachability`: same enum
 - `FactorProcessErrors`: same enum
 - `FactorRkThrottling`: same enum
 - `Aggregate`: same enum, computed from the most limiting factor

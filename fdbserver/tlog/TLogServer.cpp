@@ -20,7 +20,7 @@
 
 #include "flow/Hash3.h"
 #include "flow/UnitTest.h"
-#include "fdbclient/NativeAPI.actor.h"
+#include "fdbclient/NativeAPI.h"
 #include "fdbclient/Notified.h"
 #include "fdbclient/KeyRangeMap.h"
 #include "fdbclient/RunRYWTransaction.h"
@@ -36,7 +36,7 @@
 #include "fdbserver/core/TLogInterface.h"
 #include "fdbserver/core/WaitFailure.h"
 #include "fdbserver/tlog/TLogServer.h"
-#include "fdbserver/core/WorkerInterface.actor.h"
+#include "fdbserver/core/WorkerInterface.h"
 #include "flow/ActorCollection.h"
 #include "fdbrpc/FailureMonitor.h"
 #include "fdbrpc/sim_validation.h"
@@ -44,10 +44,11 @@
 #include "fdbrpc/Stats.h"
 #include "fdbserver/core/ServerDBInfo.h"
 #include "fdbserver/logsystem/LogSystem.h"
+#include "fdbserver/logsystem/LogSystemConsumer.h"
 #include "fdbserver/logsystem/LogSystemFactory.h"
 #include "flow/Histogram.h"
 #include "flow/DebugTrace.h"
-#include "flow/genericactors.actor.h"
+#include "flow/genericactors.h"
 #include "flow/network.h"
 #include "flow/CoroUtils.h"
 
@@ -56,6 +57,30 @@ namespace {
 FDB_BOOLEAN_PARAM(NothingPersistent);
 FDB_BOOLEAN_PARAM(PoppedRecently);
 FDB_BOOLEAN_PARAM(UnpoppedRecovered);
+
+// Commit progress can advance without appending another message to this log. Keep its wakeup separate from
+// LogData::version, and do not allocate a new notification on foreground commits when no reader is waiting.
+class CommittedVersion : NonCopyable {
+public:
+	Version get() const { return value; }
+	Future<Void> onAdvance() const { return changed.getFuture(); }
+
+	void advance(Version version) {
+		if (version <= value) {
+			return;
+		}
+		value = version;
+		if (changed.getFutureReferenceCount() > 0) {
+			Promise<Void> notification;
+			notification.swap(changed);
+			notification.send(Void());
+		}
+	}
+
+private:
+	Version value = 0;
+	Promise<Void> changed;
+};
 
 } // namespace
 
@@ -128,12 +153,56 @@ public:
 
 	// Before calling push, pop, or commit, the user must call readNext() until it throws
 	//    end_of_stream(). It may not be called again thereafter.
-	Future<TLogQueueEntry> readNext(TLogData* tLog) { return readNext(this, tLog); }
+	Future<TLogQueueEntry> readNext(TLogData* tLog) {
+		TLogQueueEntry result;
+		int zeroFillSize = 0;
+
+		while (true) {
+			IDiskQueue::location startloc = queue->getNextReadLocation();
+			Standalone<StringRef> h = co_await queue->readNext(sizeof(uint32_t));
+			if (h.size() != sizeof(uint32_t)) {
+				if (!h.empty()) {
+					CODE_PROBE(true, "Zero fill within size field", probe::decoration::rare);
+					int payloadSize = 0;
+					memcpy(&payloadSize, h.begin(), h.size());
+					zeroFillSize = sizeof(uint32_t) - h.size(); // zero fill the size itself
+					zeroFillSize += payloadSize + 1; // and then the contents and valid flag
+				}
+				break;
+			}
+
+			uint32_t payloadSize = *(uint32_t*)h.begin();
+			ASSERT(payloadSize < (100 << 20));
+
+			Standalone<StringRef> e = co_await queue->readNext(payloadSize + 1);
+			if (e.size() != payloadSize + 1) {
+				CODE_PROBE(true, "Zero fill within payload");
+				zeroFillSize = payloadSize + 1 - e.size();
+				break;
+			}
+
+			if (e[payloadSize]) {
+				ASSERT(e[payloadSize] == 1);
+				Arena a = e.arena();
+				ArenaReader ar(a, e.substr(0, payloadSize), IncludeVersion());
+				ar >> result;
+				const IDiskQueue::location endloc = queue->getNextReadLocation();
+				updateVersionSizes(result, tLog, startloc, endloc);
+				co_return result;
+			}
+		}
+		if (zeroFillSize) {
+			CODE_PROBE(true, "Fixing a partial commit at the end of the tlog queue");
+			for (int i = 0; i < zeroFillSize; i++)
+				queue->push(StringRef((const uint8_t*)"", 1));
+		}
+		throw end_of_stream();
+	}
 
 	Future<bool> initializeRecovery(IDiskQueue::location recoverAt) { return queue->initializeRecovery(recoverAt); }
 
 	template <class T>
-	void push(T const& qe, Reference<LogData> logData);
+	uint32_t push(T const& qe, Reference<LogData> logData);
 	void forgetBefore(Version upToVersion, Reference<LogData> logData);
 	void pop(IDiskQueue::location upToLocation);
 	Future<Void> commit() { return queue->commit(); }
@@ -158,52 +227,6 @@ private:
 	                        TLogData* tLog,
 	                        IDiskQueue::location start,
 	                        IDiskQueue::location end);
-
-	static Future<TLogQueueEntry> readNext(TLogQueue* self, TLogData* tLog) {
-		TLogQueueEntry result;
-		int zeroFillSize = 0;
-
-		while (true) {
-			IDiskQueue::location startloc = self->queue->getNextReadLocation();
-			Standalone<StringRef> h = co_await self->queue->readNext(sizeof(uint32_t));
-			if (h.size() != sizeof(uint32_t)) {
-				if (h.size()) {
-					CODE_PROBE(true, "Zero fill within size field", probe::decoration::rare);
-					int payloadSize = 0;
-					memcpy(&payloadSize, h.begin(), h.size());
-					zeroFillSize = sizeof(uint32_t) - h.size(); // zero fill the size itself
-					zeroFillSize += payloadSize + 1; // and then the contents and valid flag
-				}
-				break;
-			}
-
-			uint32_t payloadSize = *(uint32_t*)h.begin();
-			ASSERT(payloadSize < (100 << 20));
-
-			Standalone<StringRef> e = co_await self->queue->readNext(payloadSize + 1);
-			if (e.size() != payloadSize + 1) {
-				CODE_PROBE(true, "Zero fill within payload", probe::decoration::rare);
-				zeroFillSize = payloadSize + 1 - e.size();
-				break;
-			}
-
-			if (e[payloadSize]) {
-				ASSERT(e[payloadSize] == 1);
-				Arena a = e.arena();
-				ArenaReader ar(a, e.substr(0, payloadSize), IncludeVersion());
-				ar >> result;
-				const IDiskQueue::location endloc = self->queue->getNextReadLocation();
-				self->updateVersionSizes(result, tLog, startloc, endloc);
-				co_return result;
-			}
-		}
-		if (zeroFillSize) {
-			CODE_PROBE(true, "Fixing a partial commit at the end of the tlog queue", probe::decoration::rare);
-			for (int i = 0; i < zeroFillSize; i++)
-				self->queue->push(StringRef((const uint8_t*)"", 1));
-		}
-		throw end_of_stream();
-	}
 };
 
 ////// Persistence format (for self->persistentData)
@@ -324,6 +347,7 @@ struct TLogData : NonCopyable {
 	TLogQueue* persistentQueue; // Logical queue the log operates on and persist its data.
 
 	int64_t diskQueueCommitBytes;
+	uint64_t diskQueueCommitSerializedBytes;
 	AsyncVar<bool>
 	    largeDiskQueueCommitBytes; // becomes true when diskQueueCommitBytes is greater than MAX_QUEUE_COMMIT_BYTES
 
@@ -346,7 +370,8 @@ struct TLogData : NonCopyable {
 	PromiseStream<Future<Void>> sharedActors;
 	Promise<Void> terminated;
 	FlowLock concurrentLogRouterReads;
-	FlowLock persistentDataCommitLock;
+	Reference<FlowLock> persistentDataCommitLock;
+	bool retireRecoveredLogsRunning = false;
 
 	// Beginning of fields used by snapshot based backup and restore
 	double ignorePopDeadline; // time until which the ignorePopRequest will be
@@ -360,6 +385,12 @@ struct TLogData : NonCopyable {
 
 	Reference<AsyncVar<bool>> degraded;
 	Reference<AsyncVar<bool>> lowDiskTLogExclusion;
+
+	// Last disk-space sample of the low-disk admission check, reused for TLOG_DISK_SPACE_CHECK_INTERVAL.
+	StorageBytes sampledKvStoreBytes;
+	StorageBytes sampledQueueBytes;
+	double diskSpaceSampledAt = -std::numeric_limits<double>::infinity();
+
 	std::vector<TagsAndMessage> tempTagMessages;
 
 	// Distribution of end-to-end server latency of tlog commit requests.
@@ -379,6 +410,12 @@ struct TLogData : NonCopyable {
 	// and ends when the data is flushed and durable.
 	Reference<Histogram> timeUntilDurableDist;
 
+	// Distribution of serialized queue entry sizes passed to IDiskQueue::push.
+	Reference<Histogram> diskQueueWriteSizeDist;
+
+	// Distribution of aggregate serialized bytes included in each IDiskQueue::commit.
+	Reference<Histogram> diskQueueCommitSizeDist;
+
 	// Controls whether the health monitoring running in this TLog force checking any other processes are degraded.
 	Reference<AsyncVar<bool>> enablePrimaryTxnSystemHealthCheck;
 
@@ -393,17 +430,28 @@ struct TLogData : NonCopyable {
 	         Reference<AsyncVar<bool>> enablePrimaryTxnSystemHealthCheck)
 	  : dbgid(dbgid), workerID(workerID), persistentData(persistentData), rawPersistentQueue(persistentQueue),
 	    persistentQueue(new TLogQueue(persistentQueue, dbgid)), diskQueueCommitBytes(0),
-	    largeDiskQueueCommitBytes(false), dbInfo(dbInfo), queueCommitEnd(0), queueCommitBegin(0),
-	    instanceID(deterministicRandom()->randomUniqueID().first()), bytesInput(0), bytesDurable(0),
-	    targetVolatileBytes(SERVER_KNOBS->TLOG_SPILL_THRESHOLD), overheadBytesInput(0), overheadBytesDurable(0),
-	    peekMemoryLimiter(SERVER_KNOBS->TLOG_SPILL_REFERENCE_MAX_PEEK_MEMORY_BYTES),
-	    concurrentLogRouterReads(SERVER_KNOBS->CONCURRENT_LOG_ROUTER_READS), ignorePopDeadline(0), dataFolder(folder),
-	    degraded(degraded), lowDiskTLogExclusion(lowDiskTLogExclusion),
+	    diskQueueCommitSerializedBytes(0), largeDiskQueueCommitBytes(false), dbInfo(dbInfo), queueCommitEnd(0),
+	    queueCommitBegin(0), instanceID(deterministicRandom()->randomUniqueID().first()), bytesInput(0),
+	    bytesDurable(0), targetVolatileBytes(SERVER_KNOBS->TLOG_SPILL_THRESHOLD), overheadBytesInput(0),
+	    overheadBytesDurable(0), peekMemoryLimiter(SERVER_KNOBS->TLOG_SPILL_REFERENCE_MAX_PEEK_MEMORY_BYTES),
+	    concurrentLogRouterReads(SERVER_KNOBS->CONCURRENT_LOG_ROUTER_READS), persistentDataCommitLock(new FlowLock()),
+	    ignorePopDeadline(0), dataFolder(folder), degraded(degraded), lowDiskTLogExclusion(lowDiskTLogExclusion),
 	    commitLatencyDist(Histogram::getHistogram("tLog"_sr, "commit"_sr, Histogram::Unit::milliseconds)),
 	    queueWaitLatencyDist(Histogram::getHistogram("tLog"_sr, "QueueWait"_sr, Histogram::Unit::milliseconds)),
 	    timeUntilDurableDist(Histogram::getHistogram("tLog"_sr, "TimeUntilDurable"_sr, Histogram::Unit::milliseconds)),
+	    diskQueueWriteSizeDist(Histogram::getHistogram("tLog"_sr, "DiskQueueWriteSize"_sr, Histogram::Unit::bytes)),
+	    diskQueueCommitSizeDist(Histogram::getHistogram("tLog"_sr, "DiskQueueCommitSize"_sr, Histogram::Unit::bytes)),
 	    enablePrimaryTxnSystemHealthCheck(enablePrimaryTxnSystemHealthCheck) {
 		cx = openDBOnServer(dbInfo, TaskPriority::DefaultEndpoint, LockAware::True);
+	}
+
+	void recordDiskQueueWrite(uint32_t serializedBytes, size_t mutationBytes) {
+		diskQueueWriteSizeDist->sample(serializedBytes);
+		diskQueueCommitSerializedBytes += serializedBytes;
+		diskQueueCommitBytes += mutationBytes;
+		if (diskQueueCommitBytes > SERVER_KNOBS->MAX_QUEUE_COMMIT_BYTES) {
+			largeDiskQueueCommitBytes.set(true);
+		}
 	}
 
 	double availableSpaceRatio(StorageBytes const& kvStoreBytes, StorageBytes const& queueBytes) const {
@@ -443,7 +491,7 @@ struct LogData : NonCopyable, public ReferenceCounted<LogData> {
 		    versionForPoppedLocation(0), poppedLocation(poppedLocation), unpoppedRecovered(unpoppedRecovered),
 		    tag(tag) {}
 
-		explicit(false) TagData(TagData&& r) noexcept
+		TagData(TagData&& r) noexcept
 		  : versionMessages(std::move(r.versionMessages)), nothingPersistent(r.nothingPersistent),
 		    poppedRecently(r.poppedRecently), popped(r.popped), persistentPopped(r.persistentPopped),
 		    versionForPoppedLocation(r.versionForPoppedLocation), poppedLocation(r.poppedLocation),
@@ -522,7 +570,11 @@ struct LogData : NonCopyable, public ReferenceCounted<LogData> {
 	*/
 
 	AsyncTrigger stopCommit;
+	AsyncTrigger persistentDataUpdated;
 	bool initialized;
+	bool retirementRequested = false;
+	bool retirementStarted = false;
+	bool retired = false;
 	Promise<Void> stoppedPromise;
 	DBRecoveryCount recoveryCount;
 
@@ -538,7 +590,7 @@ struct LogData : NonCopyable, public ReferenceCounted<LogData> {
 	Version knownCommittedVersion; // The maximum version that a proxy has told us that is committed (all TLogs have
 	                               // ack'd a commit for this version).
 	Version durableKnownCommittedVersion;
-	Version minKnownCommittedVersion;
+	CommittedVersion minKnownCommittedVersion;
 	Version queuePoppedVersion; // The disk queue has been popped up until the location which represents this version.
 	Version minPoppedTagVersion;
 	Tag minPoppedTag; // The tag (locality >= 0) that makes tLog hold its data and cause tLog's disk queue increasing.
@@ -575,8 +627,8 @@ struct LogData : NonCopyable, public ReferenceCounted<LogData> {
 	                                 NothingPersistent nothingPersistent,
 	                                 PoppedRecently poppedRecently,
 	                                 UnpoppedRecovered unpoppedRecovered) {
-		if (tag.locality != tagLocalityLogRouter && tag.locality != tagLocalityTxs && tag != txsTag && allTags.size() &&
-		    !allTags.contains(tag) && popped <= recoveredAt) {
+		if (tag.locality != tagLocalityLogRouter && tag.locality != tagLocalityTxs && tag != txsTag &&
+		    !allTags.empty() && !allTags.contains(tag) && popped <= recoveredAt) {
 			popped = recoveredAt + 1;
 		}
 		auto newTagData = makeReference<TagData>(tag, popped, 0, nothingPersistent, poppedRecently, unpoppedRecovered);
@@ -655,6 +707,7 @@ struct LogData : NonCopyable, public ReferenceCounted<LogData> {
 	std::map<UID, PeekTrackerData> peekTracker;
 
 	Reference<AsyncVar<Reference<LogSystem>>> logSystem;
+	Reference<AsyncVar<Reference<LogSystemConsumer>>> logSystemConsumer;
 	Tag remoteTag;
 	bool isPrimary;
 	int logRouterTags;
@@ -684,19 +737,19 @@ struct LogData : NonCopyable, public ReferenceCounted<LogData> {
 	                 std::vector<Tag> tags,
 	                 std::string context)
 	  : initialized(false), queueCommittingVersion(0), knownCommittedVersion(0), durableKnownCommittedVersion(0),
-	    minKnownCommittedVersion(0), queuePoppedVersion(0), minPoppedTagVersion(0), minPoppedTag(invalidTag),
-	    minSysPopTagVersion(0), minSysPopTag(invalidTag), unpoppedRecoveredTagCount(0),
-	    cc("TLog", interf.id().toString()), bytesInput("BytesInput", cc), tagMessageCount("tagMessageCount", cc),
-	    bytesDurable("BytesDurable", cc), blockingPeeks("BlockingPeeks", cc),
-	    blockingPeekTimeouts("BlockingPeekTimeouts", cc), emptyPeeks("EmptyPeeks", cc),
-	    nonEmptyPeeks("NonEmptyPeeks", cc), persistentDataUpdateBatches("PersistentDataUpdateBatches", cc),
-	    dirtyTagsProcessed("DirtyTagsProcessed", cc), logId(interf.id()), protocolVersion(protocolVersion),
-	    newPersistentDataVersion(invalidVersion), tLogData(tLogData), unrecoveredBefore(1), recoveredAt(1),
-	    recoveryTxnVersion(1), logSystem(new AsyncVar<Reference<LogSystem>>()), remoteTag(remoteTag),
-	    isPrimary(isPrimary), logRouterTags(logRouterTags), logRouterPoppedVersion(0), logRouterPopToVersion(0),
-	    locality(tagLocalityInvalid), recruitmentID(recruitmentID), logSpillType(logSpillType),
-	    allTags(tags.begin(), tags.end()), terminated(tLogData->terminated.getFuture()), execOpCommitInProgress(false),
-	    txsTags(txsTags) {
+	    queuePoppedVersion(0), minPoppedTagVersion(0), minPoppedTag(invalidTag), minSysPopTagVersion(0),
+	    minSysPopTag(invalidTag), unpoppedRecoveredTagCount(0), cc("TLog", interf.id().toString()),
+	    bytesInput("BytesInput", cc), tagMessageCount("tagMessageCount", cc), bytesDurable("BytesDurable", cc),
+	    blockingPeeks("BlockingPeeks", cc), blockingPeekTimeouts("BlockingPeekTimeouts", cc),
+	    emptyPeeks("EmptyPeeks", cc), nonEmptyPeeks("NonEmptyPeeks", cc),
+	    persistentDataUpdateBatches("PersistentDataUpdateBatches", cc), dirtyTagsProcessed("DirtyTagsProcessed", cc),
+	    logId(interf.id()), protocolVersion(protocolVersion), newPersistentDataVersion(invalidVersion),
+	    tLogData(tLogData), unrecoveredBefore(1), recoveredAt(1), recoveryTxnVersion(1),
+	    logSystem(new AsyncVar<Reference<LogSystem>>()),
+	    logSystemConsumer(new AsyncVar<Reference<LogSystemConsumer>>()), remoteTag(remoteTag), isPrimary(isPrimary),
+	    logRouterTags(logRouterTags), logRouterPoppedVersion(0), logRouterPopToVersion(0), locality(tagLocalityInvalid),
+	    recruitmentID(recruitmentID), logSpillType(logSpillType), allTags(tags.begin(), tags.end()),
+	    terminated(tLogData->terminated.getFuture()), execOpCommitInProgress(false), txsTags(txsTags) {
 		startRole(Role::TRANSACTION_LOG,
 		          interf.id(),
 		          tLogData->workerID,
@@ -735,6 +788,11 @@ struct LogData : NonCopyable, public ReferenceCounted<LogData> {
 		specialCounter(cc, "UnknownCommittedVersionCount", [this]() { return this->unknownCommittedVersions.size(); });
 	}
 
+	void setLogSystem(Reference<LogSystem> newLogSystem) {
+		logSystem->set(newLogSystem);
+		logSystemConsumer->set(newLogSystem ? newLogSystem->makeConsumer() : Reference<LogSystemConsumer>());
+	}
+
 	~LogData() {
 		endRole(Role::TRANSACTION_LOG, logId, "Error", true);
 
@@ -768,7 +826,7 @@ struct LogData : NonCopyable, public ReferenceCounted<LogData> {
 		}
 
 		for (auto it = peekTracker.begin(); it != peekTracker.end(); ++it) {
-			for (auto seq : it->second.sequence_version) {
+			for (const auto& seq : it->second.sequence_version) {
 				if (!seq.second.isSet()) {
 					seq.second.sendError(timed_out());
 				}
@@ -815,7 +873,7 @@ struct LogData : NonCopyable, public ReferenceCounted<LogData> {
 };
 
 template <class T>
-void TLogQueue::push(T const& qe, Reference<LogData> logData) {
+uint32_t TLogQueue::push(T const& qe, Reference<LogData> logData) {
 	BinaryWriter wr(Unversioned()); // outer framing is not versioned
 	wr << uint32_t(0);
 	IncludeVersion(ProtocolVersion::withTLogQueueEntryRef()).write(wr); // payload is versioned
@@ -827,6 +885,7 @@ void TLogQueue::push(T const& qe, Reference<LogData> logData) {
 	const IDiskQueue::location endloc = queue->push(wr.toValue());
 	//TraceEvent("TLogQueueVersionWritten", dbgid).detail("Size", wr.getLength() - sizeof(uint32_t) - sizeof(uint8_t)).detail("Loc", loc);
 	logData->versionLocation[qe.version] = std::make_pair(startloc, endloc);
+	return static_cast<uint32_t>(wr.getLength());
 }
 
 void TLogQueue::forgetBefore(Version upToVersion, Reference<LogData> logData) {
@@ -1016,7 +1075,7 @@ Future<Void> popDiskQueue(TLogData* self, Reference<LogData> logData) {
 					minLocation = std::min(minLocation, tagData->poppedLocation);
 					minVersion = std::min(minVersion, tagData->popped);
 				}
-				if ((!tagData->nothingPersistent || tagData->versionMessages.size())) {
+				if ((!tagData->nothingPersistent || !tagData->versionMessages.empty())) {
 					if (tagData->tag.locality >= 0) {
 						if (tagData->popped < logData->minPoppedTagVersion) {
 							logData->minPoppedTagVersion = tagData->popped;
@@ -1081,8 +1140,7 @@ Future<Void> updatePersistentData(TLogData* self, Reference<LogData> logData, Ve
 				Version lastVersion = std::numeric_limits<Version>::min();
 				IDiskQueue::location firstLocation = std::numeric_limits<IDiskQueue::location>::max();
 				// Transfer unpopped messages with version numbers less than newPersistentDataVersion to persistentData
-				std::deque<std::pair<Version, LengthPrefixedStringRef>>::iterator msg =
-				    tagData->versionMessages.begin();
+				auto msg = tagData->versionMessages.begin();
 				int refSpilledTagCount = 0;
 				wr = BinaryWriter(AssumeVersion(logData->protocolVersion));
 				// We prefix our spilled locations with a count, so that we can read this back out as a VectorRef.
@@ -1253,6 +1311,167 @@ Future<Void> updatePersistentData(TLogData* self, Reference<LogData> logData, Ve
 		}
 	}
 	logData->newPersistentDataVersion = invalidVersion;
+	logData->persistentDataUpdated.trigger();
+}
+
+void advanceRetiredLogQueues(TLogData* self) {
+	// A restored queue has no committed location until its first post-recovery commit.
+	if (self->queueCommitEnd.get() == 0) {
+		return;
+	}
+
+	while (!self->popOrder.empty()) {
+		auto log = self->id_data.find(self->popOrder.front());
+		if (log == self->id_data.end()) {
+			self->popOrder.pop_front();
+			continue;
+		}
+		if (!log->second->retired || log->second->persistentDataDurableVersion != log->second->version.get()) {
+			break;
+		}
+
+		if (!log->second->versionLocation.empty()) {
+			auto lastLocation = log->second->versionLocation.lastItem();
+			self->persistentQueue->pop(lastLocation->value.second);
+		}
+		log->second->queuePoppedVersion = std::max(log->second->queuePoppedVersion, log->second->version.get());
+		self->popOrder.pop_front();
+	}
+}
+
+Future<bool> waitForRetirementStep(Future<Void> step, Future<Void> removed) {
+	if (removed.isReady()) {
+		co_return false;
+	}
+	auto result = co_await race(step, errorOr(removed));
+	co_return result.index() == 0 && !removed.isReady();
+}
+
+Future<Void> retireRecoveredLog(TLogData* self, Reference<LogData> logData) {
+	if (!logData->stopped()) {
+		if (!co_await waitForRetirementStep(logData->stoppedPromise.getFuture(), logData->removed)) {
+			co_return;
+		}
+	}
+	ASSERT(logData->stopped());
+	ASSERT(logData->version.get() < MAX_VERSION);
+	if (!co_await waitForRetirementStep(logData->queueCommittedVersion.whenAtLeast(logData->version.get()),
+	                                    logData->removed)) {
+		co_return;
+	}
+	if (!self->id_data.contains(logData->logId)) {
+		co_return;
+	}
+	while (logData->persistentDataDurableVersion < logData->version.get()) {
+		Future<Void> persistentDataUpdated = logData->persistentDataUpdated.onTrigger();
+		if (logData->persistentDataDurableVersion < logData->version.get()) {
+			if (!co_await waitForRetirementStep(persistentDataUpdated, logData->removed)) {
+				co_return;
+			}
+		}
+		if (!self->id_data.contains(logData->logId)) {
+			co_return;
+		}
+	}
+	ASSERT(logData->persistentDataDurableVersion == logData->version.get());
+
+	Reference<FlowLock> persistentDataCommitLock = self->persistentDataCommitLock;
+	co_await persistentDataCommitLock->take();
+	FlowLock::Releaser commitLockReleaser(*persistentDataCommitLock);
+	if (!self->id_data.contains(logData->logId)) {
+		co_return;
+	}
+	ASSERT(logData->persistentDataVersion == logData->version.get());
+	ASSERT(logData->persistentDataDurableVersion == logData->version.get());
+
+	const Version popTo = logData->version.get() + 1;
+	for (int tagLocality = 0; tagLocality < logData->tag_data.size(); ++tagLocality) {
+		for (int tagId = 0; tagId < logData->tag_data[tagLocality].size(); ++tagId) {
+			Reference<LogData::TagData> tagData = logData->tag_data[tagLocality][tagId];
+			if (tagData && tagData->popped < popTo) {
+				tagData->popped = popTo;
+				tagData->poppedRecently = true;
+				co_await tagData->eraseMessagesBefore(popTo, self, logData, TaskPriority::UpdateStorage);
+			}
+		}
+	}
+	for (const auto& locality : logData->tag_data) {
+		for (const auto& tagData : locality) {
+			if (tagData) {
+				updatePersistentPopped(self, logData, tagData);
+			}
+		}
+	}
+	double tLogMaxCreateDuration = SERVER_KNOBS->TLOG_MAX_CREATE_DURATION;
+	if (g_network->isSimulated() && logData->logSpillType == TLogSpillType::VALUE) {
+		tLogMaxCreateDuration *= 2;
+	}
+	co_await ioTimeoutError(self->persistentData->commit(), tLogMaxCreateDuration, "TLogRetireCommit");
+
+	logData->retired = true;
+	advanceRetiredLogQueues(self);
+}
+
+Reference<LogData> getNextRecoveredLogToRetire(TLogData* self) {
+	// updateStorage owns spillOrder removals; changing its front here can skip the following generation.
+	if (!self->spillOrder.empty()) {
+		auto log = self->id_data.find(self->spillOrder.front());
+		if (log != self->id_data.end() && log->second->retirementRequested && !log->second->retirementStarted &&
+		    !log->second->retired) {
+			return log->second;
+		}
+	}
+	for (const auto& entry : self->id_data) {
+		const auto& logData = entry.second;
+		if (logData->retirementRequested && !logData->retirementStarted && !logData->retired &&
+		    logData->persistentDataDurableVersion == logData->version.get()) {
+			return logData;
+		}
+	}
+	return {};
+}
+
+Future<Void> retireRecoveredLogs(TLogData* self) {
+	while (Reference<LogData> logData = getNextRecoveredLogToRetire(self)) {
+		logData->retirementStarted = true;
+		co_await retireRecoveredLog(self, logData);
+	}
+	self->retireRecoveredLogsRunning = false;
+}
+
+void startRetiringRecoveredLogs(TLogData* self) {
+	if (!self->retireRecoveredLogsRunning) {
+		self->retireRecoveredLogsRunning = true;
+		self->sharedActors.send(retireRecoveredLogs(self));
+	}
+}
+
+Future<Void> monitorRetainedOldLogs(TLogData* self) {
+	while (true) {
+		Future<Void> dbInfoChange = self->dbInfo->onChange();
+		const auto& dbInfo = self->dbInfo->get();
+		bool retirementRequested = false;
+		if (dbInfo.recoveryState == RecoveryState::FULLY_RECOVERED) {
+			for (const auto& entry : self->id_data) {
+				const auto& logData = entry.second;
+				bool currentLog = false;
+				for (const auto& logSet : dbInfo.logSystemConfig.tLogs) {
+					if (std::find(logSet.tLogs.begin(), logSet.tLogs.end(), logData->logId) != logSet.tLogs.end()) {
+						currentLog = true;
+						break;
+					}
+				}
+				if (!currentLog && dbInfo.logSystemConfig.hasTLog(logData->logId) && !logData->retirementRequested) {
+					logData->retirementRequested = true;
+					retirementRequested = true;
+				}
+			}
+		}
+		if (retirementRequested) {
+			startRetiringRecoveredLogs(self);
+		}
+		co_await dbInfoChange;
+	}
 }
 
 Future<Void> tLogPopCore(TLogData* self, Tag inputTag, Version to, Reference<LogData> logData) {
@@ -1314,6 +1533,7 @@ Future<Void> tLogPopCore(TLogData* self, Tag inputTag, Version to, Reference<Log
 				    .detail("Tag", tag.toString())
 				    .detail("DurableKCVer", logData->durableKnownCommittedVersion)
 				    .detail("RecoveredAt", logData->recoveredAt)
+				    .setMaxFieldLength(495)
 				    .detail("UnpoppedTags", describe(logData->unpoppedRecoveredTags));
 				if (logData->unpoppedRecoveredTagCount == 0 &&
 				    logData->durableKnownCommittedVersion >= logData->recoveredAt &&
@@ -1396,8 +1616,8 @@ Future<Void> tLogPop(TLogData* self, TLogPopRequest req, Reference<LogData> logD
 }
 
 double getTLogStorageUpdateDelayDuration() {
-	return BUGGIFY ? SERVER_KNOBS->BUGGIFY_TLOG_STORAGE_MIN_UPDATE_INTERVAL
-	               : SERVER_KNOBS->TLOG_STORAGE_MIN_UPDATE_INTERVAL;
+	return buggify() ? SERVER_KNOBS->BUGGIFY_TLOG_STORAGE_MIN_UPDATE_INTERVAL
+	                 : SERVER_KNOBS->TLOG_STORAGE_MIN_UPDATE_INTERVAL;
 }
 
 // This function (and updatePersistentData, which is called by this function) run at a low priority and can soak up all
@@ -1406,11 +1626,16 @@ double getTLogStorageUpdateDelayDuration() {
 // This actor is just a loop that calls updatePersistentData and popDiskQueue whenever
 // (a) there's data to be spilled or (b) we should update metadata after some commits have been fully popped.
 Future<Void> updateStorage(TLogData* self) {
-	while (self->spillOrder.size() && !self->id_data.contains(self->spillOrder.front())) {
+	bool removedGeneration = false;
+	while (!self->spillOrder.empty() && !self->id_data.contains(self->spillOrder.front())) {
 		self->spillOrder.pop_front();
+		removedGeneration = true;
+	}
+	if (removedGeneration) {
+		startRetiringRecoveredLogs(self);
 	}
 
-	if (!self->spillOrder.size()) {
+	if (self->spillOrder.empty()) {
 		co_await delay(getTLogStorageUpdateDelayDuration(), TaskPriority::UpdateStorage);
 		co_return;
 	}
@@ -1419,10 +1644,11 @@ Future<Void> updateStorage(TLogData* self) {
 	Version nextVersion = 0;
 	int totalSize = 0;
 
+	Reference<FlowLock> persistentDataCommitLock = self->persistentDataCommitLock;
 	FlowLock::Releaser commitLockReleaser;
 
 	if (logData->stopped()) {
-		if (self->bytesInput - self->bytesDurable >= self->targetVolatileBytes) {
+		if (self->bytesInput - self->bytesDurable >= self->targetVolatileBytes || logData->retirementRequested) {
 			while (logData->persistentDataDurableVersion != logData->version.get()) {
 				totalSize = 0;
 				Map<Version, std::pair<int, int>>::iterator sizeItr = logData->version_sizes.begin();
@@ -1442,11 +1668,11 @@ Future<Void> updateStorage(TLogData* self) {
 
 				//TraceEvent("TLogUpdatePersist", self->dbgid).detail("LogId", logData->logId).detail("NextVersion", nextVersion).detail("Version", logData->version.get()).detail("PersistentDataDurableVer", logData->persistentDataDurableVersion).detail("QueueCommitVer", logData->queueCommittedVersion.get()).detail("PersistDataVer", logData->persistentDataVersion);
 				if (nextVersion > logData->persistentDataVersion) {
-					co_await self->persistentDataCommitLock.take();
-					commitLockReleaser = FlowLock::Releaser(self->persistentDataCommitLock);
+					co_await persistentDataCommitLock->take();
+					commitLockReleaser = FlowLock::Releaser(*persistentDataCommitLock);
 					co_await updatePersistentData(self, logData, nextVersion);
 					// Concurrently with this loop, the last stopped TLog could have been removed.
-					if (self->popOrder.size()) {
+					if (!self->popOrder.empty()) {
 						co_await popDiskQueue(self, self->id_data[self->popOrder.front()]);
 					}
 					commitLockReleaser.release();
@@ -1461,6 +1687,9 @@ Future<Void> updateStorage(TLogData* self) {
 
 			if (logData->persistentDataDurableVersion == logData->version.get()) {
 				self->spillOrder.pop_front();
+				if (logData->retirementRequested) {
+					startRetiringRecoveredLogs(self);
+				}
 			}
 			co_await delay(0.0, TaskPriority::UpdateStorage);
 		} else {
@@ -1494,10 +1723,10 @@ Future<Void> updateStorage(TLogData* self) {
 		co_await delay(0, TaskPriority::UpdateStorage);
 
 		if (nextVersion > logData->persistentDataVersion) {
-			co_await self->persistentDataCommitLock.take();
-			commitLockReleaser = FlowLock::Releaser(self->persistentDataCommitLock);
+			co_await persistentDataCommitLock->take();
+			commitLockReleaser = FlowLock::Releaser(*persistentDataCommitLock);
 			co_await updatePersistentData(self, logData, nextVersion);
-			if (self->popOrder.size()) {
+			if (!self->popOrder.empty()) {
 				co_await popDiskQueue(self, self->id_data[self->popOrder.front()]);
 			}
 			commitLockReleaser.release();
@@ -1535,7 +1764,7 @@ void commitMessages(TLogData* self,
 	int expectedBytes = 0;
 	int txsBytes = 0;
 
-	if (!taggedMessages.size()) {
+	if (taggedMessages.empty()) {
 		return;
 	}
 	logData->tagMessageCount += taggedMessages.size();
@@ -1570,13 +1799,19 @@ void commitMessages(TLogData* self,
 		block.append(block.arena(), msg.message.begin(), msg.message.size());
 		for (auto tag : msg.tags) {
 			if (logData->locality == tagLocalitySatellite) {
-				if (!(tag.locality == tagLocalityTxs || tag.locality == tagLocalityLogRouter || tag == txsTag)) {
+				if (!(tag.locality == tagLocalityTxs || tag.locality == tagLocalityLogRouter ||
+				      tag.locality == tagLocalityCDC || tag == txsTag)) {
 					continue;
 				}
 			} else if (!(logData->locality == tagLocalitySpecial || logData->locality == tag.locality ||
 			             tag.locality < 0)) {
 				continue;
 			}
+			CODE_PROBE(logData->locality == tagLocalitySatellite && tag.locality == tagLocalityCDC,
+			           "Satellite TLog indexes CDC mutation");
+			CODE_PROBE(!logData->isPrimary && logData->locality != tagLocalitySatellite &&
+			               tag.locality == tagLocalityCDC,
+			           "Remote TLog indexes CDC mutation");
 
 			if (tag.locality == tagLocalityLogRouter) {
 				if (!logData->logRouterTags) {
@@ -1694,6 +1929,26 @@ Future<Void> waitForMessagesForTag(Reference<LogData> self, Tag reqTag, Version 
 	}
 }
 
+Future<Void> waitForCommittedVersion(Reference<LogData> self, Version begin, double deadline) {
+	if (self->stopped() || self->minKnownCommittedVersion.get() >= begin) {
+		co_return;
+	}
+	++self->blockingPeeks;
+	Future<Void> expired = delay(std::max(0.0, deadline - now()), TaskPriority::TLogPeekReply);
+	while (!self->stopped() && self->minKnownCommittedVersion.get() < begin) {
+		// No suspension separates the level check from registration. A canceled peek removes its callback;
+		// no threshold entry remains waiting for some future commit.
+		auto ready =
+		    co_await race(self->minKnownCommittedVersion.onAdvance(), expired, self->stoppedPromise.getFuture());
+		// Promise notification is synchronous. Never scan/materialize a reply on the tLogCommit or stop stack.
+		co_await delay(0, TaskPriority::TLogPeekReply);
+		if (ready.index() == 1) {
+			++self->blockingPeekTimeouts;
+			co_return;
+		}
+	}
+}
+
 void peekMessagesFromMemory(Reference<LogData> self,
                             Tag tag,
                             Version begin,
@@ -1749,7 +2004,82 @@ void peekMessagesFromMemory(Reference<LogData> self,
 	}
 }
 
-Future<std::vector<StringRef>> parseMessagesForTag(StringRef commitBlob, Tag tag, int logRouters) {
+struct TLogPeekMemoryVersion {
+	Version version;
+	Standalone<StringRef> messages;
+};
+
+struct TLogPeekMemoryVersions {
+	std::vector<TLogPeekMemoryVersion> versions;
+	bool truncated = false;
+	Optional<Version> firstExcludedVersion;
+};
+
+// Capture memory messages as complete versions before waiting on a spilled-data read. A capped Native CDC peek can
+// then append only versions that fit after the spilled prefix, without either splitting a version or re-reading a
+// moving in-memory tail after the disk wait.
+TLogPeekMemoryVersions peekMessageVersionsFromMemory(Reference<LogData> self, Tag tag, Version begin, int byteTarget) {
+	ASSERT(byteTarget > 0);
+
+	TLogPeekMemoryVersions result;
+	int messageCount = 0;
+	int collectedBytes = 0;
+	auto& deque = getVersionMessages(self, tag);
+
+	begin = std::max(begin, self->persistentDataDurableVersion + 1);
+	auto it = std::lower_bound(deque.begin(),
+	                           deque.end(),
+	                           std::make_pair(begin, LengthPrefixedStringRef()),
+	                           [](const auto& l, const auto& r) -> bool { return l.first < r.first; });
+
+	while (it != deque.end()) {
+		Version currentVersion = it->first;
+		BinaryWriter versionMessages(Unversioned());
+		versionMessages << VERSION_HEADER << currentVersion;
+
+		while (it != deque.end() && it->first == currentVersion) {
+			// We need the 4 byte length prefix to be a TagsAndMessage format, but that prefix is added as part of
+			// StringRef serialization.
+			int offset = versionMessages.getLength();
+			versionMessages << it->second.toStringRef();
+			void* data = versionMessages.getData();
+			DEBUG_TAGS_AND_MESSAGE("TLogPeek",
+			                       currentVersion,
+			                       StringRef((uint8_t*)data + offset, versionMessages.getLength() - offset),
+			                       self->logId)
+			    .detail("PeekTag", tag);
+			++messageCount;
+			++it;
+		}
+
+		collectedBytes += versionMessages.getLength();
+		result.versions.push_back({ currentVersion, versionMessages.toValue() });
+		if (collectedBytes >= byteTarget) {
+			result.truncated = it != deque.end();
+			if (result.truncated) {
+				result.firstExcludedVersion = it->first;
+			}
+			break;
+		}
+	}
+
+	if (messageCount == 0) {
+		++self->emptyPeeks;
+	} else {
+		++self->nonEmptyPeeks;
+		auto [it, _] = self->peekVersionCounts.try_emplace(tag,
+		                                                   "PeekVersionCounts " + tag.toString(),
+		                                                   deterministicRandom()->randomUniqueID(),
+		                                                   SERVER_KNOBS->LATENCY_METRICS_LOGGING_INTERVAL,
+		                                                   SERVER_KNOBS->LATENCY_SKETCH_ACCURACY);
+		LatencySample& sample = it->second;
+		sample.addMeasurement(messageCount);
+	}
+
+	return result;
+}
+
+AsyncResult<std::vector<StringRef>> parseMessagesForTag(StringRef commitBlob, Tag tag, int logRouters) {
 	// See the comment in LogSystem.cpp for the binary format of commitBlob.
 	std::vector<StringRef> relevantMessages;
 	BinaryReader rd(commitBlob, AssumeVersion(g_network->protocolVersion()));
@@ -1771,6 +2101,45 @@ Future<std::vector<StringRef>> parseMessagesForTag(StringRef commitBlob, Tag tag
 	co_return relevantMessages;
 }
 
+namespace {
+
+int tLogPeekReplyByteLimit(Tag tag, int requestedLimit) {
+	return tag.locality == tagLocalityCDC && requestedLimit > 0
+	           ? std::min(requestedLimit, SERVER_KNOBS->MAXIMUM_PEEK_BYTES)
+	           : 0;
+}
+
+int tLogPeekByteTarget(int replyByteLimit, int nativeCdcTarget) {
+	// Positive limits apply only to Native CDC. Complete versions and a spilled prefix plus its captured memory
+	// tail can cross this batching target; replyByteLimit remains the hard bound.
+	return replyByteLimit > 0 ? std::clamp(nativeCdcTarget, 1, replyByteLimit) : SERVER_KNOBS->DESIRED_TOTAL_BYTES;
+}
+
+enum class TLogPeekVersionAppendResult { Appended, ReplyByteLimitReached, VersionTooLarge };
+
+TLogPeekVersionAppendResult appendTLogPeekVersion(BinaryWriter& messages,
+                                                  StringRef versionMessages,
+                                                  int replyByteLimit) {
+	if (replyByteLimit > 0) {
+		if (versionMessages.size() > replyByteLimit) {
+			return TLogPeekVersionAppendResult::VersionTooLarge;
+		}
+		if (messages.getLength() > replyByteLimit - versionMessages.size()) {
+			return TLogPeekVersionAppendResult::ReplyByteLimitReached;
+		}
+	}
+
+	messages.serializeBytes(versionMessages);
+	return TLogPeekVersionAppendResult::Appended;
+}
+
+Version tLogPeekTruncatedEndVersion(Optional<Version> firstExcludedVersion, Optional<Version> lastReplyVersion) {
+	ASSERT(firstExcludedVersion.present() || lastReplyVersion.present());
+	return firstExcludedVersion.present() ? firstExcludedVersion.get() : lastReplyVersion.get() + 1;
+}
+
+} // namespace
+
 // Common logics to peek TLog and create TLogPeekReply that serves both streaming peek or normal peek request
 template <typename PromiseType>
 Future<Void> tLogPeekMessages(PromiseType replyPromise,
@@ -1782,7 +2151,8 @@ Future<Void> tLogPeekMessages(PromiseType replyPromise,
                               bool reqOnlySpilled = false,
                               Optional<std::pair<UID, int>> reqSequence = Optional<std::pair<UID, int>>(),
                               Optional<Version> reqEnd = Optional<Version>(),
-                              Optional<bool> reqReturnEmptyIfStopped = Optional<bool>()) {
+                              Optional<bool> reqReturnEmptyIfStopped = Optional<bool>(),
+                              int reqReplyByteLimit = 0) {
 	BinaryWriter messages(Unversioned());
 	BinaryWriter messages2(Unversioned());
 	int sequence = -1;
@@ -1792,6 +2162,31 @@ Future<Void> tLogPeekMessages(PromiseType replyPromise,
 	if (reqTag.locality == tagLocalityTxs && reqTag.id >= logData->txsTags && logData->txsTags > 0) {
 		reqTag.id = reqTag.id % logData->txsTags;
 	}
+
+	const int replyByteLimit = tLogPeekReplyByteLimit(reqTag, reqReplyByteLimit);
+	const int peekByteTarget = tLogPeekByteTarget(replyByteLimit, SERVER_KNOBS->NATIVE_CDC_BATCH_TARGET_BYTES);
+	bool replyByteLimitReached = false;
+	bool replyVersionTooLarge = false;
+	int oversizedVersionBytes = 0;
+	Optional<Version> lastReplyVersion;
+	Optional<Version> firstExcludedVersion;
+	auto appendVersion = [&](Version version, StringRef versionMessages) {
+		auto result = appendTLogPeekVersion(messages, versionMessages, replyByteLimit);
+		if (result == TLogPeekVersionAppendResult::Appended) {
+			lastReplyVersion = version;
+		} else {
+			replyByteLimitReached = true;
+			if (!firstExcludedVersion.present()) {
+				firstExcludedVersion = version;
+			}
+			if (result == TLogPeekVersionAppendResult::VersionTooLarge && messages.getLength() == 0 &&
+			    version == reqBegin) {
+				replyVersionTooLarge = true;
+				oversizedVersionBytes = versionMessages.size();
+			}
+		}
+		return result;
+	};
 
 	if (reqSequence.present()) {
 		try {
@@ -1816,7 +2211,7 @@ Future<Void> tLogPeekMessages(PromiseType replyPromise,
 			}
 			auto seqBegin = trackerData.sequence_version.begin();
 			// The peek cursor and this comparison need to agree about the maximum number of in-flight requests.
-			while (trackerData.sequence_version.size() &&
+			while (!trackerData.sequence_version.empty() &&
 			       seqBegin->first <= sequence - SERVER_KNOBS->PARALLEL_GET_MORE_REQUESTS) {
 				if (seqBegin->second.canBeSet()) {
 					seqBegin->second.sendError(operation_obsolete());
@@ -1825,7 +2220,7 @@ Future<Void> tLogPeekMessages(PromiseType replyPromise,
 				seqBegin = trackerData.sequence_version.begin();
 			}
 
-			if (trackerData.sequence_version.size() && sequence < seqBegin->first) {
+			if (!trackerData.sequence_version.empty() && sequence < seqBegin->first) {
 				throw operation_obsolete();
 			}
 
@@ -1930,10 +2325,43 @@ Future<Void> tLogPeekMessages(PromiseType replyPromise,
 		co_await delay(0, TaskPriority::TLogSpilledPeekReply);
 	}
 
+	// Capped CDC peeks feed a proxy that can only consume the committed prefix; uncapped peeks and other
+	// tag consumers retain their existing behavior. Nonblocking requests must return without waiting, and
+	// spill-only reads must drain persisted data without waiting for live commits. A stopped TLog cannot
+	// advance its frontier, and finite recovery/tag-history ranges must drain without requiring new commits.
+	// Only an unbounded live-tail peek can use commit progress to wake this wait.
+	const bool waitForCommittedFrontier = replyByteLimit > 0 && reqTag.locality == tagLocalityCDC &&
+	                                      !reqReturnIfBlocked && !reqOnlySpilled && !logData->stopped() &&
+	                                      (!reqEnd.present() || reqEnd.get() == std::numeric_limits<Version>::max());
+	if (waitForCommittedFrontier && poppedVersion(logData, reqTag) <= reqBegin) {
+		// A speculative message (or an empty tail) cannot advance native CDC until this frontier reaches begin.
+		// Waiting here lets commit progress wake the same capped peek instead of returning a stale frontier to
+		// the proxy.
+		co_await waitForCommittedVersion(logData, reqBegin, now() + SERVER_KNOBS->BLOCKING_PEEK_TIMEOUT);
+	}
+
 	double workStart = now();
 	Version poppedVer{ 0 };
 	Version endVersion{ 0 };
 	bool onlySpilled{ false };
+	auto setTruncatedEndVersion = [&]() {
+		endVersion = tLogPeekTruncatedEndVersion(firstExcludedVersion, lastReplyVersion);
+	};
+	auto appendMemoryVersions = [&](const TLogPeekMemoryVersions& memoryVersions) {
+		for (const auto& version : memoryVersions.versions) {
+			auto result = appendVersion(version.version, version.messages);
+			if (result != TLogPeekVersionAppendResult::Appended) {
+				return result;
+			}
+		}
+		if (memoryVersions.truncated) {
+			ASSERT(memoryVersions.firstExcludedVersion.present());
+			if (!firstExcludedVersion.present()) {
+				firstExcludedVersion = memoryVersions.firstExcludedVersion;
+			}
+		}
+		return TLogPeekVersionAppendResult::Appended;
+	};
 
 	// Run the peek logic in a loop to account for the case where there is no data to return to the caller, and we may
 	// want to wait a little bit instead of just sending back an empty message. This feature is controlled by a knob.
@@ -1942,9 +2370,9 @@ Future<Void> tLogPeekMessages(PromiseType replyPromise,
 
 		auto tagData = logData->getTagData(reqTag);
 		bool tagRecovered = tagData && !tagData->unpoppedRecovered;
-		if (SERVER_KNOBS->ENABLE_VERSION_VECTOR && poppedVer <= reqBegin &&
-		    reqBegin > logData->persistentDataDurableVersion && !reqOnlySpilled && reqTag.locality >= 0 &&
-		    !reqReturnIfBlocked && tagRecovered) {
+		if (!waitForCommittedFrontier && SERVER_KNOBS->ENABLE_VERSION_VECTOR && poppedVer <= reqBegin &&
+		    reqBegin > logData->persistentDataDurableVersion && !reqOnlySpilled &&
+		    (reqTag.locality >= 0 || reqTag.locality == tagLocalityCDC) && !reqReturnIfBlocked && tagRecovered) {
 			double startTime = now();
 			co_await waitForMessagesForTag(logData, reqTag, reqBegin, SERVER_KNOBS->BLOCKING_PEEK_TIMEOUT);
 			double latency = now() - startTime;
@@ -1967,7 +2395,7 @@ Future<Void> tLogPeekMessages(PromiseType replyPromise,
 		if (poppedVer > reqBegin) {
 			TLogPeekReply rep;
 			rep.maxKnownVersion = logData->version.get();
-			rep.minKnownCommittedVersion = logData->minKnownCommittedVersion;
+			rep.minKnownCommittedVersion = logData->minKnownCommittedVersion.get();
 			rep.popped = poppedVer;
 			rep.end = poppedVer;
 			rep.onlySpilled = false;
@@ -1978,7 +2406,8 @@ Future<Void> tLogPeekMessages(PromiseType replyPromise,
 				auto [seqIt, seqInserted] = trackerData.sequence_version.try_emplace(sequence + 1);
 				auto& sequenceData = seqIt->second;
 				trackerData.lastUpdate = now();
-				if (trackerData.sequence_version.size() && sequence + 1 < trackerData.sequence_version.begin()->first) {
+				if (!trackerData.sequence_version.empty() &&
+				    sequence + 1 < trackerData.sequence_version.begin()->first) {
 					replyPromise.sendError(operation_obsolete());
 					if (!sequenceData.isSet())
 						sequenceData.sendError(operation_obsolete());
@@ -1986,8 +2415,7 @@ Future<Void> tLogPeekMessages(PromiseType replyPromise,
 				}
 				if (sequenceData.isSet()) {
 					if (sequenceData.getFuture().get().first != rep.end) {
-						CODE_PROBE(
-						    true, "tlog peek second attempt ended at a different version", probe::decoration::rare);
+						CODE_PROBE(true, "tlog peek second attempt ended at a different version");
 						replyPromise.sendError(operation_obsolete());
 						co_return;
 					}
@@ -2014,11 +2442,13 @@ Future<Void> tLogPeekMessages(PromiseType replyPromise,
 			// Just in case the durable version changes while we are waiting for the read, we grab this data from
 			// memory. We may or may not actually send it depending on whether we get enough data from disk. SOMEDAY:
 			// Only do this if an initial attempt to read from disk results in insufficient data and the required data
-			// is no longer in memory SOMEDAY: Should we only send part of the messages we collected, to actually limit
-			// the size of the result?
+			// is no longer in memory.
+			TLogPeekMemoryVersions memoryVersions;
 
 			if (reqOnlySpilled) {
 				endVersion = logData->persistentDataDurableVersion + 1;
+			} else if (replyByteLimit > 0) {
+				memoryVersions = peekMessageVersionsFromMemory(logData, reqTag, reqBegin, peekByteTarget);
 			} else {
 				peekMessagesFromMemory(logData, reqTag, reqBegin, messages2, endVersion);
 			}
@@ -2028,23 +2458,37 @@ Future<Void> tLogPeekMessages(PromiseType replyPromise,
 				    KeyRangeRef(
 				        persistTagMessagesKey(logData->logId, reqTag, reqBegin),
 				        persistTagMessagesKey(logData->logId, reqTag, logData->persistentDataDurableVersion + 1)),
-				    SERVER_KNOBS->DESIRED_TOTAL_BYTES,
-				    SERVER_KNOBS->DESIRED_TOTAL_BYTES);
+				    peekByteTarget,
+				    peekByteTarget);
 
 				for (auto& kv : kvs) {
 					auto ver = decodeTagMessagesKey(kv.key);
-					messages << VERSION_HEADER << ver;
-					messages.serializeBytes(kv.value);
+					BinaryWriter versionMessages(Unversioned());
+					versionMessages << VERSION_HEADER << ver;
+					versionMessages.serializeBytes(kv.value);
+					auto result = appendVersion(ver, versionMessages.toValue());
+					if (result != TLogPeekVersionAppendResult::Appended) {
+						break;
+					}
 				}
 
-				if (kvs.expectedSize() >= SERVER_KNOBS->DESIRED_TOTAL_BYTES) {
+				if (replyByteLimitReached) {
+					setTruncatedEndVersion();
+					onlySpilled = true;
+				} else if (kvs.expectedSize() >= peekByteTarget) {
+					ASSERT(!kvs.empty());
 					endVersion = decodeTagMessagesKey(kvs.end()[-1].key) + 1;
 					onlySpilled = true;
+				} else if (replyByteLimit > 0) {
+					auto result = appendMemoryVersions(memoryVersions);
+					if (result != TLogPeekVersionAppendResult::Appended || memoryVersions.truncated) {
+						setTruncatedEndVersion();
+					}
 				} else {
 					messages.serializeBytes(messages2.toValue());
 				}
 			} else {
-				// FIXME: Limit to approximately DESIRED_TOTATL_BYTES somehow.
+				// FIXME: Limit to approximately peekByteTarget somehow.
 				RangeResult kvrefs = co_await self->persistentData->readRange(
 				    KeyRangeRef(
 				        persistTagMessageRefsKey(logData->logId, reqTag, reqBegin),
@@ -2064,7 +2508,7 @@ Future<Void> tLogPeekMessages(PromiseType replyPromise,
 					BinaryReader r(kv.value, AssumeVersion(logData->protocolVersion));
 					r >> spilledData;
 					for (const SpilledData& sd : spilledData) {
-						if (mutationBytes >= SERVER_KNOBS->DESIRED_TOTAL_BYTES) {
+						if (mutationBytes >= peekByteTarget) {
 							earlyEnd = true;
 							break;
 						}
@@ -2107,17 +2551,22 @@ Future<Void> tLogPeekMessages(PromiseType replyPromise,
 					ASSERT(valid == 0x01);
 					ASSERT(length + sizeof(valid) == queueEntryData.size());
 
-					messages << VERSION_HEADER << entry.version;
-
+					BinaryWriter versionMessages(Unversioned());
+					versionMessages << VERSION_HEADER << entry.version;
 					std::vector<StringRef> rawMessages =
 					    co_await parseMessagesForTag(entry.messages, reqTag, logData->logRouterTags);
 					for (const StringRef& msg : rawMessages) {
-						messages.serializeBytes(msg);
+						versionMessages.serializeBytes(msg);
 						DEBUG_TAGS_AND_MESSAGE("TLogPeekFromDisk", entry.version, msg, logData->logId)
 						    .detail("DebugID", self->dbgid)
 						    .detail("PeekTag", reqTag);
 					}
 
+					auto result = appendVersion(entry.version, versionMessages.toValue());
+					if (result != TLogPeekVersionAppendResult::Appended) {
+						earlyEnd = true;
+						break;
+					}
 					lastRefMessageVersion = entry.version;
 					index++;
 				}
@@ -2125,9 +2574,18 @@ Future<Void> tLogPeekMessages(PromiseType replyPromise,
 				messageReads.clear();
 				memoryReservation.release();
 
-				if (earlyEnd) {
-					endVersion = lastRefMessageVersion + 1;
+				if (earlyEnd || replyByteLimitReached) {
+					if (firstExcludedVersion.present() || lastReplyVersion.present()) {
+						setTruncatedEndVersion();
+					} else {
+						endVersion = lastRefMessageVersion + 1;
+					}
 					onlySpilled = true;
+				} else if (replyByteLimit > 0) {
+					auto result = appendMemoryVersions(memoryVersions);
+					if (result != TLogPeekVersionAppendResult::Appended || memoryVersions.truncated) {
+						setTruncatedEndVersion();
+					}
 				} else {
 					messages.serializeBytes(messages2.toValue());
 				}
@@ -2135,6 +2593,12 @@ Future<Void> tLogPeekMessages(PromiseType replyPromise,
 		} else {
 			if (reqOnlySpilled) {
 				endVersion = logData->persistentDataDurableVersion + 1;
+			} else if (replyByteLimit > 0) {
+				auto memoryVersions = peekMessageVersionsFromMemory(logData, reqTag, reqBegin, peekByteTarget);
+				auto result = appendMemoryVersions(memoryVersions);
+				if (result != TLogPeekVersionAppendResult::Appended || memoryVersions.truncated) {
+					setTruncatedEndVersion();
+				}
 			} else {
 				peekMessagesFromMemory(logData, reqTag, reqBegin, messages, endVersion);
 			}
@@ -2146,7 +2610,8 @@ Future<Void> tLogPeekMessages(PromiseType replyPromise,
 		//   - Have data return to the caller, or
 		//   - Batching empty peek is disabled, or
 		//   - Batching empty peek interval has been reached.
-		if (messages.getLength() > 0 || !SERVER_KNOBS->PEEK_BATCHING_EMPTY_MSG ||
+		if (waitForCommittedFrontier || replyByteLimitReached || messages.getLength() > 0 ||
+		    !SERVER_KNOBS->PEEK_BATCHING_EMPTY_MSG ||
 		    (now() - blockStart > SERVER_KNOBS->PEEK_BATCHING_EMPTY_MSG_INTERVAL)) {
 			break;
 		}
@@ -2163,9 +2628,22 @@ Future<Void> tLogPeekMessages(PromiseType replyPromise,
 		}
 	}
 
+	if (replyVersionTooLarge) {
+		CODE_PROBE(true, "TLog rejects an oversized Native CDC version");
+		TraceEvent(SevWarn, "TLogPeekVersionExceedsByteLimit", logData->logId)
+		    .detail("Tag", reqTag)
+		    .detail("ReqBegin", reqBegin)
+		    .detail("Version", firstExcludedVersion.get())
+		    .detail("VersionBytes", oversizedVersionBytes)
+		    .detail("ReplyByteLimit", replyByteLimit);
+		replyPromise.sendError(cdc_tlog_peek_reply_too_large());
+		co_return;
+	}
+	ASSERT(replyByteLimit <= 0 || messages.getLength() <= replyByteLimit);
+
 	TLogPeekReply reply;
 	reply.maxKnownVersion = logData->version.get();
-	reply.minKnownCommittedVersion = logData->minKnownCommittedVersion;
+	reply.minKnownCommittedVersion = logData->minKnownCommittedVersion.get();
 	auto messagesValue = messages.toValue();
 	reply.arena.dependsOn(messagesValue.arena());
 	reply.messages = messagesValue;
@@ -2205,7 +2683,7 @@ Future<Void> tLogPeekMessages(PromiseType replyPromise,
 		trackerData.workTime += workT;
 
 		auto& sequenceData = trackerData.sequence_version[sequence + 1];
-		if (trackerData.sequence_version.size() && sequence + 1 < trackerData.sequence_version.begin()->first) {
+		if (!trackerData.sequence_version.empty() && sequence + 1 < trackerData.sequence_version.begin()->first) {
 			replyPromise.sendError(operation_obsolete());
 			if (!sequenceData.isSet()) {
 				// It would technically be more correct to .send({reqBegin, reqOnlySpilled}), as the next
@@ -2254,7 +2732,8 @@ Future<Void> tLogPeekStream(TLogData* self, TLogPeekStreamRequest req, Reference
 			                           onlySpilled,
 			                           Optional<std::pair<UID, int>>(),
 			                           req.end,
-			                           req.returnEmptyIfStopped));
+			                           req.returnEmptyIfStopped,
+			                           0));
 
 			reply.rep.begin = begin;
 			req.reply.send(reply);
@@ -2293,13 +2772,18 @@ Future<Void> doQueueCommit(TLogData* self,
 	logData->queueCommittingVersion = ver;
 
 	g_network->setCurrentTask(TaskPriority::TLogCommitReply);
+	if (self->diskQueueCommitSerializedBytes > 0) {
+		self->diskQueueCommitSizeDist->sample(static_cast<uint32_t>(
+		    std::min<uint64_t>(self->diskQueueCommitSerializedBytes, std::numeric_limits<uint32_t>::max())));
+	}
 	Future<Void> c = self->persistentQueue->commit();
 	self->diskQueueCommitBytes = 0;
+	self->diskQueueCommitSerializedBytes = 0;
 	self->largeDiskQueueCommitBytes.set(false);
 
 	co_await ioDegradedOrTimeoutError(
 	    c, SERVER_KNOBS->MAX_STORAGE_COMMIT_TIME, self->degraded, SERVER_KNOBS->TLOG_DEGRADED_DURATION, "TLogCommit");
-	if (g_network->isSimulated() && !g_simulator->speedUpSimulation && BUGGIFY_WITH_PROB(0.0001)) {
+	if (g_network->isSimulated() && !g_simulator->speedUpSimulation && buggify(0.0001)) {
 		co_await delay(6.0);
 	}
 	co_await self->queueCommitEnd.whenAtLeast(commitNumber - 1);
@@ -2322,13 +2806,13 @@ Future<Void> doQueueCommit(TLogData* self,
 	}
 
 	//TraceEvent("TLogCommitDurable", self->dbgid).detail("Version", ver);
-	if (logData->logSystem->get() &&
+	if (logData->logSystemConsumer->get() &&
 	    (!logData->isPrimary || logData->logRouterPoppedVersion < logData->logRouterPopToVersion)) {
 		logData->logRouterPoppedVersion = ver;
 		DebugLogTraceEvent("LogPop", self->dbgid)
 		    .detail("Tag", logData->remoteTag.toString())
 		    .detail("Version", knownCommittedVersion);
-		logData->logSystem->get()->pop(ver, logData->remoteTag, knownCommittedVersion, logData->locality);
+		logData->logSystemConsumer->get()->pop(ver, logData->remoteTag, knownCommittedVersion, logData->locality);
 	}
 
 	logData->queueCommittedVersion.set(ver);
@@ -2342,6 +2826,7 @@ Future<Void> doQueueCommit(TLogData* self,
 		CODE_PROBE(true, "A TLog was replaced before having a chance to commit its queue", probe::decoration::rare);
 		it->queueCommittedVersion.set(it->version.get());
 	}
+	advanceRetiredLogQueues(self);
 }
 
 Future<Void> commitQueue(TLogData* self) {
@@ -2350,7 +2835,7 @@ Future<Void> commitQueue(TLogData* self) {
 
 	while (true) {
 		int foundCount = 0;
-		for (auto it : self->id_data) {
+		for (const auto& it : self->id_data) {
 			if (!it.second->stopped()) {
 				logData = it.second;
 				foundCount++;
@@ -2378,7 +2863,7 @@ Future<Void> commitQueue(TLogData* self) {
 		while (true) {
 			// Insert enough of a delay to allow this tlog to be stopped and a new one registered
 			// before the commit is issued. These are the conditions which trigger a missingFinalCommit.
-			if (BUGGIFY_WITH_PROB(0.0001) && !g_simulator->speedUpSimulation) {
+			if (buggify(0.0001) && !g_simulator->speedUpSimulation) {
 				co_await delay(1.0);
 			}
 
@@ -2421,11 +2906,19 @@ Future<Void> tLogCommit(TLogData* self,
 	Optional<UID> tlogDebugID;
 	if (req.debugID.present()) {
 		tlogDebugID = nondeterministicRandom()->randomUniqueID();
-		g_traceBatch.addAttach("CommitAttachID", req.debugID.get().first(), tlogDebugID.get().first());
-		g_traceBatch.addEvent("CommitDebug", tlogDebugID.get().first(), "TLog.tLogCommit.BeforeWaitForVersion");
+		g_traceBatch.addAttach("CommitAttachID",
+		                       req.debugID.get().first(),
+		                       tlogDebugID.get().first(),
+		                       req.spanContext.traceID,
+		                       req.spanContext.spanID);
+		g_traceBatch.addEvent("CommitDebug",
+		                      tlogDebugID.get().first(),
+		                      "TLog.tLogCommit.BeforeWaitForVersion",
+		                      req.spanContext.traceID,
+		                      req.spanContext.spanID);
 	}
 
-	logData->minKnownCommittedVersion = std::max(logData->minKnownCommittedVersion, req.minKnownCommittedVersion);
+	logData->minKnownCommittedVersion.advance(req.minKnownCommittedVersion);
 
 	co_await logData->version.whenAtLeast(req.prevVersion);
 	// Time until now has been spent waiting in the queue to do actual work.
@@ -2457,8 +2950,13 @@ Future<Void> tLogCommit(TLogData* self,
 	// Not a duplicate (check relies on critical section between here self->version.set() below!)
 	bool isNotDuplicate = (logData->version.get() == req.prevVersion);
 	if (isNotDuplicate) {
-		if (req.debugID.present())
-			g_traceBatch.addEvent("CommitDebug", tlogDebugID.get().first(), "TLog.tLogCommit.Before");
+		if (req.debugID.present()) {
+			g_traceBatch.addEvent("CommitDebug",
+			                      tlogDebugID.get().first(),
+			                      "TLog.tLogCommit.Before",
+			                      req.spanContext.traceID,
+			                      req.spanContext.spanID);
+		}
 
 		//TraceEvent("TLogCommit", logData->logId).detail("Version", req.version);
 		commitMessages(self, logData, req.version, req.arena, req.messages);
@@ -2471,12 +2969,7 @@ Future<Void> tLogCommit(TLogData* self,
 		qe.knownCommittedVersion = logData->knownCommittedVersion;
 		qe.messages = req.messages;
 		qe.id = logData->logId;
-		self->persistentQueue->push(qe, logData);
-
-		self->diskQueueCommitBytes += qe.expectedSize();
-		if (self->diskQueueCommitBytes > SERVER_KNOBS->MAX_QUEUE_COMMIT_BYTES) {
-			self->largeDiskQueueCommitBytes.set(true);
-		}
+		self->recordDiskQueueWrite(self->persistentQueue->push(qe, logData), qe.expectedSize());
 		// Notifies the commitQueue actor to commit persistentQueue, and also unblocks tLogPeekMessages actors
 		logData->version.set(req.version);
 		if (SERVER_KNOBS->ENABLE_VERSION_VECTOR_TLOG_UNICAST) {
@@ -2489,8 +2982,13 @@ Future<Void> tLogCommit(TLogData* self,
 			ASSERT(req.prevVersion == req.seqPrevVersion); // @todo remove this assert later
 		}
 
-		if (req.debugID.present())
-			g_traceBatch.addEvent("CommitDebug", tlogDebugID.get().first(), "TLog.tLogCommit.AfterTLogCommit");
+		if (req.debugID.present()) {
+			g_traceBatch.addEvent("CommitDebug",
+			                      tlogDebugID.get().first(),
+			                      "TLog.tLogCommit.AfterTLogCommit",
+			                      req.spanContext.traceID,
+			                      req.spanContext.spanID);
+		}
 	}
 	// Send replies only once all prior messages have been received and committed.
 	Future<Void> stopped = logData->stopCommit.onTrigger();
@@ -2506,8 +3004,13 @@ Future<Void> tLogCommit(TLogData* self,
 		co_return;
 	}
 
-	if (req.debugID.present())
-		g_traceBatch.addEvent("CommitDebug", tlogDebugID.get().first(), "TLog.tLogCommit.After");
+	if (req.debugID.present()) {
+		g_traceBatch.addEvent("CommitDebug",
+		                      tlogDebugID.get().first(),
+		                      "TLog.tLogCommit.After",
+		                      req.spanContext.traceID,
+		                      req.spanContext.spanID);
+	}
 
 	req.reply.send(logData->durableKnownCommittedVersion);
 
@@ -2522,8 +3025,9 @@ Future<Void> tLogCommit(TLogData* self,
 }
 
 Future<Void> initPersistentState(TLogData* self, Reference<LogData> logData) {
-	co_await self->persistentDataCommitLock.take();
-	FlowLock::Releaser commitLockReleaser(self->persistentDataCommitLock);
+	Reference<FlowLock> persistentDataCommitLock = self->persistentDataCommitLock;
+	co_await persistentDataCommitLock->take();
+	FlowLock::Releaser commitLockReleaser(*persistentDataCommitLock);
 
 	IKeyValueStore* storage = self->persistentData;
 	storage->set(
@@ -2559,16 +3063,18 @@ Future<Void> initPersistentState(TLogData* self, Reference<LogData> logData) {
 	co_await self->persistentData->commit();
 }
 
-// send stopped promise instead of LogData* to avoid reference cycles
-Future<Void> rejoinClusterController(TLogData* self,
+// LogData::removed can outlive the shared TLog. Own the state needed across suspension points.
+Future<Void> rejoinClusterController(Reference<AsyncVar<ServerDBInfo> const> dbInfo,
+                                     UID tlogDataId,
+                                     Future<Void> terminated,
                                      TLogInterface tli,
                                      DBRecoveryCount recoveryCount,
                                      Promise<Void> stoppedPromise,
                                      Future<Void> registerWithCC,
                                      bool isPrimary) {
 	LifetimeToken lastMasterLifetime;
-	while (true) {
-		auto const& inf = self->dbInfo->get();
+	while (!terminated.isReady()) {
+		auto const& inf = dbInfo->get();
 		bool isDisplaced =
 		    std::find(inf.priorCommittedLogServers.begin(), inf.priorCommittedLogServers.end(), tli.id()) ==
 		    inf.priorCommittedLogServers.end();
@@ -2590,48 +3096,49 @@ Future<Void> rejoinClusterController(TLogData* self,
 			    .detail("LogSysConf", describe(inf.logSystemConfig.tLogs))
 			    .detail("PriorLogs", describe(inf.priorCommittedLogServers))
 			    .detail("OldLogGens", inf.logSystemConfig.oldTLogs.size());
-			if (BUGGIFY)
-				co_await delay(SERVER_KNOBS->BUGGIFY_WORKER_REMOVED_MAX_LAG * deterministicRandom()->random01());
+			if (buggify()) {
+				co_await race(delay(SERVER_KNOBS->BUGGIFY_WORKER_REMOVED_MAX_LAG * deterministicRandom()->random01()),
+				              terminated);
+			}
 			throw worker_removed();
 		} else if (inf.recoveryCount > recoveryCount && stoppedPromise.canBeSet()) {
 			CODE_PROBE(true, "Stopping tlog because new dbinfo has a higher recovery count");
-			TraceEvent("StoppingTLog", self->dbgid)
+			TraceEvent("StoppingTLog", tlogDataId)
 			    .detail("LogId", tli.id())
 			    .detail("NewRecoveryCount", inf.recoveryCount)
 			    .detail("MyRecoveryCount", recoveryCount);
 			stoppedPromise.send(Void());
-		}
-
-		if (self->terminated.isSet()) {
-			co_return;
+			if (terminated.isReady()) {
+				break;
+			}
 		}
 
 		if (registerWithCC.isReady()) {
-			if (!lastMasterLifetime.isEqual(self->dbInfo->get().masterLifetime)) {
+			if (!lastMasterLifetime.isEqual(dbInfo->get().masterLifetime)) {
 				// The TLogRejoinRequest is needed to establish communications with a new master, which doesn't have our
 				// TLogInterface
 				TLogRejoinRequest req(tli);
 				TraceEvent("TLogRejoining", tli.id())
-				    .detail("ClusterController", self->dbInfo->get().clusterInterface.id())
-				    .detail("DbInfoMasterLifeTime", self->dbInfo->get().masterLifetime.toString())
+				    .detail("ClusterController", dbInfo->get().clusterInterface.id())
+				    .detail("DbInfoMasterLifeTime", dbInfo->get().masterLifetime.toString())
 				    .detail("LastMasterLifeTime", lastMasterLifetime.toString());
-				auto res =
-				    co_await race(brokenPromiseToNever(self->dbInfo->get().clusterInterface.tlogRejoin.getReply(req)),
-				                  self->dbInfo->onChange());
+				auto res = co_await race(brokenPromiseToNever(dbInfo->get().clusterInterface.tlogRejoin.getReply(req)),
+				                         dbInfo->onChange(),
+				                         terminated);
 				if (res.index() == 0) {
-					TLogRejoinReply rep = std::get<0>(std::move(res));
+					TLogRejoinReply rep = std::get<0>(res);
 					if (rep.masterIsRecovered)
-						lastMasterLifetime = self->dbInfo->get().masterLifetime;
-				} else {
-					ASSERT(res.index() == 1);
+						lastMasterLifetime = dbInfo->get().masterLifetime;
 				}
 			} else {
-				co_await self->dbInfo->onChange();
+				co_await race(dbInfo->onChange(), terminated);
 			}
 		} else {
-			co_await (registerWithCC || self->dbInfo->onChange());
+			co_await race(registerWithCC, dbInfo->onChange(), terminated);
 		}
 	}
+	// Callers race this future against initialization and expect it to finish with an error.
+	throw actor_cancelled();
 }
 
 Future<Void> respondToRecovered(TLogInterface tli, Promise<Void> recoveryComplete) {
@@ -2709,7 +3216,7 @@ Future<Void> cleanupPeekTrackers(LogData* logData) {
 		while (it != logData->peekTracker.end()) {
 			double timeUntilExpiration = it->second.lastUpdate + SERVER_KNOBS->PEEK_TRACKER_EXPIRATION_TIME - now();
 			if (timeUntilExpiration < 1.0e-6) {
-				for (auto seq : it->second.sequence_version) {
+				for (const auto& seq : it->second.sequence_version) {
 					if (!seq.second.isSet()) {
 						seq.second.sendError(timed_out());
 					}
@@ -2750,7 +3257,7 @@ Future<Void> logPeekTrackers(LogData* logData) {
 				    .detail("UnblockedPeeks", it.second.unblockedPeeks)
 				    .detail("DuplicatePeeks", it.second.duplicatePeeks)
 				    .detail("Sequence",
-				            it.second.sequence_version.size() ? it.second.sequence_version.begin()->first : -1)
+				            !it.second.sequence_version.empty() ? it.second.sequence_version.begin()->first : -1)
 				    .detail("IdleSeconds", it.second.idleTime)
 				    .detail("IdleMax", it.second.idleMax)
 				    .detail("QueueSeconds", it.second.queueTime)
@@ -2774,7 +3281,7 @@ void getQueuingMetrics(TLogData* self, Reference<LogData> logData, TLogQueuingMe
 	reply.bytesInput = self->bytesInput;
 	reply.bytesDurable = self->bytesDurable;
 	reply.storageBytes = self->persistentData->getStorageBytes();
-	// FIXME: Add the knownCommittedVersion to this message and change ratekeeper to use that version.
+	// FIXME: Add a separate knownCommittedVersion field for ratekeeper; v must remain durable for recovery.
 	reply.v = logData->durableKnownCommittedVersion;
 	req.reply.send(reply);
 }
@@ -2821,12 +3328,12 @@ class ServeTLogInterface {
 				}
 			}
 			if (found && self->dbInfo->get().logSystemConfig.recruitmentID == logData->recruitmentID) {
-				logData->logSystem->set(makeLogSystemFromServerDBInfo(self->dbgid, self->dbInfo->get()));
+				logData->setLogSystem(makeLogSystemFromServerDBInfo(self->dbgid, self->dbInfo->get()));
 				if (!logData->isPrimary) {
-					logData->logSystem->get()->pop(logData->logRouterPoppedVersion,
-					                               logData->remoteTag,
-					                               logData->durableKnownCommittedVersion,
-					                               logData->locality);
+					logData->logSystemConsumer->get()->pop(logData->logRouterPoppedVersion,
+					                                       logData->remoteTag,
+					                                       logData->durableKnownCommittedVersion,
+					                                       logData->locality);
 				}
 
 				if (!logData->isPrimary && logData->stopped()) {
@@ -2834,7 +3341,7 @@ class ServeTLogInterface {
 					logData->removed = logData->removed && logData->logSystem->get()->endEpoch();
 				}
 			} else {
-				logData->logSystem->set(Reference<LogSystem>());
+				logData->setLogSystem(Reference<LogSystem>());
 			}
 		}
 	}
@@ -2860,7 +3367,8 @@ class ServeTLogInterface {
 			                                        req.onlySpilled,
 			                                        req.sequence,
 			                                        req.end,
-			                                        req.returnEmptyIfStopped));
+			                                        req.returnEmptyIfStopped,
+			                                        req.replyByteLimit));
 		}
 	}
 
@@ -2917,7 +3425,7 @@ class ServeTLogInterface {
 	Future<Void> serveDisablePop() {
 		while (true) {
 			TLogDisablePopRequest req = co_await tli.disablePopRequest.getFuture();
-			if (self->ignorePopUid != "") {
+			if (!self->ignorePopUid.empty()) {
 				TraceEvent(SevWarn, "TLogPopDisableonDisable")
 				    .detail("IgnorePopUid", self->ignorePopUid)
 				    .detail("UidStr", req.snapUID.toString())
@@ -2986,7 +3494,7 @@ void removeLog(TLogData* self, Reference<LogData> logData, bool terminateWorkerI
 	                                                   // actors threw an error immediately
 	self->id_data.erase(logData->logId);
 
-	while (self->popOrder.size() && !self->id_data.contains(self->popOrder.front())) {
+	while (!self->popOrder.empty() && !self->id_data.contains(self->popOrder.front())) {
 		self->popOrder.pop_front();
 	}
 	if (logData->queueCommittingVersion == 0) {
@@ -2994,31 +3502,9 @@ void removeLog(TLogData* self, Reference<LogData> logData, bool terminateWorkerI
 		// queueCommittedVersion to advance.
 		logData->queueCommittedVersion.set(std::numeric_limits<Version>::max());
 	}
-	if (self->id_data.size() == 0 && terminateWorkerIfEmpty) {
+	if (self->id_data.empty() && terminateWorkerIfEmpty) {
 		throw worker_removed();
 	}
-}
-
-static void throwLowDiskTLogRecoveryFailed(TLogData* self,
-                                           Reference<LogData> logData,
-                                           Version ver,
-                                           double minAvailableSpaceRatio,
-                                           StorageBytes kvStoreBytes,
-                                           StorageBytes queueBytes) {
-	if (!self->lowDiskTLogExclusion->get()) {
-		self->lowDiskTLogExclusion->set(true);
-	}
-	TraceEvent(SevWarnAlways, "TLogPullAsyncDataLowDiskSpace", logData->logId)
-	    .detail("MinAvailableSpaceRatio", minAvailableSpaceRatio)
-	    .detail("AvailableSpaceRatio", self->availableSpaceRatio(kvStoreBytes, queueBytes))
-	    .detail("KvstoreBytesAvailable", kvStoreBytes.available)
-	    .detail("KvstoreBytesTotal", kvStoreBytes.total)
-	    .detail("QueueDiskBytesAvailable", queueBytes.available)
-	    .detail("QueueDiskBytesTotal", queueBytes.total)
-	    .detail("Version", ver)
-	    .detail("Action", "FailRecoveryAndRecruitNewTLogs");
-	CODE_PROBE(true, "pullAsyncData failed recovery due to TLOG_MIN_AVAILABLE_SPACE_RATIO");
-	throw recruitment_failed();
 }
 
 double effectiveTLogMinAvailableSpaceRatio() {
@@ -3028,15 +3514,26 @@ double effectiveTLogMinAvailableSpaceRatio() {
 	return SERVER_KNOBS->TLOG_MIN_AVAILABLE_SPACE_RATIO;
 }
 
-static void failIfTLogCannotAcceptNewData(TLogData* self, Reference<LogData> logData, Version ver) {
-	StorageBytes kvStoreBytes = self->persistentData->getStorageBytes();
-	StorageBytes queueBytes = self->rawPersistentQueue->getStorageBytes();
+static bool canTLogAcceptNewData(TLogData* self, Reference<LogData> logData, Version ver, bool failRecovery) {
 	const double minAvailableSpaceRatio = effectiveTLogMinAvailableSpaceRatio();
+	if (minAvailableSpaceRatio <= 0.0) {
+		return true;
+	}
+	// This runs for every version a remote TLog pulls, and each disk-space probe is a realpath() plus a statvfs()
+	// that sums per-CPU counters: probing every time costs a remote TLog about a quarter of its CPU.
+	if (now() - self->diskSpaceSampledAt >= SERVER_KNOBS->TLOG_DISK_SPACE_CHECK_INTERVAL) {
+		self->sampledKvStoreBytes = self->persistentData->getStorageBytes();
+		self->sampledQueueBytes = self->rawPersistentQueue->getStorageBytes();
+		self->diskSpaceSampledAt = now();
+	}
+	const StorageBytes kvStoreBytes = self->sampledKvStoreBytes;
+	const StorageBytes queueBytes = self->sampledQueueBytes;
 	if (self->shouldAcceptNewData(kvStoreBytes, queueBytes, minAvailableSpaceRatio)) {
-		return;
+		return true;
 	}
 	if (g_network->isSimulated() && !g_simulator->speedUpSimulation) {
-		TraceEvent(SevWarnAlways, "TLogPullAsyncDataLowDiskSpeedUpSimulation", logData->logId)
+		TraceEvent(SevWarnAlways, "TLogPullAsyncDataLowDiskSimulationBypass", logData->logId)
+		    .suppressFor(60.0)
 		    .detail("MinAvailableSpaceRatio", minAvailableSpaceRatio)
 		    .detail("AvailableSpaceRatio", self->availableSpaceRatio(kvStoreBytes, queueBytes))
 		    .detail("KvstoreBytesAvailable", kvStoreBytes.available)
@@ -3044,15 +3541,58 @@ static void failIfTLogCannotAcceptNewData(TLogData* self, Reference<LogData> log
 		    .detail("QueueDiskBytesAvailable", queueBytes.available)
 		    .detail("QueueDiskBytesTotal", queueBytes.total)
 		    .detail("Version", ver);
-		g_simulator->speedUpSimulation = true;
-		if (self->shouldAcceptNewData(kvStoreBytes, queueBytes, effectiveTLogMinAvailableSpaceRatio())) {
-			return;
+		// Bypass only this simulated pull; do not speed up the whole simulation.
+		return true;
+	}
+	CODE_PROBE(true, "pullAsyncData blocked by TLOG_MIN_AVAILABLE_SPACE_RATIO", probe::decoration::rare);
+	const bool enteringLowDisk = !self->lowDiskTLogExclusion->get();
+	if (enteringLowDisk) {
+		self->lowDiskTLogExclusion->set(true);
+	}
+	if (enteringLowDisk || failRecovery) {
+		TraceEvent(SevWarnAlways, "TLogPullAsyncDataLowDiskSpace", logData->logId)
+		    .detail("MinAvailableSpaceRatio", minAvailableSpaceRatio)
+		    .detail("AvailableSpaceRatio", self->availableSpaceRatio(kvStoreBytes, queueBytes))
+		    .detail("KvstoreBytesAvailable", kvStoreBytes.available)
+		    .detail("KvstoreBytesTotal", kvStoreBytes.total)
+		    .detail("QueueDiskBytesAvailable", queueBytes.available)
+		    .detail("QueueDiskBytesTotal", queueBytes.total)
+		    .detail("Version", ver)
+		    .detail("Action", failRecovery ? "FailRecoveryAndRecruitNewTLogs" : "PausePullAndRecruitNewTLogs");
+	}
+	CODE_PROBE(failRecovery, "pullAsyncData failed recovery due to TLOG_MIN_AVAILABLE_SPACE_RATIO");
+	if (failRecovery) {
+		throw recruitment_failed();
+	}
+	return false;
+}
+
+static Future<Void> waitUntilTLogAcceptsNewDataImpl(TLogData* self, Reference<LogData> logData, Version ver) {
+	while (true) {
+		if (logData->stopped()) {
+			co_return;
+		}
+		co_await race(self->lowDiskTLogExclusion->onChange(),
+		              logData->stoppedPromise.getFuture(),
+		              delayJittered(1.0, TaskPriority::TLogCommit));
+		if (logData->stopped()) {
+			co_return;
+		}
+
+		if (canTLogAcceptNewData(self, logData, ver, false)) {
+			co_return;
 		}
 	}
-	CODE_PROBE(true, "pullAsyncData blocked by TLOG_MIN_AVAILABLE_SPACE_RATIO");
-	// Outside speedUpSimulation, fail recovery and temporarily exclude this worker from TLog recruitment until disk
-	// space recovers.
-	throwLowDiskTLogRecoveryFailed(self, logData, ver, minAvailableSpaceRatio, kvStoreBytes, queueBytes);
+}
+
+static Future<Void> waitUntilTLogAcceptsNewData(TLogData* self,
+                                                Reference<LogData> logData,
+                                                Version ver,
+                                                Optional<Version> endVersion) {
+	if (canTLogAcceptNewData(self, logData, ver, endVersion.present())) {
+		return Void();
+	}
+	return waitUntilTLogAcceptsNewDataImpl(self, logData, ver);
 }
 
 // remote tLog pull data from log routers
@@ -3087,12 +3627,12 @@ Future<Void> pullAsyncData(TLogData* self,
 			if (res.index() == 0) {
 				break;
 			} else if (res.index() == 1) {
-				if (logData->logSystem->get()) {
-					r = logData->logSystem->get()->peek(logData->logId, tagAt, endVersion, tags, true);
+				if (logData->logSystemConsumer->get()) {
+					r = logData->logSystemConsumer->get()->peek(logData->logId, tagAt, endVersion, tags, true);
 				} else {
 					r = Reference<IPeekCursor>();
 				}
-				dbInfoChange = logData->logSystem->onChange();
+				dbInfoChange = logData->logSystemConsumer->onChange();
 			} else {
 				ASSERT(res.index() == 2);
 				TraceEvent(SevWarn, "TLogPullAsyncDataSlow", logData->logId)
@@ -3127,11 +3667,10 @@ Future<Void> pullAsyncData(TLogData* self,
 
 					if (poppedIsKnownCommitted) {
 						logData->knownCommittedVersion = std::max(logData->knownCommittedVersion, r->popped());
-						logData->minKnownCommittedVersion =
-						    std::max(logData->minKnownCommittedVersion, r->getMinKnownCommittedVersion());
+						logData->minKnownCommittedVersion.advance(r->getMinKnownCommittedVersion());
 					}
 
-					failIfTLogCannotAcceptNewData(self, logData, ver);
+					co_await waitUntilTLogAcceptsNewData(self, logData, ver, endVersion);
 					if (logData->stopped()) {
 						co_return;
 					}
@@ -3148,12 +3687,7 @@ Future<Void> pullAsyncData(TLogData* self,
 					qe.knownCommittedVersion = logData->knownCommittedVersion;
 					qe.alternativeMessages = &messages;
 					qe.id = logData->logId;
-					self->persistentQueue->push(qe, logData);
-
-					self->diskQueueCommitBytes += qe.expectedSize();
-					if (self->diskQueueCommitBytes > SERVER_KNOBS->MAX_QUEUE_COMMIT_BYTES) {
-						self->largeDiskQueueCommitBytes.set(true);
-					}
+					self->recordDiskQueueWrite(self->persistentQueue->push(qe, logData), qe.expectedSize());
 
 					// Notifies the commitQueue actor to commit persistentQueue, and also unblocks tLogPeekMessages
 					// actors
@@ -3173,11 +3707,10 @@ Future<Void> pullAsyncData(TLogData* self,
 
 						if (poppedIsKnownCommitted) {
 							logData->knownCommittedVersion = std::max(logData->knownCommittedVersion, r->popped());
-							logData->minKnownCommittedVersion =
-							    std::max(logData->minKnownCommittedVersion, r->getMinKnownCommittedVersion());
+							logData->minKnownCommittedVersion.advance(r->getMinKnownCommittedVersion());
 						}
 
-						failIfTLogCannotAcceptNewData(self, logData, ver);
+						co_await waitUntilTLogAcceptsNewData(self, logData, ver, endVersion);
 						if (logData->stopped()) {
 							co_return;
 						}
@@ -3192,12 +3725,7 @@ Future<Void> pullAsyncData(TLogData* self,
 						qe.knownCommittedVersion = logData->knownCommittedVersion;
 						qe.messages = StringRef();
 						qe.id = logData->logId;
-						self->persistentQueue->push(qe, logData);
-
-						self->diskQueueCommitBytes += qe.expectedSize();
-						if (self->diskQueueCommitBytes > SERVER_KNOBS->MAX_QUEUE_COMMIT_BYTES) {
-							self->largeDiskQueueCommitBytes.set(true);
-						}
+						self->recordDiskQueueWrite(self->persistentQueue->push(qe, logData), qe.expectedSize());
 
 						// Notifies the commitQueue actor to commit persistentQueue, and also unblocks tLogPeekMessages
 						// actors
@@ -3305,8 +3833,9 @@ Future<Void> checkEmptyQueue(TLogData* self) {
 Future<Void> initPersistentStorage(TLogData* self) {
 	TraceEvent("TLogInitPersistentStorageStart", self->dbgid);
 
-	co_await self->persistentDataCommitLock.take();
-	FlowLock::Releaser commitLockReleaser(self->persistentDataCommitLock);
+	Reference<FlowLock> persistentDataCommitLock = self->persistentDataCommitLock;
+	co_await persistentDataCommitLock->take();
+	FlowLock::Releaser commitLockReleaser(*persistentDataCommitLock);
 
 	// PERSIST: Initial setup of persistentData for a brand new tLog for a new database
 	IKeyValueStore* storage = self->persistentData;
@@ -3364,7 +3893,7 @@ Future<Void> restorePersistentState(TLogData* self,
 
 	if (!fFormat.get().present()) {
 		RangeResult v = co_await self->persistentData->readRange(KeyRangeRef(StringRef(), "\xff"_sr), 1);
-		if (!v.size()) {
+		if (v.empty()) {
 			CODE_PROBE(true, "The DB is completely empty, so it was never initialized.  Delete it.");
 			throw worker_removed();
 		} else {
@@ -3466,11 +3995,18 @@ Future<Void> restorePersistentState(TLogData* self,
 		Version ver = BinaryReader::fromStringRef<Version>(fVers.get()[idx].value, Unversioned());
 		logData->persistentDataVersion = ver;
 		logData->persistentDataDurableVersion = ver;
+		logData->queuePoppedVersion = ver;
 		logData->version.set(ver);
 		logData->recoveryCount =
 		    BinaryReader::fromStringRef<DBRecoveryCount>(fRecoverCounts.get()[idx].value, Unversioned());
-		logData->removed = rejoinClusterController(
-		    self, recruited, logData->recoveryCount, logData->stoppedPromise, registerWithCC.getFuture(), false);
+		logData->removed = rejoinClusterController(self->dbInfo,
+		                                           self->dbgid,
+		                                           self->terminated.getFuture(),
+		                                           recruited,
+		                                           logData->recoveryCount,
+		                                           logData->stoppedPromise,
+		                                           registerWithCC.getFuture(),
+		                                           false);
 		removed.push_back(errorOr(logData->removed));
 		logsByVersion.emplace_back(ver, id1);
 
@@ -3484,8 +4020,8 @@ Future<Void> restorePersistentState(TLogData* self,
 		while (true) {
 			if (logData->removed.isReady())
 				break;
-			RangeResult data = co_await self->persistentData->readRange(tagKeys, BUGGIFY ? 3 : 1 << 30, 1 << 20);
-			if (!data.size())
+			RangeResult data = co_await self->persistentData->readRange(tagKeys, buggify() ? 3 : 1 << 30, 1 << 20);
+			if (data.empty())
 				break;
 			((KeyRangeRef&)tagKeys) = KeyRangeRef(keyAfter(data.back().key, tagKeys.arena()), tagKeys.end);
 
@@ -3498,6 +4034,10 @@ Future<Void> restorePersistentState(TLogData* self,
 				logData->createTagData(
 				    tag, popped, NothingPersistent::False, PoppedRecently::False, UnpoppedRecovered::False);
 				logData->getTagData(tag)->persistentPopped = popped;
+				// Reference-spilled data can still pin disk queue entries before the restored durable version.
+				if (logData->shouldSpillByReference(tag)) {
+					logData->queuePoppedVersion = std::min(logData->queuePoppedVersion, popped);
+				}
 			}
 		}
 	}
@@ -3512,7 +4052,7 @@ Future<Void> restorePersistentState(TLogData* self,
 	Future<Void> allRemoved = waitForAll(removed);
 	UID lastId = UID(1, 1); // initialized so it will not compare equal to a default UID
 	double recoverMemoryLimit = SERVER_KNOBS->TLOG_RECOVER_MEMORY_LIMIT;
-	if (BUGGIFY)
+	if (buggify())
 		recoverMemoryLimit =
 		    std::max<double>(SERVER_KNOBS->BUGGIFY_RECOVER_MEMORY_LIMIT, (double)SERVER_KNOBS->TLOG_SPILL_THRESHOLD);
 
@@ -3544,7 +4084,7 @@ Future<Void> restorePersistentState(TLogData* self,
 				// logData->version.get());
 
 				if (logData) {
-					if (!self->spillOrder.size() || self->spillOrder.back() != qe.id) {
+					if (self->spillOrder.empty() || self->spillOrder.back() != qe.id) {
 						self->spillOrder.push_back(qe.id);
 					}
 					logData->knownCommittedVersion = std::max(logData->knownCommittedVersion, qe.knownCommittedVersion);
@@ -3588,7 +4128,7 @@ Future<Void> restorePersistentState(TLogData* self,
 	TraceEvent("TLogRestorePersistentStateDone", self->dbgid).detail("Took", now() - startt);
 	CODE_PROBE(now() - startt >= 1.0, "TLog recovery took more than 1 second");
 
-	for (auto it : self->id_data) {
+	for (const auto& it : self->id_data) {
 		if (it.second->queueCommittedVersion.get() == 0) {
 			TraceEvent("TLogZeroVersion", self->dbgid).detail("LogId", it.first);
 			it.second->queueCommittedVersion.set(it.second->version.get());
@@ -3616,37 +4156,35 @@ bool tlogTerminated(TLogData* self, IKeyValueStore* persistentData, TLogQueue* p
 	    e.code() == error_code_file_not_found) {
 		TraceEvent("TLogTerminated", self->dbgid).errorUnsuppressed(e);
 		return true;
-	} else
+	} else {
 		return false;
+	}
 }
 
-Future<Void> updateLogSystem(TLogData* self,
-                             Reference<LogData> logData,
-                             LogSystemConfig recoverFrom,
-                             Reference<AsyncVar<Reference<LogSystem>>> logSystem) {
+Future<Void> updateLogSystem(TLogData* self, Reference<LogData> logData, LogSystemConfig recoverFrom) {
 	while (true) {
 		bool found = self->dbInfo->get().logSystemConfig.recruitmentID == logData->recruitmentID;
 		if (found) {
 			if (self->dbInfo->get().logSystemConfig.isNextGenerationOf(recoverFrom)) {
-				logSystem->set(makeOldLogSystemFromLogSystemConfig(
+				logData->setLogSystem(makeOldLogSystemFromLogSystemConfig(
 				    logData->logId, self->dbInfo->get().myLocality, self->dbInfo->get().logSystemConfig));
 			} else if (self->dbInfo->get().logSystemConfig.isEqualIds(recoverFrom)) {
-				logSystem->set(makeLogSystemFromLogSystemConfig(
+				logData->setLogSystem(makeLogSystemFromLogSystemConfig(
 				    logData->logId, self->dbInfo->get().myLocality, self->dbInfo->get().logSystemConfig, false, true));
 			} else if (self->dbInfo->get().recoveryState >= RecoveryState::ACCEPTING_COMMITS) {
-				logSystem->set(makeLogSystemFromLogSystemConfig(
+				logData->setLogSystem(makeLogSystemFromLogSystemConfig(
 				    logData->logId, self->dbInfo->get().myLocality, self->dbInfo->get().logSystemConfig, true));
 			} else {
 				found = false;
 			}
 		}
 		if (!found) {
-			logSystem->set(Reference<LogSystem>());
+			logData->setLogSystem(Reference<LogSystem>());
 		} else {
-			logData->logSystem->get()->pop(logData->logRouterPoppedVersion,
-			                               logData->remoteTag,
-			                               logData->durableKnownCommittedVersion,
-			                               logData->locality);
+			logData->logSystemConsumer->get()->pop(logData->logRouterPoppedVersion,
+			                                       logData->remoteTag,
+			                                       logData->durableKnownCommittedVersion,
+			                                       logData->locality);
 		}
 		TraceEvent("TLogUpdate", self->dbgid)
 		    .detail("LogId", logData->logId)
@@ -3655,7 +4193,7 @@ Future<Void> updateLogSystem(TLogData* self,
 		    .detail("RecoverFrom", recoverFrom.toString())
 		    .detail("DbInfo", self->dbInfo->get().logSystemConfig.toString())
 		    .detail("Found", found)
-		    .detail("LogSystem", (bool)logSystem->get())
+		    .detail("LogSystem", (bool)logData->logSystem->get())
 		    .detail("RecoveryState", (int)self->dbInfo->get().recoveryState);
 		for (const auto& it : self->dbInfo->get().logSystemConfig.oldTLogs) {
 			TraceEvent("TLogUpdateOld", self->dbgid).detail("LogId", logData->logId).detail("DbInfo", it.toString());
@@ -3665,7 +4203,7 @@ Future<Void> updateLogSystem(TLogData* self,
 }
 
 void stopAllTLogs(TLogData* self, UID newLogId) {
-	for (auto it : self->id_data) {
+	for (const auto& it : self->id_data) {
 		if (!it.second->stopped()) {
 			TraceEvent("TLogStoppedByNewRecruitment", self->dbgid)
 			    .detail("LogId", it.second->logId)
@@ -3725,8 +4263,14 @@ Future<Void> tLogStart(TLogData* self, InitializeTLogRequest req, LocalityData l
 	logData->locality = req.locality;
 	logData->recoveryCount = req.epoch;
 	logData->recoveryTxnVersion = req.recoveryTransactionVersion;
-	logData->removed = rejoinClusterController(
-	    self, recruited, req.epoch, logData->stoppedPromise, Future<Void>(Void()), req.isPrimary);
+	logData->removed = rejoinClusterController(self->dbInfo,
+	                                           self->dbgid,
+	                                           self->terminated.getFuture(),
+	                                           recruited,
+	                                           req.epoch,
+	                                           logData->stoppedPromise,
+	                                           Future<Void>(Void()),
+	                                           req.isPrimary);
 	self->popOrder.push_back(recruited.id());
 	self->spillOrder.push_back(recruited.id());
 
@@ -3751,6 +4295,7 @@ Future<Void> tLogStart(TLogData* self, InitializeTLogRequest req, LocalityData l
 			logData->persistentDataVersion = logData->unrecoveredBefore - 1;
 			logData->persistentDataDurableVersion = logData->unrecoveredBefore - 1;
 			logData->queueCommittedVersion.set(logData->unrecoveredBefore - 1);
+			logData->queuePoppedVersion = logData->unrecoveredBefore - 1;
 			logData->version.set(logData->unrecoveredBefore - 1);
 
 			logData->unpoppedRecoveredTagCount = req.allTags.size();
@@ -3778,7 +4323,7 @@ Future<Void> tLogStart(TLogData* self, InitializeTLogRequest req, LocalityData l
 				throw worker_removed();
 			}
 
-			updater = updateLogSystem(self, logData, req.recoverFrom, logData->logSystem);
+			updater = updateLogSystem(self, logData, req.recoverFrom);
 
 			logData->initialized = true;
 			self->newLogData.trigger();
@@ -3823,12 +4368,7 @@ Future<Void> tLogStart(TLogData* self, InitializeTLogRequest req, LocalityData l
 				qe.knownCommittedVersion = logData->knownCommittedVersion;
 				qe.messages = StringRef();
 				qe.id = logData->logId;
-				self->persistentQueue->push(qe, logData);
-
-				self->diskQueueCommitBytes += qe.expectedSize();
-				if (self->diskQueueCommitBytes > SERVER_KNOBS->MAX_QUEUE_COMMIT_BYTES) {
-					self->largeDiskQueueCommitBytes.set(true);
-				}
+				self->recordDiskQueueWrite(self->persistentQueue->push(qe, logData), qe.expectedSize());
 				logData->version.set(lastVersionPrevEpoch);
 			}
 
@@ -3945,6 +4485,7 @@ Future<Void> tLog(IKeyValueStore* persistentData,
 
 		self.sharedActors.send(commitQueue(&self));
 		self.sharedActors.send(updateStorageLoop(&self));
+		self.sharedActors.send(monitorRetainedOldLogs(&self));
 		self.sharedActors.send(traceRole(Role::SHARED_TRANSACTION_LOG, tlogId));
 		Future<Void> activeSharedChange = Void();
 
@@ -3999,6 +4540,462 @@ Future<Void> tLog(IKeyValueStore* persistentData,
 }
 
 // UNIT TESTS
+TEST_CASE("/fdbserver/tlogserver/RejoinClusterControllerStopsOnSharedTLogTermination") {
+	auto dbInfo = makeReference<AsyncVar<ServerDBInfo>>(ServerDBInfo());
+	Promise<Void> terminated;
+	Future<Void> rejoin = rejoinClusterController(dbInfo,
+	                                              UID(1, 1),
+	                                              terminated.getFuture(),
+	                                              TLogInterface(UID(2, 2), UID(1, 1), LocalityData()),
+	                                              dbInfo->get().recoveryCount,
+	                                              Promise<Void>(),
+	                                              Future<Void>(Void()),
+	                                              false);
+
+	ASSERT(!rejoin.isReady());
+	terminated.send(Void());
+	ASSERT(rejoin.isError());
+	ASSERT_EQ(rejoin.getError().code(), error_code_actor_cancelled);
+	return Void();
+}
+
+namespace {
+
+class CommittedPeekTestKnobs : NonCopyable {
+public:
+	explicit CommittedPeekTestKnobs(bool batchEmpty = true)
+	  : versionVector(SERVER_KNOBS->ENABLE_VERSION_VECTOR),
+	    recoveryReply(SERVER_KNOBS->ENABLE_VERSION_VECTOR_REPLY_RECOVERY),
+	    batching(SERVER_KNOBS->PEEK_BATCHING_EMPTY_MSG), timeout(SERVER_KNOBS->BLOCKING_PEEK_TIMEOUT),
+	    batchingInterval(SERVER_KNOBS->PEEK_BATCHING_EMPTY_MSG_INTERVAL) {
+		auto* knobs = const_cast<ServerKnobs*>(SERVER_KNOBS);
+		knobs->ENABLE_VERSION_VECTOR = true;
+		knobs->ENABLE_VERSION_VECTOR_REPLY_RECOVERY = false;
+		knobs->PEEK_BATCHING_EMPTY_MSG = batchEmpty;
+		knobs->BLOCKING_PEEK_TIMEOUT = 0.4;
+		knobs->PEEK_BATCHING_EMPTY_MSG_INTERVAL = 0.4;
+	}
+
+	~CommittedPeekTestKnobs() {
+		auto* knobs = const_cast<ServerKnobs*>(SERVER_KNOBS);
+		knobs->ENABLE_VERSION_VECTOR = versionVector;
+		knobs->ENABLE_VERSION_VECTOR_REPLY_RECOVERY = recoveryReply;
+		knobs->PEEK_BATCHING_EMPTY_MSG = batching;
+		knobs->BLOCKING_PEEK_TIMEOUT = timeout;
+		knobs->PEEK_BATCHING_EMPTY_MSG_INTERVAL = batchingInterval;
+	}
+
+private:
+	const bool versionVector;
+	const bool recoveryReply;
+	const bool batching;
+	const double timeout;
+	const double batchingInterval;
+};
+
+class CommittedPeekTestFixture : NonCopyable {
+public:
+	explicit CommittedPeekTestFixture(bool batchEmpty = true, Version initialCommitted = 99)
+	  : knobs(batchEmpty), shared(deterministicRandom()->randomUniqueID(),
+	                              deterministicRandom()->randomUniqueID(),
+	                              nullptr,
+	                              nullptr,
+	                              makeReference<AsyncVar<ServerDBInfo>>(ServerDBInfo()),
+	                              makeReference<AsyncVar<bool>>(false),
+	                              makeReference<AsyncVar<bool>>(false),
+	                              "",
+	                              makeReference<AsyncVar<bool>>(false)),
+	    queue(shared.persistentQueue), logData(makeReference<LogData>(&shared,
+	                                                                  TLogInterface(LocalityData()),
+	                                                                  invalidTag,
+	                                                                  true,
+	                                                                  0,
+	                                                                  0,
+	                                                                  deterministicRandom()->randomUniqueID(),
+	                                                                  g_network->protocolVersion(),
+	                                                                  TLogSpillType::VALUE,
+	                                                                  std::vector<Tag>{ cdcTag() },
+	                                                                  "CommittedPeekTest")) {
+		logData->version.set(100);
+		logData->queueCommittedVersion.set(100);
+		logData->knownCommittedVersion = initialCommitted;
+		logData->durableKnownCommittedVersion = initialCommitted;
+		logData->minKnownCommittedVersion.advance(initialCommitted);
+		logData->persistentDataVersion = 0;
+		logData->persistentDataDurableVersion = 0;
+		logData->locality = 0;
+		logData->getTagData(cdcTag());
+		logData->createTagData(cdcTag(), 0, NothingPersistent::True, PoppedRecently::False, UnpoppedRecovered::False);
+	}
+
+	~CommittedPeekTestFixture() {
+		// This fixture only exercises in-memory peeks and duplicate commits. Termination prevents
+		// LogData's normal persistent-state removal from dereferencing the absent disk stores.
+		shared.terminated.send(Void());
+	}
+
+	static Tag cdcTag() { return Tag(tagLocalityCDC, 0); }
+
+	static TLogPeekRequest request() { return TLogPeekRequest(100, cdcTag(), false, false, {}, {}, {}, 4096); }
+
+	Future<Void> peek(Promise<TLogPeekReply> reply, const TLogPeekRequest& req = request()) {
+		return tLogPeekMessages(reply,
+		                        &shared,
+		                        logData,
+		                        req.begin,
+		                        req.tag,
+		                        req.returnIfBlocked,
+		                        req.onlySpilled,
+		                        req.sequence,
+		                        req.end,
+		                        req.returnEmptyIfStopped,
+		                        req.replyByteLimit);
+	}
+
+	void addMessage(Tag tag = cdcTag()) {
+		BinaryWriter message(AssumeVersion(g_network->protocolVersion()));
+		message << int32_t(0) << uint32_t(1) << uint16_t(1) << tag;
+		message << MutationRef(MutationRef::SetValue, "frontier-key"_sr, "frontier-value"_sr);
+		*reinterpret_cast<int32_t*>(message.getData()) = message.getLength() - sizeof(int32_t);
+		auto bytes = message.toValue();
+		commitMessages(&shared, logData, 100, bytes.arena(), bytes);
+	}
+
+	Future<Void> commitFrontier(Version frontier, Version previous = 99) {
+		TLogCommitRequest req;
+		// A real request is timestamped by transport delivery; this fixture invokes the handler directly.
+		req.setRequestTime(g_network->timer());
+		req.prevVersion = previous;
+		req.version = previous + 1;
+		req.knownCommittedVersion = std::max<Version>(99, frontier);
+		req.minKnownCommittedVersion = frontier;
+		req.seqPrevVersion = previous;
+		req.tLogCount = 1;
+		return tLogCommit(&shared, req, logData, PromiseStream<Void>());
+	}
+
+	void advance(Version frontier) { logData->minKnownCommittedVersion.advance(frontier); }
+	void stop() { logData->stop(); }
+	void popPastBegin() { logData->getTagData(cdcTag())->popped = 101; }
+	Version frontier() const { return logData->minKnownCommittedVersion.get(); }
+	int64_t timedOutPeeks() const { return logData->blockingPeekTimeouts.getValue(); }
+	void assertNoDiskCommit() const {
+		ASSERT(shared.diskQueueCommitBytes == 0);
+		ASSERT(logData->version.get() == 100);
+	}
+
+private:
+	CommittedPeekTestKnobs knobs;
+	TLogData shared;
+	std::unique_ptr<TLogQueue> queue;
+	Reference<LogData> logData;
+};
+
+Future<Void> testCommittedPeekProgress(bool speculative) {
+	CommittedPeekTestFixture fixture;
+	if (speculative) {
+		fixture.addMessage();
+	}
+	Promise<TLogPeekReply> reply;
+	Future<Void> peek = fixture.peek(reply);
+	ASSERT(!reply.getFuture().isReady());
+	co_await delay(0.02);
+	ASSERT(!reply.getFuture().isReady());
+	Future<Void> commit = fixture.commitFrontier(100);
+	ASSERT(!reply.getFuture().isReady());
+	co_await commit;
+	TLogPeekReply result = co_await timeoutError(reply.getFuture(), 0.2);
+	co_await peek;
+	ASSERT(result.minKnownCommittedVersion == 100);
+	ASSERT(result.maxKnownVersion == 100);
+	ASSERT(result.end == 101);
+	ASSERT(result.messages.empty() == !speculative);
+	if (speculative) {
+		BinaryReader reader(result.messages, Unversioned());
+		int32_t header;
+		Version version;
+		reader >> header >> version;
+		ASSERT(header == VERSION_HEADER);
+		ASSERT(version == 100);
+	}
+	fixture.assertNoDiskCommit();
+}
+
+} // namespace
+
+TEST_CASE("/NativeCDC/TLogCommittedFrontier/Empty") {
+	co_await testCommittedPeekProgress(false);
+}
+
+TEST_CASE("/NativeCDC/TLogCommittedFrontier/Speculative") {
+	co_await testCommittedPeekProgress(true);
+}
+
+TEST_CASE("/NativeCDC/TLogCommittedFrontier/AlreadyCommitted") {
+	CommittedPeekTestFixture fixture;
+	fixture.advance(100);
+	Promise<TLogPeekReply> reply;
+	Future<Void> peek = fixture.peek(reply);
+	TLogPeekReply result = co_await timeoutError(reply.getFuture(), 0.2);
+	co_await peek;
+	ASSERT(result.minKnownCommittedVersion == 100);
+	ASSERT(result.messages.empty());
+}
+
+TEST_CASE("/NativeCDC/TLogCommittedFrontier/Timeout") {
+	CommittedPeekTestFixture fixture;
+	Promise<TLogPeekReply> reply;
+	double started = now();
+	Future<Void> peek = fixture.peek(reply);
+	TLogPeekReply result = co_await timeoutError(reply.getFuture(), 1.0);
+	co_await peek;
+	ASSERT(now() - started >= 0.35);
+	ASSERT(result.minKnownCommittedVersion == 99);
+	ASSERT(result.messages.empty());
+	ASSERT(fixture.timedOutPeeks() == 1);
+}
+
+TEST_CASE("/NativeCDC/TLogCommittedFrontier/Stop") {
+	CommittedPeekTestFixture fixture;
+	Promise<TLogPeekReply> reply;
+	Future<Void> peek = fixture.peek(reply);
+	co_await delay(0.02);
+	ASSERT(!reply.getFuture().isReady());
+	fixture.stop();
+	ASSERT(!reply.getFuture().isReady());
+	TLogPeekReply result = co_await timeoutError(reply.getFuture(), 0.2);
+	co_await peek;
+	ASSERT(result.minKnownCommittedVersion == 99);
+	ASSERT(result.messages.empty());
+}
+
+TEST_CASE("/NativeCDC/TLogCommittedFrontier/AbsoluteDeadline") {
+	CommittedPeekTestFixture fixture(true, 90);
+	const double timeout = SERVER_KNOBS->BLOCKING_PEEK_TIMEOUT;
+	Promise<TLogPeekReply> reply;
+	double started = now();
+	double lastAdvance = started;
+	Future<Void> peek = fixture.peek(reply);
+	// This may be delayed more than intended under load, so stop advancing
+	// once the reply exists, and compare the deadline to when advance happened.
+	for (Version frontier = 91; frontier <= 93; ++frontier) {
+		co_await delay(0.1);
+		if (reply.getFuture().isReady()) {
+			break;
+		}
+		fixture.advance(frontier);
+		lastAdvance = now();
+	}
+	TLogPeekReply result = co_await timeoutError(reply.getFuture(), 3.0);
+	co_await peek;
+	// frontier advances below begin should not wake the peek nor extend its deadline
+	ASSERT_GT(now() - started, timeout - 0.01);
+	ASSERT_LT(now() - lastAdvance, timeout);
+	ASSERT_EQ(result.minKnownCommittedVersion, fixture.frontier());
+	ASSERT(fixture.timedOutPeeks() == 1);
+}
+
+TEST_CASE("/NativeCDC/TLogCommittedFrontier/Cancellation") {
+	CommittedPeekTestFixture fixture;
+	Promise<TLogPeekReply> abandonedReply;
+	Future<Void> abandoned = fixture.peek(abandonedReply);
+	co_await delay(0.02);
+	abandoned.cancel();
+	ASSERT(abandoned.isReady() && abandoned.isError());
+	ASSERT(abandoned.getError().code() == error_code_actor_cancelled);
+	Promise<TLogPeekReply> reply;
+	Future<Void> peek = fixture.peek(reply);
+	fixture.advance(100);
+	TLogPeekReply result = co_await timeoutError(reply.getFuture(), 0.2);
+	co_await peek;
+	ASSERT(result.minKnownCommittedVersion == 100);
+	ASSERT(!abandonedReply.getFuture().isReady());
+}
+
+TEST_CASE("/NativeCDC/TLogCommittedFrontier/MultipleWaiters") {
+	CommittedPeekTestFixture fixture;
+	std::vector<Promise<TLogPeekReply>> replies(8);
+	std::vector<Future<Void>> peeks;
+	peeks.reserve(replies.size());
+	for (auto& reply : replies) {
+		peeks.push_back(fixture.peek(reply));
+	}
+	co_await delay(0.02);
+	co_await fixture.commitFrontier(98);
+	co_await fixture.commitFrontier(99);
+	ASSERT(fixture.frontier() == 99);
+	for (auto& reply : replies) {
+		ASSERT(!reply.getFuture().isReady());
+	}
+	Future<Void> commit = fixture.commitFrontier(100);
+	for (auto& reply : replies) {
+		ASSERT(!reply.getFuture().isReady());
+	}
+	co_await commit;
+	for (auto& reply : replies) {
+		TLogPeekReply result = co_await timeoutError(reply.getFuture(), 0.2);
+		ASSERT(result.minKnownCommittedVersion == 100);
+	}
+	co_await waitForAll(peeks);
+	fixture.assertNoDiskCommit();
+}
+
+TEST_CASE("/NativeCDC/TLogCommittedFrontier/OutOfOrderCommit") {
+	CommittedPeekTestFixture fixture;
+	Promise<TLogPeekReply> reply;
+	Future<Void> peek = fixture.peek(reply);
+	co_await delay(0.02);
+	Future<Void> commit = fixture.commitFrontier(100, 101);
+	ASSERT(!commit.isReady());
+	ASSERT(!reply.getFuture().isReady());
+	TLogPeekReply result = co_await timeoutError(reply.getFuture(), 0.2);
+	co_await peek;
+	ASSERT(result.minKnownCommittedVersion == 100);
+	ASSERT(!commit.isReady());
+	commit.cancel();
+	ASSERT(commit.isReady() && commit.isError());
+	ASSERT(commit.getError().code() == error_code_actor_cancelled);
+	fixture.assertNoDiskCommit();
+}
+
+TEST_CASE("/NativeCDC/TLogCommittedFrontier/Bypass") {
+	for (int scenario = 0; scenario < 6; ++scenario) {
+		CommittedPeekTestFixture fixture(false);
+		TLogPeekRequest req = fixture.request();
+		if (scenario == 0) {
+			req.end = 101;
+		} else if (scenario == 1) {
+			req.returnIfBlocked = true;
+		} else if (scenario == 2) {
+			req.onlySpilled = true;
+		} else if (scenario == 3) {
+			req.replyByteLimit = 0;
+		} else if (scenario == 4) {
+			req.tag = Tag(0, 0);
+		} else {
+			fixture.stop();
+		}
+		fixture.addMessage(req.tag);
+		Promise<TLogPeekReply> reply;
+		Future<Void> peek = fixture.peek(reply, req);
+		TLogPeekReply result = co_await timeoutError(reply.getFuture(), 0.2);
+		co_await peek;
+		ASSERT(result.minKnownCommittedVersion == 99);
+		ASSERT(fixture.timedOutPeeks() == 0);
+	}
+}
+
+TEST_CASE("/NativeCDC/TLogCommittedFrontier/Popped") {
+	CommittedPeekTestFixture fixture;
+	fixture.popPastBegin();
+	Promise<TLogPeekReply> reply;
+	Future<Void> peek = fixture.peek(reply);
+	TLogPeekReply result = co_await timeoutError(reply.getFuture(), 0.2);
+	co_await peek;
+	ASSERT(result.popped.present() && result.popped.get() == 101);
+	ASSERT(result.minKnownCommittedVersion == 99);
+}
+
+TEST_CASE("/NativeCDC/TLogPeekReplyLimit") {
+	ASSERT(tLogPeekReplyByteLimit(Tag(tagLocalityCDC, 0), 0) == 0);
+	ASSERT(tLogPeekReplyByteLimit(Tag(tagLocalityCDC, 0), SERVER_KNOBS->MAXIMUM_PEEK_BYTES) ==
+	       SERVER_KNOBS->MAXIMUM_PEEK_BYTES);
+	ASSERT(tLogPeekReplyByteLimit(Tag(tagLocalityCDC, 0), 4096) == std::min(4096, SERVER_KNOBS->MAXIMUM_PEEK_BYTES));
+	ASSERT(tLogPeekReplyByteLimit(Tag(tagLocalityLogRouter, 0), SERVER_KNOBS->MAXIMUM_PEEK_BYTES) == 0);
+	ASSERT(tLogPeekReplyByteLimit(Tag(tagLocalityTxs, 0), SERVER_KNOBS->MAXIMUM_PEEK_BYTES) == 0);
+	return Void();
+}
+
+TEST_CASE("/NativeCDC/TLogPeekByteTarget") {
+	constexpr int NATIVE_CDC_TARGET = 512 << 10;
+	for (int target : { std::numeric_limits<int>::min(),
+	                    -1,
+	                    0,
+	                    1,
+	                    NATIVE_CDC_TARGET,
+	                    1 << 20,
+	                    2 << 20,
+	                    std::numeric_limits<int>::max() }) {
+		ASSERT_EQ(tLogPeekByteTarget(0, target), SERVER_KNOBS->DESIRED_TOTAL_BYTES);
+		ASSERT_EQ(tLogPeekByteTarget(-1, target), SERVER_KNOBS->DESIRED_TOTAL_BYTES);
+		for (int limit : { 1,
+		                   4096,
+		                   NATIVE_CDC_TARGET - 1,
+		                   NATIVE_CDC_TARGET,
+		                   NATIVE_CDC_TARGET + 1,
+		                   2 << 20,
+		                   std::numeric_limits<int>::max() }) {
+			ASSERT_EQ(tLogPeekByteTarget(limit, target), std::min(limit, std::max(1, target)));
+		}
+		ASSERT_EQ(tLogPeekByteTarget(tLogPeekReplyByteLimit(Tag(tagLocalityCDC, 0), 0), target),
+		          SERVER_KNOBS->DESIRED_TOTAL_BYTES);
+		ASSERT_EQ(tLogPeekByteTarget(tLogPeekReplyByteLimit(Tag(tagLocalityCDC, 0), SERVER_KNOBS->MAXIMUM_PEEK_BYTES),
+		                             target),
+		          std::min(SERVER_KNOBS->MAXIMUM_PEEK_BYTES, std::max(1, target)));
+		for (Tag tag : { Tag(0, 0), Tag(tagLocalityLogRouter, 0), Tag(tagLocalityTxs, 0) }) {
+			ASSERT_EQ(tLogPeekByteTarget(tLogPeekReplyByteLimit(tag, 2 * NATIVE_CDC_TARGET), target),
+			          SERVER_KNOBS->DESIRED_TOTAL_BYTES);
+		}
+	}
+	ASSERT_EQ(tLogPeekByteTarget(2 * NATIVE_CDC_TARGET, NATIVE_CDC_TARGET), NATIVE_CDC_TARGET);
+	return Void();
+}
+
+TEST_CASE("/NativeCDC/TLogPeekSoftTargetVersionBoundary") {
+	for (int target : { 512 << 10, 1 << 20, 2 << 20 }) {
+		const int replyByteLimit = 2 * target;
+		const int byteTarget = tLogPeekByteTarget(replyByteLimit, target);
+		BinaryWriter version(Unversioned());
+		version << VERSION_HEADER << Version(1);
+		const std::string payload(byteTarget, 'x');
+		version.serializeBytes(StringRef(payload));
+		const auto versionMessages = version.toValue();
+		ASSERT_GT(versionMessages.size(), byteTarget);
+		ASSERT_LT(versionMessages.size(), replyByteLimit);
+
+		// The soft target must not reject an indivisible version accepted by the existing hard limit.
+		BinaryWriter reply(Unversioned());
+		ASSERT(appendTLogPeekVersion(reply, versionMessages, replyByteLimit) == TLogPeekVersionAppendResult::Appended);
+		ASSERT_EQ(reply.getLength(), versionMessages.size());
+		ASSERT(appendTLogPeekVersion(reply, versionMessages, replyByteLimit) ==
+		       TLogPeekVersionAppendResult::ReplyByteLimitReached);
+		ASSERT_EQ(reply.getLength(), versionMessages.size());
+		ASSERT_EQ(tLogPeekTruncatedEndVersion(Optional<Version>(2), Optional<Version>(1)), 2);
+
+		BinaryWriter oversizedReply(Unversioned());
+		ASSERT(appendTLogPeekVersion(oversizedReply, versionMessages, versionMessages.size() - 1) ==
+		       TLogPeekVersionAppendResult::VersionTooLarge);
+		ASSERT_EQ(oversizedReply.getLength(), 0);
+	}
+	return Void();
+}
+
+TEST_CASE("/NativeCDC/TLogPeekReplyVersionBoundary") {
+	BinaryWriter firstVersion(Unversioned());
+	firstVersion << VERSION_HEADER << Version(1) << uint32_t(1);
+	auto firstVersionValue = firstVersion.toValue();
+
+	BinaryWriter secondVersion(Unversioned());
+	secondVersion << VERSION_HEADER << Version(2) << uint64_t(2);
+	auto secondVersionValue = secondVersion.toValue();
+
+	BinaryWriter reply(Unversioned());
+	int replyByteLimit = firstVersionValue.size() + secondVersionValue.size() - 1;
+	ASSERT(appendTLogPeekVersion(reply, firstVersionValue, replyByteLimit) == TLogPeekVersionAppendResult::Appended);
+	ASSERT(appendTLogPeekVersion(reply, secondVersionValue, replyByteLimit) ==
+	       TLogPeekVersionAppendResult::ReplyByteLimitReached);
+	ASSERT(reply.getLength() == firstVersionValue.size());
+
+	BinaryWriter oversizedReply(Unversioned());
+	ASSERT(appendTLogPeekVersion(oversizedReply, secondVersionValue, secondVersionValue.size() - 1) ==
+	       TLogPeekVersionAppendResult::VersionTooLarge);
+	ASSERT(oversizedReply.getLength() == 0);
+	// A sparse tag can safely advance through an empty gap before retrying an excluded version.
+	ASSERT_EQ(tLogPeekTruncatedEndVersion(Optional<Version>(150), Optional<Version>()), 150);
+	ASSERT_EQ(tLogPeekTruncatedEndVersion(Optional<Version>(), Optional<Version>(100)), 101);
+	return Void();
+}
+
 struct DequeAllocatorStats {
 	static int64_t allocatedBytes;
 };

@@ -1,6 +1,39 @@
-#############
-Release Notes
-#############
+###################
+Release Notes - 7.3
+###################
+
+7.3.81
+======
+* Same as 7.3.80 release with AVX enabled.
+
+7.3.80
+======
+* Fixed a GRV proxy queue leak when tag throttling is enforced on GRV proxies, which is the default. `(PR #13996) <https://github.com/apple/foundationdb/pull/13996>`_
+* Disabled data distribution global admission control by default, which was added in 7.3.78. ``DD_MAX_PIPELINE_MOVES`` now defaults to unlimited; set it to a real cap (for example 1000) to turn admission control back on. `(PR #13987) <https://github.com/apple/foundationdb/pull/13987>`_
+* Fixed S3 multipart upload completion: a 200 response with an embedded error is now a failure, and an uncertain completion (NoSuchUpload or a failed request) is verified with a HEAD on the object before being reported as successful. `(PR #14172) <https://github.com/apple/foundationdb/pull/14172>`_
+* Fixed storage server ``finished_queries`` drifting below ``total_queries`` when a read was cancelled or failed, which made ``query_queue_max`` in status json grow permanently. `(PR #13786) <https://github.com/apple/foundationdb/pull/13786>`_
+* Fixed RPM build-id link conflicts that prevented installing versioned client packages alongside the main client package. `(PR #14163) <https://github.com/apple/foundationdb/pull/14163>`_
+* Changed debug level to "-g1" and enabled compression for "\*.debug" release artifacts, to make them much smaller. Also changed to include the main executable in the "\*.debug" release artifact so it can optionally be run directly, on its own. `(PR #14163) <https://github.com/apple/foundationdb/pull/14163>`_
+* Added opt-in audit logging to fdbcli. With ``--audit-log`` (or ``FDB_CLI_AUDIT_LOG_ENABLE``), every key returned by ``get``, ``getrange``, ``getrangekeys`` and ``getall`` is logged as an ``FdbCliAudit`` trace event. ``--audit-log-values`` (``none``, ``system`` or ``all``, default ``system``) picks which values are logged. Audit events go to their own ``trace_audit.*`` files, in ``--audit-log-dir`` (or the ``FDB_CLI_AUDIT_LOG_ENABLE`` value) if set. `(PR #14257) <https://github.com/apple/foundationdb/pull/14257>`_ and `(PR #14418) <https://github.com/apple/foundationdb/pull/14418>`_
+* Added opt-in JSON audit logging to ``transaction_profiling_analyzer.py``. With ``--audit-log`` (or ``FDB_TRANSACTION_PROFILER_AUDIT_LOG_ENABLE``), every key, range and mutation it prints is appended to ``transaction_profiling_analyzer_audit.json``, in ``--audit-log-dir`` (or the ``FDB_TRANSACTION_PROFILER_AUDIT_LOG_ENABLE`` value) if set, else the client trace directory. `(PR #14290) <https://github.com/apple/foundationdb/pull/14290>`_ and `(PR #14457) <https://github.com/apple/foundationdb/pull/14457>`_
+
+7.3.79
+======
+* Same as 7.3.78 release with AVX enabled.
+
+7.3.78
+======
+* Fixed stale peer connections for client facing roles (storage server, commit proxy, GRV proxy) so clients actively drain connections to dead processes instead of retrying them indefinitely. `(PR #13367) <https://github.com/apple/foundationdb/pull/13367>`_ and `(PR #13643) <https://github.com/apple/foundationdb/pull/13643>`_
+* Added an admission control pipeline for Data Distribution that caps the number of relocations DD runs simultaneously (default 1000), applied to relocations of all priorities including operator-triggered excludes, to prevent DD from being overwhelmed. `(PR #13243) <https://github.com/apple/foundationdb/pull/13243>`_ and `(PR #13402) <https://github.com/apple/foundationdb/pull/13402>`_
+* Added exponential backoff with jitter and a retry limit for transaction_too_old in finishMoveKeys, fixing a retry storm that could clog the event loop when Data Distribution is under stress at startup. `(PR #12991) <https://github.com/apple/foundationdb/pull/12991>`_ and `(PR #13154) <https://github.com/apple/foundationdb/pull/13154>`_
+* Fixed a race in removeKeysFromFailedServer where concurrently awaiting the unassign and reassign writes for an excluded server let krmSetRangeCoalescing's read-modify-write observe stale state, producing an incorrect serverKeys assignment. `(PR #13662) <https://github.com/apple/foundationdb/pull/13662>`_
+* Added a background-refreshed DNS cache for coordinator addresses so a spike in upstream DNS latency no longer risks cluster controller leadership loss or repeated recovery failures. `(PR #13066) <https://github.com/apple/foundationdb/pull/13066>`_
+* Made status json generation return partial results before the client side timeout instead of returning nothing when the underlying transactions are slow. `(PR #13068) <https://github.com/apple/foundationdb/pull/13068>`_
+* Fixed bounce_impact.can_clean_bounce incorrectly reporting false in status json even on a fully recovered cluster, which had been blocking clean bounces. `(PR #13343) <https://github.com/apple/foundationdb/pull/13343>`_
+* Enabled SNI in the TLS handshake, fixing connectivity issues with some S3-compatible blob storage backends such as GCS. `(PR #13089) <https://github.com/apple/foundationdb/pull/13089>`_
+* Fixed a crash during encrypted restores run as a different user from a directory it cannot access, and removed unneeded encryption key and cache handling from backup expire and describe. `(PR #13111) <https://github.com/apple/foundationdb/pull/13111>`_
+* Changed encrypted backup/restore to store and thread the encryption block size per backup instead of relying on a process wide knob, and removed the knob. `(PR #13126) <https://github.com/apple/foundationdb/pull/13126>`_
+* Fixed spurious read failures on small or last file blocks by clipping read-ahead cache reads to the file size, affecting some blob storage backends. `(PR #13293) <https://github.com/apple/foundationdb/pull/13293>`_
 
 7.3.77
 ======
@@ -447,8 +480,3 @@ Earlier release notes
 * :doc:`3.0 (API Version 300) </release-notes/release-notes-300>`
 * :doc:`2.0 (API Version 200) </release-notes/release-notes-200>`
 * :doc:`1.0 (API Version 100) </release-notes/release-notes-100>`
-* :doc:`Beta 3 (API Version 23) </release-notes/release-notes-023>`
-* :doc:`Beta 2 (API Version 22) </release-notes/release-notes-022>`
-* :doc:`Beta 1 (API Version 21) </release-notes/release-notes-021>`
-* :doc:`Alpha 6 (API Version 16) </release-notes/release-notes-016>`
-* :doc:`Alpha 5 (API Version 14) </release-notes/release-notes-014>`

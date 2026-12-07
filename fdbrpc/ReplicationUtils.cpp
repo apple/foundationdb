@@ -198,7 +198,7 @@ bool findBestPolicySetExpensive(std::vector<LocalityEntry>& bestResults,
 			bestLocalitySet = testLocalitySet;
 		}
 		// Allow the occasional bad comparison, if buggified
-		else if (!BUGGIFY ? (testRate < bestRate) : (testRate > bestRate)) {
+		else if (!buggify() ? (testRate < bestRate) : (testRate > bestRate)) {
 			bestResults = results;
 			bestRate = testRate;
 			bestLocalitySet = testLocalitySet;
@@ -265,97 +265,6 @@ bool findBestPolicySet(std::vector<LocalityEntry>& bestResults,
 	return bestFound;
 }
 
-bool findBestUniquePolicySet(std::vector<LocalityEntry>& bestResults,
-                             Reference<LocalitySet>& localitySet,
-                             Reference<IReplicationPolicy> const& policy,
-                             StringRef localityUniquenessKey,
-                             unsigned int nMinItems,
-                             unsigned int nSelectTests,
-                             unsigned int nPolicyTests) {
-	bool bSucceeded = true;
-	Reference<LocalitySet> bestLocalitySet, testLocalitySet;
-	std::vector<LocalityEntry> results;
-	double testRate, bestRate = -1.0;
-
-	if (g_replicationdebug > 3) {
-		printf("Finding best unique from LocalitySet:  %3d\n", localitySet->size());
-		localitySet->DisplayEntries();
-	}
-
-	for (auto policyTest = 0u; policyTest < nPolicyTests; policyTest++) {
-		results.clear();
-		if (!policy->selectReplicas(localitySet, results)) {
-			bSucceeded = false;
-			break;
-		}
-
-		if (g_replicationdebug > 5) {
-			printf("policy set #%5d:\n", policyTest);
-			LocalitySet::staticDisplayEntries(localitySet, results, "result");
-		}
-
-		// Get some additional random unique items, if needed
-		if (nMinItems > results.size()) {
-			std::vector<LocalityEntry> exclusionList;
-			auto keyIndex = localitySet->keyIndex(localityUniquenessKey);
-
-			for (auto& result : results) {
-				auto& entryValue = localitySet->getValueViaEntry(result, keyIndex);
-				localitySet->getMatches(exclusionList, keyIndex, entryValue.get());
-			}
-
-			if (g_replicationdebug > 7) {
-				printf("Excluded: %3lu\n", exclusionList.size());
-				LocalitySet::staticDisplayEntries(localitySet, exclusionList, "exclude ");
-			}
-
-			while ((nMinItems > results.size()) && (localitySet->random(results, exclusionList, 1))) {
-				auto& entryValue = localitySet->getValueViaEntry(results.back(), keyIndex);
-				localitySet->getMatches(exclusionList, keyIndex, entryValue.get());
-			}
-
-			if (g_replicationdebug > 6) {
-				printf("Final:    %3lu\n", results.size());
-				LocalitySet::staticDisplayEntries(localitySet, results, "final   ");
-			}
-		}
-
-		if (g_replicationdebug > 4) {
-			printf("policy with extras #%5d:\n", policyTest);
-			LocalitySet::staticDisplayEntries(localitySet, results, "extra ");
-		}
-
-		// Create the test locality Set
-		testLocalitySet = localitySet->restrict(results);
-
-		// Get the test rate
-		testRate = ratePolicy(testLocalitySet, policy, nSelectTests);
-
-		if (g_replicationdebug > 3) {
-			printf("   rate: %7.5f\n", testRate);
-		}
-
-		if (bestRate < 0.0) {
-			bestResults = results;
-			bestRate = testRate;
-			bestLocalitySet = testLocalitySet;
-		}
-		// Allow the occasional bad comparison, if buggified
-		else if (!BUGGIFY ? (testRate < bestRate) : (testRate > bestRate)) {
-			bestResults = results;
-			bestRate = testRate;
-			bestLocalitySet = testLocalitySet;
-		}
-	}
-
-	if (g_replicationdebug > 2) {
-		printf("BestSet: %7.5f\n", bestRate);
-		bestLocalitySet->DisplayEntries();
-	}
-
-	return bSucceeded;
-}
-
 bool validateAllCombinations(std::vector<LocalityData>& offendingCombo,
                              LocalityGroup const& localitySet,
                              Reference<IReplicationPolicy> const& policy,
@@ -364,14 +273,8 @@ bool validateAllCombinations(std::vector<LocalityData>& offendingCombo,
                              bool bCheckIfValid) {
 	bool bValid = true;
 
-	if (newItems.size() < nCombinationSize) {
-		bValid = false;
-	}
-	// Ensure that the current set alone does not satisfy the
-	// specified policy
-	else if ((bCheckIfValid) && (!localitySet.validate(policy))) {
-		bValid = false;
-	} else if ((!bCheckIfValid) && (localitySet.validate(policy))) {
+	// Check the current set's validity before adding combinations.
+	if (newItems.size() < nCombinationSize || localitySet.validate(policy) != bCheckIfValid) {
 		bValid = false;
 	} else {
 		bool bIsValidGroup;
@@ -972,7 +875,7 @@ void filterLocalityDataForPolicy(const std::set<std::string>& keys, LocalityData
 	for (auto iter = ld->_data.begin(); iter != ld->_data.end();) {
 		auto prev = iter;
 		iter++;
-		if (keys.find(prev->first.toString()) == keys.end()) {
+		if (!keys.contains(prev->first.toString())) {
 			ld->_data.erase(prev);
 		}
 	}

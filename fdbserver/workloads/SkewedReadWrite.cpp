@@ -23,9 +23,9 @@
 #include <vector>
 
 #include "fdbrpc/DDSketch.h"
-#include "fdbclient/NativeAPI.actor.h"
+#include "fdbclient/NativeAPI.h"
 #include "fdbserver/core/TesterInterface.h"
-#include "fdbserver/core/WorkerInterface.actor.h"
+#include "fdbserver/core/WorkerInterface.h"
 #include "fdbserver/tester/workloads.h"
 #include "BulkSetup.h"
 #include "ReadWriteWorkload.h"
@@ -95,7 +95,7 @@ struct SkewedReadWriteWorkload : ReadWriteCommon {
 	Future<Void> updateServerShards(Database cx) {
 		RangeResult serverList;
 		RangeResult range;
-		Reference<ReadYourWritesTransaction> tr(new ReadYourWritesTransaction(cx));
+		auto tr = makeReference<ReadYourWritesTransaction>(cx);
 		while (true) {
 			// read in transaction to ensure two key ranges are transactionally consistent
 			Error err;
@@ -194,11 +194,12 @@ struct SkewedReadWriteWorkload : ReadWriteCommon {
 		clientBegin = now();
 		for (int c = 0; c < actorCount; c++) {
 			Future<Void> worker;
-			if (useRYW)
+			if (useRYW) {
 				worker =
 				    randomReadWriteClient<ReadYourWritesTransaction>(cx, this, actorCount / transactionsPerSecond, c);
-			else
+			} else {
 				worker = randomReadWriteClient<Transaction>(cx, this, actorCount / transactionsPerSecond, c);
+			}
 			clients.push_back(worker);
 		}
 	}
@@ -273,6 +274,7 @@ struct SkewedReadWriteWorkload : ReadWriteCommon {
 			std::vector<KeyRange> extra_ranges;
 			int reads = aTransaction ? self->readsPerTransactionA : self->readsPerTransactionB;
 			int writes = aTransaction ? self->writesPerTransactionA : self->writesPerTransactionB;
+			keys.reserve(reads > 0 ? reads : 0);
 			for (int op = 0; op < reads; op++)
 				keys.push_back(self->getRandomKey(self->nodeCount));
 

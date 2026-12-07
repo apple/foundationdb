@@ -25,7 +25,7 @@
 #include "fdbclient/VersionVector.h"
 #include "flow/FileIdentifier.h"
 #include "fdbrpc/fdbrpc.h"
-#include "fdbrpc/LoadBalance.actor.h"
+#include "fdbrpc/LoadBalance.h"
 #include "fdbrpc/Stats.h"
 #include "fdbrpc/TimedRequest.h"
 #include "fdbclient/FDBTypes.h"
@@ -141,13 +141,53 @@ struct GetReadVersionRequest : TimedRequest {
 	}
 };
 
+struct GetHealthMetricsReply {
+	constexpr static FileIdentifier file_identifier = 11544290;
+	Standalone<StringRef> serialized;
+	HealthMetrics healthMetrics;
+
+	explicit GetHealthMetricsReply(const HealthMetrics& healthMetrics = HealthMetrics())
+	  : healthMetrics(healthMetrics) {
+		update(healthMetrics, true, true);
+	}
+
+	void update(const HealthMetrics& healthMetrics, bool detailedInput, bool detailedOutput) {
+		this->healthMetrics.update(healthMetrics, detailedInput, detailedOutput);
+		BinaryWriter bw(IncludeVersion());
+		bw << this->healthMetrics;
+		serialized = bw.toValue();
+	}
+
+	template <class Ar>
+	void serialize(Ar& ar) {
+		serializer(ar, serialized);
+		if (ar.isDeserializing) {
+			BinaryReader br(serialized, IncludeVersion());
+			br >> healthMetrics;
+		}
+	}
+};
+
+struct GetHealthMetricsRequest {
+	constexpr static FileIdentifier file_identifier = 11403900;
+	ReplyPromise<struct GetHealthMetricsReply> reply;
+	bool detailed;
+
+	explicit GetHealthMetricsRequest(bool detailed = false) : detailed(detailed) {}
+
+	template <class Ar>
+	void serialize(Ar& ar) {
+		serializer(ar, reply, detailed);
+	}
+};
+
 struct GlobalConfigRefreshReply {
 	constexpr static FileIdentifier file_identifier = 12680327;
 	Arena arena;
 	Version version;
 	RangeResultRef result;
 
-	GlobalConfigRefreshReply() {}
+	GlobalConfigRefreshReply() = default;
 	GlobalConfigRefreshReply(Arena const& arena, Version version, RangeResultRef result)
 	  : arena(arena), version(version), result(result) {}
 
@@ -162,7 +202,7 @@ struct GlobalConfigRefreshRequest {
 	Version lastKnown;
 	ReplyPromise<GlobalConfigRefreshReply> reply;
 
-	GlobalConfigRefreshRequest() {}
+	GlobalConfigRefreshRequest() = default;
 	explicit GlobalConfigRefreshRequest(Version lastKnown) : lastKnown(lastKnown) {}
 
 	bool verify() const noexcept { return true; }
@@ -178,6 +218,7 @@ struct GlobalConfigRefreshRequest {
 // information of the cluster, and handles proxied GlobalConfig requests.
 struct GrvProxyInterface {
 	constexpr static FileIdentifier file_identifier = 8743216;
+	constexpr static int kNumAdjustedEndpoints = 3;
 	enum { LocationAwareLoadBalance = 1 };
 	enum { AlwaysFresh = 1 };
 
@@ -200,6 +241,17 @@ struct GrvProxyInterface {
 	NetworkAddress address() const { return getConsistentReadVersion.getEndpoint().getPrimaryAddress(); }
 	NetworkAddressList addresses() const { return getConsistentReadVersion.getEndpoint().addresses; }
 
+	std::vector<UID> getEndpointTokens() const {
+		// Token at index 0 is the base `getConsistentReadVersion` endpoint; adjusted endpoints start at 1.
+		std::vector<UID> tokens;
+		tokens.reserve(kNumAdjustedEndpoints + 1);
+		tokens.push_back(getConsistentReadVersion.getEndpoint().token);
+		for (int i = 1; i <= kNumAdjustedEndpoints; ++i) {
+			tokens.push_back(getConsistentReadVersion.getEndpoint().getAdjustedEndpoint(i).token);
+		}
+		return tokens;
+	}
+
 	template <class Archive>
 	void serialize(Archive& ar) {
 		serializer(ar, processId, provisional, getConsistentReadVersion);
@@ -210,6 +262,10 @@ struct GrvProxyInterface {
 			    getConsistentReadVersion.getEndpoint().getAdjustedEndpoint(2));
 			refreshGlobalConfig = PublicRequestStream<struct GlobalConfigRefreshRequest>(
 			    getConsistentReadVersion.getEndpoint().getAdjustedEndpoint(3));
+			if (FLOW_KNOBS->STALE_PEER_OBSERVABILITY && g_network && g_network->global(INetwork::enFlowTransport)) {
+				FlowTransport::transport().interfaceTracker.created(
+				    getConsistentReadVersion.getEndpoint().getPrimaryAddress(), "GP", getEndpointTokens());
+			}
 		}
 	}
 
@@ -220,6 +276,11 @@ struct GrvProxyInterface {
 		streams.push_back(getHealthMetrics.getReceiver());
 		streams.push_back(refreshGlobalConfig.getReceiver());
 		FlowTransport::transport().addEndpoints(streams);
+		if (FLOW_KNOBS->STALE_PEER_OBSERVABILITY) {
+			// streams[0] is `getConsistentReadVersion` (base endpoint); streams[1..kNumAdjustedEndpoints] are adjusted
+			// endpoints.
+			ASSERT(streams.size() - 1 == kNumAdjustedEndpoints);
+		}
 	}
 };
 

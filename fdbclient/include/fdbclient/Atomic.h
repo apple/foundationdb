@@ -28,9 +28,9 @@ inline ValueRef doLittleEndianAdd(const Optional<ValueRef>& existingValueOptiona
                                   const ValueRef& otherOperand,
                                   Arena& ar) {
 	const ValueRef& existingValue = existingValueOptional.present() ? existingValueOptional.get() : StringRef();
-	if (!existingValue.size())
+	if (existingValue.empty())
 		return otherOperand;
-	if (!otherOperand.size())
+	if (otherOperand.empty())
 		return otherOperand;
 
 	uint8_t* buf = new (ar) uint8_t[otherOperand.size()];
@@ -53,7 +53,7 @@ inline ValueRef doLittleEndianAdd(const Optional<ValueRef>& existingValueOptiona
 
 inline ValueRef doAnd(const Optional<ValueRef>& existingValueOptional, const ValueRef& otherOperand, Arena& ar) {
 	const ValueRef& existingValue = existingValueOptional.present() ? existingValueOptional.get() : StringRef();
-	if (!otherOperand.size())
+	if (otherOperand.empty())
 		return otherOperand;
 
 	uint8_t* buf = new (ar) uint8_t[otherOperand.size()];
@@ -76,9 +76,9 @@ inline ValueRef doAndV2(const Optional<ValueRef>& existingValueOptional, const V
 
 inline ValueRef doOr(const Optional<ValueRef>& existingValueOptional, const ValueRef& otherOperand, Arena& ar) {
 	const ValueRef& existingValue = existingValueOptional.present() ? existingValueOptional.get() : StringRef();
-	if (!existingValue.size())
+	if (existingValue.empty())
 		return otherOperand;
-	if (!otherOperand.size())
+	if (otherOperand.empty())
 		return otherOperand;
 
 	uint8_t* buf = new (ar) uint8_t[otherOperand.size()];
@@ -94,9 +94,9 @@ inline ValueRef doOr(const Optional<ValueRef>& existingValueOptional, const Valu
 
 inline ValueRef doXor(const Optional<ValueRef>& existingValueOptional, const ValueRef& otherOperand, Arena& ar) {
 	const ValueRef& existingValue = existingValueOptional.present() ? existingValueOptional.get() : StringRef();
-	if (!existingValue.size())
+	if (existingValue.empty())
 		return otherOperand;
-	if (!otherOperand.size())
+	if (otherOperand.empty())
 		return otherOperand;
 
 	uint8_t* buf = new (ar) uint8_t[otherOperand.size()];
@@ -111,15 +111,21 @@ inline ValueRef doXor(const Optional<ValueRef>& existingValueOptional, const Val
 	return StringRef(buf, i);
 }
 
+// An append is skipped only when it would grow a non-empty value past the size limit. An empty (or absent) value
+// accepts any operand.
+inline bool appendIfFitsApplies(int existingSize, int operandSize) {
+	return existingSize == 0 || existingSize + operandSize <= CLIENT_KNOBS->VALUE_SIZE_LIMIT;
+}
+
 inline ValueRef doAppendIfFits(const Optional<ValueRef>& existingValueOptional,
                                const ValueRef& otherOperand,
                                Arena& ar) {
 	const ValueRef& existingValue = existingValueOptional.present() ? existingValueOptional.get() : StringRef();
-	if (!existingValue.size())
+	if (existingValue.empty())
 		return otherOperand;
-	if (!otherOperand.size())
+	if (otherOperand.empty())
 		return existingValue;
-	if (existingValue.size() + otherOperand.size() > CLIENT_KNOBS->VALUE_SIZE_LIMIT) {
+	if (!appendIfFitsApplies(existingValue.size(), otherOperand.size())) {
 		CODE_PROBE(true, "AppendIfFits resulted in truncation");
 		return existingValue;
 	}
@@ -138,9 +144,9 @@ inline ValueRef doAppendIfFits(const Optional<ValueRef>& existingValueOptional,
 
 inline ValueRef doMax(const Optional<ValueRef>& existingValueOptional, const ValueRef& otherOperand, Arena& ar) {
 	const ValueRef& existingValue = existingValueOptional.present() ? existingValueOptional.get() : StringRef();
-	if (!existingValue.size())
+	if (existingValue.empty())
 		return otherOperand;
-	if (!otherOperand.size())
+	if (otherOperand.empty())
 		return otherOperand;
 
 	int i, j;
@@ -181,7 +187,7 @@ inline ValueRef doByteMax(const Optional<ValueRef>& existingValueOptional, const
 }
 
 inline ValueRef doMin(const Optional<ValueRef>& existingValueOptional, const ValueRef& otherOperand, Arena& ar) {
-	if (!otherOperand.size())
+	if (otherOperand.empty())
 		return otherOperand;
 
 	const ValueRef& existingValue = existingValueOptional.present() ? existingValueOptional.get() : StringRef();
@@ -280,7 +286,7 @@ inline KeyRangeRef getVersionstampKeyRange(Arena& arena,
 	end = end.substr(0, end.size() - 3);
 	mutateString(end)[end.size() - 1] = 0;
 
-	if (pos < 0 || pos + 10 > begin.size())
+	if (pos < 0 || pos > begin.size() - 10)
 		throw client_invalid_operation();
 
 	placeVersionstamp(mutateString(begin) + pos, readVersion.map([](Version v) { return v + 1; }).orDefault(0), 0);
@@ -294,7 +300,7 @@ inline void transformVersionstampKey(StringRef& key, Version version, uint16_t t
 		throw client_invalid_operation();
 
 	int32_t pos = parseVersionstampOffset(key);
-	if (pos < 0 || pos + 10 > key.size())
+	if (pos < 0 || pos > key.size() - 4 - 10)
 		throw client_invalid_operation();
 
 	placeVersionstamp(mutateString(key) + pos, version, transactionNumber);
@@ -309,7 +315,8 @@ inline void transformVersionstampMutation(MutationRef& mutation,
 		int32_t pos = parseVersionstampOffset(mutation.*param);
 		mutation.*param = (mutation.*param).substr(0, (mutation.*param).size() - 4);
 
-		if (pos >= 0 && pos + 10 <= (mutation.*param).size()) {
+		// For compatibility with older clients, invalid offsets leave the payload unstamped.
+		if (pos >= 0 && pos <= (mutation.*param).size() - 10) {
 			placeVersionstamp(mutateString(mutation.*param) + pos, version, transactionNumber);
 		}
 	}

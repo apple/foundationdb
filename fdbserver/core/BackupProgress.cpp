@@ -19,10 +19,11 @@
  */
 
 #include <algorithm>
+#include <iterator>
 
 #include "fdbserver/core/BackupProgress.h"
 
-#include "fdbclient/NativeAPI.actor.h"
+#include "fdbclient/NativeAPI.h"
 #include "fdbclient/SystemData.h"
 #include "flow/UnitTest.h"
 
@@ -75,7 +76,7 @@ std::map<std::tuple<LogEpoch, Version, int>, std::map<Tag, Version>> BackupProgr
 
 std::map<std::tuple<LogEpoch, Version, int>, std::map<Tag, Version>>
 BackupProgress::getUnfinishedRangePartitionedBackup() {
-	return getUnfinishedBackup(tagLocalityRangeBackup);
+	return getUnfinishedBackup(tagLocalityRangePartitionedBackup);
 }
 
 std::map<std::tuple<LogEpoch, Version, int>, std::map<Tag, Version>> BackupProgress::getUnfinishedBackup(
@@ -112,10 +113,7 @@ std::map<std::tuple<LogEpoch, Version, int>, std::map<Tag, Version>> BackupProgr
 			}
 			updateTagVersions(&tagVersions, &tags, progressIt->second, info.epochEnd, adjustedBeginVersion, epoch);
 		} else {
-			auto rit = std::find_if(
-			    progress.rbegin(),
-			    progress.rend(),
-			    [epoch = epoch](const std::pair<LogEpoch, std::map<Tag, Version>>& p) { return p.first < epoch; });
+			auto rit = std::make_reverse_iterator(progressIt);
 			while (!(rit == progress.rend())) {
 				// A partial recovery can result in empty epoch that copies previous
 				// epoch's version range. In this case, we should check previous
@@ -127,8 +125,6 @@ std::map<std::tuple<LogEpoch, Version, int>, std::map<Tag, Version>> BackupProgr
 					}
 				}
 				if (savedMore > 0) {
-					// The tags are the same
-					// ASSERT(info.tags == epochTags[rit->first]);
 					updateTagVersions(&tagVersions, &tags, rit->second, info.epochEnd, adjustedBeginVersion, epoch);
 					if (tags.empty())
 						break;

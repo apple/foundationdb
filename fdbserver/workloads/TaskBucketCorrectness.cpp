@@ -60,7 +60,7 @@ struct SayHelloTaskFunc : TaskFuncBase {
 		Reference<TaskFuture> done = futureBucket->unpack(task->params[Task::reservedTaskParamKeyDone]);
 		co_await taskBucket->finish(tr, task);
 
-		if (BUGGIFY)
+		if (buggify())
 			co_await delay(10);
 
 		Key key = StringRef("Hello_" + deterministicRandom()->randomUniqueID().toString());
@@ -84,10 +84,11 @@ struct SayHelloTaskFunc : TaskFuncBase {
 
 			if (currTaskNumber < subtaskCount - 1) {
 				std::vector<Reference<TaskFuture>> vectorFuture;
-				auto new_task = makeReference<Task>(SayHelloTaskFunc::name,
-				                                    SayHelloTaskFunc::version,
-				                                    StringRef(),
-				                                    deterministicRandom()->randomInt(0, 2));
+				auto new_task =
+				    makeReference<Task>(SayHelloTaskFunc::name,
+				                        SayHelloTaskFunc::version,
+				                        StringRef(),
+				                        deterministicRandom()->randomInt(0, CLIENT_KNOBS->TASKBUCKET_MAX_PRIORITY + 1));
 				new_task->params["name"_sr] = StringRef(format("task_%d", currTaskNumber + 1));
 				new_task->params["chained"_sr] = task->params["chained"_sr];
 				new_task->params["subtaskCount"_sr] = task->params["subtaskCount"_sr];
@@ -137,8 +138,11 @@ struct SayHelloToEveryoneTaskFunc : TaskFuncBase {
 			subtaskCount = atoi(task->params["subtaskCount"_sr].toString().c_str());
 		}
 		for (int i = 0; i < subtaskCount; ++i) {
-			auto new_task = makeReference<Task>(
-			    SayHelloTaskFunc::name, SayHelloTaskFunc::version, StringRef(), deterministicRandom()->randomInt(0, 2));
+			auto new_task =
+			    makeReference<Task>(SayHelloTaskFunc::name,
+			                        SayHelloTaskFunc::version,
+			                        StringRef(),
+			                        deterministicRandom()->randomInt(0, CLIENT_KNOBS->TASKBUCKET_MAX_PRIORITY + 1));
 			new_task->params["name"_sr] = StringRef(format("task_%d", i));
 			new_task->params["chained"_sr] = task->params["chained"_sr];
 			new_task->params["subtaskCount"_sr] = task->params["subtaskCount"_sr];
@@ -193,6 +197,27 @@ struct SaidHelloTaskFunc : TaskFuncBase {
 StringRef SaidHelloTaskFunc::name = "SaidHello"_sr;
 REGISTER_TASKFUNC(SaidHelloTaskFunc);
 
+struct CancelledTaskFunc : TaskFuncBase {
+	static StringRef name;
+	static constexpr uint32_t version = 1;
+
+	StringRef getName() const override { return name; }
+	Future<Void> execute(Database cx,
+	                     Reference<TaskBucket> tb,
+	                     Reference<FutureBucket> fb,
+	                     Reference<Task> task) override {
+		return actor_cancelled();
+	}
+	Future<Void> finish(Reference<ReadYourWritesTransaction> tr,
+	                    Reference<TaskBucket> tb,
+	                    Reference<FutureBucket> fb,
+	                    Reference<Task> task) override {
+		return Void();
+	}
+};
+StringRef CancelledTaskFunc::name = "TaskBucketCorrectnessCancelled"_sr;
+REGISTER_TASKFUNC(CancelledTaskFunc);
+
 // A workload which test the correctness of TaskBucket
 struct TaskBucketCorrectnessWorkload : TestWorkload {
 	static constexpr auto NAME = "TaskBucketCorrectness";
@@ -222,27 +247,36 @@ struct TaskBucketCorrectnessWorkload : TestWorkload {
 		auto task = makeReference<Task>(SayHelloToEveryoneTaskFunc::name,
 		                                SayHelloToEveryoneTaskFunc::version,
 		                                allDone->key,
-		                                deterministicRandom()->randomInt(0, 2));
+		                                deterministicRandom()->randomInt(0, CLIENT_KNOBS->TASKBUCKET_MAX_PRIORITY + 1));
 
 		task->params["chained"_sr] = chained ? "true"_sr : "false"_sr;
 		task->params["subtaskCount"_sr] = StringRef(format("%d", subtaskCount));
 		taskBucket->addTask(tr, task);
-		auto taskDone = makeReference<Task>(
-		    SaidHelloTaskFunc::name, SaidHelloTaskFunc::version, StringRef(), deterministicRandom()->randomInt(0, 2));
+		auto taskDone =
+		    makeReference<Task>(SaidHelloTaskFunc::name,
+		                        SaidHelloTaskFunc::version,
+		                        StringRef(),
+		                        deterministicRandom()->randomInt(0, CLIENT_KNOBS->TASKBUCKET_MAX_PRIORITY + 1));
 		co_await allDone->onSetAddTask(tr, taskBucket, taskDone);
 	}
 
 	Future<Void> start(Database const& cx) override {
-		Reference<ReadYourWritesTransaction> tr(new ReadYourWritesTransaction(cx));
+		auto tr = makeReference<ReadYourWritesTransaction>(cx);
 		Subspace taskSubspace("backup-agent"_sr);
-		Reference<TaskBucket> taskBucket(new TaskBucket(taskSubspace.get("tasks"_sr)));
-		Reference<FutureBucket> futureBucket(new FutureBucket(taskSubspace.get("futures"_sr)));
+		auto taskBucket = makeReference<TaskBucket>(taskSubspace.get("tasks"_sr));
+		auto futureBucket = makeReference<FutureBucket>(taskSubspace.get("futures"_sr));
 
 		Error err;
 		try {
 			if (clientId == 0) {
 				TraceEvent("TaskBucketCorrectness").detail("ClearingDb", "...");
 				co_await taskBucket->clear(cx);
+
+				auto cancelledTask =
+				    makeReference<Task>(CancelledTaskFunc::name, CancelledTaskFunc::version, StringRef(), 0);
+				Future<bool> cancelledResult = taskBucket->doTask(cx, futureBucket, cancelledTask);
+				ASSERT(cancelledResult.isReady() && cancelledResult.isError());
+				ASSERT_EQ(cancelledResult.getError().code(), error_code_actor_cancelled);
 
 				TraceEvent("TaskBucketCorrectness").detail("AddingTasks", "...");
 				co_await runRYWTransaction(cx, [=](Reference<ReadYourWritesTransaction> tr) {

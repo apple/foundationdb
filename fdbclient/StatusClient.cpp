@@ -20,6 +20,8 @@
 
 #include "flow/flow.h"
 #include "fdbclient/CoordinationInterface.h"
+#include "fdbclient/ClusterConnectionMemoryRecord.h"
+#include "fdbclient/WellKnownEndpoints.h"
 #include "fdbclient/MonitorLeader.h"
 #include "fdbclient/ClusterInterface.h"
 #include "fdbclient/StatusClient.h"
@@ -170,8 +172,9 @@ void JSONDoc::cleanOps(json_spirit::mObject& obj) {
 						++kv;
 						obj.erase(tmp);
 					}
-				} else // For others just move the value to replace the operator object
+				} else { // For others just move the value to replace the operator object
 					kv->second = o.at(op);
+				}
 				// Don't advance kv because the new value could also be an operator
 				continue;
 			} else {
@@ -200,7 +203,7 @@ void JSONDoc::mergeValueInto(json_spirit::mValue& dst, const json_spirit::mValue
 	}
 
 	// Do nothing if d is already an error
-	if (dst.type() == json_spirit::obj_type && dst.get_obj().count("ERROR"))
+	if (dst.type() == json_spirit::obj_type && dst.get_obj().contains("ERROR"))
 		return;
 
 	if (dst.type() != src.type()) {
@@ -304,25 +307,13 @@ void JSONDoc::mergeValueInto(json_spirit::mValue& dst, const json_spirit::mValue
 // Will not throw, will just return non-present Optional if error
 AsyncResult<Optional<StatusObject>> clientCoordinatorsStatusFetcher(Reference<IClusterConnectionRecord> connRecord,
                                                                     bool* quorum_reachable,
-                                                                    int* coordinatorsFaultTolerance) {
+                                                                    int* coordinatorsFaultTolerance,
+                                                                    double statusDeadline) {
 	try {
 		ClientCoordinators coord(connRecord);
 		StatusObject statusObj;
 
-		std::vector<Future<Optional<LeaderInfo>>> leaderServers;
-		leaderServers.reserve(coord.clientLeaderServers.size());
-		for (int i = 0; i < coord.clientLeaderServers.size(); i++) {
-			if (coord.clientLeaderServers[i].hostname.present()) {
-				leaderServers.push_back(retryGetReplyFromHostname(GetLeaderRequest(coord.clusterKey, UID()),
-				                                                  coord.clientLeaderServers[i].hostname.get(),
-				                                                  WLTOKEN_CLIENTLEADERREG_GETLEADER,
-				                                                  TaskPriority::CoordinationReply));
-			} else {
-				leaderServers.push_back(retryBrokenPromise(coord.clientLeaderServers[i].getLeader,
-				                                           GetLeaderRequest(coord.clusterKey, UID()),
-				                                           TaskPriority::CoordinationReply));
-			}
-		}
+		std::vector<Future<Optional<LeaderInfo>>> leaderServers = coord.getLeaderReplies();
 
 		std::vector<Future<ProtocolInfoReply>> coordProtocols;
 		coordProtocols.reserve(coord.clientLeaderServers.size());
@@ -337,9 +328,9 @@ AsyncResult<Optional<StatusObject>> clientCoordinatorsStatusFetcher(Reference<IC
 			}
 		}
 
-		co_await (smartQuorum(leaderServers, leaderServers.size() / 2 + 1, 1.5) &&
-		              smartQuorum(coordProtocols, coordProtocols.size() / 2 + 1, 1.5) ||
-		          delay(2.0));
+		co_await ((smartQuorum(leaderServers, leaderServers.size() / 2 + 1, 1.5) &&
+		           smartQuorum(coordProtocols, coordProtocols.size() / 2 + 1, 1.5)) ||
+		          delay(std::min(2.0, std::max(0.0, statusDeadline - now()))));
 
 		statusObj["quorum_reachable"] = *quorum_reachable =
 		    quorum(leaderServers, leaderServers.size() / 2 + 1).isReady();
@@ -368,7 +359,10 @@ AsyncResult<Optional<StatusObject>> clientCoordinatorsStatusFetcher(Reference<IC
 
 		*coordinatorsFaultTolerance = (leaderServers.size() - 1) / 2 - coordinatorsUnavailable;
 		co_return statusObj;
-	} catch (Error&) {
+	} catch (Error& e) {
+		if (e.code() == error_code_actor_cancelled) {
+			throw;
+		}
 		*quorum_reachable = false;
 		co_return Optional<StatusObject>();
 	}
@@ -379,11 +373,12 @@ AsyncResult<Optional<StatusObject>> clientCoordinatorsStatusFetcher(Reference<IC
 AsyncResult<StatusObject> clientStatusFetcher(Reference<IClusterConnectionRecord> connRecord,
                                               StatusArray* messages,
                                               bool* quorum_reachable,
-                                              int* coordinatorsFaultTolerance) {
+                                              int* coordinatorsFaultTolerance,
+                                              double statusDeadline) {
 	StatusObject statusObj;
 
-	Optional<StatusObject> coordsStatusObj =
-	    co_await clientCoordinatorsStatusFetcher(connRecord, quorum_reachable, coordinatorsFaultTolerance);
+	Optional<StatusObject> coordsStatusObj = co_await clientCoordinatorsStatusFetcher(
+	    connRecord, quorum_reachable, coordinatorsFaultTolerance, statusDeadline);
 	bool contentsUpToDate = co_await connRecord->upToDate();
 
 	if (coordsStatusObj.present()) {
@@ -391,9 +386,10 @@ AsyncResult<StatusObject> clientStatusFetcher(Reference<IClusterConnectionRecord
 		if (!*quorum_reachable)
 			messages->push_back(
 			    makeMessage(MessageType::QUORUM_NOT_REACHABLE, "Unable to reach a quorum of coordinators."));
-	} else
+	} else {
 		messages->push_back(
 		    makeMessage(MessageType::STATUS_INCOMPLETE_COORDINATORS, "Could not fetch coordinator info."));
+	}
 
 	StatusObject statusObjClusterFile;
 	statusObjClusterFile["path"] = connRecord->getLocation();
@@ -434,18 +430,19 @@ AsyncResult<Optional<StatusObject>> clusterStatusFetcher(ClusterInterface cI,
 	if (res.index() == 0) {
 		ErrorOr<StatusReply> result = std::get<0>(std::move(res));
 		if (result.isError()) {
-			if (result.getError().code() == error_code_request_maybe_delivered)
+			if (result.getError().code() == error_code_request_maybe_delivered) {
 				messages->push_back(makeMessage(MessageType::UNREACHABLE_CLUSTER_CONTROLLER,
 				                                ("Unable to communicate with the cluster controller at " +
 				                                 cI.address().toString() + " to get status.")
 				                                    .c_str()));
-			else if (result.getError().code() == error_code_server_overloaded)
+			} else if (result.getError().code() == error_code_server_overloaded) {
 				messages->push_back(makeMessage(MessageType::SERVER_OVERLOADED,
 				                                "The cluster controller is currently processing too many "
 				                                "status requests and is unable to respond"));
-			else
+			} else {
 				messages->push_back(
 				    makeMessage(MessageType::STATUS_INCOMPLETE_ERROR, "Cluster encountered an error fetching status."));
+			}
 		} else {
 			oStatusObj = result.get().statusObj;
 		}
@@ -456,6 +453,46 @@ AsyncResult<Optional<StatusObject>> clusterStatusFetcher(ClusterInterface cI,
 	}
 
 	co_return oStatusObj;
+}
+
+TEST_CASE("/fdbclient/status/clientCoordinatorTimeoutBudget") {
+	auto connRecord = makeReference<ClusterConnectionMemoryRecord>(ClusterConnectionString("test:test@127.0.0.1:1"));
+	bool quorumReachable = false;
+	int coordinatorsFaultTolerance = 0;
+	double timeout = 0.2;
+	double startTime = now();
+
+	Optional<StatusObject> status = co_await clientCoordinatorsStatusFetcher(
+	    connRecord, &quorumReachable, &coordinatorsFaultTolerance, startTime + timeout);
+
+	double elapsed = now() - startTime;
+	ASSERT(status.present());
+	ASSERT(!quorumReachable);
+	// Account for timer equivalence and native descheduling separately.
+	ASSERT_GE(elapsed + INetwork::TIME_EPS, timeout);
+	ASSERT_LT(elapsed, timeout + (g_network->isSimulated() ? 0.05 : 1.0));
+	co_return;
+}
+
+TEST_CASE("/fdbclient/status/overallTimeoutBudget") {
+	ClusterInterface clusterInterface;
+	StatusArray messages;
+	double overallTimeout = 0.2;
+	double coordinatorProbeDuration = 0.1;
+	double startTime = now();
+	double statusDeadline = startTime + overallTimeout;
+
+	co_await delay(coordinatorProbeDuration);
+	Optional<StatusObject> status =
+	    co_await clusterStatusFetcher(clusterInterface, &messages, "", std::max(0.0, statusDeadline - now()));
+
+	double elapsed = now() - startTime;
+	ASSERT(!status.present());
+	ASSERT_EQ(messages.size(), 1);
+	ASSERT_EQ(messages.front().get_obj().at("name").get_str(), "status_incomplete_timeout");
+	ASSERT_GE(elapsed + INetwork::TIME_EPS, overallTimeout);
+	ASSERT_LT(elapsed, overallTimeout + (g_network->isSimulated() ? 0.05 : 1.0));
+	co_return;
 }
 
 // Create and return a database_status section.
@@ -478,7 +515,7 @@ StatusObject getClientDatabaseStatus(StatusObjectReader client, StatusObjectRead
 			// OK to throw if processes doesn't exist, can't have an available database without processes
 			for (auto p : cluster.at("processes").get_obj()) {
 				StatusObjectReader proc(p.second);
-				if (proc.has("messages") && proc.last().get_array().size()) {
+				if (proc.has("messages") && !proc.last().get_array().empty()) {
 					procMessagesPresent = true;
 					break;
 				}
@@ -526,8 +563,8 @@ AsyncResult<StatusObject> statusFetcherImpl(Reference<IClusterConnectionRecord> 
 	try {
 		int64_t clientTime = g_network->timer();
 
-		statusObjClient =
-		    co_await clientStatusFetcher(connRecord, &clientMessages, &quorum_reachable, &coordinatorsFaultTolerance);
+		statusObjClient = co_await clientStatusFetcher(
+		    connRecord, &clientMessages, &quorum_reachable, &coordinatorsFaultTolerance, statusDeadline);
 
 		if (clientTime != -1)
 			statusObjClient["timestamp"] = clientTime;
@@ -588,6 +625,9 @@ AsyncResult<StatusObject> statusFetcherImpl(Reference<IClusterConnectionRecord> 
 
 			statusObj["cluster"] = statusObjCluster;
 		} catch (Error& e) {
+			if (e.code() == error_code_actor_cancelled) {
+				throw;
+			}
 			TraceEvent(e.code() == error_code_all_alternatives_failed ? SevInfo : SevError, "ClusterStatusFetchError")
 			    .error(e);
 			// Set client.messages to an array of one message

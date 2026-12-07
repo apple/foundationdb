@@ -23,10 +23,13 @@
 #include <string>
 #include <vector>
 
+#include "fdbclient/AuditUtils.h"
 #include "fdbclient/BulkDumping.h"
+#include "fdbclient/WellKnownEndpoints.h"
 #include "fdbclient/BulkLoading.h"
 #include "fdbclient/GenericManagementAPI.h"
 #include "fdbclient/KeyRangeMap.h"
+#include "fdbclient/IClientApi.h"
 #include "fdbclient/RangeLock.h"
 #include "flow/Error.h"
 #include "fmt/format.h"
@@ -36,10 +39,11 @@
 #include "fdbclient/FDBOptions.g.h"
 #include "fdbclient/FDBTypes.h"
 #include "fdbclient/ReadYourWrites.h"
+#include "fdbclient/RunRYWTransaction.h"
 #include "fdbclient/ManagementAPI.h"
 
 #include "fdbclient/SystemData.h"
-#include "fdbclient/NativeAPI.actor.h"
+#include "fdbclient/NativeAPI.h"
 #include "fdbclient/CoordinationInterface.h"
 #include "fdbclient/DatabaseContext.h"
 #include "fdbrpc/simulator.h"
@@ -48,7 +52,6 @@
 #include "flow/UnitTest.h"
 #include "fdbrpc/ReplicationPolicy.h"
 #include "fdbrpc/Replication.h"
-#include "fdbclient/Schemas.h"
 #include "fdbrpc/SimulatorProcessInfo.h"
 
 #include "flow/CoroUtils.h"
@@ -184,6 +187,24 @@ std::map<std::string, std::string> configForToken(std::string const& mode) {
 			out[p + key] = format("%d", type);
 		}
 
+		if (key == DatabaseConfiguration::SHARD_METADATA_FORMAT_KEY) {
+			if (value != DatabaseConfiguration::SHARD_METADATA_FORMAT_ORIGINAL &&
+			    value != DatabaseConfiguration::SHARD_METADATA_FORMAT_ENCODED) {
+				printf("Error: shard_metadata_format must be `original' or `encoded'.\n");
+				return out;
+			}
+			out[p + key] = value;
+		}
+
+		if (key == DatabaseConfiguration::SHARD_METADATA_MIGRATION_KEY) {
+			if (value != DatabaseConfiguration::SHARD_METADATA_MIGRATION_ENABLED &&
+			    value != DatabaseConfiguration::SHARD_METADATA_MIGRATION_DISABLED) {
+				printf("Error: shard_metadata_migration must be `enabled' or `disabled'.\n");
+				return out;
+			}
+			out[p + key] = value;
+		}
+
 		if (key == "exclude") {
 			int p = 0;
 			while (p < value.size()) {
@@ -304,8 +325,9 @@ std::map<std::string, std::string> configForToken(std::string const& mode) {
 		storagePolicy = makeReference<PolicyAcross>(2, "data_hall", makeReference<PolicyOne>());
 		tLogPolicy = makeReference<PolicyAcross>(
 		    2, "data_hall", makeReference<PolicyAcross>(2, "zoneid", makeReference<PolicyOne>()));
-	} else
+	} else {
 		redundancySpecified = false;
+	}
 	if (redundancySpecified) {
 		out[p + "storage_replicas"] = redundancy;
 		out[p + "log_replicas"] = log_replicas;
@@ -345,8 +367,9 @@ std::map<std::string, std::string> configForToken(std::string const& mode) {
 		remote_log_replicas = "4";
 		remoteTLogPolicy = makeReference<PolicyAcross>(
 		    2, "data_hall", makeReference<PolicyAcross>(2, "zoneid", makeReference<PolicyOne>()));
-	} else
+	} else {
 		remoteRedundancySpecified = false;
+	}
 	if (remoteRedundancySpecified) {
 		out[p + "remote_log_replicas"] = remote_log_replicas;
 
@@ -479,30 +502,30 @@ Future<Void> enableBackupWorker(Database cx) {
 	}
 }
 
-Future<Void> enableRangeBackupWorker(Database cx) {
+Future<Void> enableRangePartitionedBackupWorker(Database cx) {
 	DatabaseConfiguration configuration = co_await getDatabaseConfiguration(cx);
-	if (configuration.rangeBackupWorkerEnabled) {
-		TraceEvent("RangeBackupWorkerAlreadyEnabled");
+	if (configuration.rangePartitionedBackupWorkerEnabled) {
+		TraceEvent("RangePartitionedBWAlreadyEnabled");
 		co_return;
 	}
 	ConfigurationResult res =
-	    co_await ManagementAPI::changeConfig(cx.getReference(), "range_backup_worker_enabled:=1", true);
+	    co_await ManagementAPI::changeConfig(cx.getReference(), "range_partitioned_backup_worker_enabled:=1", true);
 	if (res != ConfigurationResult::SUCCESS) {
-		TraceEvent("RangeBackupWorkerEnableFailed").detail("Result", res);
+		TraceEvent("RangePartitionedBWEnableFailed").detail("Result", res);
 		throw operation_failed();
 	}
 }
 
-Future<Void> disableRangeBackupWorker(Database cx) {
+Future<Void> disableRangePartitionedBackupWorker(Database cx) {
 	DatabaseConfiguration configuration = co_await getDatabaseConfiguration(cx);
-	if (!configuration.rangeBackupWorkerEnabled) {
-		TraceEvent("RangeBackupWorkerAlreadyDisabled");
+	if (!configuration.rangePartitionedBackupWorkerEnabled) {
+		TraceEvent("RangePartitionedBWAlreadyDisabled");
 		co_return;
 	}
 	ConfigurationResult res =
-	    co_await ManagementAPI::changeConfig(cx.getReference(), "range_backup_worker_enabled:=0", true);
+	    co_await ManagementAPI::changeConfig(cx.getReference(), "range_partitioned_backup_worker_enabled:=0", true);
 	if (res != ConfigurationResult::SUCCESS) {
-		TraceEvent("RangeBackupWorkerDisableFailed").detail("Result", res);
+		TraceEvent("RangePartitionedBWDisableFailed").detail("Result", res);
 		throw operation_failed();
 	}
 }
@@ -575,8 +598,9 @@ ConfigureAutoResult parseConfig(StatusObject const& status) {
 	} else if (result.old_replication == "three_data_hall_fallback") {
 		storage_replication = 2;
 		log_replication = 4;
-	} else
+	} else {
 		return ConfigureAutoResult();
+	}
 
 	StatusObjectReader machinesMap;
 	if (!statusObjCluster.get("machines", machinesMap))
@@ -803,24 +827,20 @@ ConfigureAutoResult parseConfig(StatusObject const& status) {
 	return result;
 }
 
-Future<std::vector<ProcessData>> getWorkers(Transaction* tr) {
-	Future<RangeResult> processClasses = tr->getRange(processClassKeys, CLIENT_KNOBS->TOO_MANY);
-	Future<RangeResult> processData = tr->getRange(workerListKeys, CLIENT_KNOBS->TOO_MANY);
-
-	co_await (success(processClasses) && success(processData));
-	ASSERT(!processClasses.get().more && processClasses.get().size() < CLIENT_KNOBS->TOO_MANY);
-	ASSERT(!processData.get().more && processData.get().size() < CLIENT_KNOBS->TOO_MANY);
+std::vector<ProcessData> ManagementAPI::decodeWorkers(const RangeResult& processClasses,
+                                                      const RangeResult& processData) {
+	ASSERT(!processClasses.more && processClasses.size() < CLIENT_KNOBS->TOO_MANY);
+	ASSERT(!processData.more && processData.size() < CLIENT_KNOBS->TOO_MANY);
 
 	std::map<Optional<Standalone<StringRef>>, ProcessClass> id_class;
-	for (int i = 0; i < processClasses.get().size(); i++) {
-		id_class[decodeProcessClassKey(processClasses.get()[i].key)] =
-		    decodeProcessClassValue(processClasses.get()[i].value);
+	for (int i = 0; i < processClasses.size(); i++) {
+		id_class[decodeProcessClassKey(processClasses[i].key)] = decodeProcessClassValue(processClasses[i].value);
 	}
 
 	std::vector<ProcessData> results;
 
-	for (int i = 0; i < processData.get().size(); i++) {
-		ProcessData data = decodeWorkerListValue(processData.get()[i].value);
+	for (int i = 0; i < processData.size(); i++) {
+		ProcessData data = decodeWorkerListValue(processData[i].value);
 		ProcessClass processClass = id_class[data.locality.processId()];
 
 		if (processClass.classSource() == ProcessClass::DBSource ||
@@ -831,7 +851,15 @@ Future<std::vector<ProcessData>> getWorkers(Transaction* tr) {
 			results.push_back(data);
 	}
 
-	co_return results;
+	return results;
+}
+
+Future<std::vector<ProcessData>> getWorkers(Transaction* tr) {
+	Future<RangeResult> processClasses = tr->getRange(processClassKeys, CLIENT_KNOBS->TOO_MANY);
+	Future<RangeResult> processData = tr->getRange(workerListKeys, CLIENT_KNOBS->TOO_MANY);
+
+	co_await (success(processClasses) && success(processData));
+	co_return ManagementAPI::decodeWorkers(processClasses.get(), processData.get());
 }
 
 Future<std::vector<ProcessData>> getWorkers(Database cx) {
@@ -980,7 +1008,7 @@ Future<Optional<CoordinatorsResult>> changeQuorumChecker(Transaction* tr,
 	std::sort(old.coords.begin(), old.coords.end());
 	if (conn->hostnames == old.hostnames && conn->coords == old.coords && old.clusterKeyName() == newName) {
 		connectionStrings.clear();
-		if (BUGGIFY_WITH_PROB(0.1)) {
+		if (buggify(0.1)) {
 			// Introduce a random delay in simulation to allow processes to be
 			// killed before previousCoordinatorKeys has been reset. This helps
 			// exercise coordinator change edge cases around key cleanup.
@@ -1028,19 +1056,7 @@ Future<Optional<CoordinatorsResult>> changeQuorumChecker(Transaction* tr,
 	std::vector<Future<Optional<LeaderInfo>>> leaderServers;
 	ClientCoordinators coord(makeReference<ClusterConnectionMemoryRecord>(*conn));
 
-	leaderServers.reserve(coord.clientLeaderServers.size());
-	for (int i = 0; i < coord.clientLeaderServers.size(); i++) {
-		if (coord.clientLeaderServers[i].hostname.present()) {
-			leaderServers.push_back(retryGetReplyFromHostname(GetLeaderRequest(coord.clusterKey, UID()),
-			                                                  coord.clientLeaderServers[i].hostname.get(),
-			                                                  WLTOKEN_CLIENTLEADERREG_GETLEADER,
-			                                                  TaskPriority::CoordinationReply));
-		} else {
-			leaderServers.push_back(retryBrokenPromise(coord.clientLeaderServers[i].getLeader,
-			                                           GetLeaderRequest(coord.clusterKey, UID()),
-			                                           TaskPriority::CoordinationReply));
-		}
-	}
+	leaderServers = coord.getLeaderReplies();
 
 	auto leaderServersResult = co_await timeout(waitForAll(leaderServers), 5.0);
 	if (!leaderServersResult.present()) {
@@ -1076,12 +1092,11 @@ Future<CoordinatorsResult> changeQuorum(Database cx, Reference<IQuorumChange> ch
 			std::vector<NetworkAddress> oldCoordinators = co_await oldClusterConnectionString.tryResolveHostnames();
 			CoordinatorsResult result = CoordinatorsResult::SUCCESS;
 			if (desiredCoordinators.empty()) {
-				std::vector<NetworkAddress> _desiredCoordinators = co_await change->getDesiredCoordinators(
+				desiredCoordinators = co_await change->getDesiredCoordinators(
 				    &tr,
 				    oldCoordinators,
 				    makeReference<ClusterConnectionMemoryRecord>(oldClusterConnectionString),
 				    result);
-				desiredCoordinators = _desiredCoordinators;
 			}
 
 			if (result == CoordinatorsResult::NOT_ENOUGH_MACHINES && notEnoughMachineResults < 1) {
@@ -1141,10 +1156,11 @@ Future<CoordinatorsResult> changeQuorum(Database cx, Reference<IQuorumChange> ch
 				}
 			}
 			leaderServers.reserve(coord.clientLeaderServers.size());
-			for (int i = 0; i < coord.clientLeaderServers.size(); i++)
+			for (int i = 0; i < coord.clientLeaderServers.size(); i++) {
 				leaderServers.push_back(retryBrokenPromise(coord.clientLeaderServers[i].getLeader,
 				                                           GetLeaderRequest(coord.clusterKey, UID()),
 				                                           TaskPriority::CoordinationReply));
+			}
 			auto leaderServersResult = co_await timeout(waitForAll(leaderServers), 5.0);
 			if (!leaderServersResult.present()) {
 				co_return CoordinatorsResult::COORDINATOR_UNREACHABLE;
@@ -1233,20 +1249,7 @@ struct AutoQuorumChange final : IQuorumChange {
 
 		// Check availability
 		ClientCoordinators coord(ccr);
-		std::vector<Future<Optional<LeaderInfo>>> leaderServers;
-		leaderServers.reserve(coord.clientLeaderServers.size());
-		for (int i = 0; i < coord.clientLeaderServers.size(); i++) {
-			if (coord.clientLeaderServers[i].hostname.present()) {
-				leaderServers.push_back(retryGetReplyFromHostname(GetLeaderRequest(coord.clusterKey, UID()),
-				                                                  coord.clientLeaderServers[i].hostname.get(),
-				                                                  WLTOKEN_CLIENTLEADERREG_GETLEADER,
-				                                                  TaskPriority::CoordinationReply));
-			} else {
-				leaderServers.push_back(retryBrokenPromise(coord.clientLeaderServers[i].getLeader,
-				                                           GetLeaderRequest(coord.clusterKey, UID()),
-				                                           TaskPriority::CoordinationReply));
-			}
-		}
+		std::vector<Future<Optional<LeaderInfo>>> leaderServers = coord.getLeaderReplies();
 		Optional<std::vector<Optional<LeaderInfo>>> results =
 		    co_await timeout(getAll(leaderServers), CLIENT_KNOBS->IS_ACCEPTABLE_DELAY);
 		if (!results.present()) {
@@ -1276,8 +1279,7 @@ struct AutoQuorumChange final : IQuorumChange {
 		std::vector<AddressExclusion> excl = co_await getAllExcludedServers(tr);
 		std::set<AddressExclusion> excluded(excl.begin(), excl.end());
 
-		std::vector<ProcessData> _workers = co_await getWorkers(tr);
-		std::vector<ProcessData> workers = _workers;
+		std::vector<ProcessData> workers = co_await getWorkers(tr);
 
 		std::map<NetworkAddress, LocalityData> addr_locality;
 		for (const auto& w : workers)
@@ -1419,6 +1421,38 @@ Reference<IQuorumChange> autoQuorumChange(int desired) {
 	return makeReference<AutoQuorumChange>(desired);
 }
 
+Future<std::vector<std::string>> getManagementApiSpecialKeyValues(Reference<IDatabase> db,
+                                                                  KeyRange range,
+                                                                  const char* errorEvent) {
+	Reference<ITransaction> tr = db->createTransaction();
+	while (true) {
+		tr->setOption(FDBTransactionOptions::READ_LOCK_AWARE);
+		Error err;
+		try {
+			ThreadFuture<RangeResult> resultFuture = tr->getRange(range, CLIENT_KNOBS->TOO_MANY);
+			RangeResult result = co_await safeThreadFutureToFuture(resultFuture);
+			ASSERT(!result.more && result.size() < CLIENT_KNOBS->TOO_MANY);
+
+			std::vector<std::string> values;
+			values.reserve(result.size());
+			for (const auto& entry : result) {
+				values.push_back(entry.key.removePrefix(range.begin).toString());
+			}
+			co_return values;
+		} catch (Error& e) {
+			if (e.code() == error_code_actor_cancelled) {
+				throw;
+			}
+			err = e;
+		}
+
+		if (errorEvent != nullptr) {
+			TraceEvent(SevWarn, errorEvent).error(err);
+		}
+		co_await safeThreadFutureToFuture(tr->onError(err));
+	}
+}
+
 Future<Void> excludeServers(Transaction* tr, std::vector<AddressExclusion> servers, bool failed) {
 	tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
 	tr->setOption(FDBTransactionOptions::PRIORITY_SYSTEM_IMMEDIATE);
@@ -1454,32 +1488,28 @@ Future<Void> excludeServers(Transaction* tr, std::vector<AddressExclusion> serve
 
 Future<Void> excludeServers(Database cx, std::vector<AddressExclusion> servers, bool failed) {
 	if (cx->apiVersionAtLeast(700)) {
-		ReadYourWritesTransaction ryw(cx);
-		while (true) {
-			Error err;
-			try {
-				ryw.setOption(FDBTransactionOptions::RAW_ACCESS);
-				ryw.setOption(FDBTransactionOptions::SPECIAL_KEY_SPACE_ENABLE_WRITES);
-				ryw.set(
-				    SpecialKeySpace::getManagementApiCommandOptionSpecialKey(failed ? "failed" : "excluded", "force"),
-				    ValueRef());
-				for (auto& s : servers) {
-					Key addr = failed
-					               ? SpecialKeySpace::getManagementApiCommandPrefix("failed").withSuffix(s.toString())
-					               : SpecialKeySpace::getManagementApiCommandPrefix("exclude").withSuffix(s.toString());
-					ryw.set(addr, ValueRef());
-				}
-				TraceEvent("ExcludeServersSpecialKeySpaceCommit")
-				    .detail("Servers", describe(servers))
-				    .detail("ExcludeFailed", failed);
-				co_await ryw.commit();
-				co_return;
-			} catch (Error& e) {
-				err = e;
-			}
-			TraceEvent("ExcludeServersError").errorUnsuppressed(err);
-			co_await ryw.onError(err);
-		}
+		co_await runRYWTransactionVoid(
+		    cx,
+		    [&servers, failed](Reference<ReadYourWritesTransaction> ryw) -> Future<Void> {
+			    ryw->setOption(FDBTransactionOptions::RAW_ACCESS);
+			    ryw->setOption(FDBTransactionOptions::SPECIAL_KEY_SPACE_ENABLE_WRITES);
+			    ryw->set(
+			        SpecialKeySpace::getManagementApiCommandOptionSpecialKey(failed ? "failed" : "excluded", "force"),
+			        ValueRef());
+			    for (const auto& server : servers) {
+				    Key address =
+				        failed
+				            ? SpecialKeySpace::getManagementApiCommandPrefix("failed").withSuffix(server.toString())
+				            : SpecialKeySpace::getManagementApiCommandPrefix("exclude").withSuffix(server.toString());
+				    ryw->set(address, ValueRef());
+			    }
+			    TraceEvent("ExcludeServersSpecialKeySpaceCommit")
+			        .detail("Servers", describe(servers))
+			        .detail("ExcludeFailed", failed);
+			    return Void();
+		    },
+		    "ExcludeServersError");
+		co_return;
 	} else {
 		Transaction tr(cx);
 		while (true) {
@@ -1533,33 +1563,28 @@ Future<Void> excludeLocalities(Transaction* tr, std::unordered_set<std::string> 
 // excludes localities by setting the keys.
 Future<Void> excludeLocalities(Database cx, std::unordered_set<std::string> localities, bool failed) {
 	if (cx->apiVersionAtLeast(700)) {
-		ReadYourWritesTransaction ryw(cx);
-		while (true) {
-			Error err;
-			try {
-				ryw.setOption(FDBTransactionOptions::RAW_ACCESS);
-				ryw.setOption(FDBTransactionOptions::SPECIAL_KEY_SPACE_ENABLE_WRITES);
-				ryw.set(SpecialKeySpace::getManagementApiCommandOptionSpecialKey(
-				            failed ? "failed_locality" : "excluded_locality", "force"),
-				        ValueRef());
-				for (const auto& l : localities) {
-					Key addr = failed
-					               ? SpecialKeySpace::getManagementApiCommandPrefix("failedlocality").withSuffix(l)
-					               : SpecialKeySpace::getManagementApiCommandPrefix("excludedlocality").withSuffix(l);
-					ryw.set(addr, ValueRef());
-				}
-				TraceEvent("ExcludeLocalitiesSpecialKeySpaceCommit")
-				    .detail("Localities", describe(localities))
-				    .detail("ExcludeFailed", failed);
-
-				co_await ryw.commit();
-				co_return;
-			} catch (Error& e) {
-				err = e;
-			}
-			TraceEvent("ExcludeLocalitiesError").errorUnsuppressed(err);
-			co_await ryw.onError(err);
-		}
+		co_await runRYWTransactionVoid(
+		    cx,
+		    [&localities, failed](Reference<ReadYourWritesTransaction> ryw) -> Future<Void> {
+			    ryw->setOption(FDBTransactionOptions::RAW_ACCESS);
+			    ryw->setOption(FDBTransactionOptions::SPECIAL_KEY_SPACE_ENABLE_WRITES);
+			    ryw->set(SpecialKeySpace::getManagementApiCommandOptionSpecialKey(
+			                 failed ? "failed_locality" : "excluded_locality", "force"),
+			             ValueRef());
+			    for (const auto& locality : localities) {
+				    Key address =
+				        failed
+				            ? SpecialKeySpace::getManagementApiCommandPrefix("failedlocality").withSuffix(locality)
+				            : SpecialKeySpace::getManagementApiCommandPrefix("excludedlocality").withSuffix(locality);
+				    ryw->set(address, ValueRef());
+			    }
+			    TraceEvent("ExcludeLocalitiesSpecialKeySpaceCommit")
+			        .detail("Localities", describe(localities))
+			        .detail("ExcludeFailed", failed);
+			    return Void();
+		    },
+		    "ExcludeLocalitiesError");
+		co_return;
 	} else {
 		Transaction tr(cx);
 		while (true) {
@@ -1580,46 +1605,35 @@ Future<Void> excludeLocalities(Database cx, std::unordered_set<std::string> loca
 Future<Void> includeServers(Database cx, std::vector<AddressExclusion> servers, bool failed) {
 	std::string versionKey = deterministicRandom()->randomUniqueID().toString();
 	if (cx->apiVersionAtLeast(700)) {
-		ReadYourWritesTransaction ryw(cx);
-		while (true) {
-			Error err;
-			try {
-				ryw.setOption(FDBTransactionOptions::RAW_ACCESS);
-				ryw.setOption(FDBTransactionOptions::SPECIAL_KEY_SPACE_ENABLE_WRITES);
-				for (auto& s : servers) {
-					if (!s.isValid()) {
-						if (failed) {
-							ryw.clear(SpecialKeySpace::getManagementApiCommandRange("failed"));
-						} else {
-							ryw.clear(SpecialKeySpace::getManagementApiCommandRange("exclude"));
-						}
-					} else {
-						Key addr =
-						    failed ? SpecialKeySpace::getManagementApiCommandPrefix("failed").withSuffix(s.toString())
-						           : SpecialKeySpace::getManagementApiCommandPrefix("exclude").withSuffix(s.toString());
-						ryw.clear(addr);
-						// Eliminate both any ip-level exclusion (1.2.3.4) and any
-						// port-level exclusions (1.2.3.4:5)
-						// The range ['IP', 'IP;'] was originally deleted. ';' is
-						// char(':' + 1). This does not work, as other for all
-						// x between 0 and 9, 'IPx' will also be in this range.
-						//
-						// This is why we now make two clears: first only of the ip
-						// address, the second will delete all ports.
-						if (s.isWholeMachine())
-							ryw.clear(KeyRangeRef(addr.withSuffix(":"_sr), addr.withSuffix(";"_sr)));
-					}
-				}
-				TraceEvent("IncludeServersCommit").detail("Servers", describe(servers)).detail("Failed", failed);
-
-				co_await ryw.commit();
-				co_return;
-			} catch (Error& e) {
-				err = e;
-			}
-			TraceEvent("IncludeServersError").errorUnsuppressed(err);
-			co_await ryw.onError(err);
-		}
+		co_await runRYWTransactionVoid(
+		    cx,
+		    [&servers, failed](Reference<ReadYourWritesTransaction> ryw) -> Future<Void> {
+			    ryw->setOption(FDBTransactionOptions::RAW_ACCESS);
+			    ryw->setOption(FDBTransactionOptions::SPECIAL_KEY_SPACE_ENABLE_WRITES);
+			    for (const auto& server : servers) {
+				    if (!server.isValid()) {
+					    ryw->clear(SpecialKeySpace::getManagementApiCommandRange(failed ? "failed" : "exclude"));
+				    } else {
+					    Key address =
+					        failed
+					            ? SpecialKeySpace::getManagementApiCommandPrefix("failed").withSuffix(server.toString())
+					            : SpecialKeySpace::getManagementApiCommandPrefix("exclude").withSuffix(
+					                  server.toString());
+					    ryw->clear(address);
+					    // Eliminate both any ip-level exclusion (1.2.3.4) and any
+					    // port-level exclusions (1.2.3.4:5). Clearing ['IP', 'IP;']
+					    // would also include 'IPx', so clear the IP and port range
+					    // separately.
+					    if (server.isWholeMachine()) {
+						    ryw->clear(KeyRangeRef(address.withSuffix(":"_sr), address.withSuffix(";"_sr)));
+					    }
+				    }
+			    }
+			    TraceEvent("IncludeServersCommit").detail("Servers", describe(servers)).detail("Failed", failed);
+			    return Void();
+		    },
+		    "IncludeServersError");
+		co_return;
 	} else {
 		Transaction tr(cx);
 		while (true) {
@@ -1687,39 +1701,32 @@ Future<Void> includeServers(Database cx, std::vector<AddressExclusion> servers, 
 Future<Void> includeLocalities(Database cx, std::vector<std::string> localities, bool failed, bool includeAll) {
 	std::string versionKey = deterministicRandom()->randomUniqueID().toString();
 	if (cx->apiVersionAtLeast(700)) {
-		ReadYourWritesTransaction ryw(cx);
-		while (true) {
-			Error err;
-			try {
-				ryw.setOption(FDBTransactionOptions::RAW_ACCESS);
-				ryw.setOption(FDBTransactionOptions::SPECIAL_KEY_SPACE_ENABLE_WRITES);
-				if (includeAll) {
-					if (failed) {
-						ryw.clear(SpecialKeySpace::getManagementApiCommandRange("failedlocality"));
-					} else {
-						ryw.clear(SpecialKeySpace::getManagementApiCommandRange("excludedlocality"));
-					}
-				} else {
-					for (const auto& l : localities) {
-						Key locality =
-						    failed ? SpecialKeySpace::getManagementApiCommandPrefix("failedlocality").withSuffix(l)
-						           : SpecialKeySpace::getManagementApiCommandPrefix("excludedlocality").withSuffix(l);
-						ryw.clear(locality);
-					}
-				}
-				TraceEvent("IncludeLocalitiesCommit")
-				    .detail("Localities", describe(localities))
-				    .detail("Failed", failed)
-				    .detail("IncludeAll", includeAll);
-
-				co_await ryw.commit();
-				co_return;
-			} catch (Error& e) {
-				err = e;
-			}
-			TraceEvent("IncludeLocalitiesError").errorUnsuppressed(err);
-			co_await ryw.onError(err);
-		}
+		co_await runRYWTransactionVoid(
+		    cx,
+		    [&localities, failed, includeAll](Reference<ReadYourWritesTransaction> ryw) -> Future<Void> {
+			    ryw->setOption(FDBTransactionOptions::RAW_ACCESS);
+			    ryw->setOption(FDBTransactionOptions::SPECIAL_KEY_SPACE_ENABLE_WRITES);
+			    if (includeAll) {
+				    ryw->clear(
+				        SpecialKeySpace::getManagementApiCommandRange(failed ? "failedlocality" : "excludedlocality"));
+			    } else {
+				    for (const auto& locality : localities) {
+					    Key key =
+					        failed
+					            ? SpecialKeySpace::getManagementApiCommandPrefix("failedlocality").withSuffix(locality)
+					            : SpecialKeySpace::getManagementApiCommandPrefix("excludedlocality")
+					                  .withSuffix(locality);
+					    ryw->clear(key);
+				    }
+			    }
+			    TraceEvent("IncludeLocalitiesCommit")
+			        .detail("Localities", describe(localities))
+			        .detail("Failed", failed)
+			        .detail("IncludeAll", includeAll);
+			    return Void();
+		    },
+		    "IncludeLocalitiesError");
+		co_return;
 	} else {
 		Transaction tr(cx);
 		while (true) {
@@ -1789,11 +1796,12 @@ Future<Void> setClass(Database cx, AddressExclusion server, ProcessClass process
 			bool foundChange = false;
 			for (int i = 0; i < workers.size(); i++) {
 				if (server.excludes(workers[i].address)) {
-					if (processClass.classType() != ProcessClass::InvalidClass)
+					if (processClass.classType() != ProcessClass::InvalidClass) {
 						tr.set(processClassKeyFor(workers[i].locality.processId().get()),
 						       processClassValue(processClass));
-					else
+					} else {
 						tr.clear(processClassKeyFor(workers[i].locality.processId().get()));
+					}
 					foundChange = true;
 				}
 			}
@@ -2263,6 +2271,7 @@ Future<Void> waitForFullReplication(Database cx) {
 			config.fromKeyValues((VectorRef<KeyValueRef>)confResults);
 
 			std::vector<Future<Optional<Value>>> replicasFutures;
+			replicasFutures.reserve(config.regions.size());
 			for (auto& region : config.regions) {
 				replicasFutures.push_back(tr.get(datacenterReplicasKeyFor(region.dcId)));
 			}
@@ -2308,7 +2317,8 @@ Future<Void> timeKeeperSetDisable(Database cx) {
 	}
 }
 
-Future<Void> lockDatabase(Transaction* tr, UID id) {
+template <class TransactionHandle>
+static Future<Void> lockDatabaseImpl(TransactionHandle tr, UID id) {
 	tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
 	tr->setOption(FDBTransactionOptions::LOCK_AWARE);
 	Optional<Value> val = co_await tr->get(databaseLockedKey);
@@ -2328,24 +2338,12 @@ Future<Void> lockDatabase(Transaction* tr, UID id) {
 	tr->addWriteConflictRange(normalKeys);
 }
 
+Future<Void> lockDatabase(Transaction* tr, UID id) {
+	return lockDatabaseImpl(tr, id);
+}
+
 Future<Void> lockDatabase(Reference<ReadYourWritesTransaction> tr, UID id) {
-	tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-	tr->setOption(FDBTransactionOptions::LOCK_AWARE);
-	Optional<Value> val = co_await tr->get(databaseLockedKey);
-
-	if (val.present()) {
-		if (BinaryReader::fromStringRef<UID>(val.get().substr(10), Unversioned()) == id) {
-			co_return;
-		} else {
-			//TraceEvent("DBA_LockLocked").detail("Expecting", id).detail("Lock", BinaryReader::fromStringRef<UID>(val.get().substr(10), Unversioned()));
-			throw database_locked();
-		}
-	}
-
-	tr->atomicOp(databaseLockedKey,
-	             BinaryWriter::toValue(id, Unversioned()).withPrefix("0123456789"_sr).withSuffix("\x00\x00\x00\x00"_sr),
-	             MutationRef::SetVersionstampedValue);
-	tr->addWriteConflictRange(normalKeys);
+	return lockDatabaseImpl(std::move(tr), id);
 }
 
 Future<Void> lockDatabase(Database cx, UID id) {
@@ -2368,7 +2366,8 @@ Future<Void> lockDatabase(Database cx, UID id) {
 	}
 }
 
-Future<Void> unlockDatabase(Transaction* tr, UID id) {
+template <class TransactionHandle>
+static Future<Void> unlockDatabaseImpl(TransactionHandle tr, UID id) {
 	tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
 	tr->setOption(FDBTransactionOptions::LOCK_AWARE);
 	Optional<Value> val = co_await tr->get(databaseLockedKey);
@@ -2384,20 +2383,12 @@ Future<Void> unlockDatabase(Transaction* tr, UID id) {
 	tr->clear(singleKeyRange(databaseLockedKey));
 }
 
+Future<Void> unlockDatabase(Transaction* tr, UID id) {
+	return unlockDatabaseImpl(tr, id);
+}
+
 Future<Void> unlockDatabase(Reference<ReadYourWritesTransaction> tr, UID id) {
-	tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-	tr->setOption(FDBTransactionOptions::LOCK_AWARE);
-	Optional<Value> val = co_await tr->get(databaseLockedKey);
-
-	if (!val.present())
-		co_return;
-
-	if (val.present() && BinaryReader::fromStringRef<UID>(val.get().substr(10), Unversioned()) != id) {
-		//TraceEvent("DBA_UnlockLocked").detail("Expecting", id).detail("Lock", BinaryReader::fromStringRef<UID>(val.get().substr(10), Unversioned()));
-		throw database_locked();
-	}
-
-	tr->clear(singleKeyRange(databaseLockedKey));
+	return unlockDatabaseImpl(std::move(tr), id);
 }
 
 Future<Void> unlockDatabase(Database cx, UID id) {
@@ -2417,7 +2408,8 @@ Future<Void> unlockDatabase(Database cx, UID id) {
 	}
 }
 
-Future<Void> checkDatabaseLock(Transaction* tr, UID id) {
+template <class TransactionHandle>
+static Future<Void> checkDatabaseLockImpl(TransactionHandle tr, UID id) {
 	tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
 	tr->setOption(FDBTransactionOptions::LOCK_AWARE);
 	Optional<Value> val = co_await tr->get(databaseLockedKey);
@@ -2428,15 +2420,12 @@ Future<Void> checkDatabaseLock(Transaction* tr, UID id) {
 	}
 }
 
-Future<Void> checkDatabaseLock(Reference<ReadYourWritesTransaction> tr, UID id) {
-	tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-	tr->setOption(FDBTransactionOptions::LOCK_AWARE);
-	Optional<Value> val = co_await tr->get(databaseLockedKey);
+Future<Void> checkDatabaseLock(Transaction* tr, UID id) {
+	return checkDatabaseLockImpl(tr, id);
+}
 
-	if (val.present() && BinaryReader::fromStringRef<UID>(val.get().substr(10), Unversioned()) != id) {
-		//TraceEvent("DBA_CheckLocked").detail("Expecting", id).detail("Lock", BinaryReader::fromStringRef<UID>(val.get().substr(10), Unversioned())).backtrace();
-		throw database_locked();
-	}
+Future<Void> checkDatabaseLock(Reference<ReadYourWritesTransaction> tr, UID id) {
+	return checkDatabaseLockImpl(std::move(tr), id);
 }
 
 Future<Void> advanceVersion(Database cx, Version v) {
@@ -2509,6 +2498,105 @@ Future<UID> auditStorage(Reference<IClusterConnectionRecord> clusterFile,
 	}
 
 	co_return auditId;
+}
+
+namespace {
+// Errors from triggering an audit that come from the cluster controller changing or the data distributor not being
+// able to start it yet.
+bool isTransientAuditTriggerError(const Error& e) {
+	switch (e.code()) {
+	case error_code_timed_out:
+	case error_code_audit_storage_failed:
+	case error_code_broken_promise:
+	case error_code_request_maybe_delivered:
+		return true;
+	default:
+		return false;
+	}
+}
+} // namespace
+
+Future<AuditStorageState> auditStorageAndWait(Database cx,
+                                              KeyRange range,
+                                              AuditType type,
+                                              KeyValueStoreType engineType,
+                                              AuditWaitOptions options) {
+	UID auditId;
+	for (int attempt = 1;; ++attempt) {
+		Error err;
+		try {
+			UID id = co_await timeoutError(
+			    auditStorage(cx->getConnectionRecord(), range, type, engineType, options.roundTripTimeoutSeconds),
+			    options.roundTripTimeoutSeconds);
+			auditId = id;
+			break;
+		} catch (Error& e) {
+			err = e;
+		}
+		if (!isTransientAuditTriggerError(err) || attempt >= options.maxScheduleAttempts) {
+			throw err;
+		}
+		TraceEvent(SevWarn, "AuditStorageAndWaitTriggerRetry")
+		    .error(err)
+		    .detail("Context", options.traceContext)
+		    .detail("AuditType", type)
+		    .detail("Range", range)
+		    .detail("Attempt", attempt);
+		co_await delay(std::min(10.0, 2.0 * attempt));
+	}
+
+	const double startTime = now();
+	double lastReportTime = startTime;
+	TraceEvent("AuditStorageAndWaitScheduled")
+	    .detail("Context", options.traceContext)
+	    .detail("AuditType", type)
+	    .detail("AuditID", auditId)
+	    .detail("Range", range);
+	while (true) {
+		co_await delay(options.pollIntervalSeconds);
+		if (now() - startTime > options.maxWaitSeconds) {
+			TraceEvent(SevError, "AuditStorageAndWaitTimeout")
+			    .detail("Context", options.traceContext)
+			    .detail("AuditType", type)
+			    .detail("AuditID", auditId)
+			    .detail("Range", range);
+			throw timed_out();
+		}
+
+		std::vector<AuditStorageState> states;
+		Error err;
+		try {
+			std::vector<AuditStorageState> result =
+			    co_await timeoutError(getAuditStates(cx, type, /*newFirst=*/true), options.roundTripTimeoutSeconds);
+			states = result;
+		} catch (Error& e) {
+			err = e;
+		}
+		if (err.isValid()) {
+			if (!isTransientAuditStateReadError(err)) {
+				throw err;
+			}
+			continue;
+		}
+		bool found = false;
+		for (const auto& state : states) {
+			if (state.id == auditId) {
+				found = true;
+				if (state.getPhase() != AuditPhase::Running) {
+					co_return state;
+				}
+			}
+		}
+		if (now() - lastReportTime >= 10.0) {
+			TraceEvent("AuditStorageAndWaitProgress")
+			    .detail("Context", options.traceContext)
+			    .detail("AuditType", type)
+			    .detail("AuditID", auditId)
+			    .detail("AuditFound", found)
+			    .detail("ElapsedTime", now() - startTime);
+			lastReportTime = now();
+		}
+	}
 }
 
 Future<UID> cancelAuditStorage(Reference<IClusterConnectionRecord> clusterFile,
@@ -2759,7 +2847,7 @@ Future<Void> addBulkLoadJobToHistory(Transaction* tr, BulkLoadJobState jobState)
 	tr->set(newJobKey, bulkLoadJobValue(jobState));
 }
 
-AsyncResult<std::vector<BulkLoadJobState>> getBulkLoadJobFromHistory(Database cx) {
+AsyncResult<std::vector<BulkLoadJobState>> getBulkLoadJobFromHistory(Database cx, bool lockAware) {
 	RangeResult jobHistoryResult;
 	Key beginKey = bulkLoadJobHistoryKeys.begin;
 	Key endKey = bulkLoadJobHistoryKeys.end;
@@ -2768,6 +2856,15 @@ AsyncResult<std::vector<BulkLoadJobState>> getBulkLoadJobFromHistory(Database cx
 	while (true) {
 		Error err;
 		try {
+			// READ_LOCK_AWARE is the load-bearing one: a caller may read this while the database is
+			// locked -- a restore holds the lock while deciding whether its bulkload job succeeded --
+			// and database_locked is retryable, so without it the loop below spins forever instead of
+			// failing. The read-only variant suffices here and enforces that this stays a read.
+			// READ_SYSTEM_KEYS is belt-and-braces for a system-keyspace range.
+			tr.setOption(FDBTransactionOptions::READ_SYSTEM_KEYS);
+			if (lockAware) {
+				tr.setOption(FDBTransactionOptions::READ_LOCK_AWARE);
+			}
 			jobHistoryResult.clear();
 			jobHistoryResult =
 			    co_await tr.getRange(KeyRangeRef(beginKey, endKey), CLIENT_KNOBS->BULKLOAD_JOB_HISTORY_COUNT_MAX);
@@ -2814,23 +2911,31 @@ Future<Void> clearBulkLoadJobHistory(Database cx, Optional<UID> jobId) {
 }
 
 Future<Optional<BulkLoadJobState>> getSubmittedBulkLoadJob(Transaction* tr) {
-	RangeResult rangeResult;
-	// At most one job at a time, so looking at the first returned range is sufficient
-	rangeResult = co_await krmGetRanges(tr, bulkLoadJobPrefix, normalKeys);
-	if (rangeResult.empty()) {
-		co_return Optional<BulkLoadJobState>();
-	}
-	for (int i = 0; i < static_cast<int>(rangeResult.size()) - 1; ++i) {
-		if (rangeResult[i].value.empty()) {
-			continue;
+	Key beginKey = normalKeys.begin;
+	while (beginKey < normalKeys.end) {
+		RangeResult rangeResult = co_await krmGetRanges(tr, bulkLoadJobPrefix, KeyRangeRef(beginKey, normalKeys.end));
+		for (int i = 0; i < static_cast<int>(rangeResult.size()) - 1; ++i) {
+			if (rangeResult[i].value.empty()) {
+				continue;
+			}
+			BulkLoadJobState jobState = decodeBulkLoadJobState(rangeResult[i].value);
+			if (!jobState.isValid()) {
+				continue;
+			}
+			co_return jobState;
 		}
-		BulkLoadJobState jobState = decodeBulkLoadJobState(rangeResult[i].value);
-		if (!jobState.isValid()) {
-			continue;
+		// A page ends early at a row or byte limit; its last key is where the next page resumes.
+		if (rangeResult.size() < 2) {
+			break;
 		}
-		co_return jobState;
+		beginKey = rangeResult.back().key;
 	}
 	co_return Optional<BulkLoadJobState>();
+}
+
+Future<bool> isRangeUnderBulkLoadJob(Reference<ReadYourWritesTransaction> tr, KeyRange range) {
+	Optional<BulkLoadJobState> job = co_await getSubmittedBulkLoadJob(&tr->getTransaction());
+	co_return job.present() && job.get().getJobRange().intersects(range);
 }
 
 Future<Void> cancelBulkLoadJob(Database cx, UID jobId) {
@@ -2886,6 +2991,14 @@ Future<Void> cancelBulkLoadJob(Database cx, UID jobId) {
 Future<Void> submitBulkLoadJob(Database cx, BulkLoadJobState jobState, bool lockAware) {
 	ASSERT(jobState.getPhase() == BulkLoadJobPhase::Submitted);
 
+	// TODO(BulkLoad): validate cluster preconditions before accepting the job.
+	// BulkLoad requires shard_encode_location_metadata=1 and enable_read_lock_on_range=1,
+	// plus a storage engine that supports SST ingestion. Without these, this function and
+	// setBulkLoadMode both succeed, but the Data Distributor never dispatches the job and
+	// any restore that triggered it stalls in "State: running, Tasks: 0/0" forever.
+	// This check must read live cluster knob state — SERVER_KNOBS in fdbclient is the
+	// caller's local defaults and tells us nothing about the cluster.
+
 	Transaction tr(cx);
 	while (true) {
 		Error err;
@@ -2934,6 +3047,54 @@ Future<Void> submitBulkLoadJob(Database cx, BulkLoadJobState jobState, bool lock
 				throw bulkload_task_failed();
 			}
 			ASSERT(!jobState.getJobRange().empty());
+			// Bulkload ingests storage-engine files without committing mutations, so a backup or DR logging the
+			// range would record any earlier clear of it but never the loaded data.
+			tr.setOption(FDBTransactionOptions::READ_SYSTEM_KEYS);
+			RangeResult logRanges = co_await tr.getRange(logRangesRange, CLIENT_KNOBS->TOO_MANY);
+			ASSERT(!logRanges.more && logRanges.size() < CLIENT_KNOBS->TOO_MANY);
+			std::set<UID> loggingUids;
+			for (const auto& kv : logRanges) {
+				Key logEnd = logRangesDecodeValue(kv.value);
+				UID logUid;
+				KeyRange logRange = KeyRangeRef(logRangesDecodeKey(kv.key, &logUid), logEnd);
+				loggingUids.insert(logUid);
+				if (logRange.intersects(jobState.getJobRange())) {
+					TraceEvent(SevWarnAlways, "SubmitBulkLoadJobFailed")
+					    .setMaxEventLength(-1)
+					    .setMaxFieldLength(-1)
+					    .detail("Reason", "Job range is covered by a running backup or DR")
+					    .detail("LogRange", logRange)
+					    .detail("SubmitJob", jobState.toString());
+					throw bulkload_range_under_backup();
+				}
+			}
+			// Partitioned-log backups are written by backup workers from the TLogs, which bulkload also bypasses.
+			Optional<Value> backupStarted = co_await tr.get(backupStartedKey);
+			if (backupStarted.present() && !decodeBackupStartedValue(backupStarted.get()).empty()) {
+				TraceEvent(SevWarnAlways, "SubmitBulkLoadJobFailed")
+				    .setMaxEventLength(-1)
+				    .setMaxFieldLength(-1)
+				    .detail("Reason", "A partitioned-log backup is running")
+				    .detail("SubmitJob", jobState.toString());
+				throw bulkload_range_under_backup();
+			}
+			// A backup or DR writes backupLatestVersions before it registers its log range (a file backup at submit, a
+			// DR when its start task runs), and its range is unknown until then, so refuse for the whole window.
+			RangeResult submittedBackups =
+			    co_await tr.getRange(prefixRange(backupLatestVersionsPrefix), CLIENT_KNOBS->TOO_MANY);
+			ASSERT(!submittedBackups.more && submittedBackups.size() < CLIENT_KNOBS->TOO_MANY);
+			for (const auto& kv : submittedBackups) {
+				UID destUid = BinaryReader::fromStringRef<UID>(
+				    kv.key.removePrefix(backupLatestVersionsPrefix).substr(0, sizeof(UID)), Unversioned());
+				if (!loggingUids.contains(destUid)) {
+					TraceEvent(SevWarnAlways, "SubmitBulkLoadJobFailed")
+					    .setMaxEventLength(-1)
+					    .setMaxFieldLength(-1)
+					    .detail("Reason", "A submitted backup or DR has not yet registered its log range")
+					    .detail("SubmitJob", jobState.toString());
+					throw bulkload_range_under_backup();
+				}
+			}
 			// Init the map of task states
 			co_await krmSetRange(
 			    &tr, bulkLoadTaskPrefix, jobState.getJobRange(), bulkLoadTaskStateValue(BulkLoadTaskState()));
@@ -2958,41 +3119,20 @@ Future<Void> submitBulkLoadJob(Database cx, BulkLoadJobState jobState, bool lock
 }
 
 Future<Optional<BulkLoadJobState>> getRunningBulkLoadJob(Database cx, bool lockAware) {
-	RangeResult rangeResult;
 	Transaction tr(cx);
-	Key beginKey = normalKeys.begin;
-	Key endKey = normalKeys.end;
-	while (beginKey < endKey) {
+	while (true) {
 		Error err;
 		try {
 			if (lockAware) {
 				tr.setOption(FDBTransactionOptions::LOCK_AWARE);
 			}
-			rangeResult.clear();
-			rangeResult = co_await krmGetRanges(&tr, bulkLoadJobPrefix, KeyRangeRef(beginKey, endKey));
-			if (rangeResult.empty()) {
-				break;
-			}
-			for (int i = 0; i < static_cast<int>(rangeResult.size()) - 1; i++) {
-				if (rangeResult[i].value.empty()) {
-					continue;
-				}
-				BulkLoadJobState jobState = decodeBulkLoadJobState(rangeResult[i].value);
-				if (!jobState.isValid()) {
-					continue;
-				}
-				// If a job is fully completed, the metadata should be removed from bulkLoadJobKeys
-				// The metadata is added to bulkload history.
-				co_return jobState;
-			}
-			beginKey = rangeResult.back().key;
-			continue;
+			// If a job is fully completed, the metadata is removed from bulkLoadJobKeys and added to bulkload history.
+			co_return co_await getSubmittedBulkLoadJob(&tr);
 		} catch (Error& e) {
 			err = e;
 		}
 		co_await tr.onError(err);
 	}
-	co_return Optional<BulkLoadJobState>();
 }
 
 Future<Void> acknowledgeAllErrorBulkLoadTasks(Database cx, UID jobId, KeyRange jobRange) {
@@ -3289,7 +3429,7 @@ Future<Optional<BulkDumpOwnerInfo>> getBulkOwner(Database cx, UID jobId, bool is
 				co_return Optional<BulkDumpOwnerInfo>();
 			}
 			BulkDumpOwnerInfo info;
-			ObjectReader reader(value.get().begin(), IncludeVersion());
+			ObjectReader reader(value.get(), IncludeVersion());
 			reader.deserialize(info);
 			co_return info;
 		} catch (Error& e) {
@@ -3318,12 +3458,12 @@ Future<Optional<BulkDumpOwnerInfo>> getBulkLoadOwner(Database cx, UID jobId) {
 	co_return result;
 }
 
-Future<size_t> getBulkDumpCompleteTaskCount(Database cx, KeyRange rangeToRead) {
+Future<BulkDumpTaskCounts> getBulkDumpTaskCounts(Database cx, KeyRange rangeToRead) {
 	Transaction tr(cx);
 	Key readBegin = rangeToRead.begin;
 	Key readEnd = rangeToRead.end;
 	RangeResult rangeResult;
-	size_t completeTaskCount = 0;
+	BulkDumpTaskCounts counts;
 	while (readBegin < readEnd) {
 		int retryCount = 0;
 		while (true) {
@@ -3357,12 +3497,14 @@ Future<size_t> getBulkDumpCompleteTaskCount(Database cx, KeyRange rangeToRead) {
 			}
 			BulkDumpState bulkDumpState = decodeBulkDumpState(rangeResult[i].value);
 			if (bulkDumpState.getPhase() == BulkDumpPhase::Complete) {
-				completeTaskCount++;
+				counts.complete++;
+			} else if (bulkDumpState.getPhase() == BulkDumpPhase::Error) {
+				counts.error++;
 			}
 		}
 		readBegin = rangeResult.back().key;
 	}
-	co_return completeTaskCount;
+	co_return counts;
 }
 
 Future<Optional<BulkDumpProgress>> getBulkDumpProgress(Database cx) {
@@ -3443,9 +3585,9 @@ Future<Optional<BulkDumpProgress>> getBulkDumpProgress(Database cx) {
 				progress.completedBytes += taskState.getManifest().getTotalBytes();
 			} else if (taskState.getPhase() == BulkDumpPhase::Submitted) {
 				progress.runningTasks++;
+			} else if (taskState.getPhase() == BulkDumpPhase::Error) {
+				progress.errorTasks++;
 			}
-
-			progress.totalBytes += taskState.getManifest().getTotalBytes();
 		}
 		readBegin = rangeResult.back().key;
 	}
@@ -3560,389 +3702,6 @@ Future<Optional<BulkLoadProgress>> getBulkLoadProgress(Database cx) {
 	co_return progress;
 }
 
-// Persist a new owner if input ownerUniqueID is not existing; Update description if input ownerUniqueID exists
-Future<Void> registerRangeLockOwner(Database cx, RangeLockOwnerName ownerUniqueID, std::string description) {
-	if (ownerUniqueID.empty() || description.empty()) {
-		throw range_lock_failed();
-	}
-	Transaction tr(cx);
-	while (true) {
-		Error err;
-		try {
-			tr.setOption(FDBTransactionOptions::LOCK_AWARE);
-			tr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-			Optional<Value> res = co_await tr.get(rangeLockOwnerKeyFor(ownerUniqueID));
-			RangeLockOwner owner;
-			if (res.present()) {
-				owner = decodeRangeLockOwner(res.get());
-				ASSERT(owner.isValid());
-				if (owner.getDescription() == description) {
-					co_return;
-				}
-				owner.setDescription(description);
-			} else {
-				owner = RangeLockOwner(ownerUniqueID, description);
-			}
-			tr.set(rangeLockOwnerKeyFor(ownerUniqueID), rangeLockOwnerValue(owner));
-			co_await tr.commit();
-			co_return;
-		} catch (Error& e) {
-			err = e;
-		}
-		co_await tr.onError(err);
-	}
-}
-
-Future<Void> removeRangeLockOwner(Database cx, RangeLockOwnerName ownerUniqueID) {
-	if (ownerUniqueID.empty()) {
-		throw range_lock_failed();
-	}
-	Transaction tr(cx);
-	while (true) {
-		Error err;
-		try {
-			tr.setOption(FDBTransactionOptions::LOCK_AWARE);
-			tr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-			Optional<Value> res = co_await tr.get(rangeLockOwnerKeyFor(ownerUniqueID));
-			if (!res.present()) {
-				co_return;
-			}
-			RangeLockOwner owner = decodeRangeLockOwner(res.get());
-			ASSERT(owner.isValid());
-			tr.clear(rangeLockOwnerKeyFor(ownerUniqueID));
-			co_await tr.commit();
-			co_return;
-		} catch (Error& e) {
-			err = e;
-		}
-		co_await tr.onError(err);
-	}
-}
-
-Future<Optional<RangeLockOwner>> getRangeLockOwner(Database cx, RangeLockOwnerName ownerUniqueID) {
-	Transaction tr(cx);
-	while (true) {
-		Error err;
-		try {
-			tr.setOption(FDBTransactionOptions::READ_LOCK_AWARE);
-			tr.setOption(FDBTransactionOptions::READ_SYSTEM_KEYS);
-			Optional<Value> res = co_await tr.get(rangeLockOwnerKeyFor(ownerUniqueID));
-			if (!res.present()) {
-				co_return Optional<RangeLockOwner>();
-			}
-			RangeLockOwner owner = decodeRangeLockOwner(res.get());
-			ASSERT(owner.isValid());
-			co_return owner;
-		} catch (Error& e) {
-			err = e;
-		}
-		co_await tr.onError(err);
-	}
-}
-
-AsyncResult<std::vector<RangeLockOwner>> getAllRangeLockOwners(Database cx) {
-	std::vector<RangeLockOwner> res;
-	Key beginKey = rangeLockOwnerKeys.begin;
-	Key endKey = rangeLockOwnerKeys.end;
-	Transaction tr(cx);
-	while (beginKey < endKey) {
-		KeyRange rangeToRead = Standalone(KeyRangeRef(beginKey, endKey));
-		Error err;
-		try {
-			tr.setOption(FDBTransactionOptions::READ_LOCK_AWARE);
-			tr.setOption(FDBTransactionOptions::READ_SYSTEM_KEYS);
-			RangeResult result = co_await tr.getRange(rangeToRead, CLIENT_KNOBS->TOO_MANY);
-			for (const auto& kv : result) {
-				RangeLockOwner owner = decodeRangeLockOwner(kv.value);
-				ASSERT(owner.isValid());
-				res.push_back(owner);
-				beginKey = keyAfter(kv.key);
-			}
-			if (!result.more) {
-				break;
-			}
-			continue;
-		} catch (Error& e) {
-			err = e;
-		}
-		co_await tr.onError(err);
-	}
-	co_return res;
-}
-
-// Not transactional
-Future<std::vector<std::pair<KeyRange, RangeLockState>>>
-findExclusiveReadLockOnRange(Database cx, KeyRange range, Optional<RangeLockOwnerName> ownerName) {
-	if (range.end > normalKeys.end) {
-		throw range_lock_failed();
-	}
-	std::vector<std::pair<KeyRange, RangeLockState>> lockedRanges;
-	Key beginKey = range.begin;
-	Key endKey = range.end;
-	Transaction tr(cx);
-	while (beginKey < endKey) {
-		KeyRange rangeToRead = Standalone(KeyRangeRef(beginKey, endKey));
-		Error err;
-		try {
-			tr.setOption(FDBTransactionOptions::READ_LOCK_AWARE);
-			tr.setOption(FDBTransactionOptions::READ_SYSTEM_KEYS);
-			RangeResult result = co_await krmGetRanges(&tr, rangeLockPrefix, rangeToRead);
-			if (result.empty()) {
-				break;
-			}
-			for (int i = 0; i < static_cast<int>(result.size()) - 1; i++) {
-				if (result[i].value.empty()) {
-					continue;
-				}
-				RangeLockStateSet rangeLockStateSet = decodeRangeLockStateSet(result[i].value);
-				ASSERT(rangeLockStateSet.isValid());
-				if (rangeLockStateSet.isLockedFor(RangeLockType::ExclusiveReadLock) &&
-				    (!ownerName.present() ||
-				     ownerName.get() == rangeLockStateSet.getAllLockStats()[0].getOwnerUniqueId())) {
-					// Exclusive lock can only have one lock in the set, so we just check the first lock in the set
-					lockedRanges.push_back(std::make_pair(Standalone(KeyRangeRef(result[i].key, result[i + 1].key)),
-					                                      rangeLockStateSet.getAllLockStats()[0]));
-				}
-			}
-			beginKey = result.back().key;
-			continue;
-		} catch (Error& e) {
-			err = e;
-		}
-		co_await tr.onError(err);
-	}
-	co_return lockedRanges;
-}
-
-// Validate the input range and owner.
-// If invalid, reject the request by throwing range_lock_failed error.
-// If the range has been locked, reject the request by throwing range_lock_reject error.
-Future<Void> prepareExclusiveRangeLockOperation(Transaction* tr, KeyRange range, RangeLockOwnerName ownerUniqueID) {
-	// Check input range
-	if (range.end > normalKeys.end) {
-		TraceEvent(SevDebug, "PrepareExclusiveRangeLockOperationFailed")
-		    .detail("Reason", "Range out of scope")
-		    .detail("Range", range);
-		throw range_lock_failed();
-	}
-	// Check owner
-	Optional<Value> ownerValue = co_await tr->get(rangeLockOwnerKeyFor(ownerUniqueID));
-	if (!ownerValue.present()) {
-		TraceEvent(SevDebug, "PrepareExclusiveRangeLockOperationFailed")
-		    .detail("Reason", "Owner not found")
-		    .detail("Owner", ownerUniqueID)
-		    .detail("Range", range);
-		throw range_lock_failed();
-	}
-	RangeLockOwner owner = decodeRangeLockOwner(ownerValue.get());
-	ASSERT(owner.isValid());
-	// Check lock state on the entire input range. Throw exception if the range has been locked by a different owner.
-	Key beginKey = range.begin;
-	Key endKey = range.end;
-	KeyRange rangeToRead;
-	while (beginKey < endKey) {
-		rangeToRead = KeyRangeRef(beginKey, endKey);
-		RangeResult res = co_await krmGetRanges(tr, rangeLockPrefix, rangeToRead);
-		if (res.empty()) {
-			break;
-		}
-		for (int i = 0; i < static_cast<int>(res.size()) - 1; i++) {
-			if (res[i].value.empty()) {
-				continue;
-			}
-			RangeLockStateSet rangeLockStateSet = decodeRangeLockStateSet(res[i].value);
-			ASSERT(rangeLockStateSet.isValid());
-			auto lockSet = rangeLockStateSet.getLocks();
-			if (!lockSet.empty() && (!rangeLockStateSet.isLockedFor(RangeLockType::ExclusiveReadLock) ||
-			                         lockSet.find(RangeLockState(RangeLockType::ExclusiveReadLock, ownerUniqueID, range)
-			                                          .getLockUniqueString()) == lockSet.end())) {
-				TraceEvent(SevDebug, "PrepareExclusiveRangeLockOperationFailed")
-				    .detail("Reason", "Locked")
-				    .detail("NewLockType", RangeLockType::ExclusiveReadLock)
-				    .detail("NewLockRange", range)
-				    .detail("NewLockOwner", ownerUniqueID)
-				    .detail("ExistingLocks", rangeLockStateSet.toString());
-				throw range_lock_reject(); // Has been locked
-			}
-		}
-		beginKey = res.back().key;
-	}
-}
-
-Future<Void> prepareExclusiveRangeUnlockOperation(Transaction* tr, KeyRange range, RangeLockOwnerName ownerUniqueID) {
-	// Check input range
-	if (range.end > normalKeys.end) {
-		TraceEvent(SevDebug, "PrepareExclusiveRangeUnlockOperationFailed")
-		    .detail("Reason", "Range out of scope")
-		    .detail("Range", range);
-		throw range_lock_failed();
-	}
-	// Check owner
-	Optional<Value> ownerValue = co_await tr->get(rangeLockOwnerKeyFor(ownerUniqueID));
-	if (!ownerValue.present()) {
-		TraceEvent(SevDebug, "PrepareExclusiveRangeUnlockOperationFailed")
-		    .detail("Reason", "Owner not found")
-		    .detail("Owner", ownerUniqueID)
-		    .detail("Range", range);
-		throw range_lock_failed();
-	}
-	RangeLockOwner owner = decodeRangeLockOwner(ownerValue.get());
-	ASSERT(owner.isValid());
-
-	// Check lock state on the entire input range. Throw exception if the range has been locked by a different owner.
-	Key beginKey = range.begin;
-	Key endKey = range.end;
-	KeyRange rangeToRead;
-	while (beginKey < endKey) {
-		rangeToRead = KeyRangeRef(beginKey, endKey);
-		RangeResult res = co_await krmGetRanges(tr, rangeLockPrefix, rangeToRead);
-		if (res.empty()) {
-			break;
-		}
-		for (int i = 0; i < static_cast<int>(res.size()) - 1; i++) {
-			if (res[i].value.empty()) {
-				continue;
-			}
-			RangeLockStateSet rangeLockStateSet = decodeRangeLockStateSet(res[i].value);
-			ASSERT(rangeLockStateSet.isValid());
-			auto lockSet = rangeLockStateSet.getLocks();
-			if (!lockSet.empty() && (!rangeLockStateSet.isLockedFor(RangeLockType::ExclusiveReadLock) ||
-			                         lockSet.find(RangeLockState(RangeLockType::ExclusiveReadLock, ownerUniqueID, range)
-			                                          .getLockUniqueString()) == lockSet.end())) {
-				TraceEvent(SevDebug, "PrepareExclusiveRangeUnlockOperationFailed")
-				    .detail("Reason", "Has been locked by a different user or the same user with a different range")
-				    .detail("UnLockOwner", ownerUniqueID)
-				    .detail("UnLockRange", range)
-				    .detail("ExistingLocks", rangeLockStateSet.toString());
-				throw range_unlock_reject();
-			}
-		}
-		beginKey = res.back().key;
-	}
-}
-
-// Transactional. One transaction can call takeExclusiveReadLockOnRange at most for one time.
-// This is the limitation of the krmSetRangeCoalescing.
-Future<Void> takeExclusiveReadLockOnRange(Transaction* tr, KeyRange range, RangeLockOwnerName ownerUniqueID) {
-	tr->setOption(FDBTransactionOptions::LOCK_AWARE);
-	tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-	// Add conflict range
-	tr->addWriteConflictRange(range);
-	co_await prepareExclusiveRangeLockOperation(tr, range, ownerUniqueID);
-	// At this point, no lock presents on the range.
-	// Lock range by writting the range.
-	RangeLockStateSet rangeLockStateSet;
-	rangeLockStateSet.insertIfNotExist(RangeLockState(RangeLockType::ExclusiveReadLock, ownerUniqueID, range));
-	co_await krmSetRange(tr, rangeLockPrefix, range, rangeLockStateSetValue(rangeLockStateSet));
-	TraceEvent(SevInfo, "TakeExclusiveReadLockTransactionOnRange").detail("Range", range);
-}
-
-// Transactional. One transaction can call releaseExclusiveReadLockOnRange at most for one time.
-// This is the limitation of the krmSetRangeCoalescing.
-Future<Void> releaseExclusiveReadLockOnRange(Transaction* tr, KeyRange range, RangeLockOwnerName ownerUniqueID) {
-	tr->setOption(FDBTransactionOptions::LOCK_AWARE);
-	tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-	co_await prepareExclusiveRangeUnlockOperation(tr, range, ownerUniqueID);
-	// At this point, no lock presents on the range.
-	// Unlock by overwiting the range.
-	co_await krmSetRangeCoalescing(tr, rangeLockPrefix, range, normalKeys, rangeLockStateSetValue(RangeLockStateSet()));
-	TraceEvent(SevInfo, "ReleaseExclusiveReadLockTransactionOnRange").detail("Range", range);
-}
-
-Future<Void> releaseExclusiveReadLockByUser(Database cx, RangeLockOwnerName ownerUniqueID) {
-	Key beginKey = normalKeys.begin;
-	Key endKey = normalKeys.end;
-	Transaction tr(cx);
-	int i = 0;
-	RangeResult result;
-	KeyRange rangeToRead;
-	RangeLockStateSet currentRangeLockStateSet;
-	KeyRange currentRange;
-	Key beginKeyToClear;
-	Key endKeyToClear;
-	while (beginKey < endKey) {
-		rangeToRead = Standalone(KeyRangeRef(beginKey, endKey));
-		Error err;
-		try {
-			tr.reset();
-			tr.setOption(FDBTransactionOptions::LOCK_AWARE);
-			tr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-			result.clear();
-			result = co_await krmGetRanges(&tr, rangeLockPrefix, rangeToRead);
-			if (result.empty()) {
-				break;
-			}
-			i = 0;
-			beginKeyToClear = result[0].key;
-			endKeyToClear = result[0].key; // Expanding when currentRange is valid to clear
-			for (; i < static_cast<int>(result.size()) - 1; i++) {
-				currentRange = KeyRangeRef(result[i].key, result[i + 1].key);
-				if (result[i].value.empty()) {
-					endKeyToClear = currentRange.end;
-					continue;
-				}
-				currentRangeLockStateSet = decodeRangeLockStateSet(result[i].value);
-				ASSERT(currentRangeLockStateSet.isValid());
-				if (currentRangeLockStateSet.isLockedFor(RangeLockType::ExclusiveReadLock) &&
-				    currentRangeLockStateSet.getAllLockStats()[0].getOwnerUniqueId() == ownerUniqueID) {
-					// If this range is exclusively locked by the input owner, we will clear it.
-					endKeyToClear = currentRange.end;
-					continue;
-				}
-				break;
-			}
-			if (beginKeyToClear != endKeyToClear) {
-				ASSERT(endKeyToClear > beginKeyToClear);
-				co_await krmSetRangeCoalescing(&tr,
-				                               rangeLockPrefix,
-				                               KeyRangeRef(beginKeyToClear, endKeyToClear),
-				                               normalKeys,
-				                               rangeLockStateSetValue(RangeLockStateSet()));
-				co_await tr.commit();
-			}
-			beginKey = currentRange.end; // We skip the currentRange if it is not locked by the input owner.
-			continue;
-		} catch (Error& e) {
-			err = e;
-		}
-		co_await tr.onError(err);
-	}
-}
-
-// Transactional
-Future<Void> takeExclusiveReadLockOnRange(Database cx, KeyRange range, RangeLockOwnerName ownerUniqueID) {
-	Transaction tr(cx);
-	while (true) {
-		Error err;
-		try {
-			co_await takeExclusiveReadLockOnRange(&tr, range, ownerUniqueID);
-			co_await tr.commit();
-			TraceEvent(SevInfo, "TakeExclusiveReadLockOnRange").detail("Range", range);
-			break;
-		} catch (Error& e) {
-			err = e;
-		}
-		co_await tr.onError(err);
-	}
-}
-
-// Transactional
-Future<Void> releaseExclusiveReadLockOnRange(Database cx, KeyRange range, RangeLockOwnerName ownerUniqueID) {
-	Transaction tr(cx);
-	while (true) {
-		Error err;
-		try {
-			co_await releaseExclusiveReadLockOnRange(&tr, range, ownerUniqueID);
-			co_await tr.commit();
-			TraceEvent(SevInfo, "ReleaseExclusiveReadLockOnRange").detail("Range", range);
-			break;
-		} catch (Error& e) {
-			err = e;
-		}
-		co_await tr.onError(err);
-	}
-}
-
 Future<Void> waitForPrimaryDC(Database cx, StringRef dcId) {
 	ReadYourWritesTransaction tr(cx);
 
@@ -3964,173 +3723,6 @@ Future<Void> waitForPrimaryDC(Database cx, StringRef dcId) {
 			err = e;
 		}
 		co_await tr.onError(err);
-	}
-}
-
-json_spirit::Value_type normJSONType(json_spirit::Value_type type) {
-	if (type == json_spirit::int_type)
-		return json_spirit::real_type;
-	return type;
-}
-
-void schemaCoverage(std::string const& spath, bool covered) {
-	static std::map<bool, std::set<std::string>> coveredSchemaPaths;
-
-	if (coveredSchemaPaths[covered].insert(spath).second) {
-		TraceEvent ev(SevInfo, "CodeCoverage");
-		ev.detail("File", "documentation/StatusSchema.json/" + spath).detail("Line", 0);
-		if (!covered)
-			ev.detail("Covered", 0);
-	}
-}
-
-bool schemaMatch(json_spirit::mValue const& schemaValue,
-                 json_spirit::mValue const& resultValue,
-                 std::string& errorStr,
-                 Severity sev,
-                 bool checkCoverage,
-                 std::string path,
-                 std::string schemaPath) {
-	// Returns true if everything in `result` is permitted by `schema`
-	bool ok = true;
-
-	try {
-		if (normJSONType(schemaValue.type()) != normJSONType(resultValue.type())) {
-			errorStr += format("ERROR: Incorrect value type for key `%s'\n", path.c_str());
-			TraceEvent(sev, "SchemaMismatch")
-			    .detail("Path", path)
-			    .detail("SchemaType", schemaValue.type())
-			    .detail("ValueType", resultValue.type());
-			return false;
-		}
-
-		if (resultValue.type() == json_spirit::obj_type) {
-			auto& result = resultValue.get_obj();
-			auto& schema = schemaValue.get_obj();
-
-			for (auto& rkv : result) {
-				auto& key = rkv.first;
-				auto& rv = rkv.second;
-				std::string kpath = path + "." + key;
-				std::string spath = schemaPath + "." + key;
-
-				if (checkCoverage) {
-					schemaCoverage(spath);
-				}
-
-				if (!schema.contains(key)) {
-					errorStr += format("ERROR: Unknown key `%s'\n", kpath.c_str());
-					TraceEvent(sev, "SchemaMismatch").detail("Path", kpath).detail("SchemaPath", spath);
-					ok = false;
-					continue;
-				}
-				auto& sv = schema.at(key);
-
-				if (sv.type() == json_spirit::obj_type && sv.get_obj().contains("$enum")) {
-					auto& enum_values = sv.get_obj().at("$enum").get_array();
-
-					bool any_match = false;
-					for (auto& enum_item : enum_values)
-						if (enum_item == rv) {
-							any_match = true;
-							if (checkCoverage) {
-								schemaCoverage(spath + ".$enum." + enum_item.get_str());
-							}
-							break;
-						}
-					if (!any_match) {
-						errorStr += format("ERROR: Unknown value `%s' for key `%s'\n",
-						                   json_spirit::write_string(rv).c_str(),
-						                   kpath.c_str());
-						TraceEvent(sev, "SchemaMismatch")
-						    .detail("Path", kpath)
-						    .detail("SchemaEnumItems", enum_values.size())
-						    .detail("Value", json_spirit::write_string(rv));
-						if (checkCoverage) {
-							schemaCoverage(spath + ".$enum." + json_spirit::write_string(rv));
-						}
-						ok = false;
-					}
-				} else if (sv.type() == json_spirit::obj_type && sv.get_obj().contains("$map")) {
-					if (rv.type() != json_spirit::obj_type) {
-						errorStr += format("ERROR: Expected an object as the value for key `%s'\n", kpath.c_str());
-						TraceEvent(sev, "SchemaMismatch")
-						    .detail("Path", kpath)
-						    .detail("SchemaType", sv.type())
-						    .detail("ValueType", rv.type());
-						ok = false;
-						continue;
-					}
-					if (sv.get_obj().at("$map").type() != json_spirit::obj_type) {
-						continue;
-					}
-					auto& schemaVal = sv.get_obj().at("$map");
-					auto& valueObj = rv.get_obj();
-
-					if (checkCoverage) {
-						schemaCoverage(spath + ".$map");
-					}
-
-					for (auto& valuePair : valueObj) {
-						auto vpath = kpath + "[" + valuePair.first + "]";
-						auto upath = spath + ".$map";
-						if (valuePair.second.type() != json_spirit::obj_type) {
-							errorStr += format("ERROR: Expected an object for `%s'\n", vpath.c_str());
-							TraceEvent(sev, "SchemaMismatch")
-							    .detail("Path", vpath)
-							    .detail("ValueType", valuePair.second.type());
-							ok = false;
-							continue;
-						}
-						if (!schemaMatch(schemaVal, valuePair.second, errorStr, sev, checkCoverage, vpath, upath)) {
-							ok = false;
-						}
-					}
-				} else {
-					if (!schemaMatch(sv, rv, errorStr, sev, checkCoverage, kpath, spath)) {
-						ok = false;
-					}
-				}
-			}
-		} else if (resultValue.type() == json_spirit::array_type) {
-			auto& valueArray = resultValue.get_array();
-			auto& schemaArray = schemaValue.get_array();
-			if (schemaArray.empty()) {
-				// An empty schema array means that the value array is required to be empty
-				if (!valueArray.empty()) {
-					errorStr += format("ERROR: Expected an empty array for key `%s'\n", path.c_str());
-					TraceEvent(sev, "SchemaMismatch")
-					    .detail("Path", path)
-					    .detail("SchemaSize", schemaArray.size())
-					    .detail("ValueSize", valueArray.size());
-					return false;
-				}
-			} else if (schemaArray.size() == 1) {
-				// A one item schema array means that all items in the value must match the first item in the schema
-				int index = 0;
-				for (auto& valueItem : valueArray) {
-					if (!schemaMatch(schemaArray[0],
-					                 valueItem,
-					                 errorStr,
-					                 sev,
-					                 checkCoverage,
-					                 path + format("[%d]", index),
-					                 schemaPath + "[0]")) {
-						ok = false;
-					}
-					index++;
-				}
-			} else {
-				ASSERT(false); // Schema doesn't make sense
-			}
-		}
-		return ok;
-	} catch (std::exception& e) {
-		TraceEvent(SevError, "SchemaMatchException")
-		    .detail("What", e.what())
-		    .detail("Path", path)
-		    .detail("SchemaPath", schemaPath);
-		throw unknown_error();
 	}
 }
 
@@ -4194,7 +3786,7 @@ TEST_CASE("/ManagementAPI/AutoQuorumChange/checkLocality") {
 			                        false,
 			                        1,
 			                        data.locality,
-			                        ProcessClass(ProcessClass::CoordinatorClass, ProcessClass::CommandLineSource),
+			                        makeReference<simulator::ProcessInfoMetadata>("coordinator"),
 			                        "",
 			                        "",
 			                        currentProtocolVersion(),

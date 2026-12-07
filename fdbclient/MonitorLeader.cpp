@@ -21,13 +21,16 @@
 #include "fdbclient/ClusterConnectionMemoryRecord.h"
 #include "fdbclient/MonitorLeader.h"
 #include "fdbclient/CoordinationInterface.h"
-#include "fdbclient/NativeAPI.actor.h"
+#include "fdbclient/WellKnownEndpoints.h"
+#include "fdbclient/NativeAPI.h"
 #include "flow/ActorCollection.h"
 #include "flow/UnitTest.h"
 #include "fdbrpc/genericactors.h"
 #include "flow/Platform.h"
 #include "flow/IConnection.h"
 #include "flow/CoroUtils.h"
+
+#include <compare>
 
 namespace {
 
@@ -43,8 +46,9 @@ std::string trim(std::string const& connectionString) {
 				++c;
 			if (c == end)
 				break;
-		} else if (*c != ' ' && *c != '\n' && *c != '\r' && *c != '\t')
+		} else if (*c != ' ' && *c != '\n' && *c != '\r' && *c != '\t') {
 			trimmed += *c;
+		}
 	}
 	return trimmed;
 }
@@ -249,7 +253,7 @@ TEST_CASE("/fdbclient/MonitorLeader/ConnectionString/hostname") {
 
 		ClusterConnectionString cs(hostnames, "TestCluster:0"_sr);
 		ASSERT(cs.hostnames.size() == 2);
-		ASSERT(cs.coords.size() == 0);
+		ASSERT(cs.coords.empty());
 		ASSERT(cs.toString() == connectionString);
 	}
 
@@ -273,6 +277,7 @@ Future<std::vector<NetworkAddress>> tryResolveHostnamesImpl(ClusterConnectionStr
 		allCoordinatorsSet.insert(coord);
 	}
 	std::vector<Future<Void>> fs;
+	fs.reserve(self->hostnames.size());
 	for (auto& hostname : self->hostnames) {
 		fs.push_back(map(hostname.resolve(), [&](Optional<NetworkAddress> const& addr) -> Void {
 			if (addr.present()) {
@@ -454,7 +459,7 @@ std::string ClusterConnectionString::toString() const {
 ClientCoordinators::ClientCoordinators(Reference<IClusterConnectionRecord> ccr) : ccr(ccr) {
 	ClusterConnectionString cs = ccr->getConnectionString();
 	clusterKey = cs.clusterKey();
-	for (auto h : cs.hostnames) {
+	for (const auto& h : cs.hostnames) {
 		clientLeaderServers.push_back(ClientLeaderRegInterface(h));
 	}
 	for (auto s : cs.coords) {
@@ -468,6 +473,23 @@ ClientCoordinators::ClientCoordinators(Key clusterKey, std::vector<NetworkAddres
 		clientLeaderServers.push_back(ClientLeaderRegInterface(coord));
 	}
 	ccr = makeReference<ClusterConnectionMemoryRecord>(ClusterConnectionString(coordinators, clusterKey));
+}
+
+std::vector<Future<Optional<LeaderInfo>>> ClientCoordinators::getLeaderReplies() const {
+	std::vector<Future<Optional<LeaderInfo>>> replies;
+	replies.reserve(clientLeaderServers.size());
+	for (const auto& server : clientLeaderServers) {
+		if (server.hostname.present()) {
+			replies.push_back(retryGetReplyFromHostname(GetLeaderRequest(clusterKey, UID()),
+			                                            server.hostname.get(),
+			                                            WLTOKEN_CLIENTLEADERREG_GETLEADER,
+			                                            TaskPriority::CoordinationReply));
+		} else {
+			replies.push_back(retryBrokenPromise(
+			    server.getLeader, GetLeaderRequest(clusterKey, UID()), TaskPriority::CoordinationReply));
+		}
+	}
+	return replies;
 }
 
 ClientLeaderRegInterface::ClientLeaderRegInterface(NetworkAddress remote)
@@ -529,38 +551,46 @@ Future<Void> monitorNominee(Key key,
 	}
 }
 
-// Also used in fdbserver/LeaderElection.actor.cpp!
+// Also used in fdbserver/core/LeaderElection.cpp!
 // bool represents if the LeaderInfo is a majority answer or not.
-// This function also masks the first 7 bits of changeId of the nominees and returns the Leader with masked changeId
+// Group nominees by changeID with the priority bits masked, then return the most common full changeID in the winning
+// group.
 Optional<std::pair<LeaderInfo, bool>> getLeader(const std::vector<Optional<LeaderInfo>>& nominees) {
 	// If any coordinator says that the quorum is forwarded, then it is
 	for (int i = 0; i < nominees.size(); i++)
 		if (nominees[i].present() && nominees[i].get().forward)
 			return std::pair<LeaderInfo, bool>(nominees[i].get(), true);
 
-	std::vector<std::pair<UID, int>> maskedNominees;
+	struct MaskedNominee {
+		UID maskedChangeID;
+		UID changeID;
+		int nomineeIndex;
+
+		std::strong_ordering operator<=>(MaskedNominee const&) const = default;
+	};
+
+	std::vector<MaskedNominee> maskedNominees;
 	maskedNominees.reserve(nominees.size());
 	for (int i = 0; i < nominees.size(); i++) {
 		if (nominees[i].present()) {
-			maskedNominees.emplace_back(
-			    UID(nominees[i].get().changeID.first() & LeaderInfo::changeIDMask, nominees[i].get().changeID.second()),
-			    i);
+			maskedNominees.push_back({ UID(nominees[i].get().changeID.first() & LeaderInfo::changeIDMask,
+			                               nominees[i].get().changeID.second()),
+			                           nominees[i].get().changeID,
+			                           i });
 		}
 	}
 
-	if (!maskedNominees.size())
+	if (maskedNominees.empty())
 		return Optional<std::pair<LeaderInfo, bool>>();
 
-	std::sort(maskedNominees.begin(),
-	          maskedNominees.end(),
-	          [](const std::pair<UID, int>& l, const std::pair<UID, int>& r) { return l.first < r.first; });
+	std::sort(maskedNominees.begin(), maskedNominees.end());
 
 	int bestCount = 1;
 	int bestIdx = 0;
 	int currentIdx = 0;
 	int curCount = 1;
 	for (int i = 1; i < maskedNominees.size(); i++) {
-		if (maskedNominees[currentIdx].first == maskedNominees[i].first) {
+		if (maskedNominees[currentIdx].maskedChangeID == maskedNominees[i].maskedChangeID) {
 			curCount++;
 		} else {
 			currentIdx = i;
@@ -572,8 +602,84 @@ Optional<std::pair<LeaderInfo, bool>> getLeader(const std::vector<Optional<Leade
 		}
 	}
 
+	// Coordinators can agree on the leader identity while reporting different priority bits. Select the modal full
+	// changeID so that one stale coordinator cannot pin the aggregate to an obsolete priority. The sort order and
+	// strict count comparison deterministically prefer the fitter (lower) changeID when variant counts tie.
+	int representativeIdx = maskedNominees[bestIdx].nomineeIndex;
+	int bestVariantCount = 1;
+	currentIdx = bestIdx;
+	curCount = 1;
+	for (int i = bestIdx + 1; i < bestIdx + bestCount; i++) {
+		if (maskedNominees[currentIdx].changeID == maskedNominees[i].changeID) {
+			curCount++;
+		} else {
+			currentIdx = i;
+			curCount = 1;
+		}
+		if (curCount > bestVariantCount) {
+			representativeIdx = maskedNominees[currentIdx].nomineeIndex;
+			bestVariantCount = curCount;
+		}
+	}
+
 	bool majority = bestCount >= nominees.size() / 2 + 1;
-	return std::pair<LeaderInfo, bool>(nominees[maskedNominees[bestIdx].second].get(), majority);
+	return std::pair<LeaderInfo, bool>(nominees[representativeIdx].get(), majority);
+}
+
+TEST_CASE("/fdbclient/MonitorLeader/getLeader/priorityVariants") {
+	auto makeLeader = [](UID internalID, ClusterControllerPriorityInfo::DCFitness dcFitness) {
+		LeaderInfo leader(internalID);
+		ClusterControllerPriorityInfo priority;
+		priority.dcFitness = dcFitness;
+		leader.updateChangeID(priority);
+		return leader;
+	};
+	auto assertLeader =
+	    [](const std::vector<Optional<LeaderInfo>>& nominees, LeaderInfo const& expected, bool majority) {
+		    auto result = getLeader(nominees);
+		    ASSERT(result.present());
+		    ASSERT(result.get().first.changeID == expected.changeID);
+		    ASSERT(result.get().second == majority);
+	    };
+
+	UID internalID(1, 2);
+	LeaderInfo primary = makeLeader(internalID, ClusterControllerPriorityInfo::FitnessPrimary);
+	LeaderInfo remote = makeLeader(internalID, ClusterControllerPriorityInfo::FitnessRemote);
+	LeaderInfo unknown = makeLeader(internalID, ClusterControllerPriorityInfo::FitnessUnknown);
+
+	for (int staleIndex = 0; staleIndex < 10; staleIndex++) {
+		std::vector<Optional<LeaderInfo>> nominees(10, remote);
+		nominees[staleIndex] = primary;
+		assertLeader(nominees, remote, true);
+
+		nominees.assign(10, primary);
+		nominees[staleIndex] = remote;
+		assertLeader(nominees, primary, true);
+	}
+
+	std::vector<Optional<LeaderInfo>> nominees(5, primary);
+	nominees.insert(nominees.end(), 5, remote);
+	assertLeader(nominees, primary, true);
+
+	nominees.assign(6, remote);
+	nominees.insert(nominees.end(), 4, primary);
+	assertLeader(nominees, remote, true);
+
+	nominees.assign(5, unknown);
+	nominees.insert(nominees.end(), 5, remote);
+	assertLeader(nominees, remote, true);
+
+	LeaderInfo other = makeLeader(UID(3, 4), ClusterControllerPriorityInfo::FitnessPrimary);
+	nominees.assign(3, primary);
+	nominees.insert(nominees.end(), 3, remote);
+	nominees.insert(nominees.end(), 4, other);
+	assertLeader(nominees, primary, true);
+
+	nominees.assign(5, primary);
+	nominees.insert(nominees.end(), 5, other);
+	assertLeader(nominees, primary, false);
+
+	return Void();
 }
 
 // Leader is the process that will be elected by coordinators as the cluster controller
@@ -686,7 +792,7 @@ OpenDatabaseRequest ClientData::getRequest() {
 			tryInsertIntoSamples(req.issues[issue], networkAddress, traceLogGroup);
 		}
 
-		if (!ci.second.versions.size()) {
+		if (ci.second.versions.empty()) {
 			tryInsertIntoSamples(req.supportedVersions[ClientVersionRef()], networkAddress, traceLogGroup);
 			continue;
 		}
@@ -726,8 +832,8 @@ Future<Void> getClientInfoFromLeader(Reference<AsyncVar<Optional<ClusterControll
 		if (res.index() == 0) {
 			ClientDBInfo ni = std::get<0>(std::move(res));
 			TraceEvent("GetClientInfoFromLeaderGotClientInfo", knownLeader->get().get().clientInterface.id())
-			    .detail("CommitProxy0", ni.commitProxies.size() ? ni.commitProxies[0].address().toString() : "")
-			    .detail("GrvProxy0", ni.grvProxies.size() ? ni.grvProxies[0].address().toString() : "")
+			    .detail("CommitProxy0", !ni.commitProxies.empty() ? ni.commitProxies[0].address().toString() : "")
+			    .detail("GrvProxy0", !ni.grvProxies.empty() ? ni.grvProxies[0].address().toString() : "")
 			    .detail("ClientID", ni.id);
 			clientData->clientInfo->set(CachedSerialization<ClientDBInfo>(ni));
 		}
@@ -747,7 +853,7 @@ Future<Void> monitorLeaderAndGetClientInfo(Key clusterKey,
 	    new AsyncVar<Optional<ClusterControllerClientInterface>>{});
 
 	clientLeaderServers.reserve(hostnames.size() + coordinators.size());
-	for (auto h : hostnames) {
+	for (const auto& h : hostnames) {
 		clientLeaderServers.push_back(ClientLeaderRegInterface(h));
 	}
 	for (auto s : coordinators) {
@@ -782,8 +888,8 @@ Future<Void> monitorLeaderAndGetClientInfo(Key clusterKey,
 				co_return;
 			}
 
-			if (leader.get().first.serializedInfo.size()) {
-				ObjectReader reader(leader.get().first.serializedInfo.begin(), IncludeVersion());
+			if (!leader.get().first.serializedInfo.empty()) {
+				ObjectReader reader(leader.get().first.serializedInfo, IncludeVersion());
 				ClusterControllerClientInterface res;
 				reader.deserialize(res);
 				knownLeader->set(res);
@@ -800,7 +906,11 @@ void shrinkProxyList(ClientDBInfo& ni,
                      std::vector<UID>& lastGrvProxyUIDs,
                      std::vector<GrvProxyInterface>& lastGrvProxies) {
 	if (ni.commitProxies.size() > CLIENT_KNOBS->MAX_COMMIT_PROXY_CONNECTIONS) {
+		// Cache the sampled subset to prevent proxy churn: while above MAX, we keep
+		// talking to the same subset across ClientDBInfo updates instead of reshuffling
+		// on every update.
 		std::vector<UID> commitProxyUIDs;
+		commitProxyUIDs.reserve(ni.commitProxies.size());
 		for (auto& commitProxy : ni.commitProxies) {
 			commitProxyUIDs.push_back(commitProxy.id());
 		}
@@ -815,9 +925,42 @@ void shrinkProxyList(ClientDBInfo& ni,
 		}
 		ni.firstCommitProxy = ni.commitProxies[0];
 		ni.commitProxies = lastCommitProxies;
+	} else if (CLIENT_KNOBS->SHRINK_PROXY_LIST_CLEAR_CACHE_BELOW_THRESHOLD) {
+		// Why clear here: say MAX=5 and we recruited 6 CPs, so we sampled+cached 5 of
+		// them above. Now a CP is killed, a recovery occurs, but the new recruited count
+		// is 5 (6 -> 5), which falls at/below MAX so we land in this branch and never
+		// re-enter the shrink path. The cached list still holds the pre-recovery sample
+		// -- including the killed CP's interface -- so it keeps that CP's RequestStreams
+		// (and their peer references), which causes stale peer issues
+		// (see StalePeerTest.toml with killRole=commit_proxy).
+		//
+		// Clearing is safe:
+		//   - Below MAX the cache is not used at all (we talk to every recruited proxy),
+		//     so clearing has zero effect on churn or perf here.
+		//   - The one case where the cache could have helped is 6 -> 5 -> 6 returning
+		//     to the *same* set: baseline would reuse, we re-sample. But crossing MAX
+		//     again means a recovery, which recruits CPs with new UIDs, so the set is
+		//     not the same and baseline would re-sample too.
+		//     Either way it is a one-time reshuffle, not steady-state, and
+		//     the knob means we can experiment and have it be off in case of performance concerns.
+		if (!lastCommitProxyUIDs.empty()) {
+			CODE_PROBE(true,
+			           "commit proxy recruited count dropped to at/below MAX_COMMIT_PROXY_CONNECTIONS, clearing cache");
+			TraceEvent("ShrinkProxyListCacheCleared")
+			    .detail("PeerRole", "commit_proxy")
+			    .detail("PrevCachedCount", lastCommitProxyUIDs.size())
+			    .detail("RecruitedCount", ni.commitProxies.size())
+			    .detail("MaxConnections", CLIENT_KNOBS->MAX_COMMIT_PROXY_CONNECTIONS);
+			lastCommitProxyUIDs.clear();
+			lastCommitProxies.clear();
+		}
 	}
 	if (ni.grvProxies.size() > CLIENT_KNOBS->MAX_GRV_PROXY_CONNECTIONS) {
+		// Cache the sampled subset to prevent proxy churn: while above MAX, we keep
+		// talking to the same subset across ClientDBInfo updates instead of reshuffling
+		// on every update.
 		std::vector<UID> grvProxyUIDs;
+		grvProxyUIDs.reserve(ni.grvProxies.size());
 		for (auto& grvProxy : ni.grvProxies) {
 			grvProxyUIDs.push_back(grvProxy.id());
 		}
@@ -831,6 +974,21 @@ void shrinkProxyList(ClientDBInfo& ni,
 			}
 		}
 		ni.grvProxies = lastGrvProxies;
+	} else if (CLIENT_KNOBS->SHRINK_PROXY_LIST_CLEAR_CACHE_BELOW_THRESHOLD) {
+		// Same as the commit-proxy branch above (see that comment for the why and the
+		// no-perf-cost reasoning): a GP is killed, a recovery occurs, but the new
+		// recruited count drops to at/below MAX, so we clear the cache to avoid
+		// pinning the pre-recovery GP interfaces.
+		if (!lastGrvProxyUIDs.empty()) {
+			CODE_PROBE(true, "grv proxy recruited count dropped to at/below MAX_GRV_PROXY_CONNECTIONS, clearing cache");
+			TraceEvent("ShrinkProxyListCacheCleared")
+			    .detail("PeerRole", "grv_proxy")
+			    .detail("PrevCachedCount", lastGrvProxyUIDs.size())
+			    .detail("RecruitedCount", ni.grvProxies.size())
+			    .detail("MaxConnections", CLIENT_KNOBS->MAX_GRV_PROXY_CONNECTIONS);
+			lastGrvProxyUIDs.clear();
+			lastGrvProxies.clear();
+		}
 	}
 }
 
@@ -861,7 +1019,7 @@ Future<MonitorLeaderInfo> monitorProxiesOneGeneration(
 	for (const auto& c : cs.coords) {
 		clientLeaderServers.push_back(ClientLeaderRegInterface(c));
 	}
-	ASSERT(clientLeaderServers.size() > 0);
+	ASSERT(!clientLeaderServers.empty());
 
 	deterministicRandom()->randomShuffle(clientLeaderServers);
 

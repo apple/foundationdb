@@ -18,57 +18,52 @@
  * limitations under the License.
  */
 
-#include "fdbclient/WriteMap.h"
+#include "WriteMap.h"
 
 void OperationStack::reset(RYWMutation initialEntry) {
 	defaultConstructed = false;
-	singletonOperation = initialEntry;
-	optionalOperations = Optional<std::vector<RYWMutation>>();
+	topOperation = initialEntry;
+	history.clear();
+	historyCount = 0;
 }
 
 void OperationStack::poppush(RYWMutation entry) {
-	if (hasVector()) {
-		optionalOperations.get().pop_back();
-		optionalOperations.get().push_back(entry);
-	} else
-		singletonOperation = entry;
+	topOperation = entry;
 }
 
 void OperationStack::push(RYWMutation entry) {
 	if (defaultConstructed) {
-		singletonOperation = entry;
+		topOperation = entry;
 		defaultConstructed = false;
-	} else if (hasVector())
-		optionalOperations.get().push_back(entry);
-	else {
-		optionalOperations = std::vector<RYWMutation>();
-		optionalOperations.get().push_back(entry);
+		return;
 	}
+	if (!history) {
+		history = makeReference<History>();
+	} else if ((int)history->entries.size() != historyCount) {
+		// Another copy already extended the shared entries past this stack's view.
+		auto prefix = makeReference<History>();
+		prefix->entries.assign(history->entries.begin(), history->entries.begin() + historyCount);
+		history = prefix;
+	}
+	history->entries.push_back(topOperation);
+	++historyCount;
+	topOperation = entry;
 }
 
 bool OperationStack::isDependent() const {
 	if (!size())
 		return false;
-	return singletonOperation.type != MutationRef::SetValue && singletonOperation.type != MutationRef::ClearRange &&
-	       singletonOperation.type != MutationRef::SetVersionstampedValue &&
-	       singletonOperation.type != MutationRef::SetVersionstampedKey;
+	const RYWMutation& bottom = at(0);
+	return bottom.type != MutationRef::SetValue && bottom.type != MutationRef::ClearRange &&
+	       bottom.type != MutationRef::SetVersionstampedValue && bottom.type != MutationRef::SetVersionstampedKey;
 }
 
 bool OperationStack::operator==(const OperationStack& r) const {
 	if (size() != r.size())
 		return false;
 
-	if (size() == 0)
-		return true;
-
-	if (singletonOperation != r.singletonOperation)
-		return false;
-
-	if (size() == 1)
-		return true;
-
-	for (int i = 0; i < optionalOperations.get().size(); i++) {
-		if (optionalOperations.get()[i] != r.optionalOperations.get()[i])
+	for (int i = 0; i < size(); i++) {
+		if (at(i) != r.at(i))
 			return false;
 	}
 
@@ -107,7 +102,7 @@ void WriteMap::mutate(KeyRef key, MutationRef::Type operation, ValueRef param, b
 			PTreeImpl::insert(writes,
 			                  ver,
 			                  WriteMapEntry(key,
-			                                std::move(op),
+			                                op,
 			                                FollowingKeysCleared::True,
 			                                FollowingKeysConflict(following_conflict),
 			                                IsConflict(is_conflict),
@@ -146,17 +141,18 @@ void WriteMap::mutate(KeyRef key, MutationRef::Type operation, ValueRef param, b
 			if (e.stack.size() == 0 && it.is_cleared_range() && is_dependent) {
 				e.stack.push(RYWMutation(Optional<StringRef>(), MutationRef::SetValue));
 				coalesceOver(e.stack, RYWMutation(param, operation), *arena);
-			} else if (!is_unreadable && e.stack.size() > 0)
+			} else if (!is_unreadable && e.stack.size() > 0) {
 				coalesceOver(e.stack, RYWMutation(param, operation), *arena);
-			else
+			} else {
 				e.stack.push(RYWMutation(param, operation));
+			}
 
 			it.tree.clear();
 			PTreeImpl::remove(
 			    writes,
 			    ver,
 			    e.key); // FIXME: Make PTreeImpl::insert do this automatically (see also VersionedMap.h FIXME)
-			PTreeImpl::insert(writes, ver, std::move(e));
+			PTreeImpl::insert(writes, ver, e);
 		}
 	}
 }
@@ -195,7 +191,7 @@ void WriteMap::clear(KeyRangeRef keys, bool addConflict) {
 	                  ExtStringRef(keys.begin, !insert_begin ? 1 : 0),
 	                  ExtStringRef(keys.end, end_coalesce_clear ? 1 : 0));
 
-	if (insert_begin)
+	if (insert_begin) {
 		PTreeImpl::insert(writes,
 		                  ver,
 		                  WriteMapEntry(keys.begin,
@@ -205,8 +201,9 @@ void WriteMap::clear(KeyRangeRef keys, bool addConflict) {
 		                                IsConflict::True,
 		                                FollowingKeysUnreadable::False,
 		                                IsUnreadable::False));
+	}
 
-	if (insert_end)
+	if (insert_end) {
 		PTreeImpl::insert(writes,
 		                  ver,
 		                  WriteMapEntry(keys.end,
@@ -216,6 +213,7 @@ void WriteMap::clear(KeyRangeRef keys, bool addConflict) {
 		                                IsConflict(end_conflict),
 		                                FollowingKeysUnreadable(end_unreadable),
 		                                IsUnreadable(end_unreadable)));
+	}
 }
 
 void WriteMap::addUnmodifiedAndUnreadableRange(KeyRangeRef keys) {
@@ -246,7 +244,7 @@ void WriteMap::addUnmodifiedAndUnreadableRange(KeyRangeRef keys) {
 	                  ExtStringRef(keys.begin, !insert_begin ? 1 : 0),
 	                  ExtStringRef(keys.end, end_coalesce_unmodified ? 1 : 0));
 
-	if (insert_begin)
+	if (insert_begin) {
 		PTreeImpl::insert(writes,
 		                  ver,
 		                  WriteMapEntry(keys.begin,
@@ -256,8 +254,9 @@ void WriteMap::addUnmodifiedAndUnreadableRange(KeyRangeRef keys) {
 		                                IsConflict::False,
 		                                FollowingKeysUnreadable::True,
 		                                IsUnreadable::True));
+	}
 
-	if (insert_end)
+	if (insert_end) {
 		PTreeImpl::insert(writes,
 		                  ver,
 		                  WriteMapEntry(keys.end,
@@ -267,6 +266,7 @@ void WriteMap::addUnmodifiedAndUnreadableRange(KeyRangeRef keys) {
 		                                IsConflict(end_conflict),
 		                                FollowingKeysUnreadable(end_unreadable),
 		                                IsUnreadable(end_unreadable)));
+	}
 }
 
 void WriteMap::addConflictRange(KeyRangeRef keys) {
@@ -331,7 +331,7 @@ void WriteMap::addConflictRange(KeyRangeRef keys) {
 	}
 
 	for (int i = 0; i < insertions.size(); i++) {
-		PTreeImpl::insert(writes, ver, std::move(insertions[i]));
+		PTreeImpl::insert(writes, ver, insertions[i]);
 	}
 }
 
@@ -419,9 +419,6 @@ RYWMutation WriteMap::coalesce(RYWMutation existingEntry, RYWMutation newEntry, 
 		switch (existingEntry.type) {
 		case MutationRef::SetValue:
 			return RYWMutation(doAppendIfFits(existingEntry.value, newEntry.value.get(), arena), MutationRef::SetValue);
-		case MutationRef::AppendIfFits:
-			return RYWMutation(doAppendIfFits(existingEntry.value, newEntry.value.get(), arena),
-			                   MutationRef::AppendIfFits);
 		default:
 			throw operation_failed();
 		}
@@ -506,13 +503,18 @@ RYWMutation WriteMap::coalesce(RYWMutation existingEntry, RYWMutation newEntry, 
 		default:
 			throw operation_failed();
 		}
-	} else
+	} else {
 		throw operation_failed();
+	}
 }
 
 void WriteMap::coalesceOver(OperationStack& stack, RYWMutation newEntry, Arena& arena) {
 	RYWMutation existingEntry = stack.top();
-	if (existingEntry.type == newEntry.type && newEntry.type != MutationRef::CompareAndClear) {
+	// CompareAndClear and AppendIfFits are never merged with themselves: whether each applies depends on the base
+	// value, which is only known once the operands are replayed on it, so a merged operand can differ from sequential
+	// application.
+	if (existingEntry.type == newEntry.type && newEntry.type != MutationRef::CompareAndClear &&
+	    newEntry.type != MutationRef::AppendIfFits) {
 		if (isNonAssociativeOp(existingEntry.type) && existingEntry.value.present() &&
 		    existingEntry.value.get().size() != newEntry.value.get().size()) {
 			stack.push(newEntry);
@@ -528,12 +530,59 @@ void WriteMap::coalesceOver(OperationStack& stack, RYWMutation newEntry, Arena& 
 	}
 }
 
+// Applies stack[begin, end), all AppendIfFits, to `existing` in order, allocating only the final value.
+static ValueRef applyAppendIfFitsRun(Optional<ValueRef> const& existing,
+                                     OperationStack const& stack,
+                                     int begin,
+                                     int end,
+                                     Arena& arena) {
+	if (end - begin == 1) {
+		return doAppendIfFits(existing, stack.at(begin).value.get(), arena);
+	}
+	ValueRef base = existing.present() ? existing.get() : StringRef();
+	int totalSize = base.size();
+	for (int i = begin; i < end; ++i) {
+		int operandSize = stack.at(i).value.get().size();
+		if (appendIfFitsApplies(totalSize, operandSize)) {
+			totalSize += operandSize;
+		}
+	}
+	if (totalSize == base.size()) {
+		return base;
+	}
+
+	uint8_t* buf = new (arena) uint8_t[totalSize];
+	int offset = base.size();
+	if (offset > 0) {
+		memcpy(buf, base.begin(), offset);
+	}
+	for (int i = begin; i < end; ++i) {
+		ValueRef operand = stack.at(i).value.get();
+		if (appendIfFitsApplies(offset, operand.size()) && !operand.empty()) {
+			memcpy(buf + offset, operand.begin(), operand.size());
+			offset += operand.size();
+		}
+	}
+	return StringRef(buf, totalSize);
+}
+
 RYWMutation WriteMap::coalesceUnder(OperationStack const& stack, Optional<ValueRef> const& value, Arena& arena) {
 	if (!stack.isDependent() && stack.size() == 1)
 		return stack.at(0);
 
 	RYWMutation currentEntry = RYWMutation(value, MutationRef::SetValue);
 	for (int i = 0; i < stack.size(); ++i) {
+		if (stack.at(i).type == MutationRef::AppendIfFits) {
+			// Applying a run entry by entry would allocate every intermediate value.
+			int end = i + 1;
+			while (end < stack.size() && stack.at(end).type == MutationRef::AppendIfFits) {
+				++end;
+			}
+			currentEntry =
+			    RYWMutation(applyAppendIfFitsRun(currentEntry.value, stack, i, end, arena), MutationRef::SetValue);
+			i = end - 1;
+			continue;
+		}
 		currentEntry = coalesce(currentEntry, stack.at(i), arena);
 	}
 
@@ -624,7 +673,7 @@ void WriteMap::clearNoConflict(KeyRangeRef keys) {
 
 	ASSERT(conflicted != lastConflicted);
 
-	if (insert_end)
+	if (insert_end) {
 		PTreeImpl::insert(writes,
 		                  ver,
 		                  WriteMapEntry(keys.end,
@@ -634,4 +683,5 @@ void WriteMap::clearNoConflict(KeyRangeRef keys) {
 		                                IsConflict(end_conflict),
 		                                FollowingKeysUnreadable(end_unreadable),
 		                                IsUnreadable(end_unreadable)));
+	}
 }

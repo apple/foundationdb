@@ -122,7 +122,7 @@ struct JSONDoc {
 			const json_spirit::mObject* curObj = curVal ? &curVal->get_obj() : pObj;
 
 			// Make sure key exists, if not then return false
-			if (!curObj->count(key))
+			if (!curObj->contains(key))
 				return false;
 
 			// Advance curVal
@@ -165,11 +165,12 @@ struct JSONDoc {
 				if (curVal->type() != json_spirit::obj_type)
 					*curVal = json_spirit::mObject();
 				curObj = &curVal->get_obj();
-			} else // Otherwise start with the object *this is writing to
+			} else { // Otherwise start with the object *this is writing to
 				curObj = wpObj;
+			}
 
 			// Make sure key exists, if not then return false
-			if (!curObj->count(key))
+			if (!curObj->contains(key))
 				(*curObj)[key] = json_spirit::mValue();
 
 			// Advance curVal

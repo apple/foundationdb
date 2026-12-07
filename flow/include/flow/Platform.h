@@ -95,6 +95,20 @@
 #error Missing force inline
 #endif
 
+// Keep a function un-inlined and (on GCC) un-cloned so its address stays stable
+// for return-address matching in tests. GCC -O3 IPA cloning (.constprop/.isra)
+// otherwise runs the code under a synthetic clone symbol at a different address
+// than &fn, so a captured frame won't fall in [&fn, &fn+size); noclone disables
+// it. clang lacks noclone and doesn't clone this way, so it gets noinline only;
+// empty elsewhere (e.g. MSVC, which we cannot compile-test).
+#if defined(__clang__)
+#define force_noinline __attribute__((noinline))
+#elif defined(__GNUC__)
+#define force_noinline __attribute__((noinline, noclone))
+#else
+#define force_noinline
+#endif
+
 /*
  * Visual Studio (.NET 2003 and beyond) has an __assume compiler
  * intrinsic to hint to the compiler that a given condition is true
@@ -381,6 +395,11 @@ std::string joinPath(std::string const& directory, std::string const& filename);
 // Relative paths remain relative and are NOT rebased on the current working directory.
 std::string cleanPath(std::string const& path);
 
+// Returns true if `path`, when joined onto a base directory, can only resolve to the base itself or something
+// within it. The check is purely lexical, so it does not account for symbolic links inside the base.  An empty path
+// is contained, as is "."; any ".." component is rejected, even one that stays within the base.
+bool relativePathIsContained(const std::string& path);
+
 // Removes the last component from a path string (if possible) and returns the result with one trailing separator.
 // If there is only one path component, the result will be "" for relative paths and "/" for absolute paths.
 // Note that this is NOT the same as getting the parent of path, as the final component could be ".."
@@ -492,14 +511,53 @@ private:
 	void createTmpFile(const std::string_view dir, const std::string_view prefix);
 };
 
+#ifndef _WIN32
+// Waits on one thread for many descriptors to become readable, using epoll on Linux and kqueue elsewhere. Readiness is
+// edge-triggered: a descriptor is reported when it becomes readable (data, hang-up or error) and not again until more
+// arrives, so its reader must read until EAGAIN before waiting again. Only wake() may be called from other threads.
+class ReadinessPoller {
+public:
+	// Throws platform_error() if the kernel objects cannot be created.
+	ReadinessPoller();
+	~ReadinessPoller();
+
+	ReadinessPoller(const ReadinessPoller&) = delete;
+	ReadinessPoller& operator=(const ReadinessPoller&) = delete;
+
+	// Starts watching `fd`: wait() reports `tag` (not null) when it becomes readable, at once if it already is.
+	// Returns 0 or an errno value.
+	int watch(int fd, void* tag);
+
+	// Stops watching `fd`.
+	void unwatch(int fd);
+
+	// Waits until a watched descriptor becomes readable, wake() is called, or `timeoutMs` passes (-1 for no limit).
+	// Then appends to `ready` the tag of each descriptor that became readable, at most once each.
+	void wait(int timeoutMs, std::vector<void*>& ready);
+
+	// Makes the current or the next wait() return. Safe to call from any thread.
+	void wake();
+
+private:
+	int pollFd = -1; // The epoll or kqueue instance.
+#ifdef __linux__
+	int wakeFd = -1; // An eventfd, watched by `pollFd`, that wake() signals.
+#endif
+};
+
+// Bytes in `fd`'s send queue that the peer has not yet acknowledged (Linux) or that are not yet sent (macOS), or -1
+// where the platform cannot tell.
+int socketSendQueueBytes(int fd);
+#endif // _WIN32
+
 } // namespace platform
 
 #ifdef __linux__
-typedef struct {
+using ProfilingSample = struct {
 	double timestamp;
 	size_t length;
 	void* frames[];
-} ProfilingSample;
+};
 
 dev_t getDeviceId(std::string path);
 #endif
@@ -754,7 +812,6 @@ inline static void aligned_free(void* ptr) {
 }
 #elif defined(__APPLE__)
 #if !defined(HAS_ALIGNED_ALLOC)
-#include <cstdlib>
 inline static void* aligned_alloc(size_t alignment, size_t size) {
 	void* ptr = nullptr;
 	posix_memalign(&ptr, alignment, size);
@@ -884,17 +941,9 @@ EXTERNC void setProfilingEnabled(int enabled);
 	                             DTRACE_PROBE)                                                                         \
 	(foundationdb, __VA_ARGS__)
 
-extern void fdb_probe_actor_create(const char* name, unsigned long id);
-extern void fdb_probe_actor_destroy(const char* name, unsigned long id);
-extern void fdb_probe_actor_enter(const char* name, unsigned long, int index);
-extern void fdb_probe_actor_exit(const char* name, unsigned long, int index);
 #else
 #define FDB_TRACE_PROBE_STRING_CONCAT(h, t) h##t
 #define FDB_TRACE_PROBE(...)
-inline void fdb_probe_actor_create(const char* name, unsigned long id) {}
-inline void fdb_probe_actor_destroy(const char* name, unsigned long id) {}
-inline void fdb_probe_actor_enter(const char* name, unsigned long id, int index) {}
-inline void fdb_probe_actor_exit(const char* name, unsigned long id, int index) {}
 #endif
 
 #if defined(__aarch64__)

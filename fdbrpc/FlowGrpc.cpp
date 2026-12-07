@@ -1,5 +1,5 @@
 /**
- * gRPC.actor.cpp
+ * FlowGrpc.cpp
  *
  * This source file is part of the FoundationDB open source project
  *
@@ -21,7 +21,6 @@
 #include "fdbrpc/FlowGrpc.h"
 #include "flow/Error.h"
 #include "flow/Trace.h"
-#include "flow/actorcompiler.h" // This must be the last #include.
 
 #ifdef FLOW_GRPC_ENABLED
 
@@ -69,7 +68,7 @@ Future<Void> GrpcServer::run() {
 		co_await run_actor_;
 	} catch (Error& err) {
 		if (err.code() != error_code_operation_cancelled) {
-			TraceEvent(SevError, "GrpcServerRunError").detail("Endpoint", address_).detail("Error", err.name());
+			TraceEvent(SevError, "GrpcServerRunError").error(err).detail("Endpoint", address_);
 			throw;
 		}
 	}
@@ -85,10 +84,10 @@ Future<Void> GrpcServer::runInternal() {
 	// ASSERT(g_network->isOnMainThread()); // Unit-tests are not on main-thread?
 
 	Future<Void> next = Void();
-	loop {
+	while (true) {
 		ASSERT(state_ != State::Shutdown);
 
-		loop {
+		while (true) {
 			co_await next;
 			co_await delay(CONFIG_STARTUP_DELAY_BETWEEN_RESTART);
 
@@ -145,8 +144,10 @@ Future<Void> GrpcServer::stopServer() {
 	}
 
 	state_ = State::Stopping;
-	co_await pool_.post([&]() {
-		stopServerSyncInternal();
+	// The task must not touch `this`: the GrpcServer can be destroyed while it is queued or running.
+	co_await pool_.post([server = server_]() {
+		server->Shutdown();
+		server->Wait();
 		return Void();
 	});
 
@@ -178,7 +179,7 @@ void GrpcServer::stopServerSync() {
 }
 
 void GrpcServer::stopServerSyncInternal() {
-	if (server_ != nullptr) {
+	if (server_ == nullptr) {
 		return;
 	}
 

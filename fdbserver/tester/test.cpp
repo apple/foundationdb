@@ -32,18 +32,18 @@
 #include "flow/Platform.h"
 #include "flow/ProcessEvents.h"
 #include "flow/Trace.h"
-#include "flow/genericactors.actor.h"
+#include "flow/genericactors.h"
 #include "fdbrpc/sim_validation.h"
 #include "fdbclient/ClusterInterface.h"
 #include "fdbclient/DataDistributionConfig.h"
 #include "fdbclient/ManagementAPI.h"
 #include "fdbclient/MonitorLeader.h"
-#include "fdbclient/NativeAPI.actor.h"
+#include "fdbclient/NativeAPI.h"
 #include "fdbserver/core/Knobs.h"
 #include "fdbserver/core/QuietDatabase.h"
-#include "fdbserver/core/WorkerInterface.actor.h"
+#include "fdbserver/core/WorkerInterface.h"
 #include "fdbserver/core/FDBSimulationPolicy.h"
-#include "fdbserver/tester/KnobProtectiveGroups.h"
+#include "KnobProtectiveGroups.h"
 #include "ConsistencyChecker.h"
 #include "DatabaseMaintenance.h"
 #include "TestSpecParser.h"
@@ -179,10 +179,18 @@ Future<DistributedTestResults> runWorkload(Database const& cx,
 		}
 	}
 
-	// Stopping the workloads is unreliable, but they have a timeout
 	// FIXME: stop if one of the above phases throws an exception
+	TraceEvent("TestStoppingWorkloads").detail("WorkloadTitle", specCopy.title);
+	printf("stopping (%s)...\n", printable(specCopy.title).c_str());
+	// Wait for the stops to be delivered, since a tester that exits right after its last test would otherwise leave
+	// that test's workloads running until they time out
+	std::vector<Future<ErrorOr<Void>>> stops;
+	stops.reserve(workloads.size());
 	for (const auto& workload : workloads)
-		workload.stop.send(ReplyPromise<Void>());
+		stops.push_back(workload.stop.template getReplyUnlessFailedFor<Void>(waitForFailureTime, 0));
+	co_await waitForAll(stops);
+	// Errors are ignored: a stop that was delivered but retried finds the workload already gone, which is fine
+	TraceEvent("TestExiting").detail("WorkloadTitle", specCopy.title);
 
 	co_return DistributedTestResults(aggregateMetrics(metricsResults), success, failure);
 }
@@ -414,10 +422,11 @@ Future<Void> monitorServerDBInfo(Reference<AsyncVar<Optional<ClusterControllerFu
 			gotInfo.myLocality = locality;
 			dbInfo->set(gotInfo);
 		} else if (action == 2) {
-			if (ccInterface->get().present())
+			if (ccInterface->get().present()) {
 				TraceEvent("GotCCInterfaceChange")
 				    .detail("CCID", ccInterface->get().get().id())
 				    .detail("CCMachine", ccInterface->get().get().getWorkers.getEndpoint().getPrimaryAddress());
+			}
 		}
 	}
 }

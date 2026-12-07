@@ -22,14 +22,18 @@
 #define FDBCLIENT_SYSTEMDATA_H
 #pragma once
 
+#include <tuple>
+
 // Functions and constants documenting the organization of the reserved keyspace in the database beginning with "\xFF"
 
 #include "fdbclient/AccumulativeChecksum.h"
 #include "fdbclient/BulkLoading.h"
 #include "fdbclient/BulkDumping.h"
 #include "fdbclient/FDBTypes.h"
+#include "fdbclient/ProcessClass.h"
 #include "fdbclient/RangeLock.h"
 #include "fdbclient/StorageServerInterface.h"
+#include "flow/FileIdentifier.h"
 
 // Don't warn on constants being defined in this file.
 #pragma clang diagnostic push
@@ -172,6 +176,32 @@ Value dataMoveValue(const DataMoveMetaData& dataMove);
 UID decodeDataMoveKey(const KeyRef& key);
 DataMoveMetaData decodeDataMoveValue(const ValueRef& value);
 
+// Migration-state sentinel: written by DD after a shard-encode
+// migration rewrite pass completes with no more work in the current
+// direction. Fast-path skip for subsequent DD inits — a single-key
+// read tells DD whether the metadata is already at the target
+// encoding for the effective shard_metadata_format target (config, or
+// the SHARD_ENCODE_LOCATION_METADATA knob when the config is UNSET).
+//
+// Values:
+//   "old"    -> rollback (tag-based) rewrite drained; safe to downgrade.
+//   "new"    -> reserved for a sealed forward completion; NOT currently
+//               written (see below).
+//   absent   -> unknown / in-progress. In the rollback direction DD does
+//               the full scan. In the forward direction DD does not scan;
+//               it only clears a stale "old" sentinel if present.
+//
+// The rollback rewriter CLEARS this key as the first commit of its pass
+// (so an audit tool observing the cluster during a rewrite doesn't see a
+// stale "complete" marker) and SETS it to "old" only when a pass finds no
+// more new-format entries anywhere. The forward path does NOT seal a
+// "new" value — it only clears any stale "old"
+// (clearStaleShardEncodedRewriteSentinel); forward completion is reached
+// lazily by natural DD moves and is not marked here.
+extern const KeyRef shardEncodeMigrationCompleteKey;
+extern const ValueRef shardEncodeMigrationValueOld;
+extern const ValueRef shardEncodeMigrationValueNew;
+
 //    "\xff/serverKeys/[[serverID]]/[[begin]]" := "[[serverKeysTrue]]" |" [[serverKeysFalse]]"
 //	An internal mapping of what shards any given server currently has ownership of
 //	Using the serverID as a prefix, then followed by the beginning of the shard range
@@ -180,6 +210,17 @@ DataMoveMetaData decodeDataMoveValue(const ValueRef& value);
 extern const KeyRangeRef serverKeysRange;
 extern const KeyRef serverKeysPrefix;
 extern const ValueRef serverKeysTrue, serverKeysTrueEmptyRange, serverKeysFalse;
+// Returns true iff `value` is a format-neutral serverKeys entry — i.e.
+// serverKeysFalse ("this server does not own this range") or the empty
+// value that KRM uses as a range-boundary sentinel. Both are written by
+// both the tag-based (finishMoveKeys) and the shard-encoded
+// (finishMoveShards) paths, so they carry no format signal.
+bool isServerKeysUnassigned(const ValueRef& value);
+// Returns true iff `value` is an old-format (tag-based) serverKeys
+// "assigned" marker. Excludes serverKeysFalse and empty (see
+// isServerKeysUnassigned). New-format entries encode a UID and won't
+// equal these constants.
+bool isServerKeysOldFormatAssigned(const ValueRef& value);
 UID newDataMoveId(const uint64_t physicalShardId,
                   AssignEmptyRange assignEmptyRange,
                   const DataMoveType type,
@@ -264,6 +305,107 @@ Value tagLocalityListValue(int8_t const&);
 Optional<Value> decodeTagLocalityListKey(KeyRef const&);
 int8_t decodeTagLocalityListValue(ValueRef const&);
 
+// Native CDC stream routing and lifecycle metadata persisted in the transaction state store.
+// See design/cdc.md for the durable metadata layout and lifecycle semantics.
+// "\xff/cdc/name/[[streamName]]" := "[[CDCStreamId]]"
+extern const KeyRangeRef cdcStreamNameKeys;
+Key cdcStreamNameKeyFor(KeyRef const& streamName);
+Key decodeCDCStreamNameKey(KeyRef const& key);
+Value cdcStreamNameValue(CDCStreamId streamId);
+CDCStreamId decodeCDCStreamNameValue(ValueRef const& value);
+
+// "\xff/cdc/maxStreamId" := "[[CDCStreamId]]"
+extern const KeyRef cdcMaxStreamIdKey;
+Value cdcMaxStreamIdValue(CDCStreamId streamId);
+CDCStreamId decodeCDCMaxStreamIdValue(ValueRef const& value);
+
+// "\xff/cdc/keys/[[CDCStreamId]]" := "[[vector<KeyRange>]]"
+extern const KeyRangeRef cdcStreamKeys;
+Key cdcStreamKeyFor(CDCStreamId streamId);
+CDCStreamId decodeCDCStreamKey(KeyRef const& key);
+Value cdcStreamKeysValue(std::vector<KeyRange> const& ranges);
+std::vector<KeyRange> decodeCDCStreamKeysValue(ValueRef const& value);
+
+// "\xff/cdc/tagHistory/[[CDCStreamId]][[Version]][[Tag]]" := "" | commit versionstamp
+// Empty values use the key's version. A pending live retag stores its exact commit
+// boundary in the value; the key retains the transaction read version for ordering.
+struct CDCTagHistoryEntry {
+	constexpr static FileIdentifier file_identifier = 13091844;
+
+	CDCStreamId streamId = 0;
+	Version version = invalidVersion;
+	Tag tag;
+
+	CDCTagHistoryEntry() = default;
+	CDCTagHistoryEntry(CDCStreamId streamId, Version version, Tag tag)
+	  : streamId(streamId), version(version), tag(tag) {}
+
+	template <class Ar>
+	void serialize(Ar& ar) {
+		serializer(ar, streamId, version, tag);
+	}
+};
+
+extern const KeyRangeRef cdcTagHistoryKeys;
+Key cdcTagHistoryKeyFor(CDCStreamId streamId, Version version, Tag tag);
+KeyRange cdcTagHistoryRangeFor(CDCStreamId streamId);
+CDCTagHistoryEntry decodeCDCTagHistoryKey(KeyRef const& key);
+CDCTagHistoryEntry decodeCDCTagHistoryEntry(KeyRef const& key, ValueRef const& value);
+
+// Advisory producer-write samples. The assignment generation invalidates every
+// comparison when registrations, tag histories, or durable ownership change.
+struct CDCTagLoadSample {
+	Value assignmentChange;
+	Version sampleVersion = invalidVersion;
+	Version validThrough = invalidVersion;
+	int64_t bytesWrittenPerKSecond = 0;
+};
+
+extern const KeyRangeRef cdcTagLoadKeys;
+Key cdcTagLoadKeyFor(Tag tag);
+Tag decodeCDCTagLoadKey(KeyRef const& key);
+Value cdcTagLoadValue(CDCTagLoadSample const& sample);
+CDCTagLoadSample decodeCDCTagLoadValue(ValueRef const& value);
+
+// "\xff\x02/cdc/tagOwner/[[Tag]]" := "[[CDCStreamId]]"
+// Derived lookup hint, not authoritative ownership. Validate the stream is active
+// on this tag and read its durable proxy assignment in the same transaction.
+extern const KeyRangeRef cdcTagOwnerKeys;
+Key cdcTagOwnerKeyFor(Tag tag);
+Tag decodeCDCTagOwnerKey(KeyRef const& key);
+Value cdcTagOwnerValue(CDCStreamId streamId);
+CDCStreamId decodeCDCTagOwnerValue(ValueRef const& value);
+
+// Native CDC acknowledgement progress is regular storage-server-backed system data.
+// "\xff\x02/cdc/minVersion/[[CDCStreamId]]" := "[[Version]]"
+// The initial value is versionstamped at stream registration commit.
+extern const KeyRangeRef cdcMinVersionKeys;
+Key cdcMinVersionKeyFor(CDCStreamId streamId);
+CDCStreamId decodeCDCMinVersionKey(KeyRef const& key);
+Value cdcMinVersionValue(Version version);
+Value cdcVersionstampedMinVersionValue();
+Version decodeCDCMinVersionValue(ValueRef const& value);
+
+// "\xff/cdc/retiredTagPop/[[Tag]]" := ""
+// Marks tags with durable final-pop work, so recovery keeps a CDC proxy available.
+extern const KeyRangeRef cdcRetiredTagPopKeys;
+Key cdcRetiredTagPopKeyFor(Tag tag);
+Tag decodeCDCRetiredTagPopKey(KeyRef const& key);
+
+// "\xff\x02/cdc/retiredTagPopVersion/[[Tag]]" := "[[Version]]"
+// Stores bounded storage-backed final-pop watermarks for removed streams.
+extern const KeyRangeRef cdcRetiredTagPopVersionKeys;
+Key cdcRetiredTagPopVersionKeyFor(Tag tag);
+Tag decodeCDCRetiredTagPopVersionKey(KeyRef const& key);
+
+// "\xff/cdc/proxies/[[CDCStreamId]][[proxyUID]]" := ""
+extern const KeyRangeRef cdcProxyKeys;
+// Changed whenever durable CDC stream-to-proxy assignments change.
+extern const KeyRef cdcProxyAssignmentChangeKey;
+Key cdcProxyKeyFor(CDCStreamId streamId, UID proxyId);
+KeyRange cdcProxyRangeFor(CDCStreamId streamId);
+std::pair<CDCStreamId, UID> decodeCDCProxyKey(KeyRef const& key);
+
 //    "\xff\x02/datacenterReplicas/[[datacenterID]]" := "[[replicas]]"
 //	Provides the number of replicas for the given datacenterID.
 //	Used in the initialization of the Data Distributor.
@@ -318,7 +460,7 @@ extern const KeyRangeRef configKeys;
 extern const KeyRef configKeysPrefix;
 
 extern const KeyRef backupWorkerEnabledKey;
-extern const KeyRef rangeBackupWorkerEnabledKey;
+extern const KeyRef rangePartitionedBackupWorkerEnabledKey;
 extern const KeyRef perpetualStorageWiggleKey;
 extern const KeyRef perpetualStorageWiggleLocalityKey;
 extern const KeyRef perpetualStorageWiggleIDPrefix;
@@ -431,6 +573,32 @@ std::vector<std::pair<UID, Version>> decodeBackupStartedValue(const ValueRef& va
 // 0 = Send a signal to resume/already resumed.
 // 1 = Send a signal to pause/already paused.
 extern const KeyRef backupPausedKey;
+
+//	"\xff\x02/backupPartitionMap/[8-byte epoch][8-byte version]" := "[[PartitionMap]]"
+//	One row per (epoch, version) where a partition map became effective.
+//	Read by catch-up backup workers during recovery.
+extern const KeyRangeRef backupPartitionMapHistoryKeys;
+Key backupPartitionMapHistoryKeyFor(LogEpoch epoch, Version version);
+KeyRange backupPartitionMapHistoryRangeFor(LogEpoch epoch);
+std::pair<LogEpoch, Version> decodeBackupPartitionMapHistoryKey(const KeyRef& key);
+
+// The key BackupAgent writes to request DataDistributor to (re)compute partitions for
+// range-partitioned backup, or to clear the partition state on backup stop. DD watches
+// this key, performs the requested action, and clears it (sets value back to 0).
+//    "\xff\x02/backupPartitionRequired" := "[[0|1|2]]"
+// 0 = cleared / no pending request.
+// 1 = initial partition or manual/adaptive re-partition.
+// 2 = cleanup partitionMap (issued on backup abort/stop when the last backup leaves).
+extern const KeyRef backupPartitionRequiredKey;
+Value backupPartitionRequiredValue(int8_t requestType);
+int8_t decodeBackupPartitionRequiredValue(const ValueRef& value);
+
+// The key DataDistributor writes the computed partition list to. CommitProxy will read this
+// in a later change to construct the PartitionMap.
+//    "\xff\x02/backupPartitionList" := "[[vector<KeyRange>]]"
+extern const KeyRef backupPartitionListKey;
+Value encodeBackupPartitionListValue(const std::vector<KeyRange>& partitions);
+std::vector<KeyRange> decodeBackupPartitionListValue(const ValueRef& value);
 
 //	"\xff/previousCoordinators" = "[[ClusterConnectionString]]"
 //	Set to the encoded structure of the cluster's previous set of coordinators.
@@ -663,6 +831,12 @@ extern const KeyRangeRef monitorConfKeys;
 
 extern const KeyRef healthyZoneKey;
 extern const StringRef ignoreSSFailuresZoneString;
+// Stores the version at which the current healthyZoneKey window started. Written and read only by
+// the Data Distributor (fdbserver/datadistributor/DDTeamCollection.cpp), so a DD recruited
+// mid-maintenance can recover the true start version. Without persisting this information the
+// true start time of the maintenance mode would be lost when a DD is recruited during maintenance
+// mode. To preserve the current semantics of healthyZoneKey this additional key was added.
+extern const KeyRef healthyZoneStartVersionKey;
 extern const KeyRef rebalanceDDIgnoreKey;
 namespace DDIgnore {
 enum IgnoreType : uint8_t { NONE = 0, REBALANCE_DISK = 1, REBALANCE_READ = 2, ALL = 3 };

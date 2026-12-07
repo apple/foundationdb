@@ -137,10 +137,10 @@ std::string UID::toString() const {
 }
 
 UID UID::fromString(std::string const& s) {
-	ASSERT(s.size() == 32);
+	ASSERT_EQ(s.size(), 32);
 	uint64_t a = 0, b = 0;
 	int r = sscanf(s.c_str(), "%16" SCNx64 "%16" SCNx64, &a, &b);
-	ASSERT(r == 2);
+	ASSERT_EQ(r, 2);
 	return UID(a, b);
 }
 
@@ -246,9 +246,9 @@ Optional<uint64_t> parseDuration(std::string const& str, std::string const& defa
 	} else if (!unit.compare("m")) {
 		ret *= 60;
 	} else if (!unit.compare("h")) {
-		ret *= 60 * 60;
+		ret *= 60ULL * 60;
 	} else if (!unit.compare("d")) {
-		ret *= 24 * 60 * 60;
+		ret *= 24ULL * 60 * 60;
 	} else {
 		return Optional<uint64_t>();
 	}
@@ -422,7 +422,7 @@ void bindDeterministicRandomToOpenssl() {
 }
 
 int nChooseK(int n, int k) {
-	assert(n >= k && k >= 0);
+	ASSERT(n >= k && k >= 0);
 	if (k == 0) {
 		return 1;
 	}
@@ -437,7 +437,7 @@ int nChooseK(int n, int k) {
 		ret *= n - i + 1;
 		ret /= i;
 	}
-	ASSERT(ret <= INT_MAX);
+	ASSERT_LE(ret, INT_MAX);
 
 	return ret;
 }

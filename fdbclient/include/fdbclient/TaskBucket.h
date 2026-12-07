@@ -24,10 +24,10 @@
 
 #include "flow/flow.h"
 #include "flow/IDispatched.h"
-#include "flow/genericactors.actor.h"
+#include "flow/genericactors.h"
 
 #include "fdbclient/FDBTypes.h"
-#include "fdbclient/NativeAPI.actor.h"
+#include "fdbclient/NativeAPI.h"
 #include "fdbclient/RunRYWTransaction.h"
 #include "fdbclient/Subspace.h"
 #include "fdbclient/KeyBackedTypes.h"
@@ -57,7 +57,7 @@ FDB_BOOLEAN_PARAM(UpdateParams);
 class Task : public ReferenceCounted<Task> {
 public:
 	explicit Task(Value type = StringRef(), uint32_t version = 0, Value done = StringRef(), unsigned int priority = 0);
-	~Task() {};
+	~Task() = default;
 
 	// Methods that safely read values from task's params
 	uint32_t getVersion() const;
@@ -215,6 +215,19 @@ public:
 		return runRYWTransaction(cx, [=](Reference<ReadYourWritesTransaction> tr) { return finish(tr, task); });
 	}
 
+	// Update a persisted parameter without moving the lease key. Hold task->extendMutex through commit
+	// so the ownership check and write address the same lease.
+	Future<Void> updateTaskParam(Reference<ReadYourWritesTransaction> tr,
+	                             Reference<Task> task,
+	                             Key param,
+	                             Value value) {
+		Key paramKey = timeouts.get(task->timeoutVersion).get(task->key).pack(param);
+		return map(keepRunning(tr, task), [=](Void) {
+			tr->set(paramKey, value);
+			return Void();
+		});
+	}
+
 	// Extend the task's timeout as if it just started and also save any parameter changes made to the task
 	Future<Version> extendTimeout(Reference<ReadYourWritesTransaction> tr,
 	                              Reference<Task> task,
@@ -296,8 +309,8 @@ private:
 
 	// Available task subspaces.  Priority 0, the default, will be under available which is backward
 	// compatible with pre-priority TaskBucket processes.  Priority 1 and higher will be in
-	// available_prioritized.  Currently only priority level 1 is allowed but adding more levels
-	// in the future is possible and simple.
+	// available_prioritized.  Priority levels up to TASKBUCKET_MAX_PRIORITY are allowed.  A process only
+	// scans levels up to its own TASKBUCKET_MAX_PRIORITY, so tasks at a higher level are invisible to it.
 	Subspace available;
 	Subspace available_prioritized;
 	Subspace timeouts;
@@ -441,14 +454,12 @@ public:
 
 struct TaskFuncBase : IDispatched<TaskFuncBase, Standalone<StringRef>, std::function<TaskFuncBase*()>>,
                       ReferenceCounted<TaskFuncBase> {
-	virtual ~TaskFuncBase() {};
+	virtual ~TaskFuncBase() = default;
 	static Reference<TaskFuncBase> create(Standalone<StringRef> const& taskFuncType) {
 		return Reference<TaskFuncBase>(dispatch(taskFuncType)());
 	}
 
-	static bool isValidTaskType(StringRef type) {
-		return (type.size()) && (dispatches().find(type) != dispatches().end());
-	}
+	static bool isValidTaskType(StringRef type) { return !type.empty() && dispatches().contains(type); }
 
 	static bool isValidTask(Reference<Task> task) {
 		auto itor = task->params.find(Task::reservedTaskParamKeyType);
@@ -498,7 +509,7 @@ struct TaskCompletionKey {
 	static TaskCompletionKey signal(Reference<TaskFuture> f) { return TaskCompletionKey(f->key); }
 
 	static TaskCompletionKey noSignal() { return TaskCompletionKey(StringRef()); }
-	TaskCompletionKey() {}
+	TaskCompletionKey() = default;
 
 private:
 	explicit TaskCompletionKey(Reference<TaskFuture> f) : joinFuture(f) {}

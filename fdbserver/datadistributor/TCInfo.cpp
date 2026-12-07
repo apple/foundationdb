@@ -19,8 +19,9 @@
  */
 
 #include "fdbserver/core/Knobs.h"
-#include "fdbserver/datadistributor/DDTeamCollection.h"
-#include "fdbserver/datadistributor/TCInfo.h"
+#include "fdbserver/core/ProcessClassRecruitment.h"
+#include "DDTeamCollection.h"
+#include "TCInfo.h"
 #include "flow/CoroUtils.h"
 
 class TCServerInfoImpl {
@@ -70,7 +71,7 @@ public:
 		}
 
 		if (server->metrics.get().lastUpdate < now() - SERVER_KNOBS->DD_SS_STUCK_TIME_LIMIT) {
-			if (server->ssVersionTooFarBehind.get() == false) {
+			if (!server->ssVersionTooFarBehind.get()) {
 				TraceEvent("StorageServerStuck", server->collection->getDistributorId())
 				    .detail("ServerId", server->id.toString())
 				    .detail("LastUpdate", server->metrics.get().lastUpdate);
@@ -78,7 +79,7 @@ public:
 				server->collection->addLaggingStorageServer(server->lastKnownInterface.locality.zoneId().get());
 			}
 		} else if (server->metrics.get().versionLag > SERVER_KNOBS->DD_SS_FAILURE_VERSIONLAG) {
-			if (server->ssVersionTooFarBehind.get() == false) {
+			if (!server->ssVersionTooFarBehind.get()) {
 				TraceEvent(SevWarn, "SSVersionDiffLarge", server->collection->getDistributorId())
 				    .detail("ServerId", server->id.toString())
 				    .detail("VersionLag", server->metrics.get().versionLag);
@@ -86,7 +87,7 @@ public:
 				server->collection->addLaggingStorageServer(server->lastKnownInterface.locality.zoneId().get());
 			}
 		} else if (server->metrics.get().versionLag < SERVER_KNOBS->DD_SS_ALLOWED_VERSIONLAG) {
-			if (server->ssVersionTooFarBehind.get() == true) {
+			if (server->ssVersionTooFarBehind.get()) {
 				TraceEvent("SSVersionDiffNormal", server->collection->getDistributorId())
 				    .detail("ServerId", server->id.toString())
 				    .detail("VersionLag", server->metrics.get().versionLag);
@@ -129,17 +130,6 @@ public:
 			                    TaskPriority::DataDistributionLaunch);
 			lastUpdate = now();
 		}
-	}
-};
-
-class TCTeamInfoImpl {
-public:
-	static Future<Void> updateStorageMetrics(TCTeamInfo* self) {
-		std::vector<Future<Void>> updates;
-		updates.reserve(self->servers.size());
-		for (int i = 0; i < self->servers.size(); i++)
-			updates.push_back(TCServerInfo::updateServerMetrics(self->servers[i]));
-		co_await waitForAll(updates);
 	}
 };
 
@@ -468,8 +458,10 @@ int64_t TCTeamInfo::getLoadBytes(bool includeInFlight, double inflightPenalty) c
 	    SERVER_KNOBS->AVAILABLE_SPACE_RATIO_CUTOFF /
 	    (std::max(std::min(SERVER_KNOBS->AVAILABLE_SPACE_RATIO_CUTOFF, minAvailableSpaceRatio), 0.000001));
 	if (servers.size() > 2) {
-		// make sure in triple replication the penalty is high enough that you will always avoid a team with a
-		// member at 20% free space
+		// servers.size() is the replication factor, so this is triple replication or wider, where losing
+		// a replica costs most. Note the min() above clamps the ratio, so the multiplier is exactly 1.0
+		// for any team above the cutoff: free space is a cliff there, not a gradient, and it does not
+		// order two teams that both have room.
 		availableSpaceMultiplier = availableSpaceMultiplier * availableSpaceMultiplier;
 	}
 
@@ -559,7 +551,8 @@ bool TCTeamInfo::hasHealthyAvailableSpace(double minRatio) const {
 
 bool TCTeamInfo::isOptimal() const {
 	for (const auto& server : servers) {
-		if (server->getLastKnownClass().machineClassFitness(ProcessClass::Storage) > ProcessClass::UnsetFit) {
+		if (recruitment::machineClassFitness(server->getLastKnownClass(), recruitment::Storage) >
+		    recruitment::UnsetFit) {
 			return false;
 		}
 	}
@@ -602,5 +595,9 @@ int64_t TCTeamInfo::getLoadAverage() const {
 }
 
 Future<Void> TCTeamInfo::updateStorageMetrics() {
-	return TCTeamInfoImpl::updateStorageMetrics(this);
+	std::vector<Future<Void>> updates;
+	updates.reserve(servers.size());
+	for (int i = 0; i < servers.size(); i++)
+		updates.push_back(TCServerInfo::updateServerMetrics(servers[i]));
+	co_await waitForAll(updates);
 }

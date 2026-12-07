@@ -428,7 +428,7 @@ class BinaryWriter : NonCopyable {
 public:
 	static const int isDeserializing = 0;
 	static constexpr bool isSerializing = true;
-	typedef BinaryWriter WRITER;
+	using WRITER = BinaryWriter;
 
 	void serializeBytes(StringRef bytes) { serializeBytes(bytes.begin(), bytes.size()); }
 	void serializeBytes(const void* data, int bytes) {
@@ -452,7 +452,7 @@ public:
 	explicit BinaryWriter(VersionOptions vo) : data(nullptr), size(0), allocated(0) {
 		vo.write(*this);
 	}
-	explicit(false) BinaryWriter(BinaryWriter&& rhs)
+	BinaryWriter(BinaryWriter&& rhs)
 	  : arena(std::move(rhs.arena)), data(rhs.data), size(rhs.size), allocated(rhs.allocated),
 	    m_protocolVersion(rhs.m_protocolVersion) {
 		rhs.size = 0;
@@ -596,7 +596,7 @@ struct SplitBuffer {
 // A writer that can serialize to a SplitBuffer
 class OverWriter {
 public:
-	typedef OverWriter WRITER;
+	using WRITER = OverWriter;
 
 	template <class VersionOptions>
 	explicit OverWriter(SplitBuffer buf, VersionOptions vo) : len(std::numeric_limits<int>::max()), buf(buf) {
@@ -799,7 +799,8 @@ private:
 	void readVersion(VersionOptions vo) {
 		vo.read(*this);
 		if (m_protocolVersion.hasObjectSerializerFlag()) {
-			objectReader = ObjectReader(reinterpret_cast<const uint8_t*>(begin), AssumeVersion(m_protocolVersion));
+			objectReader = ObjectReader(StringRef(reinterpret_cast<const uint8_t*>(begin), end - begin),
+			                            AssumeVersion(m_protocolVersion));
 		}
 	}
 };
@@ -885,12 +886,12 @@ public:
 struct PacketWriter {
 	static constexpr int isDeserializing = 0;
 	static constexpr bool isSerializing = true;
-	typedef PacketWriter WRITER;
+	using WRITER = PacketWriter;
 
 	PacketBuffer* buffer;
 	struct ReliablePacket*
 	    reliable; // nullptr if this is unreliable; otherwise the last entry in the ReliablePacket::cont chain
-	int length;
+	int64_t length;
 	ProtocolVersion m_protocolVersion;
 
 	// reliable is nullptr if this is an unreliable packet, or points to a ReliablePacket.  PacketWriter is responsible
@@ -914,7 +915,7 @@ struct PacketWriter {
 	}
 	void writeAhead(int bytes, struct SplitBuffer*);
 	PacketBuffer* finish();
-	int size() const { return length; }
+	int64_t size() const { return length; }
 
 	void serializeBytes(StringRef bytes) { serializeBytes(bytes.begin(), bytes.size()); }
 	template <class T>

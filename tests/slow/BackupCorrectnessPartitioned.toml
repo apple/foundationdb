@@ -1,5 +1,13 @@
 testClass = "Backup"
 
+# Exercise file/block continuations and transaction-byte limits.
+[[knobs]]
+backup_rangefile_block_size = 4096
+restore_dispatch_addtask_size = 2
+restore_dispatch_tx_size = 4096
+restore_write_tx_size = 4096
+restore_partitioned_log_file_page_size = 2
+
 [configuration]
 
 [[test]]
@@ -12,12 +20,9 @@ simBackupAgents = 'BackupToFile'
     nodeCount = 3000
     transactionsPerSecond = 2500.0
     testDuration = 30.0
-    expectedRate = 0
 
     [[test.workload]]
     testName = 'BackupAndRestorePartitionedCorrectness'
     backupAfter = 10.0
     restoreAfter = 60.0
     backupRangesCount = -1
-
-

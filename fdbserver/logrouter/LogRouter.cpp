@@ -21,20 +21,24 @@
 #include "fdbrpc/Stats.h"
 #include "fdbserver/core/Knobs.h"
 #include "fdbserver/logsystem/LogSystem.h"
+#include "fdbserver/logsystem/LogSet.h"
+#include "fdbserver/logsystem/LogSystemConsumer.h"
 #include "fdbserver/logrouter/LogRouter.h"
 #include "fdbserver/logsystem/LogSystemFactory.h"
-#include "fdbserver/core/WorkerInterface.actor.h"
+#include "fdbserver/core/WorkerInterface.h"
 #include "fdbserver/core/RecoveryState.h"
 #include "fdbserver/core/TLogInterface.h"
 #include "flow/ActorCollection.h"
 #include "flow/Arena.h"
 #include "flow/CodeProbe.h"
+#include "flow/CoroUtils.h"
 #include "flow/Coroutines.h"
 #include "flow/Histogram.h"
+#include "flow/ScopeExit.h"
 #include "flow/Trace.h"
+#include "flow/UnitTest.h"
 #include "flow/network.h"
 #include "flow/DebugTrace.h"
-#include "flow/actorcompiler.h" // This must be the last #include.
 
 struct LogRouterData {
 	struct TagData : NonCopyable, public ReferenceCounted<TagData> {
@@ -46,7 +50,7 @@ struct LogRouterData {
 		TagData(Tag tag, Version popped, Version durableKnownCommittedVersion)
 		  : popped(popped), durableKnownCommittedVersion(durableKnownCommittedVersion), tag(tag) {}
 
-		explicit(false) TagData(TagData&& r) noexcept
+		TagData(TagData&& r) noexcept
 		  : version_messages(std::move(r.version_messages)), popped(r.popped),
 		    durableKnownCommittedVersion(r.durableKnownCommittedVersion), tag(r.tag) {}
 		void operator=(TagData&& r) noexcept {
@@ -71,7 +75,7 @@ struct LogRouterData {
 	};
 
 	const UID dbgid;
-	Reference<AsyncVar<Reference<LogSystem>>> logSystem;
+	Reference<AsyncVar<Reference<LogSystemConsumer>>> logSystem;
 	Future<Void> logSystemChanged = Void();
 	Optional<UID> primaryPeekLocation;
 	NotifiedVersion version; // The largest version at which the log router has peeked mutations
@@ -130,9 +134,9 @@ struct LogRouterData {
 	}
 
 	LogRouterData(UID dbgid, const InitializeLogRouterRequest& req)
-	  : dbgid(dbgid), logSystem(new AsyncVar<Reference<LogSystem>>()), version(req.startVersion - 1), minPopped(0),
-	    startVersion(req.startVersion), minKnownCommittedVersion(0), poppedVersion(0), routerTag(req.routerTag),
-	    allowPops(false), foundEpochEnd(false), generation(req.recoveryCount),
+	  : dbgid(dbgid), logSystem(new AsyncVar<Reference<LogSystemConsumer>>()), version(req.startVersion - 1),
+	    minPopped(req.startVersion), startVersion(req.startVersion), minKnownCommittedVersion(0), poppedVersion(0),
+	    routerTag(req.routerTag), allowPops(false), foundEpochEnd(false), generation(req.recoveryCount),
 	    peekLatencyDist(Histogram::getHistogram("LogRouter"_sr, "PeekTLogLatency"_sr, Histogram::Unit::milliseconds)),
 	    cc("LogRouter", dbgid.toString()), getMoreCount("GetMoreCount", cc),
 	    getMoreBlockedCount("GetMoreBlockedCount", cc) {
@@ -149,7 +153,9 @@ struct LogRouterData {
 			Tag tag(tagLocalityRemoteLog, i);
 			auto tagData = getTagData(tag);
 			if (!tagData) {
-				tagData = createTagData(tag, 0, 0);
+				// The router cannot serve data before its handoff boundary; do not wait for a consumer
+				// that never reads this tag to pop versions outside the router's range.
+				tagData = createTagData(tag, req.startVersion, 0);
 			}
 		}
 
@@ -407,7 +413,7 @@ Future<Reference<IReplayPeekCursor>> LogRouterData::getPeekCursorData(Reference<
 			          }
 			          logSystemChanged = logSystem->onChange();
 		          })
-		    .When(result ? delay(SERVER_KNOBS->LOG_ROUTER_PEEK_SWITCH_DC_TIME) : Never(),
+		    .When(result && !result->isExhausted() ? delay(SERVER_KNOBS->LOG_ROUTER_PEEK_SWITCH_DC_TIME) : Never(),
 		          [&](const Void&) {
 			          // Peek has become stuck for a while, trying switching between primary DC and satellite
 			          CODE_PROBE(true, "Detect log router slow peeks");
@@ -424,7 +430,7 @@ Future<Reference<IReplayPeekCursor>> LogRouterData::getPeekCursorData(Reference<
 			              .trackLatest(eventCacheHolder->trackingKey);
 			          // If no primary peek location after many tries, flag an error for manual intervention.
 			          // The LR may become a bottleneck on the system and need to be excluded.
-			          noPrimaryPeekLocation = primaryPeekLocation.present() ? 0 : ++noPrimaryPeekLocation;
+			          noPrimaryPeekLocation = primaryPeekLocation.present() ? 0 : noPrimaryPeekLocation + 1;
 			          if (!(noPrimaryPeekLocation % 4)) {
 				          TraceEvent(SevWarnAlways, "NoPrimaryPeekLocationForLR", dbgid);
 			          }
@@ -504,6 +510,8 @@ Future<Void> LogRouterData::pullAsyncData() {
 			}
 
 			TagsAndMessage tagAndMsg;
+			// Keep the complete serialized source message here. The tags below only index this message inside the
+			// log router; a remote TLog reparses getMessageWithTags() and indexes the original tags, including CDC.
 			tagAndMsg.message = r->getMessageWithTags();
 			tags.clear();
 			logSet.getPushLocations(r->getTags(), tags, 0);
@@ -699,7 +707,9 @@ Future<Void> LogRouterData::logRouterPeekMessages(PromiseType replyPromise,
 	auto messagesValue = messages.toValue();
 	reply.arena.dependsOn(messagesValue.arena());
 	reply.messages = messagesValue;
-	reply.popped = minPopped.get() >= startVersion ? minPopped.get() : 0;
+	// The initial pop floor permits startup but does not certify remote durability at startVersion.
+	// Only a frontier beyond that floor proves every remote tag has acknowledged durable progress.
+	reply.popped = minPopped.get() > startVersion ? minPopped.get() : 0;
 	reply.end = endVersion;
 	reply.onlySpilled = false;
 
@@ -852,7 +862,8 @@ Future<Void> logRouterCore(TLogInterface interf,
 			          dbInfoChange = db->onChange();
 			          logRouterData.allowPops = db->get().recoveryState == RecoveryState::FULLY_RECOVERED &&
 			                                    db->get().recoveryCount >= req.recoveryCount;
-			          logRouterData.logSystem->set(makeLogSystemFromServerDBInfo(logRouterData.dbgid, db->get(), true));
+			          logRouterData.logSystem->set(
+			              makeLogSystemConsumerFromServerDBInfo(logRouterData.dbgid, db->get(), true));
 		          })
 		    .When(interf.peekMessages.getFuture(),
 		          [&](const TLogPeekRequest& req) {
@@ -931,4 +942,52 @@ Future<Void> logRouter(TLogInterface interf,
 		}
 		throw;
 	}
+}
+
+namespace {
+
+Future<TLogPeekReply> peekLogRouter(LogRouterData* router) {
+	Promise<TLogPeekReply> reply;
+	Future<Void> serving = router->logRouterPeekMessages(reply, router->version.get(), Tag(tagLocalityRemoteLog, 0));
+	TLogPeekReply result = co_await timeoutError(reply.getFuture(), 1.0);
+	co_await timeoutError(serving, 1.0);
+	co_return result;
+}
+
+} // namespace
+
+TEST_CASE("/LogRouter/PoppedFrontier/PositiveStart") {
+	InitializeLogRouterRequest req;
+	req.recoveryCount = 1;
+	req.routerTag = Tag(tagLocalityLogRouter, 0);
+	req.startVersion = 100;
+	req.tLogLocalities.resize(2);
+	req.tLogPolicy = makeReference<PolicyOne>();
+	req.locality = 1;
+	req.allowDropInSim = false;
+	LogRouterData router(deterministicRandom()->randomUniqueID(), req);
+
+	const bool batching = SERVER_KNOBS->PEEK_BATCHING_EMPTY_MSG;
+	ScopeExit restoreBatching(
+	    [batching]() { const_cast<ServerKnobs*>(SERVER_KNOBS)->PEEK_BATCHING_EMPTY_MSG = batching; });
+	const_cast<ServerKnobs*>(SERVER_KNOBS)->PEEK_BATCHING_EMPTY_MSG = false;
+
+	// The bootstrap floor must still let an empty router start pulling without remote pops.
+	Future<Void> bootstrap = router.waitForVersion(101);
+	ASSERT(bootstrap.isReady());
+	co_await timeoutError(bootstrap, 1.0);
+	TLogPeekReply initial = co_await peekLogRouter(&router);
+	ASSERT(initial.popped == 0);
+
+	router.version.set(200);
+	co_await logRouterPop(&router, TLogPopRequest(130, 130, Tag(tagLocalityRemoteLog, 0)));
+	TLogPeekReply partial = co_await peekLogRouter(&router);
+	ASSERT(partial.popped == 0);
+
+	co_await logRouterPop(&router, TLogPopRequest(110, 110, Tag(tagLocalityRemoteLog, 1)));
+	TLogPeekReply all = co_await peekLogRouter(&router);
+	ASSERT(all.popped == 110);
+	co_await logRouterPop(&router, TLogPopRequest(140, 140, Tag(tagLocalityRemoteLog, 1)));
+	TLogPeekReply advanced = co_await peekLogRouter(&router);
+	ASSERT(advanced.popped == 130);
 }

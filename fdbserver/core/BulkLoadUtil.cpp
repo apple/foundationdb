@@ -20,13 +20,11 @@
 
 #include "fdbclient/BulkLoading.h"
 #include "fdbclient/FDBTypes.h"
-#include "fdbclient/NativeAPI.actor.h"
+#include "fdbclient/NativeAPI.h"
 #include "fdbclient/S3Client.h"
 #include "fdbserver/core/BulkLoadUtil.h"
 #include "fdbserver/core/Knobs.h"
-#include "fdbserver/core/RocksDBCheckpointUtils.h"
-#include "fdbserver/core/StorageMetrics.h"
-#include "flow/genericactors.actor.h"
+#include "flow/genericactors.h"
 
 Future<Void> readBulkFileBytes(std::string path, int64_t maxLength, std::shared_ptr<std::string> output) {
 	try {
@@ -181,71 +179,6 @@ Future<BulkLoadTaskState> getBulkLoadTaskStateFromDataMove(Database cx,
 	}
 }
 
-// Return true if generated the byte sampling file. Otherwise, return false.
-// TODO(BulkDump): directly read from special key space.
-Future<bool> doBytesSamplingOnDataFile(std::string dataFileFullPath, // input file
-                                       std::string byteSampleFileFullPath, // output file
-                                       UID logId) {
-	int counter = 0;
-	bool res = false;
-	int retryCount = 0;
-	double startTime = now();
-	while (true) {
-		Error err;
-		try {
-			std::unique_ptr<IRocksDBSstFileWriter> sstWriter = newRocksDBSstFileWriter();
-			sstWriter->open(abspath(byteSampleFileFullPath));
-			bool anySampled = false;
-			std::unique_ptr<IRocksDBSstFileReader> reader = newRocksDBSstFileReader();
-			reader->open(abspath(dataFileFullPath));
-			while (reader->hasNext()) {
-				KeyValue kv = reader->next();
-				ByteSampleInfo sampleInfo = isKeyValueInSample(kv);
-				if (sampleInfo.inSample) {
-					sstWriter->write(kv.key, BinaryWriter::toValue(sampleInfo.sampledSize, Unversioned()));
-					anySampled = true;
-					counter++;
-					if (counter > SERVER_KNOBS->BULKLOAD_BYTE_SAMPLE_BATCH_KEY_COUNT) {
-						co_await yield();
-						counter = 0;
-					}
-				}
-			}
-			// It is possible that no key is sampled
-			// This can happen when the data to sample is small
-			// In this case, no SST sample byte file is generated
-			if (anySampled) {
-				ASSERT(sstWriter->finish());
-				res = true;
-			} else {
-				ASSERT(!sstWriter->finish());
-				deleteFile(abspath(byteSampleFileFullPath));
-			}
-			break;
-		} catch (Error& e) {
-			err = e;
-		}
-		if (err.code() == error_code_actor_cancelled) {
-			throw err;
-		}
-		TraceEvent(SevWarn, "SSBulkLoadTaskSamplingError", logId)
-		    .errorUnsuppressed(err)
-		    .detail("DataFileFullPath", dataFileFullPath)
-		    .detail("ByteSampleFileFullPath", byteSampleFileFullPath)
-		    .detail("Duration", now() - startTime)
-		    .detail("RetryCount", retryCount);
-		co_await delay(5.0);
-		deleteFile(abspath(byteSampleFileFullPath));
-		retryCount++;
-	}
-	TraceEvent(bulkLoadVerboseEventSev(), "SSBulkLoadTaskSamplingComplete", logId)
-	    .detail("DataFileFullPath", dataFileFullPath)
-	    .detail("ByteSampleFileFullPath", byteSampleFileFullPath)
-	    .detail("Duration", now() - startTime)
-	    .detail("RetryCount", retryCount);
-	co_return res;
-}
-
 // TODO(BulkLoad): slow task
 void clearFileFolder(const std::string& folderPath, const UID& logId, bool ignoreError) {
 	try {
@@ -271,11 +204,31 @@ void resetFileFolder(const std::string& folderPath) {
 	return;
 }
 
+// Defense-in-depth guard for the bulk-load sink. Before we wipe and repopulate
+// the local staging folder, verify it is at or under the
+// (operator-supplied) local root. Parse-time validation in BulkLoadFileSet
+// already rejects ".."/absolute manifest fields; this is the last-resort check
+// right before eraseDirectoryRecursive() so that any traversal that slips
+// through cannot drive the wipe/writes to an arbitrary path (e.g. the FDB data
+// directory or TLS material). Throws rather than proceed.
+void assertLocalFolderContained(const BulkLoadFileSet& localFileSet, const UID& logId) {
+	// getFolder() is the root joined with the relative path, so a contained relative path keeps the folder at or
+	// under the root.
+	if (!relativePathIsContained(localFileSet.getRelativePath())) {
+		TraceEvent(SevError, "BulkLoadLocalFolderEscapesRoot", logId)
+		    .detail("RootPath", localFileSet.getRootPath())
+		    .detail("RelativePath", localFileSet.getRelativePath())
+		    .detail("FileSet", localFileSet.toString());
+		throw bulkload_fileset_invalid_filepath();
+	}
+}
+
 Future<Void> bulkLoadTransportCP_impl(BulkLoadFileSet fromRemoteFileSet,
                                       BulkLoadFileSet toLocalFileSet,
                                       size_t fileBytesMax,
                                       UID logId) {
 	// Clear existing local folder
+	assertLocalFolderContained(toLocalFileSet, logId);
 	resetFileFolder(abspath(toLocalFileSet.getFolder()));
 	// Copy data file
 	co_await copyBulkFile(
@@ -294,6 +247,7 @@ Future<Void> bulkLoadTransportBlobstore_impl(BulkLoadFileSet fromRemoteFileSet,
                                              size_t fileBytesMax,
                                              UID logId) {
 	// Clear existing local folder
+	assertLocalFolderContained(toLocalFileSet, logId);
 	resetFileFolder(abspath(toLocalFileSet.getFolder()));
 	TraceEvent(SevDebug, "BulkLoadBlobstoreTransportStart", logId)
 	    .detail("FromRemote", fromRemoteFileSet.toString())
@@ -550,7 +504,7 @@ Future<KeyRange> getBulkLoadJobFileManifestEntryFromJobManifestFile(
 		throw file_too_large();
 	}
 
-	int64_t chunkSize = 64 * 1024; // 64KB chunks
+	int64_t chunkSize = 64LL * 1024; // 64KB chunks
 	std::string buffer;
 	int64_t offset = 0;
 	std::string leftover;
@@ -561,7 +515,7 @@ Future<KeyRange> getBulkLoadJobFileManifestEntryFromJobManifestFile(
 			int64_t bytesToRead = std::min(chunkSize, fileSize - offset);
 			buffer.resize(bytesToRead);
 
-			int bytesRead = co_await file->read(&buffer[0], bytesToRead, offset);
+			int bytesRead = co_await uncancellable(file->read(&buffer[0], bytesToRead, offset));
 			if (bytesRead != bytesToRead) {
 				TraceEvent(SevError, "ReadFileError", logId)
 				    .detail("BytesRead", bytesRead)
@@ -582,7 +536,7 @@ Future<KeyRange> getBulkLoadJobFileManifestEntryFromJobManifestFile(
 						BulkLoadJobManifestFileHeader header(line);
 						headerProcessed = true;
 					} else {
-						mapRange = updateManifestEntryMap(line, range, mapRange, /*output=*/manifestEntryMap);
+						mapRange = updateManifestEntryMap(line, range, mapRange, /*manifestEntryMap=*/manifestEntryMap);
 					}
 				}
 				lineStart = pos + 1;
@@ -605,7 +559,7 @@ Future<KeyRange> getBulkLoadJobFileManifestEntryFromJobManifestFile(
 				// If we somehow only have one line and it's the header
 				BulkLoadJobManifestFileHeader header(leftover);
 			} else {
-				mapRange = updateManifestEntryMap(leftover, range, mapRange, /*output=*/manifestEntryMap);
+				mapRange = updateManifestEntryMap(leftover, range, mapRange, /*manifestEntryMap=*/manifestEntryMap);
 			}
 		}
 	} catch (Error& e) {

@@ -21,7 +21,7 @@
 #include "boost/lexical_cast.hpp"
 #include "fmt/format.h"
 #include "fdbclient/ClusterConnectionFile.h"
-#include "fdbclient/NativeAPI.actor.h"
+#include "fdbclient/NativeAPI.h"
 #include "fdbclient/FDBTypes.h"
 #include "fdbclient/IClientApi.h"
 #include "fdbclient/MultiVersionTransaction.h"
@@ -53,7 +53,7 @@
 #include "flow/CoroUtils.h"
 
 #include "flow/TLSConfig.h"
-#include "flow/ThreadHelper.actor.h"
+#include "flow/ThreadHelper.h"
 #include "SimpleOpt/SimpleOpt.h"
 
 #include "fdbcli/FlowLineNoise.h"
@@ -66,6 +66,7 @@
 
 #ifdef __unixish__
 #include <stdio.h>
+#include <unistd.h>
 #include "linenoise/linenoise.h"
 #endif
 
@@ -102,7 +103,10 @@ enum {
 	OPT_DEBUG_TLS,
 	OPT_API_VERSION,
 	OPT_MEMORY,
-	OPT_USE_FUTURE_PROTOCOL_VERSION
+	OPT_USE_FUTURE_PROTOCOL_VERSION,
+	OPT_AUDIT_LOG,
+	OPT_AUDIT_LOG_DIR,
+	OPT_AUDIT_LOG_VALUES
 };
 
 CSimpleOpt::SOption g_rgOptions[] = { { OPT_CONNFILE, "-C", SO_REQ_SEP },
@@ -110,6 +114,7 @@ CSimpleOpt::SOption g_rgOptions[] = { { OPT_CONNFILE, "-C", SO_REQ_SEP },
 	                                  { OPT_DATABASE, "-d", SO_REQ_SEP },
 	                                  { OPT_TRACE, "--log", SO_NONE },
 	                                  { OPT_TRACE_DIR, "--log-dir", SO_REQ_SEP },
+	                                  { OPT_TRACE_DIR, "--logdir", SO_REQ_SEP },
 	                                  { OPT_LOGGROUP, "--log-group", SO_REQ_SEP },
 	                                  { OPT_TIMEOUT, "--timeout", SO_REQ_SEP },
 	                                  { OPT_EXEC, "--exec", SO_REQ_SEP },
@@ -129,6 +134,9 @@ CSimpleOpt::SOption g_rgOptions[] = { { OPT_CONNFILE, "-C", SO_REQ_SEP },
 	                                  { OPT_API_VERSION, "--api-version", SO_REQ_SEP },
 	                                  { OPT_MEMORY, "--memory", SO_REQ_SEP },
 	                                  { OPT_USE_FUTURE_PROTOCOL_VERSION, "--use-future-protocol-version", SO_NONE },
+	                                  { OPT_AUDIT_LOG, "--audit-log", SO_NONE },
+	                                  { OPT_AUDIT_LOG_DIR, "--audit-log-dir", SO_REQ_SEP },
+	                                  { OPT_AUDIT_LOG_VALUES, "--audit-log-values", SO_REQ_SEP },
 	                                  TLS_OPTION_FLAGS,
 	                                  SO_END_OF_OPTIONS };
 
@@ -162,9 +170,9 @@ public:
 	               Optional<StringRef> arg,
 	               bool intrans) {
 		auto transactionItr = transactionOptions.legalOptions.find(optionStr.toString());
-		if (transactionItr != transactionOptions.legalOptions.end())
+		if (transactionItr != transactionOptions.legalOptions.end()) {
 			setTransactionOption(tr, transactionItr->second, enabled, arg, intrans);
-		else {
+		} else {
 			fprintf(stderr,
 			        "ERROR: invalid option '%s'. Try `help options' for a list of available options.\n",
 			        optionStr.toString().c_str());
@@ -245,7 +253,7 @@ private:
 		std::map<std::string, typename T::Option> legalOptions;
 
 		OptionGroup() = default;
-		explicit(false) OptionGroup(OptionGroup<T>& base)
+		OptionGroup(OptionGroup<T>& base)
 		  : options(base.options.begin(), base.options.end()), legalOptions(base.legalOptions) {}
 
 		// Enable or disable an option. Returns true if option value changed
@@ -327,7 +335,7 @@ public:
 			transactionOptions.legalOptions[itr->second.name] = itr->first;
 	}
 
-	explicit(false) FdbOptions(FdbOptions& base) = default;
+	FdbOptions(FdbOptions& base) = default;
 };
 
 static std::string formatStringRef(StringRef item, bool fullEscaping = false) {
@@ -372,8 +380,9 @@ static std::vector<std::vector<StringRef>> parseLine(std::string& line, bool& er
 				ret.push_back(std::move(buf));
 				offset = i = line.find_first_not_of(' ', i + 1);
 				forcetoken = false;
-			} else
+			} else {
 				i++;
+			}
 			break;
 		case '"':
 			quoted = !quoted;
@@ -389,8 +398,9 @@ static std::vector<std::vector<StringRef>> parseLine(std::string& line, bool& er
 					buf.push_back(StringRef((uint8_t*)(line.data() + offset), i - offset));
 				offset = i = line.find_first_not_of(" \n\t\r", i);
 				forcetoken = false;
-			} else
+			} else {
 				i++;
+			}
 			break;
 		case '\\':
 			if (i + 2 > line.length()) {
@@ -480,7 +490,8 @@ static void printProgramUsage(const char* name) {
 	       "                 then `%s'.\n",
 	       platform::getDefaultClusterFilePath().c_str());
 	printf("  --log          Enables trace file logging for the CLI session.\n"
-	       "  --log-dir PATH Specifies the output directory for trace files. If\n"
+	       "  --log-dir PATH, --logdir PATH\n"
+	       "                 Specifies the output directory for trace files. If\n"
 	       "                 unspecified, defaults to the current directory. Has\n"
 	       "                 no effect unless --log is specified.\n"
 	       "  --log-group LOG_GROUP\n"
@@ -488,7 +499,24 @@ static void printProgramUsage(const char* name) {
 	       "                 events in the trace output (defaults to `default').\n"
 	       "  --trace-format FORMAT\n"
 	       "                 Select the format of the log files. xml (the default) and json\n"
-	       "                 are supported. Has no effect unless --log is specified.\n"
+	       "                 are supported. Has no effect unless --log or --audit-log is\n"
+	       "                 specified.\n"
+	       "  --audit-log    Enables audit logging: the keys returned by get, getrange,\n"
+	       "                 getrangekeys and getall, plus values per --audit-log-values,\n"
+	       "                 go to trace_audit.* files. Also enabled by setting\n"
+	       "                 FDB_CLI_AUDIT_LOG_ENABLE, whose value, if not empty, is the\n"
+	       "                 audit log directory. Works with or without --log.\n"
+	       "  --audit-log-dir PATH\n"
+	       "                 Specifies the output directory for trace_audit.* files. If\n"
+	       "                 unspecified, defaults to the trace file directory if tracing\n"
+	       "                 is enabled, then the current directory. Requires audit\n"
+	       "                 logging to be enabled. FDB_CLI_AUDIT_LOG_ENABLE, if set,\n"
+	       "                 overrides it, like FDB_NETWORK_OPTION_TRACE_ENABLE does\n"
+	       "                 --log-dir.\n"
+	       "  --audit-log-values MODE\n"
+	       "                 Which returned values are audit logged: none, system (only\n"
+	       "                 values of system and special keys, the default) or all. Has\n"
+	       "                 no effect unless audit logging is enabled.\n"
 	       "  --exec CMDS    Immediately executes the semicolon separated CLI commands\n"
 	       "                 and then exits.\n"
 	       "  --no-history   Disables loading and saving the command history file.\n"
@@ -534,10 +562,11 @@ void initHelp() {
 	    "clear a key from the database",
 	    "Clear succeeds even if the specified key is not present, but may fail because of conflicts." ESCAPINGK);
 	helpMap["clearrange"] = CommandHelp(
-	    "clearrange <BEGINKEY> <ENDKEY>",
+	    "clearrange <BEGINKEY> [ENDKEY]",
 	    "clear a range of keys from the database",
-	    "All keys between BEGINKEY (inclusive) and ENDKEY (exclusive) are cleared from the database. This command will "
-	    "succeed even if the specified range is empty, but may fail because of conflicts." ESCAPINGK);
+	    "All keys between BEGINKEY (inclusive) and ENDKEY (exclusive) are cleared from the database. If ENDKEY is "
+	    "omitted, then all keys starting with BEGINKEY are cleared. This command will succeed even if the specified "
+	    "range is empty, but may fail because of conflicts." ESCAPINGK);
 	helpMap["exit"] = CommandHelp("exit", "exit the CLI", "");
 	helpMap["quit"] = CommandHelp();
 	helpMap["waitconnected"] = CommandHelp();
@@ -622,8 +651,9 @@ void printHelp(StringRef command) {
 			printAtCol(i->second.long_desc.c_str(), 80);
 		}
 		printf("\n");
-	} else
+	} else {
 		printf("I don't know anything about `%s'\n", formatStringRef(command).c_str());
+	}
 }
 
 int printStatusFromJSON(std::string const& jsonFileName) {
@@ -697,30 +727,6 @@ Future<Void> commitTransaction(Reference<ITransaction> tr) {
 		fmt::print("Committed ({})\n", ver);
 	else
 		fmt::print("Nothing to commit\n");
-}
-
-Future<bool> createSnapshot(Database db, std::vector<StringRef> tokens) {
-	Standalone<StringRef> snapCmd;
-	UID snapUID = deterministicRandom()->randomUniqueID();
-	for (int i = 1; i < tokens.size(); i++) {
-		snapCmd = snapCmd.withSuffix(tokens[i]);
-		if (i != tokens.size() - 1) {
-			snapCmd = snapCmd.withSuffix(" "_sr);
-		}
-	}
-	try {
-		co_await makeInterruptable(mgmtSnapCreate(db, snapCmd, snapUID));
-		printf("Snapshot command succeeded with UID %s\n", snapUID.toString().c_str());
-	} catch (Error& e) {
-		fprintf(stderr,
-		        "Snapshot command failed %d (%s)."
-		        " Please cleanup any instance level snapshots created with UID %s.\n",
-		        e.code(),
-		        e.what(),
-		        snapUID.toString().c_str());
-		co_return true;
-	}
-	co_return false;
 }
 
 // TODO: Update the function to get rid of the Database after refactoring
@@ -864,6 +870,18 @@ void LogCommand(std::string line, UID randomID, std::string errMsg) {
 	TraceEvent(SevInfo, "CLICommandLog", randomID).detail("Command", line).detail("Error", errMsg);
 }
 
+// True if path is a directory this process can create files in.
+static bool isWritableDirectory(std::string const& path) {
+	if (!directoryExists(path)) {
+		return false;
+	}
+#ifdef __unixish__
+	return access(path.c_str(), W_OK | X_OK) == 0;
+#else
+	return true;
+#endif
+}
+
 struct CLIOptions {
 	static constexpr int DEFERRED_EXIT_CODE = -2;
 
@@ -874,6 +892,9 @@ struct CLIOptions {
 
 	std::string clusterFile;
 	bool trace = false;
+	bool auditLog = false;
+	std::string auditLogDir;
+	AuditLogValues auditLogValues = kDefaultAuditLogValues;
 	std::string traceDir;
 	std::string traceFormat;
 	std::string logGroup;
@@ -917,6 +938,22 @@ struct CLIOptions {
 				exit_code = ec;
 				return;
 			}
+		}
+		// Like FDB_NETWORK_OPTION_TRACE_ENABLE, setting FDB_CLI_AUDIT_LOG_ENABLE turns audit logging on, its value is
+		// the audit log directory (empty means the default), and it wins over the command line: it replaces
+		// --audit-log-dir even when empty, the same way FDB_NETWORK_OPTION_TRACE_ENABLE replaces --log-dir.
+		std::string auditLogEnv;
+		if (platform::getEnvironmentVar("FDB_CLI_AUDIT_LOG_ENABLE", auditLogEnv)) {
+			auditLog = true;
+			auditLogDir = auditLogEnv;
+		}
+		// Unlike --log-dir without --log, don't silently ignore it, or reads would go unaudited.
+		if (!auditLog && !auditLogDir.empty()) {
+			fprintf(stderr,
+			        "ERROR: --audit-log-dir requires audit logging to be enabled with --audit-log or "
+			        "FDB_CLI_AUDIT_LOG_ENABLE\n");
+			exit_code = FDB_EXIT_ERROR;
+			return;
 		}
 		if (exit_timeout && !exec.present() && !statusJsonFile.present()) {
 			fprintf(stderr, "ERROR: --timeout may only be specified with --exec\n");
@@ -969,6 +1006,27 @@ struct CLIOptions {
 		case OPT_TRACE_DIR:
 			traceDir = args.OptionArg();
 			break;
+		case OPT_AUDIT_LOG:
+			auditLog = true;
+			break;
+		case OPT_AUDIT_LOG_DIR:
+			auditLogDir = args.OptionArg();
+			break;
+		case OPT_AUDIT_LOG_VALUES: {
+			std::string mode = args.OptionArg();
+			if (mode == "none") {
+				auditLogValues = AuditLogValues::None;
+			} else if (mode == "system") {
+				auditLogValues = AuditLogValues::System;
+			} else if (mode == "all") {
+				auditLogValues = AuditLogValues::All;
+			} else {
+				fprintf(
+				    stderr, "ERROR: invalid --audit-log-values `%s' (expected none, system or all)\n", mode.c_str());
+				return FDB_EXIT_ERROR;
+			}
+			break;
+		}
 		case OPT_LOGGROUP:
 			logGroup = args.OptionArg();
 			break;
@@ -1101,6 +1159,29 @@ Future<int> cli(CLIOptions opt, LineNoise* plinenoise, Reference<ClusterConnecti
 		printf("Unable to connect to cluster from `%s'\n", ccf->getLocation().c_str());
 		co_return 1;
 	}
+
+	// Audit events go to their own trace_audit.* files: in the FDB_CLI_AUDIT_LOG_ENABLE value or --audit-log-dir, else
+	// next to the trace files if tracing is enabled, else in the current directory. Tracing isn't required.
+	if (opt.auditLog) {
+		std::string auditLogDir = opt.auditLogDir;
+		if (auditLogDir.empty()) {
+			auditLogDir = getClientTraceDirectory().orDefault("");
+		}
+		// Still empty if tracing is off, or if it's on without --log-dir (TRACE_ENABLE with no value stores ""), in
+		// which case the trace files go in the current directory too.
+		if (auditLogDir.empty()) {
+			auditLogDir = ".";
+		}
+		// The trace file writer would keep retrying in the background without writing any audit records, so check up
+		// front and refuse to run.
+		if (!isWritableDirectory(auditLogDir)) {
+			fprintf(stderr, "ERROR: audit log directory `%s' does not exist or is not writable\n", auditLogDir.c_str());
+			ASSERT_ABORT(false);
+		}
+		initializeClientAuditTracing(ccf, auditLogDir);
+	}
+	fdb_cli::auditLogEnabled = opt.auditLog;
+	fdb_cli::auditLogValues = opt.auditLogValues;
 
 	if (opt.trace) {
 		TraceEvent("CLIProgramStart")
@@ -1253,7 +1334,7 @@ Future<int> cli(CLIOptions opt, LineNoise* plinenoise, Reference<ClusterConnecti
 					if (tokens.size() == 1) {
 						printHelpOverview();
 					} else if (tokens.size() == 2) {
-						if (tokencmp(tokens[1], "escaping"))
+						if (tokencmp(tokens[1], "escaping")) {
 							printf("\n"
 							       "When parsing commands, fdbcli considers a space to delimit individual tokens.\n"
 							       "To include a space in a single token, you may either enclose the token in\n"
@@ -1273,17 +1354,19 @@ Future<int> cli(CLIOptions opt, LineNoise* plinenoise, Reference<ClusterConnecti
 							       "\n"
 							       "All keys and values are displayed by the fdbcli with non-printable characters\n"
 							       "and spaces encoded as two-digit hex bytes.\n\n");
-						else if (tokencmp(tokens[1], "options")) {
+						} else if (tokencmp(tokens[1], "options")) {
 							printf("\n"
 							       "The following options are available to be set using the `option' command:\n"
 							       "\n");
 							options->printHelpString();
-						} else if (tokencmp(tokens[1], "help"))
+						} else if (tokencmp(tokens[1], "help")) {
 							printHelpOverview();
-						else
+						} else {
 							printHelp(tokens[1]);
-					} else
+						}
+					} else {
 						printf("Usage: help [topic]\n");
+					}
 					continue;
 				}
 
@@ -1506,10 +1589,13 @@ Future<int> cli(CLIOptions opt, LineNoise* plinenoise, Reference<ClusterConnecti
 						Optional<Standalone<StringRef>> v =
 						    co_await makeInterruptable(safeThreadFutureToFuture(valueF));
 
-						if (v.present())
+						if (v.present()) {
+							auditLogReturnedKey(
+							    localDb, "get", deterministicRandom()->randomUniqueID(), tokens[1], v.get());
 							printf("`%s' is `%s'\n", printable(tokens[1]).c_str(), printable(v.get()).c_str());
-						else
+						} else {
 							printf("`%s': not found\n", printable(tokens[1]).c_str());
+						}
 					}
 					continue;
 				}
@@ -1623,6 +1709,22 @@ Future<int> cli(CLIOptions opt, LineNoise* plinenoise, Reference<ClusterConnecti
 					continue;
 				}
 
+				if (tokencmp(tokens[0], "rangelock")) {
+					bool _result = co_await makeInterruptable(rangeLockCommandActor(localDb, tokens));
+					if (!_result) {
+						is_error = true;
+					}
+					continue;
+				}
+
+				if (tokencmp(tokens[0], "cdc")) {
+					bool _result = co_await makeInterruptable(cdcCommandActor(localDb, tokens));
+					if (!_result) {
+						is_error = true;
+					}
+					continue;
+				}
+
 				if (tokencmp(tokens[0], "force_recovery_with_data_loss")) {
 					bool _result = co_await makeInterruptable(forceRecoveryWithDataLossCommandActor(db, tokens));
 					if (!_result)
@@ -1725,12 +1827,16 @@ Future<int> cli(CLIOptions opt, LineNoise* plinenoise, Reference<ClusterConnecti
 						RangeResult kvs = co_await makeInterruptable(safeThreadFutureToFuture(kvsF));
 
 						printf("\nRange limited to %d keys\n", limit);
+						UID auditId = deterministicRandom()->randomUniqueID();
 						for (auto iter = kvs.begin(); iter < kvs.end(); iter++) {
-							if (tokencmp(tokens[0], "getrangekeys"))
+							if (tokencmp(tokens[0], "getrangekeys")) {
+								auditLogReturnedKey(localDb, "getrangekeys", auditId, (*iter).key);
 								printf("`%s'\n", printable((*iter).key).c_str());
-							else
+							} else {
+								auditLogReturnedKey(localDb, "getrange", auditId, (*iter).key, (*iter).value);
 								printf(
 								    "`%s' is `%s'\n", printable((*iter).key).c_str(), printable((*iter).value).c_str());
+							}
 						}
 						printf("\n");
 					}
@@ -1803,16 +1909,25 @@ Future<int> cli(CLIOptions opt, LineNoise* plinenoise, Reference<ClusterConnecti
 						continue;
 					}
 
-					if (tokens.size() != 3) {
-						printUsage(tokens[0]);
-						is_error = true;
-					} else {
+					if (tokens.size() == 2) {
+						// Prefix mode: clear all keys starting with BEGINKEY
+						getTransaction(db, tr, options, intrans);
+						tr->clear(prefixRange(tokens[1]));
+
+						if (!intrans) {
+							co_await commitTransaction(tr);
+						}
+					} else if (tokens.size() == 3) {
+						// Range mode: clear keys in [BEGINKEY, ENDKEY)
 						getTransaction(db, tr, options, intrans);
 						tr->clear(KeyRangeRef(tokens[1], tokens[2]));
 
 						if (!intrans) {
 							co_await commitTransaction(tr);
 						}
+					} else {
+						printUsage(tokens[0]);
+						is_error = true;
 					}
 					continue;
 				}
@@ -1834,8 +1949,9 @@ Future<int> cli(CLIOptions opt, LineNoise* plinenoise, Reference<ClusterConnecti
 								printf("\nCurrently enabled options:\n\n");
 								options->print();
 								printf("\n");
-							} else
+							} else {
 								fprintf(stderr, "There are no options enabled\n");
+							}
 
 							continue;
 						}
@@ -2071,17 +2187,22 @@ int main(int argc, char** argv) {
 	if (opt.exit_code != -1)
 		return opt.exit_code;
 
+	// fdbcli connects to one cluster, so multiple client threads per version have no effect.
+	MultiVersionApi::api->ignoreEnvironmentVariableNetworkOption(FDBNetworkOptions::CLIENT_THREADS_PER_VERSION);
+
 	if (opt.trace) {
 		if (opt.traceDir.empty())
 			setNetworkOption(FDBNetworkOptions::TRACE_ENABLE);
 		else
 			setNetworkOption(FDBNetworkOptions::TRACE_ENABLE, StringRef(opt.traceDir));
 
+		setNetworkOption(FDBNetworkOptions::ENABLE_SLOW_TASK_PROFILING);
+	}
+	// Audit trace files use the trace format and log group too, so set them for --audit-log even without --log.
+	if (opt.trace || opt.auditLog) {
 		if (!opt.traceFormat.empty()) {
 			setNetworkOption(FDBNetworkOptions::TRACE_FORMAT, StringRef(opt.traceFormat));
 		}
-		setNetworkOption(FDBNetworkOptions::ENABLE_SLOW_TASK_PROFILING);
-
 		if (!opt.logGroup.empty()) {
 			setNetworkOption(FDBNetworkOptions::TRACE_LOG_GROUP, StringRef(opt.logGroup));
 		}

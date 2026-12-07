@@ -21,7 +21,7 @@
 #pragma once
 
 #include "flow/serialize.h"
-#include "fdbclient/NativeAPI.actor.h"
+#include "fdbclient/NativeAPI.h"
 #include "fdbclient/SystemData.h"
 #include "fdbclient/FDBTypes.h"
 #include "fdbclient/KeyBackedTypes.h"
@@ -37,7 +37,8 @@
 struct DDRangeConfig {
 	constexpr static FileIdentifier file_identifier = 9193856;
 
-	explicit(false) DDRangeConfig(Optional<int> replicationFactor = {}, Optional<int> teamID = {})
+	DDRangeConfig() = default;
+	explicit DDRangeConfig(Optional<int> replicationFactor, Optional<int> teamID = {})
 	  : replicationFactor(replicationFactor), teamID(teamID) {}
 
 	Optional<int> replicationFactor;
@@ -91,13 +92,10 @@ struct DDConfiguration : public KeyBackedClass {
 	explicit DDConfiguration(KeyRef prefix = SystemKey("\xff\x02/ddconfig/"_sr)) : KeyBackedClass(prefix) {}
 
 	// RangeConfigMap is a  KeyBackedRangeMap of DDRangeConfig values describing various option overrides for key ranges
-	typedef KeyBackedRangeMap<Key,
-	                          DDRangeConfig,
-	                          TupleCodec<Key>,
-	                          ObjectCodec<DDRangeConfig, decltype(IncludeVersion())>>
-	    RangeConfigMap;
+	using RangeConfigMap =
+	    KeyBackedRangeMap<Key, DDRangeConfig, TupleCodec<Key>, ObjectCodec<DDRangeConfig, decltype(IncludeVersion())>>;
 
-	typedef RangeConfigMap::LocalSnapshot RangeConfigMapSnapshot;
+	using RangeConfigMapSnapshot = RangeConfigMap::LocalSnapshot;
 
 	// Range configuration options set by Users
 	RangeConfigMap userRangeConfig() const { return { subspace.pack(__FUNCTION__sr), trigger, IncludeVersion() }; }

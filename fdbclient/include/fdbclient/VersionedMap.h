@@ -121,7 +121,7 @@ struct PTree : public ReferenceCounted<PTree<T>>, FastAllocated<PTree<T>>, NonCo
 	}
 
 private:
-	explicit(false) PTree(PTree const&);
+	PTree(PTree const&);
 };
 
 template <class T>
@@ -136,13 +136,16 @@ class PTreeFinger {
 	size_t bound_sz_ = 0;
 
 public:
-	PTreeFinger() {}
+	PTreeFinger() = default;
 
 	// Explicit copy constructors ensure we copy the live values in entries_.
-	explicit(false) PTreeFinger(PTreeFinger const& f) { *this = f; }
-	explicit(false) PTreeFinger(PTreeFinger&& f) { *this = f; }
+	PTreeFinger(PTreeFinger const& f) { *this = f; }
+	PTreeFinger(PTreeFinger&& f) { *this = f; }
 
 	PTreeFinger& operator=(PTreeFinger const& f) {
+		if (this == &f) {
+			return *this;
+		}
 		size_ = f.size_;
 		bound_sz_ = f.bound_sz_;
 		std::copy(f.entries_, f.entries_ + size_, entries_);
@@ -150,6 +153,9 @@ public:
 	}
 
 	PTreeFinger& operator=(PTreeFinger&& f) {
+		if (this == &f) {
+			return *this;
+		}
 		size_ = std::exchange(f.size_, 0);
 		bound_sz_ = f.bound_sz_;
 		std::copy(f.entries_, f.entries_ + size_, entries_);
@@ -627,11 +633,12 @@ void printTreeDetails(const Reference<PTree<T>>& p, int depth = 0) {
 	printf("  Left: %p\n", p->pointer[0].getPtr());
 	printf("  Right: %p\n", p->pointer[1].getPtr());
 	// if (p->pointer[2])
-	if (p->updated)
+	if (p->updated) {
 		printf("  Version %lld %s: %p\n",
 		       p->lastUpdateVersion,
 		       p->replacedPointer ? "Right" : "Left",
 		       p->pointer[2].getPtr());
+	}
 	for (int i = 0; i < 3; i++)
 		if (p->pointer[i])
 			printTreeDetails(p->pointer[i], depth + 1);
@@ -738,9 +745,9 @@ template <class K, class T>
 class VersionedMap : NonCopyable {
 	// private:
 public:
-	typedef PTreeImpl::PTree<MapPair<K, std::pair<T, Version>>> PTreeT;
-	typedef PTreeImpl::PTreeFinger<MapPair<K, std::pair<T, Version>>> PTreeFingerT;
-	typedef Reference<PTreeT> Tree;
+	using PTreeT = PTreeImpl::PTree<MapPair<K, std::pair<T, Version>>>;
+	using PTreeFingerT = PTreeImpl::PTreeFinger<MapPair<K, std::pair<T, Version>>>;
+	using Tree = Reference<PTreeT>;
 
 	Version oldestVersion, latestVersion;
 	Reference<IRandom> priorityRandom;
@@ -751,8 +758,8 @@ public:
 	std::deque<std::pair<Version, Tree>> roots;
 
 	struct rootsComparator {
-		bool operator()(const std::pair<Version, Tree>& value, const Version& key) { return (value.first < key); }
-		bool operator()(const Version& key, const std::pair<Version, Tree>& value) { return (key < value.first); }
+		bool operator()(const std::pair<Version, Tree>& value, const Version& key) const { return (value.first < key); }
+		bool operator()(const Version& key, const std::pair<Version, Tree>& value) const { return (key < value.first); }
 	};
 
 	Tree const& getRoot(Version v) const {
@@ -768,7 +775,7 @@ public:
 	VersionedMap() : oldestVersion(0), latestVersion(0), priorityRandom(deterministicRandom()) {
 		roots.emplace_back(0, Tree());
 	}
-	explicit(false) VersionedMap(VersionedMap&& v) noexcept
+	VersionedMap(VersionedMap&& v) noexcept
 	  : oldestVersion(v.oldestVersion), latestVersion(v.latestVersion), priorityRandom(std::move(v.priorityRandom)),
 	    roots(std::move(v.roots)) {}
 	void operator=(VersionedMap&& v) noexcept {
@@ -841,8 +848,9 @@ public:
 			latestVersion = version;
 			Tree r = getRoot(version);
 			roots.emplace_back(version, r);
-		} else
+		} else {
 			ASSERT(version == latestVersion);
+		}
 	}
 
 	// insert() and erase() invalidate atLatest() and all iterators into it

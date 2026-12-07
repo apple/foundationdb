@@ -114,9 +114,9 @@ const int NUM_MAJOR_LEVELS_OF_EVENTS = SevMaxUsed / 10 + 1;
 class TraceEventFields {
 public:
 	constexpr static FileIdentifier file_identifier = 11262274;
-	typedef std::pair<std::string, std::string> Field;
-	typedef std::vector<Field> FieldContainer;
-	typedef FieldContainer::const_iterator FieldIterator;
+	using Field = std::pair<std::string, std::string>;
+	using FieldContainer = std::vector<Field>;
+	using FieldIterator = FieldContainer::const_iterator;
 
 	TraceEventFields();
 
@@ -180,20 +180,26 @@ inline void save(Archive& ar, const TraceEventFields& value) {
 
 class TraceBatch {
 public:
-	void addEvent(const char* name, uint64_t id, const char* location);
-	void addAttach(const char* name, uint64_t id, uint64_t to);
+	void addEvent(const char* name, uint64_t id, const char* location, UID traceID = UID(), uint64_t spanID = 0);
+	void addAttach(const char* name, uint64_t id, uint64_t to, UID traceID = UID(), uint64_t spanID = 0);
 	void addBuggify(int activated, int line, std::string file);
 	void dump();
 
 private:
 	struct EventInfo {
 		TraceEventFields fields;
-		EventInfo(double time, double monotonicTime, const char* name, uint64_t id, const char* location);
+		EventInfo(double time,
+		          double monotonicTime,
+		          const char* name,
+		          uint64_t id,
+		          const char* location,
+		          UID traceID = UID(),
+		          uint64_t spanID = 0);
 	};
 
 	struct AttachInfo {
 		TraceEventFields fields;
-		AttachInfo(double time, const char* name, uint64_t id, uint64_t to);
+		AttachInfo(double time, const char* name, uint64_t id, uint64_t to, UID traceID = UID(), uint64_t spanID = 0);
 	};
 
 	struct BuggifyInfo {
@@ -205,6 +211,12 @@ private:
 	std::vector<AttachInfo> attachBatch;
 	std::vector<BuggifyInfo> buggifyBatch;
 	static bool dumpImmediately();
+};
+
+struct BatchDebugIDs {
+	UID debugID;
+	UID debugTraceID;
+	uint64_t debugSpanID;
 };
 
 struct DynamicEventMetric;
@@ -236,6 +248,7 @@ class AuditedEvent {
 		"AuditTokenUsed",
 		"AuthzPublicKeySetApply",
 		"AuthzPublicKeySetRefreshError",
+		"FdbCliAudit",
 		"IncomingConnection",
 		"InvalidToken",
 		"N2_ConnectHandshakeError",
@@ -288,7 +301,7 @@ struct SWIFT_CXX_IMPORT_OWNED BaseTraceEvent {
 	template <class T>
 	    requires(Traceable<T>::value && !std::is_enum_v<T>)
 	BaseTraceEvent& detail(std::string&& key, const T& value) {
-		if (enabled && init()) {
+		if (init().capturesDetails()) {
 			auto s = Traceable<T>::toString(value);
 			addMetric(key.c_str(), value, s);
 			return detailImpl(std::move(key), std::move(s), false);
@@ -299,7 +312,7 @@ struct SWIFT_CXX_IMPORT_OWNED BaseTraceEvent {
 	template <class T>
 	    requires(Traceable<T>::value && !std::is_enum_v<T>)
 	BaseTraceEvent& detail(const char* key, const T& value) {
-		if (enabled && init()) {
+		if (init().capturesDetails()) {
 			auto s = Traceable<T>::toString(value);
 			addMetric(key, value, s);
 			return detailImpl(std::string(key), std::move(s), false);
@@ -309,7 +322,7 @@ struct SWIFT_CXX_IMPORT_OWNED BaseTraceEvent {
 	template <class T>
 	    requires(std::is_enum_v<T>)
 	BaseTraceEvent& detail(const char* key, T value) {
-		if (enabled && init()) {
+		if (init().capturesDetails()) {
 			setField(key, int64_t(value));
 			return detailImpl(std::string(key), format("%d", value), false);
 		}
@@ -324,6 +337,7 @@ protected:
 	class State {
 		enum class Type {
 			DISABLED = 0,
+			TRACKED,
 			ENABLED,
 			FORCED,
 		};
@@ -337,8 +351,8 @@ protected:
 				value = Type::FORCED;
 		}
 
-		explicit(false) State(const State& other) noexcept = default;
-		explicit(false) State(State&& other) noexcept : value(other.value) { other.value = Type::DISABLED; }
+		State(const State& other) noexcept = default;
+		State(State&& other) noexcept : value(other.value) { other.value = Type::DISABLED; }
 		State& operator=(const State& other) noexcept = default;
 		State& operator=(State&& other) noexcept {
 			if (this != &other) {
@@ -350,7 +364,15 @@ protected:
 		bool operator==(const State& other) const noexcept = default;
 		bool operator!=(const State& other) const noexcept = default;
 
+		// Whether this event should actually be written to the trace log / counted toward any
+		// log-volume accounting. False for TRACKED: a TRACKED event's fields are captured (see
+		// capturesDetails() below) but the event itself is never logged.
 		explicit operator bool() const noexcept { return value == Type::ENABLED || value == Type::FORCED; }
+
+		// Whether .detail() calls should populate fields. True for TRACKED in addition to
+		// everything operator bool() covers, so a TRACKED event's fields still get captured for
+		// trackLatest's sake even though the event itself will never be logged.
+		bool capturesDetails() const noexcept { return value != Type::DISABLED; }
 
 		void suppress() noexcept {
 			if (value == Type::ENABLED)
@@ -362,6 +384,16 @@ protected:
 		void promoteToForcedIfEnabled() noexcept {
 			if (value == Type::ENABLED)
 				value = Type::FORCED;
+		}
+
+		// Called once, from init(), for events that already had trackLatest() called on them
+		// before their first detail()/init()-triggering call. Promotes an otherwise-fully-
+		// disabled event (severity too low, suppressFor'd, backstop-throttled) so its fields
+		// still get captured and reach latestEventCache, without ever being logged. Never
+		// touches an event that would have been logged anyway (ENABLED/FORCED are untouched).
+		void promoteToTrackedIfDisabled() noexcept {
+			if (value == Type::DISABLED)
+				value = Type::TRACKED;
 		}
 
 		static constexpr State disabled() noexcept { return State(); }
@@ -407,6 +439,10 @@ public:
 	BaseTraceEvent& setMaxEventLength(int maxEventLength);
 
 	int getMaxEventLength() const;
+
+	// Writes this event to the audit trace file (see openAuditTraceFile) instead of the main trace file, or to the main
+	// trace file if no audit trace file is open, so it's never dropped.
+	BaseTraceEvent& logToAuditFile();
 
 	BaseTraceEvent& GetLastError();
 
@@ -467,6 +503,7 @@ protected:
 	int maxEventLength;
 	int timeIndex;
 	int errorKindIndex{ -1 };
+	bool auditFile{ false };
 
 	void setSizeLimits();
 
@@ -480,7 +517,7 @@ protected:
 // The TraceEvent class provides the implementation for BaseTraceEvent. The only functions that should be implemented
 // here are those that must be called first in a trace event call sequence, such as the suppression functions.
 struct SWIFT_CXX_IMPORT_OWNED TraceEvent : public BaseTraceEvent {
-	TraceEvent() {}
+	TraceEvent() = default;
 	TraceEvent(const char* type, UID id = UID()); // Assumes SevInfo severity
 	TraceEvent(Severity, const char* type, UID id = UID());
 	TraceEvent(struct TraceInterval&, UID id = UID());
@@ -500,7 +537,7 @@ struct SWIFT_CXX_IMPORT_OWNED TraceEvent : public BaseTraceEvent {
 	// Exposed for Swift which cannot use constrained overloads.
 	template <class T>
 	void addDetail(std::string key, const T& value) {
-		if (enabled && init()) {
+		if (init().capturesDetails()) {
 			auto s = Traceable<T>::toString(value);
 			addMetric(key.c_str(), value, s);
 			detailImpl(std::move(key), std::move(s), false);
@@ -577,6 +614,20 @@ void openTraceFile(const Optional<NetworkAddress>& na,
 void closeTraceFile();
 bool traceFileIsOpen();
 void flushTraceFileVoid();
+
+// Opens a second trace file for events marked with logToAuditFile(), named <baseOfBase>_audit.* (trace_audit.* by
+// default). Arguments mean the same as for openTraceFile, with the same defaults, plus the format (xml or json), so it
+// can be opened like the main trace file but in its own directory. The main trace file doesn't have to be open.
+// Rotation is separate, so audit files have their own max logs size budget.
+void openAuditTraceFile(const Optional<NetworkAddress>& na,
+                        uint64_t rollsize,
+                        uint64_t maxLogsSize,
+                        std::string directory = ".",
+                        std::string baseOfBase = "trace",
+                        std::string logGroup = "default",
+                        std::string identifier = "",
+                        std::string tracePartialFileSuffix = "",
+                        std::string traceFormat = "xml");
 
 // Changes the format of trace files. Returns false if the format is unrecognized. No longer safe to call after a call
 // to openTraceFile.

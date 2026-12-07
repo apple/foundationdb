@@ -21,6 +21,7 @@
 #include <algorithm>
 
 #include "fdbclient/Knobs.h"
+#include "fdbserver/core/BusyTagCollector.h"
 #include "fdbserver/core/Knobs.h"
 #include "fdbserver/core/ServerDBInfo.h"
 #include "fdbserver/core/WaitFailure.h"
@@ -170,7 +171,7 @@ Future<Void> Ratekeeper::trackStorageServerQueueInfo(StorageServerInterface ssi)
 	}
 }
 
-// works with ExcludeIncludeStorageServersWorkload.actor.cpp to make sure the size of SS list is bounded
+// works with ExcludeIncludeStorageServersWorkload.cpp to make sure the size of SS list is bounded
 Future<Void> Ratekeeper::monitorStorageServerQueueSizeInSimulation() {
 	if (!g_network->isSimulated()) {
 		co_return;
@@ -291,12 +292,18 @@ Future<Void> Ratekeeper::monitorHotShards(Reference<AsyncVar<ServerDBInfo> const
 		}
 
 		UID ssi = ssHighWriteQueue.get();
+		auto interface = storageServerInterfaces.find(ssi);
+		// The selected server may have left since the last rate update.
+		if (interface == storageServerInterfaces.end()) {
+			CODE_PROBE(true, "Hot shard storage server removed before monitoring");
+			continue;
+		}
 		SetThrottledShardRequest setReq;
 
 		// TraceEvent(SevDebug, "SendGetHotShardsRequest");
 		try {
 			GetHotShardsRequest getReq;
-			GetHotShardsReply reply = co_await storageServerInterfaces[ssi].getHotShards.getReply(getReq);
+			GetHotShardsReply reply = co_await interface->second.getHotShards.getReply(getReq);
 
 			// Backup's restore range can't be throttled, otherwise restore would fail,
 			// i.e., "ApplyMutationsError".
@@ -309,6 +316,9 @@ Future<Void> Ratekeeper::monitorHotShards(Reference<AsyncVar<ServerDBInfo> const
 				}
 			}
 		} catch (Error& e) {
+			if (e.code() == error_code_actor_cancelled) {
+				throw;
+			}
 			TraceEvent(SevWarn, "CannotMonitorHotShardForSS").detail("SS", ssi);
 			continue;
 		}
@@ -344,9 +354,7 @@ Future<Void> Ratekeeper::handleGetSSVersionLagReqs(RatekeeperInterface rkInterf)
 	}
 }
 
-Future<Void> Ratekeeper::handleGetRateInfoReqs(RatekeeperInterface rkInterf,
-                                               Version* recoveryVersion,
-                                               bool* lastLimited) {
+Future<Void> Ratekeeper::handleGetRateInfoReqs(RatekeeperInterface rkInterf, bool* lastLimited) {
 	while (true) {
 		GetRateInfoRequest req = co_await rkInterf.getRateInfo.getFuture();
 		GetRateInfoReply reply;
@@ -366,14 +374,6 @@ Future<Void> Ratekeeper::handleGetRateInfoReqs(RatekeeperInterface rkInterf,
 
 		p.totalTransactions = req.totalReleasedTransactions;
 		p.batchTransactions = req.batchReleasedTransactions;
-		p.version = req.version;
-		maxVersion = std::max(maxVersion, req.version);
-
-		if (*recoveryVersion == std::numeric_limits<Version>::max() && version_recovery.contains(*recoveryVersion)) {
-			*recoveryVersion = maxVersion;
-			version_recovery[*recoveryVersion] = version_recovery[std::numeric_limits<Version>::max()];
-			version_recovery.erase(std::numeric_limits<Version>::max());
-		}
 
 		p.lastUpdateTime = now();
 
@@ -401,33 +401,11 @@ Future<Void> Ratekeeper::handleGetRateInfoReqs(RatekeeperInterface rkInterf,
 }
 
 Future<Void> Ratekeeper::handleDBInfoChanges(Reference<AsyncVar<ServerDBInfo> const> dbInfo,
-                                             bool* recovering,
-                                             Version* recoveryVersion,
                                              std::vector<TLogInterface>* tlogInterfs,
                                              std::vector<Future<Void>>* tlogTrackers,
                                              Promise<Void>* err) {
 	while (true) {
 		co_await dbInfo->onChange();
-
-		if (!*recovering && dbInfo->get().recoveryState < RecoveryState::ACCEPTING_COMMITS) {
-			*recovering = true;
-			*recoveryVersion = maxVersion;
-			if (*recoveryVersion == 0) {
-				*recoveryVersion = std::numeric_limits<Version>::max();
-			}
-			if (version_recovery.contains(*recoveryVersion)) {
-				auto& it = version_recovery[*recoveryVersion];
-				double existingEnd = it.second.present() ? it.second.get() : now();
-				double existingDuration = existingEnd - it.first;
-				version_recovery[*recoveryVersion] = std::make_pair(now() - existingDuration, Optional<double>());
-			} else {
-				version_recovery[*recoveryVersion] = std::make_pair(now(), Optional<double>());
-			}
-		}
-		if (*recovering && dbInfo->get().recoveryState >= RecoveryState::ACCEPTING_COMMITS) {
-			*recovering = false;
-			version_recovery[*recoveryVersion].second = now();
-		}
 
 		if (*tlogInterfs != dbInfo->get().logSystemConfig.allLocalLogs()) {
 			*tlogInterfs = dbInfo->get().logSystemConfig.allLocalLogs();
@@ -450,10 +428,6 @@ Future<Void> Ratekeeper::rateUpdater(bool* lastLimited) {
 			actualTpsHistory.pop_front();
 		}
 		actualTpsHistory.push_back(actualTps);
-
-		while (version_recovery.size() > CLIENT_KNOBS->MAX_GENERATIONS) {
-			version_recovery.erase(version_recovery.begin());
-		}
 
 		updateRate(&normalLimits);
 		updateRate(&batchLimits);
@@ -525,16 +499,9 @@ Future<Void> Ratekeeper::run(RatekeeperInterface rkInterf, Reference<AsyncVar<Se
 
 	self.remoteDC = dbInfo->get().logSystemConfig.getRemoteDcId();
 
-	bool recovering = dbInfo->get().recoveryState < RecoveryState::ACCEPTING_COMMITS;
-	Version recoveryVersion = std::numeric_limits<Version>::max();
-	if (recovering) {
-		self.version_recovery[recoveryVersion] = std::make_pair(now(), Optional<double>());
-	}
-
 	bool lastLimited = false;
-	self.addActor.send(self.handleGetRateInfoReqs(rkInterf, &recoveryVersion, &lastLimited));
-	self.addActor.send(
-	    self.handleDBInfoChanges(dbInfo, &recovering, &recoveryVersion, &tlogInterfs, &tlogTrackers, &err));
+	self.addActor.send(self.handleGetRateInfoReqs(rkInterf, &lastLimited));
+	self.addActor.send(self.handleDBInfoChanges(dbInfo, &tlogInterfs, &tlogTrackers, &err));
 	self.addActor.send(self.rateUpdater(&lastLimited));
 
 	try {
@@ -544,6 +511,9 @@ Future<Void> Ratekeeper::run(RatekeeperInterface rkInterf, Reference<AsyncVar<Se
 		req.reply.send(Void());
 		TraceEvent("RatekeeperHalted", rkInterf.id()).detail("ReqID", req.requesterID);
 	} catch (Error& err) {
+		if (err.code() == error_code_actor_cancelled) {
+			throw;
+		}
 		TraceEvent("RatekeeperDied", rkInterf.id()).errorUnsuppressed(err);
 	}
 }
@@ -591,8 +561,7 @@ Ratekeeper::Ratekeeper(UID id, Database db)
                 SERVER_KNOBS->TARGET_BYTES_PER_TLOG_BATCH,
                 SERVER_KNOBS->SPRING_BYTES_TLOG_BATCH,
                 SERVER_KNOBS->MAX_TL_SS_VERSION_DIFFERENCE_BATCH,
-                SERVER_KNOBS->TARGET_DURABILITY_LAG_VERSIONS_BATCH),
-    maxVersion(0), unblockedAssignmentTime(now()) {
+                SERVER_KNOBS->TARGET_DURABILITY_LAG_VERSIONS_BATCH) {
 	tagThrottler = std::make_unique<TagThrottler>(db, id);
 }
 
@@ -656,7 +625,18 @@ void Ratekeeper::updateRate(RatekeeperLimits* limits) {
 	// ratio
 	for (auto i = storageQueueInfo.begin(); i != storageQueueInfo.end(); ++i) {
 		auto const& ss = i->value;
-		if (!ss.valid || !ss.acceptingRequests || (remoteDC.present() && ss.locality.dcId() == remoteDC)) {
+		if (!ss.valid || !ss.acceptingRequests) {
+			continue;
+		}
+
+		int64_t storageQueue = ss.getStorageQueueBytes();
+		worstStorageQueueStorageServer = std::max(worstStorageQueueStorageServer, storageQueue);
+
+		int64_t storageDurabilityLag = ss.getDurabilityLag();
+		worstDurabilityLag = std::max(worstDurabilityLag, storageDurabilityLag);
+
+		// Remote storage is reported in health metrics but is not used to rate-limit the primary region.
+		if (remoteDC.present() && ss.locality.dcId() == remoteDC) {
 			continue;
 		}
 		++sscount;
@@ -690,12 +670,6 @@ void Ratekeeper::updateRate(RatekeeperLimits* limits) {
 				    .detail("MinFreeSpace", minFreeSpace);
 			}
 		}
-
-		int64_t storageQueue = ss.getStorageQueueBytes();
-		worstStorageQueueStorageServer = std::max(worstStorageQueueStorageServer, storageQueue);
-
-		int64_t storageDurabilityLag = ss.getDurabilityLag();
-		worstDurabilityLag = std::max(worstDurabilityLag, storageDurabilityLag);
 
 		storageDurabilityLagReverseIndex.insert(std::make_pair(-1 * storageDurabilityLag, &ss));
 
@@ -1152,15 +1126,40 @@ Future<Void> ratekeeper(RatekeeperInterface rkInterf, Reference<AsyncVar<ServerD
 	co_await Ratekeeper::run(rkInterf, dbInfo);
 }
 
-StorageQueueInfo::StorageQueueInfo(const UID& ratekeeperID_, const UID& id_, const LocalityData& locality_)
-  : valid(false), ratekeeperID(ratekeeperID_), id(id_), locality(locality_), acceptingRequests(false),
-    smoothDurableBytes(SERVER_KNOBS->SMOOTHING_AMOUNT), smoothInputBytes(SERVER_KNOBS->SMOOTHING_AMOUNT),
-    verySmoothDurableBytes(SERVER_KNOBS->SLOW_SMOOTHING_AMOUNT), smoothDurableVersion(SERVER_KNOBS->SMOOTHING_AMOUNT),
-    smoothLatestVersion(SERVER_KNOBS->SMOOTHING_AMOUNT), smoothFreeSpace(SERVER_KNOBS->SMOOTHING_AMOUNT),
-    smoothTotalSpace(SERVER_KNOBS->SMOOTHING_AMOUNT), limitReason(limitReason_t::unlimited) {
-	// FIXME: this is a tacky workaround for a potential uninitialized use in trackStorageServerQueueInfo
-	lastReply.instanceID = -1;
+QueueMetricsSmoother::QueueMetricsSmoother()
+  : smoothDurableBytes(SERVER_KNOBS->SMOOTHING_AMOUNT), smoothInputBytes(SERVER_KNOBS->SMOOTHING_AMOUNT),
+    verySmoothDurableBytes(SERVER_KNOBS->SLOW_SMOOTHING_AMOUNT), smoothFreeSpace(SERVER_KNOBS->SMOOTHING_AMOUNT),
+    smoothTotalSpace(SERVER_KNOBS->SMOOTHING_AMOUNT) {}
+
+bool QueueMetricsSmoother::update(int64_t newInstanceID,
+                                  int64_t newDurableBytes,
+                                  int64_t inputBytes,
+                                  const StorageBytes& storageBytes,
+                                  Smoother& smoothTotalDurableBytes) {
+	const bool reset = !instanceID.present() || instanceID.get() != newInstanceID;
+	if (reset) {
+		smoothDurableBytes.reset(newDurableBytes);
+		verySmoothDurableBytes.reset(newDurableBytes);
+		smoothInputBytes.reset(inputBytes);
+		smoothFreeSpace.reset(storageBytes.available);
+		smoothTotalSpace.reset(storageBytes.total);
+	} else {
+		smoothTotalDurableBytes.addDelta(newDurableBytes - durableBytes);
+		smoothDurableBytes.setTotal(newDurableBytes);
+		verySmoothDurableBytes.setTotal(newDurableBytes);
+		smoothInputBytes.setTotal(inputBytes);
+		smoothFreeSpace.setTotal(storageBytes.available);
+		smoothTotalSpace.setTotal(storageBytes.total);
+	}
+	instanceID = newInstanceID;
+	durableBytes = newDurableBytes;
+	return reset;
 }
+
+StorageQueueInfo::StorageQueueInfo(const UID& ratekeeperID_, const UID& id_, const LocalityData& locality_)
+  : ratekeeperID(ratekeeperID_), smoothDurableVersion(SERVER_KNOBS->SMOOTHING_AMOUNT),
+    smoothLatestVersion(SERVER_KNOBS->SMOOTHING_AMOUNT), valid(false), id(id_), locality(locality_),
+    acceptingRequests(false), limitReason(limitReason_t::unlimited) {}
 
 StorageQueueInfo::StorageQueueInfo(const UID& id_, const LocalityData& locality_)
   : StorageQueueInfo(UID(), id_, locality_) {}
@@ -1173,23 +1172,12 @@ void StorageQueueInfo::addCommitCost(TransactionTagRef tagName, TransactionCommi
 
 void StorageQueueInfo::update(StorageQueuingMetricsReply const& reply, Smoother& smoothTotalDurableBytes) {
 	valid = true;
-	auto prevReply = std::move(lastReply);
 	lastReply = reply;
-	if (prevReply.instanceID != reply.instanceID) {
-		smoothDurableBytes.reset(reply.bytesDurable);
-		verySmoothDurableBytes.reset(reply.bytesDurable);
-		smoothInputBytes.reset(reply.bytesInput);
-		smoothFreeSpace.reset(reply.storageBytes.available);
-		smoothTotalSpace.reset(reply.storageBytes.total);
+	if (queueMetrics.update(
+	        reply.instanceID, reply.bytesDurable, reply.bytesInput, reply.storageBytes, smoothTotalDurableBytes)) {
 		smoothDurableVersion.reset(reply.durableVersion);
 		smoothLatestVersion.reset(reply.version);
 	} else {
-		smoothTotalDurableBytes.addDelta(reply.bytesDurable - prevReply.bytesDurable);
-		smoothDurableBytes.setTotal(reply.bytesDurable);
-		verySmoothDurableBytes.setTotal(reply.bytesDurable);
-		smoothInputBytes.setTotal(reply.bytesInput);
-		smoothFreeSpace.setTotal(reply.storageBytes.available);
-		smoothTotalSpace.setTotal(reply.storageBytes.total);
 		smoothDurableVersion.setTotal(reply.durableVersion);
 		smoothLatestVersion.setTotal(reply.version);
 	}
@@ -1202,18 +1190,13 @@ UpdateCommitCostRequest StorageQueueInfo::refreshCommitCost(double elapsed) {
 	TransactionTag busiestTag;
 	TransactionCommitCostEstimation maxCost;
 	double maxRate = 0;
-	std::priority_queue<BusyTagInfo, std::vector<BusyTagInfo>, std::greater<BusyTagInfo>> topKWriters;
+	BusyTagCollector busiestWriters(SERVER_KNOBS->SS_THROTTLE_TAGS_TRACKED,
+	                                SERVER_KNOBS->MIN_TAG_WRITE_PAGES_RATE * CLIENT_KNOBS->TAG_THROTTLING_PAGE_SIZE);
 	for (const auto& [tag, cost] : tagCostEst) {
 		double rate = cost.getCostSum() / elapsed;
 		double busyness = static_cast<double>(maxCost.getCostSum()) / totalWriteCosts;
-		if (rate < SERVER_KNOBS->MIN_TAG_WRITE_PAGES_RATE * CLIENT_KNOBS->TAG_THROTTLING_PAGE_SIZE) {
+		if (!busiestWriters.add(tag, rate, busyness)) {
 			continue;
-		}
-		if (topKWriters.size() < SERVER_KNOBS->SS_THROTTLE_TAGS_TRACKED) {
-			topKWriters.emplace(tag, rate, busyness);
-		} else if (topKWriters.top().rate < rate) {
-			topKWriters.pop();
-			topKWriters.emplace(tag, rate, busyness);
 		}
 
 		if (rate > maxRate) {
@@ -1223,10 +1206,7 @@ UpdateCommitCostRequest StorageQueueInfo::refreshCommitCost(double elapsed) {
 		}
 	}
 
-	while (!topKWriters.empty()) {
-		busiestWriteTags.push_back(std::move(topKWriters.top()));
-		topKWriters.pop();
-	}
+	busiestWriters.drainInto(busiestWriteTags);
 
 	UpdateCommitCostRequest updateCommitCostRequest{ ratekeeperID,
 		                                             now(),
@@ -1246,43 +1226,11 @@ UpdateCommitCostRequest StorageQueueInfo::refreshCommitCost(double elapsed) {
 	return updateCommitCostRequest;
 }
 
-Optional<double> StorageQueueInfo::getTagThrottlingRatio(int64_t storageTargetBytes, int64_t storageSpringBytes) const {
-	auto const storageQueue = getStorageQueueBytes();
-	// TODO: Remove duplicate calculation from Ratekeeper::updateRate
-	double inverseResult = std::min(
-	    2.0, (storageQueue - storageTargetBytes + storageSpringBytes) / static_cast<double>(storageSpringBytes));
-	if (inverseResult > 0) {
-		return 1.0 / inverseResult;
-	} else {
-		return {};
-	}
-}
-
-TLogQueueInfo::TLogQueueInfo(UID id)
-  : valid(false), id(id), smoothDurableBytes(SERVER_KNOBS->SMOOTHING_AMOUNT),
-    smoothInputBytes(SERVER_KNOBS->SMOOTHING_AMOUNT), verySmoothDurableBytes(SERVER_KNOBS->SLOW_SMOOTHING_AMOUNT),
-    smoothFreeSpace(SERVER_KNOBS->SMOOTHING_AMOUNT), smoothTotalSpace(SERVER_KNOBS->SMOOTHING_AMOUNT) {
-	// FIXME: this is a tacky workaround for a potential uninitialized use in trackTLogQueueInfo (copied
-	// from storageQueueInfO)
-	lastReply.instanceID = -1;
-}
+TLogQueueInfo::TLogQueueInfo(UID id) : valid(false), id(id) {}
 
 void TLogQueueInfo::update(TLogQueuingMetricsReply const& reply, Smoother& smoothTotalDurableBytes) {
 	valid = true;
-	auto prevReply = std::move(lastReply);
 	lastReply = reply;
-	if (prevReply.instanceID != reply.instanceID) {
-		smoothDurableBytes.reset(reply.bytesDurable);
-		verySmoothDurableBytes.reset(reply.bytesDurable);
-		smoothInputBytes.reset(reply.bytesInput);
-		smoothFreeSpace.reset(reply.storageBytes.available);
-		smoothTotalSpace.reset(reply.storageBytes.total);
-	} else {
-		smoothTotalDurableBytes.addDelta(reply.bytesDurable - prevReply.bytesDurable);
-		smoothDurableBytes.setTotal(reply.bytesDurable);
-		verySmoothDurableBytes.setTotal(reply.bytesDurable);
-		smoothInputBytes.setTotal(reply.bytesInput);
-		smoothFreeSpace.setTotal(reply.storageBytes.available);
-		smoothTotalSpace.setTotal(reply.storageBytes.total);
-	}
+	queueMetrics.update(
+	    reply.instanceID, reply.bytesDurable, reply.bytesInput, reply.storageBytes, smoothTotalDurableBytes);
 }

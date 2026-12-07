@@ -24,9 +24,11 @@
 #include "flow/IRandom.h"
 #include "flow/Net2Packet.h"
 #include "flow/Trace.h"
+#include "flow/UnitTest.h"
+#include "flow/Knobs.h"
+#include "flow/CodeProbe.h"
 #include "md5/md5.h"
 #include "libb64/encode.h"
-#include "flow/Knobs.h"
 #include <cctype>
 #include <sstream>
 #include "flow/IConnection.h"
@@ -55,13 +57,14 @@ std::string urlEncode(const std::string& s) {
 	std::string o;
 	o.reserve(s.size() * 3);
 	char buf[32];
-	for (auto c : s)
+	for (auto c : s) {
 		if (std::isalnum(c) || c == '?' || c == '/' || c == '-' || c == '_' || c == '.' || c == ',' || c == ':')
 			o.append(&c, 1);
 		else {
 			snprintf(buf, sizeof(buf), "%%%.02X", c);
 			o.append(buf);
 		}
+	}
 	return o;
 }
 
@@ -109,6 +112,8 @@ std::string ResponseBase<T>::getCodeDescription() {
 		return "Not Acceptable";
 	} else if (code == HTTP_STATUS_CODE_TIMEOUT) {
 		return "Timeout";
+	} else if (code == HTTP_STATUS_CODE_PRECONDITION_FAILED) {
+		return "Precondition Failed";
 	} else if (code == HTTP_STATUS_CODE_TOO_MANY_REQUESTS) {
 		return "Too Many Requests";
 	} else if (code == HTTP_STATUS_CODE_INTERNAL_SERVER_ERROR) {
@@ -124,7 +129,7 @@ std::string ResponseBase<T>::getCodeDescription() {
 	}
 }
 
-std::string computeMD5Sum(std::string content) {
+std::string computeMD5Sum(std::string_view content) {
 	MD5_CTX sum;
 	::MD5_Init(&sum);
 	::MD5_Update(&sum, content.data(), content.size());
@@ -213,7 +218,7 @@ Future<Void> writeResponse(Reference<IConnection> conn, Reference<OutgoingRespon
 	response->data.content->prependWriteBuffer(pFirst, pLast);
 	while (true) {
 		int trySend = FLOW_KNOBS->HTTP_SEND_SIZE;
-		if ((!g_network->isSimulated() || !g_simulator->speedUpSimulation) && BUGGIFY_WITH_PROB(0.01)) {
+		if ((!g_network->isSimulated() || !g_simulator->speedUpSimulation) && buggify(0.1)) {
 			trySend = deterministicRandom()->randomInt(1, 10);
 		}
 		int len = conn->write(response->data.content->getUnsent(), trySend);
@@ -227,7 +232,7 @@ Future<Void> writeResponse(Reference<IConnection> conn, Reference<OutgoingRespon
 	}
 }
 
-// Read at least 1 bytes from conn and up to maxlen in a single read, append read data into *buf
+// Read at least 1 byte from conn and up to maxlen in a single read, append read data into *buf
 // Returns the number of bytes read.
 Future<int> read_into_string(Reference<IConnection> conn, std::string* buf, int maxlen) {
 	while (true) {
@@ -235,7 +240,12 @@ Future<int> read_into_string(Reference<IConnection> conn, std::string* buf, int 
 		int originalSize = buf->size();
 		// TODO:  resize is zero-initializing the space we're about to overwrite, so do something else, which probably
 		// means not using a string for this buffer
-		// FIXME: buggify read size as well
+
+		// Buggify read size to exercise partial-read code paths in simulation
+		if ((!g_network->isSimulated() || !g_simulator->speedUpSimulation) && maxlen > 1 && buggify(0.1)) {
+			maxlen = deterministicRandom()->randomInt(1, maxlen);
+			CODE_PROBE(true, "HTTP buggified read size");
+		}
 		buf->resize(originalSize + maxlen);
 		uint8_t* wptr = (uint8_t*)buf->data() + originalSize;
 		int len = conn->read(wptr, wptr + maxlen);
@@ -260,7 +270,7 @@ Future<size_t> read_delimited_into_string(Reference<IConnection> conn,
                                           size_t pos) {
 	size_t sPos = pos;
 	int lookBack = strlen(delim) - 1;
-	ASSERT(lookBack >= 0);
+	ASSERT_GE(lookBack, 0);
 
 	while (true) {
 		size_t endPos = buf->find(delim, sPos);
@@ -294,45 +304,40 @@ Future<Void> read_http_response_headers(Reference<IConnection> conn, Headers* he
 			co_return;
 		}
 
-		int nameEnd = -1, valueStart = -1, valueEnd = -1;
-		int len = -1;
-
-		std::string name, value;
-
-		// Read header of the form "Name: Value\n"
-		// Note that multi line header values are not supported here.
-		// Format string breaks down as follows:
-		//   %*[^:]%n      Some characters other than ':' which are discarded, save the end position
-		//   :%*[ \t]%n    A colon followed by 0 or more spaces or tabs only, save the end position
-		//   %*[^\r]%n     Some characters other than \r which are discarded, save the end position
-		//   %*1[\r]       Exactly one \r
-		//   %*1[\n]       Exactly one \n
-		//   %n            Save final end position
-		if (sscanf(buf->c_str() + *pos, "%*[^:]%n:%*[ \t]%n", &nameEnd, &valueStart) >= 0 && valueStart > 0) {
-			// found a header name
-			name = std::string(buf->substr(*pos, nameEnd));
-			*pos += valueStart;
-		} else {
-			// Malformed header line (at least according to this simple parsing)
-			TraceEvent(SevError, "HTTPReadHeadersMalformed").detail("Buffer", *buf).detail("Pos", *pos);
+		std::string_view line(buf->data() + *pos, lineLen);
+		const auto colon = line.find(':');
+		if (colon == std::string_view::npos || colon == 0 ||
+		    line.substr(0, colon).find_first_of(" \t") != std::string_view::npos ||
+		    line.find_first_of("\r\n\0", 0, 3) != std::string_view::npos) {
+			TraceEvent(SevError, "HTTPReadHeadersMalformed")
+			    .setMaxFieldLength(495)
+			    .detail("Buffer", *buf)
+			    .detail("Pos", *pos);
 			throw http_bad_response();
 		}
 
-		if (sscanf(buf->c_str() + *pos, "%*[^\r]%n%*1[\r]%*1[\n]%n", &valueEnd, &len) >= 0 && len > 0) {
-			// found a header value
-			value = std::string(buf->substr(*pos, valueEnd));
-			*pos += len;
-		} else if (sscanf(buf->c_str() + *pos, "%*1[\r]%*1[\n]%n", &len) >= 0 && len > 0) {
-			// empty header value
-			*pos += len;
+		auto value = line.substr(colon + 1);
+		const auto first = value.find_first_not_of(" \t");
+		if (first == std::string_view::npos) {
+			value = {};
 		} else {
-			// Malformed header line (at least according to this simple parsing)
-			TraceEvent(SevError, "HTTPReadHeadersMalformed").detail("Buffer", *buf).detail("Pos", *pos);
-			throw http_bad_response();
+			value = value.substr(first, value.find_last_not_of(" \t") - first + 1);
 		}
-
-		(*headers)[name] = value;
+		(*headers)[std::string(line.substr(0, colon))] = std::string(value);
+		*pos += lineLen + 2;
 	}
+}
+
+TEST_CASE("/fdbrpc/HTTP/HeaderWhitespace") {
+	std::string buffer = "Content-Length:0\r\nEmpty:\r\nWhitespace:\t  \r\nPadded:  one: two\t\r\n\r\nbody";
+	Headers headers;
+	size_t pos = 0;
+	co_await read_http_response_headers({}, &headers, &buffer, &pos);
+	ASSERT_EQ(headers.at("Content-Length"), "0");
+	ASSERT(headers.at("Empty").empty());
+	ASSERT(headers.at("Whitespace").empty());
+	ASSERT_EQ(headers.at("Padded"), "one: two");
+	ASSERT_EQ(buffer.substr(pos), "body");
 }
 
 // buf has the http header line in it at *pos offset.
@@ -509,7 +514,11 @@ Future<Void> read_http_request(Reference<HTTP::IncomingRequest> r, Reference<ICo
 	}
 
 	if (ss && !ss.eof()) {
-		TraceEvent(SevWarn, "HTTPRequestExtraData").detail("Buffer", buf).detail("Pos", pos).detail("LineLen", lineLen);
+		TraceEvent(SevWarn, "HTTPRequestExtraData")
+		    .setMaxFieldLength(495)
+		    .detail("Buffer", buf)
+		    .detail("Pos", pos)
+		    .detail("LineLen", lineLen);
 		throw http_bad_response();
 	}
 
@@ -620,12 +629,13 @@ Future<Reference<HTTP::IncomingResponse>> doRequestActor(Reference<IConnection> 
 		// Prepend headers to content packet buffer chain
 		request->data.content->prependWriteBuffer(pFirst, pLast);
 
-		if (FLOW_KNOBS->HTTP_VERBOSE_LEVEL > 1)
+		if (FLOW_KNOBS->HTTP_VERBOSE_LEVEL > 1) {
 			fmt::print("[{}] HTTP starting {} {} ContentLen:{}\n",
 			           conn->getDebugID().toString(),
 			           request->verb,
 			           request->resource,
 			           request->data.contentLen);
+		}
 		if (FLOW_KNOBS->HTTP_VERBOSE_LEVEL > 2) {
 			for (auto h : request->data.headers)
 				fmt::print("Request Header: {}: {}\n", h.first, h.second);
@@ -660,7 +670,7 @@ Future<Reference<HTTP::IncomingResponse>> doRequestActor(Reference<IConnection> 
 			}
 
 			int trySend = FLOW_KNOBS->HTTP_SEND_SIZE;
-			if ((!g_network->isSimulated() || !g_simulator->speedUpSimulation) && BUGGIFY_WITH_PROB(0.01)) {
+			if ((!g_network->isSimulated() || !g_simulator->speedUpSimulation) && buggify(0.1)) {
 				trySend = deterministicRandom()->randomInt(1, 10);
 			}
 			co_await sendRate->getAllowance(trySend);
@@ -894,7 +904,8 @@ Future<Reference<IConnection>> proxyConnectImpl(std::string remoteHost,
 	Reference<IConnection> connection = co_await INetworkConnections::net()->connect(proxyHost, proxyService);
 	co_await sendProxyConnectRequest(connection, remoteHost, remoteService);
 	boost::asio::ip::tcp::socket socket = std::move(connection->getSocket());
-	Reference<IConnection> remoteConnection = co_await INetworkConnections::net()->connect(remoteEndpoint, &socket);
+	Reference<IConnection> remoteConnection =
+	    co_await INetworkConnections::net()->connectExternalWithHostname(remoteEndpoint, remoteHost, &socket);
 	co_return remoteConnection;
 }
 

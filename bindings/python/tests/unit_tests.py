@@ -20,7 +20,6 @@
 #
 
 import argparse
-import os
 import sys
 import time
 import traceback
@@ -184,7 +183,8 @@ def test_watches(db):
 @fdb.transactional
 def test_locality(tr):
     tr.options.set_timeout(60 * 1000)
-    tr.options.set_read_system_keys()  # We do this because the last shard (for now, someday the last N shards) is in the /FF/ keyspace
+    # We do this because the last shard (for now, someday the last N shards) is in the /FF/ keyspace
+    tr.options.set_read_system_keys()
 
     # This isn't strictly transactional, thought we expect it to be given the size of our database
     boundary_keys = list(fdb.locality.get_boundary_keys(tr, b"", b"\xff\xff")) + [
@@ -210,6 +210,23 @@ def test_predicates():
     assert not fdb.predicates.is_retryable(fdb.FDBError(10))
 
 
+def test_value_truthiness(db):
+    missing = b"\x02value-truthiness-missing"
+    empty = b"\x02value-truthiness-empty"
+    present = b"\x02value-truthiness-present"
+
+    # Nothing is committed; the reads below see the transaction's own writes.
+    tr = db.create_transaction()
+    del tr[missing]
+    tr[empty] = b""
+    tr[present] = b"x"
+
+    assert not tr[missing]
+    assert not tr[empty]
+    assert tr[present]
+    assert tr.get_key(fdb.KeySelector.first_greater_or_equal(present))
+
+
 def test_get_client_status(db):
     @fdb.transactional
     def simple_txn(tr):
@@ -224,6 +241,19 @@ def test_get_client_status(db):
     status = json.loads(status_str)
     assert "Healthy" in status
     assert status["Healthy"]
+
+
+def test_range_split_points(db):
+    begin = b"\x02range-split-points-a"
+    end = b"\x02range-split-points-z"
+    tr = db.create_transaction()
+
+    for limit in (-1, 0, 1, 2):
+        split_points = tr.get_range_split_points(begin, end, 1000000, limit).wait()
+        assert split_points[0] == begin
+        assert split_points[-1] == end
+        if limit >= 0:
+            assert len(split_points) <= limit + 2
 
 
 def run_unit_tests(db):
@@ -250,12 +280,16 @@ def run_unit_tests(db):
         test_locality(db)
         log("test_predicates")
         test_predicates()
+        log("test_value_truthiness")
+        test_value_truthiness(db)
         log("test_size_limit_option")
         test_size_limit_option(db)
         log("test_get_approximate_size")
         test_get_approximate_size(db)
         log("test_get_client_status")
         test_get_client_status(db)
+        log("test_range_split_points")
+        test_range_split_points(db)
 
     except fdb.FDBError as e:
         print("Unit tests failed: %s" % e.description)

@@ -30,7 +30,7 @@ public:
 	void addref() override { ReferenceCounted<AsyncFileReadAheadCache>::addref(); }
 	void delref() override { ReferenceCounted<AsyncFileReadAheadCache>::delref(); }
 
-	virtual StringRef getClassName() override { return "AsyncFileReadAheadCache"_sr; }
+	StringRef getClassName() override { return "AsyncFileReadAheadCache"_sr; }
 
 	struct CacheBlock : ReferenceCounted<CacheBlock> {
 		explicit CacheBlock(int size = 0) : data(new uint8_t[size]), len(size) {}
@@ -83,7 +83,7 @@ public:
 
 		// Start blocks up to the read ahead size beyond the last needed block but don't go past the end of the file
 		int lastBlockNumInFile = ((fileSize + f->m_block_size - 1) / f->m_block_size) - 1;
-		ASSERT(lastBlockNum <= lastBlockNumInFile);
+		ASSERT_LE(lastBlockNum, lastBlockNumInFile);
 		int lastBlockToStart = std::min<int>(lastBlockNum + f->m_read_ahead_blocks, lastBlockNumInFile);
 
 		int blockNum{ 0 };
@@ -95,10 +95,13 @@ public:
 			// If not found, start the read.
 			if (i == f->m_blocks.end() || (i->second.isValid() && i->second.isError())) {
 				// printf("starting read of %s block %d\n", f->getFilename().c_str(), blockNum);
-				fblock = readBlock(f.getPtr(), f->m_block_size, (int64_t)f->m_block_size * blockNum);
+				int64_t blockStart = (int64_t)blockNum * f->m_block_size;
+				int readLength = std::min<int64_t>(f->m_block_size, fileSize - blockStart);
+				fblock = readBlock(f.getPtr(), readLength, blockStart);
 				f->m_blocks[blockNum] = fblock;
-			} else
+			} else {
 				fblock = i->second;
+			}
 
 			// Only put blocks we actually need into our local cache
 			if (blockNum <= lastBlockNum)
@@ -135,7 +138,7 @@ public:
 			}
 		}
 
-		ASSERT(wpos == length);
+		ASSERT_EQ(wpos, length);
 		ASSERT(localCache.empty());
 
 		// If the cache is too large then go through the cache in block number order and remove any entries whose future
@@ -154,8 +157,9 @@ public:
 					i = f->m_blocks.erase(i);
 					if (f->m_blocks.size() <= f->m_cache_block_limit)
 						break;
-				} else
+				} else {
 					++i;
+				}
 			}
 		}
 

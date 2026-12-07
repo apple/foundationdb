@@ -19,12 +19,24 @@
  */
 
 #include "fdbserver/logsystem/LogSystem.h"
+#include "LogSystemTypes.h"
 #include "fdbrpc/FailureMonitor.h"
 #include "fdbserver/core/Knobs.h"
 #include "fdbserver/core/MutationTracking.h"
 #include "fdbrpc/ReplicationUtils.h"
 #include "flow/DebugTrace.h"
 #include "flow/CoroUtils.h"
+#include "flow/UnitTest.h"
+
+// Returns a timeout future for peek reply detection. Used by both the non-parallel
+// (serverPeekGetMoreImpl) and parallel (serverPeekParallelGetMoreImpl) peek paths
+// to detect dead/stale TLog endpoints that silently drop requests. When the timeout
+// fires, the caller re-sends the peek. Set PEEK_REPLY_TIMEOUT to 0 to disable.
+static Future<Void> peekReplyTimeout(ServerPeekCursor const* self) {
+	return (self->interf->get().present() && SERVER_KNOBS->PEEK_REPLY_TIMEOUT > 0)
+	           ? delay(SERVER_KNOBS->PEEK_REPLY_TIMEOUT)
+	           : Never();
+}
 
 Future<Void> tryEstablishPeekStreamImpl(ServerPeekCursor* self) {
 	co_await IFailureMonitor::failureMonitor().onStateEqual(
@@ -66,7 +78,7 @@ ServerPeekCursor::ServerPeekCursor(Reference<AsyncVar<OptionalInterface<TLogInte
     poppedVersion(0), hasMsg(false), randomID(deterministicRandom()->randomUniqueID()),
     returnIfBlocked(returnIfBlocked), onlySpilled(false), parallelGetMore(parallelGetMore),
     usePeekStream(SERVER_KNOBS->PEEK_USING_STREAMING), sequence(0), lastReset(0), resetCheck(Void()), slowReplies(0),
-    fastReplies(0), unknownReplies(0), returnEmptyIfStopped(returnEmptyIfStopped) {
+    fastReplies(0), unknownReplies(0), returnEmptyIfStopped(returnEmptyIfStopped), replyByteLimit(0) {
 	this->results.maxKnownVersion = 0;
 	this->results.minKnownCommittedVersion = 0;
 	DebugLogTraceEvent(SevDebug, "SPC_Starting", randomID)
@@ -89,7 +101,7 @@ ServerPeekCursor::ServerPeekCursor(TLogPeekReply const& results,
     end(end), poppedVersion(poppedVersion), messageAndTags(message), hasMsg(hasMsg),
     randomID(deterministicRandom()->randomUniqueID()), returnIfBlocked(false), onlySpilled(false),
     parallelGetMore(false), usePeekStream(false), sequence(0), lastReset(0), resetCheck(Void()), slowReplies(0),
-    fastReplies(0), unknownReplies(0), returnEmptyIfStopped(false) {
+    fastReplies(0), unknownReplies(0), returnEmptyIfStopped(false), replyByteLimit(0) {
 	//TraceEvent("SPC_Clone", randomID);
 	this->results.maxKnownVersion = 0;
 	this->results.minKnownCommittedVersion = 0;
@@ -292,13 +304,14 @@ Future<Void> serverPeekParallelGetMoreImpl(ServerPeekCursor* self, TaskPriority 
 					                        self->onlySpilled,
 					                        std::make_pair(self->randomID, self->sequence++),
 					                        self->end.version,
-					                        self->returnEmptyIfStopped),
+					                        self->returnEmptyIfStopped,
+					                        self->replyByteLimit),
 					        taskID)));
 				}
 				if (self->sequence == std::numeric_limits<decltype(self->sequence)>::max()) {
 					throw operation_obsolete();
 				}
-			} else if (self->futureResults.size() == 0) {
+			} else if (self->futureResults.empty()) {
 				co_return;
 			}
 
@@ -306,7 +319,8 @@ Future<Void> serverPeekParallelGetMoreImpl(ServerPeekCursor* self, TaskPriority 
 				co_return;
 
 			Future<TLogPeekReply> peekReply = self->interf->get().present() ? self->futureResults.front() : Never();
-			auto res = co_await race(peekReply, self->interfaceChanged);
+			// See peekReplyTimeout() and serverPeekGetMoreImpl for the non-parallel equivalent.
+			auto res = co_await race(peekReply, self->interfaceChanged, peekReplyTimeout(self));
 			if (res.index() == 0) {
 				TLogPeekReply reply = std::get<0>(std::move(res));
 
@@ -327,6 +341,15 @@ Future<Void> serverPeekParallelGetMoreImpl(ServerPeekCursor* self, TaskPriority 
 				self->randomID = deterministicRandom()->randomUniqueID();
 				self->sequence = 0;
 				self->onlySpilled = false;
+				self->futureResults.clear();
+			} else if (res.index() == 2) {
+				// Timeout fired — no reply within PEEK_REPLY_TIMEOUT. Re-send the peek.
+				// This handles dead/stale TLog endpoints that silently drop requests.
+				DebugLogTraceEvent("PeekParallelReplyTimeout", self->randomID)
+				    .detail("Tag", self->tag.toString())
+				    .detail("Version", self->messageVersion.version);
+				self->randomID = deterministicRandom()->randomUniqueID();
+				self->sequence = 0;
 				self->futureResults.clear();
 			} else {
 				UNREACHABLE();
@@ -349,7 +372,7 @@ Future<Void> serverPeekParallelGetMoreImpl(ServerPeekCursor* self, TaskPriority 
 				//
 				// A cursor for a log router can be delayed indefinitely during a network partition, so only fail
 				// simulation tests sufficiently far after we finish simulating network partitions.
-				CODE_PROBE(e.code() == error_code_timed_out, "peek cursor timed out");
+				CODE_PROBE(e.code() == error_code_timed_out, "peek cursor timed out", probe::decoration::rare);
 				if (g_network->isSimulated() && now() >= g_simulator->connectionFailureEnableTime +
 				                                             FLOW_KNOBS->SIM_SPEEDUP_AFTER_SECONDS +
 				                                             SERVER_KNOBS->PEEK_TRACKER_EXPIRATION_TIME) {
@@ -473,10 +496,14 @@ Future<Void> serverPeekGetMoreImpl(ServerPeekCursor* self, TaskPriority taskID) 
 				                                                                       self->onlySpilled,
 				                                                                       Optional<std::pair<UID, int>>(),
 				                                                                       self->end.version,
-				                                                                       self->returnEmptyIfStopped),
+				                                                                       self->returnEmptyIfStopped,
+				                                                                       self->replyByteLimit),
 				                                                       taskID));
 			}
-			auto res = co_await race(peekReply, self->interf->onChange());
+			// Race between: (1) peek reply, (2) interface change, and optionally
+			// (3) sender-side timeout — see peekReplyTimeout() and
+			// serverPeekParallelGetMoreImpl for the parallel equivalent.
+			auto res = co_await race(peekReply, self->interf->onChange(), peekReplyTimeout(self));
 			if (res.index() == 0) {
 				TLogPeekReply reply = std::get<0>(std::move(res));
 
@@ -489,6 +516,21 @@ Future<Void> serverPeekGetMoreImpl(ServerPeekCursor* self, TaskPriority taskID) 
 				co_return;
 			} else if (res.index() == 1) {
 				self->onlySpilled = false;
+			} else if (res.index() == 2) {
+				// Sender-side timeout fired — no reply received within PEEK_REPLY_TIMEOUT.
+				// Don't throw — just retry the peek. This handles both cases:
+				// - Dead TLog: the retry will also timeout, but eventually the interface
+				//   will change (cluster controller detects the failure) and we'll break
+				//   out via interf->onChange().
+				// - Clogged TLog: the retry may succeed if the clog clears, or timeout
+				//   again harmlessly.
+				// The key benefit: this resets the brokenPromiseToNever future, allowing
+				// the peek to be re-sent. Without this, a peek to a dead endpoint would
+				// wait forever because the original future is permanently stuck.
+				DebugLogTraceEvent("PeekReplyTimeout", self->randomID)
+				    .detail("Tag", self->tag.toString())
+				    .detail("Version", self->messageVersion.version);
+				continue;
 			} else {
 				UNREACHABLE();
 			}
@@ -521,10 +563,18 @@ Future<Void> ServerPeekCursor::getMore(TaskPriority taskID) {
 		return Void();
 	}
 	if (!more.isValid() || more.isReady()) {
+		if (!hasMessage()) {
+			// A consumed reply is no longer useful. Release its arena before the next capped reply arrives so one
+			// ServerPeekCursor retains at most one reply window at a time.
+			results = TLogPeekReply();
+			results.maxKnownVersion = 0;
+			results.minKnownCommittedVersion = 0;
+			rd = ArenaReader(results.arena, results.messages, Unversioned());
+		}
 		if (usePeekStream &&
 		    (tag.locality >= 0 || tag.locality == tagLocalityLogRouter || tag.locality == tagLocalityRemoteLog)) {
 			more = serverPeekStreamGetMore(this, taskID);
-		} else if (parallelGetMore || onlySpilled || futureResults.size()) {
+		} else if (parallelGetMore || onlySpilled || !futureResults.empty()) {
 			more = serverPeekParallelGetMore(this, taskID);
 		} else {
 			more = serverPeekGetMore(this, taskID);
@@ -586,6 +636,21 @@ const LogMessageVersion& ServerPeekCursor::version() const {
 
 Version ServerPeekCursor::getMinKnownCommittedVersion() const {
 	return results.minKnownCommittedVersion;
+}
+
+int64_t ServerPeekCursor::getMaxRetainedReplyCount() const {
+	return parallelGetMore || onlySpilled || !futureResults.empty()
+	           ? std::max<int64_t>(1, SERVER_KNOBS->PARALLEL_GET_MORE_REQUESTS + 1)
+	           : 1;
+}
+
+void ServerPeekCursor::setReplyByteLimit(int limitBytes) {
+	ASSERT_GE(limitBytes, 0);
+	// A request that has already been issued cannot be retroactively capped.
+	ASSERT(!more.isValid());
+	ASSERT(futureResults.empty());
+	ASSERT(!peekReplyStream.present());
+	replyByteLimit = limitBytes;
 }
 
 Optional<UID> ServerPeekCursor::getPrimaryPeekLocation() const {
@@ -759,7 +824,8 @@ MergedPeekCursor::MergedPeekCursor(std::vector<Reference<ServerPeekCursor>> cons
 
 Reference<IReplayPeekCursor> MergedPeekCursor::cloneNoMore() {
 	std::vector<Reference<ServerPeekCursor>> cursors;
-	for (auto it : serverCursors) {
+	cursors.reserve(serverCursors.size());
+	for (const auto& it : serverCursors) {
 		cursors.push_back(it->cloneServerNoMore());
 	}
 	return makeReference<MergedPeekCursor>(
@@ -767,7 +833,7 @@ Reference<IReplayPeekCursor> MergedPeekCursor::cloneNoMore() {
 }
 
 void MergedPeekCursor::setProtocolVersion(ProtocolVersion version) {
-	for (auto it : serverCursors) {
+	for (const auto& it : serverCursors) {
 		if (it->hasMessage()) {
 			it->setProtocolVersion(version);
 		}
@@ -821,7 +887,7 @@ void MergedPeekCursor::updateMessage(bool usePolicy) {
 
 			locations.clear();
 			for (auto sortedVersion : versions) {
-				locations.push_back(logSet->logEntryArray[sortedVersion.second]);
+				locations.push_back(logSet->getLogEntry(sortedVersion.second));
 				if (locations.size() >= tLogReplicationFactor && logSet->satisfiesPolicy(locations)) {
 					selectedVersion = sortedVersion.first;
 					break;
@@ -920,7 +986,7 @@ Future<Void> MergedPeekCursor::getMore(TaskPriority taskID) {
 		return more;
 	}
 
-	if (!serverCursors.size()) {
+	if (serverCursors.empty()) {
 		return Never();
 	}
 
@@ -950,7 +1016,12 @@ const LogMessageVersion& MergedPeekCursor::version() const {
 }
 
 Version MergedPeekCursor::getMinKnownCommittedVersion() const {
-	return serverCursors[currentCursor]->getMinKnownCommittedVersion();
+	// A committed-version certificate is global, even when its replica has no next tagged message.
+	Version minKnownCommittedVersion = 0;
+	for (const auto& cursor : serverCursors) {
+		minKnownCommittedVersion = std::max(minKnownCommittedVersion, cursor->getMinKnownCommittedVersion());
+	}
+	return minKnownCommittedVersion;
 }
 
 Version MergedPeekCursor::getMaxKnownVersion() const {
@@ -959,6 +1030,20 @@ Version MergedPeekCursor::getMaxKnownVersion() const {
 		maxKnownVersion = std::max(maxKnownVersion, cursor->getMaxKnownVersion());
 	}
 	return maxKnownVersion;
+}
+
+int64_t MergedPeekCursor::getMaxRetainedReplyCount() const {
+	int64_t count = 0;
+	for (const auto& cursor : serverCursors) {
+		count += cursor->getMaxRetainedReplyCount();
+	}
+	return std::max<int64_t>(1, count);
+}
+
+void MergedPeekCursor::setReplyByteLimit(int limitBytes) {
+	for (const auto& cursor : serverCursors) {
+		cursor->setReplyByteLimit(limitBytes);
+	}
 }
 
 Optional<UID> MergedPeekCursor::getPrimaryPeekLocation() const {
@@ -997,6 +1082,9 @@ SetPeekCursor::SetPeekCursor(std::vector<Reference<LogSet>> const& logSets,
 	if (SERVER_KNOBS->ENABLE_VERSION_VECTOR_TLOG_UNICAST && bestSet >= 0) {
 		resetBestServerIfNotAvailable(logSets[bestSet]->logServers, bestServer, end);
 	}
+	// Live CDC consumers wait for future mutations; finite recovery and tag-history reads must reach their end.
+	const bool tailingCDC = tag.locality == tagLocalityCDC && end == std::numeric_limits<Version>::max();
+	CODE_PROBE(tag.locality == tagLocalityCDC && !tailingCDC, "CDC finite-range peek returns without blocking");
 	serverCursors.resize(logSets.size());
 	int maxServers = 0;
 	for (int i = 0; i < logSets.size(); i++) {
@@ -1007,7 +1095,7 @@ SetPeekCursor::SetPeekCursor(std::vector<Reference<LogSet>> const& logSets,
 			               bestServer, j /*currentServer*/, end, knownLockedTLogIds, bestSet, i /* currentSet */)
 			         : false);
 			auto cursor = makeReference<ServerPeekCursor>(
-			    logSets[i]->logServers[j], tag, begin, end, true, parallelGetMore, returnEmptyIfStopped);
+			    logSets[i]->logServers[j], tag, begin, end, !tailingCDC, parallelGetMore, returnEmptyIfStopped);
 			serverCursors[i].push_back(cursor);
 		}
 		maxServers = std::max<int>(maxServers, serverCursors[i].size());
@@ -1124,7 +1212,7 @@ void SetPeekCursor::updateMessage(int logIdx, bool usePolicy) {
 			std::sort(versions.begin(), versions.end());
 			locations.clear();
 			for (auto sortedVersion : versions) {
-				locations.push_back(logSets[logIdx]->logEntryArray[sortedVersion.second]);
+				locations.push_back(logSets[logIdx]->getLogEntry(sortedVersion.second));
 				if (locations.size() >= logSets[logIdx]->tLogReplicationFactor &&
 				    logSets[logIdx]->satisfiesPolicy(locations)) {
 					selectedVersion = sortedVersion.first;
@@ -1222,7 +1310,7 @@ Future<Void> setPeekGetMore(SetPeekCursor* self, LogMessageVersion startVersion,
 				for (int i = 0; i < self->serverCursors[self->bestSet].size(); i++) {
 					if (!self->serverCursors[self->bestSet][i]->isActive() &&
 					    self->serverCursors[self->bestSet][i]->version() <= self->messageVersion) {
-						self->locations.push_back(self->logSets[self->bestSet]->logEntryArray[i]);
+						self->locations.push_back(self->logSets[self->bestSet]->getLogEntry(i));
 					}
 				}
 				bestSetValid = self->locations.size() < self->logSets[self->bestSet]->tLogReplicationFactor ||
@@ -1303,7 +1391,14 @@ const LogMessageVersion& SetPeekCursor::version() const {
 }
 
 Version SetPeekCursor::getMinKnownCommittedVersion() const {
-	return serverCursors[currentSet][currentCursor]->getMinKnownCommittedVersion();
+	// Empty replies can certify progress independently of the current payload source.
+	Version minKnownCommittedVersion = 0;
+	for (const auto& cursors : serverCursors) {
+		for (const auto& cursor : cursors) {
+			minKnownCommittedVersion = std::max(minKnownCommittedVersion, cursor->getMinKnownCommittedVersion());
+		}
+	}
+	return minKnownCommittedVersion;
 }
 
 Version SetPeekCursor::getMaxKnownVersion() const {
@@ -1314,6 +1409,24 @@ Version SetPeekCursor::getMaxKnownVersion() const {
 		}
 	}
 	return maxKnownVersion;
+}
+
+int64_t SetPeekCursor::getMaxRetainedReplyCount() const {
+	int64_t count = 0;
+	for (const auto& cursors : serverCursors) {
+		for (const auto& cursor : cursors) {
+			count += cursor->getMaxRetainedReplyCount();
+		}
+	}
+	return std::max<int64_t>(1, count);
+}
+
+void SetPeekCursor::setReplyByteLimit(int limitBytes) {
+	for (const auto& cursors : serverCursors) {
+		for (const auto& cursor : cursors) {
+			cursor->setReplyByteLimit(limitBytes);
+		}
+	}
 }
 
 Optional<UID> SetPeekCursor::getPrimaryPeekLocation() const {
@@ -1341,10 +1454,13 @@ Version SetPeekCursor::popped() const {
 }
 
 ReplayMultiCursor::ReplayMultiCursor(std::vector<Reference<IReplayPeekCursor>> cursors,
-                                     std::vector<LogMessageVersion> epochEnds)
-  : cursors(cursors), epochEnds(epochEnds), poppedVersion(0) {
-	for (int i = 0; i < std::min<int>(cursors.size(), SERVER_KNOBS->MULTI_CURSOR_PRE_FETCH_LIMIT); i++) {
-		cursors[cursors.size() - i - 1]->getMore();
+                                     std::vector<LogMessageVersion> epochEnds,
+                                     bool prefetch)
+  : cursors(cursors), epochEnds(epochEnds), poppedVersion(0), prefetch(prefetch) {
+	if (prefetch) {
+		for (int i = 0; i < std::min<int>(cursors.size(), SERVER_KNOBS->MULTI_CURSOR_PRE_FETCH_LIMIT); i++) {
+			cursors[cursors.size() - i - 1]->getMore();
+		}
 	}
 }
 
@@ -1415,7 +1531,18 @@ const LogMessageVersion& ReplayMultiCursor::version() const {
 }
 
 Version ReplayMultiCursor::getMinKnownCommittedVersion() const {
-	return cursors.back()->getMinKnownCommittedVersion();
+	const Version cursorCommittedVersion = cursors.back()->getMinKnownCommittedVersion();
+	if (cursors.size() == 1) {
+		return cursorCommittedVersion;
+	}
+
+	// A following generation starts one version after the completed generation's known committed frontier.  A
+	// stopped TLog can report an older local frontier forever, so expose the generation boundary to readers that
+	// gate delivery on committed progress.
+	const Version completedGenerationCommittedVersion = epochEnds.back().version - 1;
+	CODE_PROBE(cursorCommittedVersion < completedGenerationCommittedVersion,
+	           "Replay cursor advances the committed frontier through a completed generation");
+	return std::max(cursorCommittedVersion, completedGenerationCommittedVersion);
 }
 
 Version ReplayMultiCursor::getMaxKnownVersion() const {
@@ -1424,6 +1551,24 @@ Version ReplayMultiCursor::getMaxKnownVersion() const {
 		maxKnownVersion = std::max(maxKnownVersion, cursor->getMaxKnownVersion());
 	}
 	return maxKnownVersion;
+}
+
+int64_t ReplayMultiCursor::getMaxRetainedReplyCount() const {
+	int64_t count = prefetch ? 0 : 1;
+	for (const auto& cursor : cursors) {
+		if (prefetch) {
+			count += cursor->getMaxRetainedReplyCount();
+		} else {
+			count = std::max(count, cursor->getMaxRetainedReplyCount());
+		}
+	}
+	return count;
+}
+
+void ReplayMultiCursor::setReplyByteLimit(int limitBytes) {
+	for (const auto& cursor : cursors) {
+		cursor->setReplyByteLimit(limitBytes);
+	}
 }
 
 Optional<UID> ReplayMultiCursor::getPrimaryPeekLocation() const {
@@ -1504,6 +1649,145 @@ Version MultiCursor::getMinKnownCommittedVersion() const {
 
 Version MultiCursor::popped() const {
 	return std::max(poppedVersion, cursors.back()->popped());
+}
+
+TEST_CASE("/NativeCDC/ReplayPeekReplyAccounting") {
+	auto makeServerCursor = []() {
+		return makeReference<ServerPeekCursor>(
+		    Reference<AsyncVar<OptionalInterface<TLogInterface>>>(), Tag(tagLocalityCDC, 0), 0, 100, false, false);
+	};
+
+	std::vector<Reference<ServerPeekCursor>> twoServers{ makeServerCursor(), makeServerCursor() };
+	std::vector<Reference<ServerPeekCursor>> threeServers{ makeServerCursor(), makeServerCursor(), makeServerCursor() };
+	auto twoReplies = makeReference<MergedPeekCursor>(twoServers, 0);
+	auto threeReplies = makeReference<MergedPeekCursor>(threeServers, 0);
+	ASSERT_EQ(twoReplies->getMaxRetainedReplyCount(), 2);
+	ASSERT_EQ(threeReplies->getMaxRetainedReplyCount(), 3);
+
+	std::vector<Reference<IReplayPeekCursor>> epochs{ twoReplies, threeReplies };
+	auto noPrefetch = makeReference<ReplayMultiCursor>(epochs, std::vector<LogMessageVersion>{ 50 }, false);
+	ASSERT_EQ(noPrefetch->getMaxRetainedReplyCount(), 3);
+	noPrefetch->setReplyByteLimit(4096);
+	for (const auto& cursor : twoServers) {
+		ASSERT_EQ(cursor->replyByteLimit, 4096);
+	}
+	for (const auto& cursor : threeServers) {
+		ASSERT_EQ(cursor->replyByteLimit, 4096);
+	}
+	return Void();
+}
+
+TEST_CASE("/NativeCDC/MergedPeekEmptyCommittedFrontier") {
+	auto makeServerCursor = []() {
+		return makeReference<ServerPeekCursor>(
+		    Reference<AsyncVar<OptionalInterface<TLogInterface>>>(), Tag(tagLocalityCDC, 0), 0, 1000, false, false);
+	};
+	std::vector<Reference<ServerPeekCursor>> servers{ makeServerCursor(), makeServerCursor() };
+	auto merged = makeReference<MergedPeekCursor>(
+	    servers, LogMessageVersion(0), 1, 2, Optional<LogMessageVersion>(), Reference<LogSet>(), 0);
+	ASSERT_EQ(merged->getMinKnownCommittedVersion(), 0);
+
+	TLogPeekReply reply;
+	reply.end = 101;
+	reply.maxKnownVersion = 500;
+	reply.minKnownCommittedVersion = 100;
+	updateCursorWithReply(servers[1].getPtr(), reply);
+	merged->calcHasMessage();
+	ASSERT(!merged->hasMessage());
+	ASSERT_EQ(merged->version().version, 101);
+	ASSERT_EQ(merged->currentCursor, 0);
+	ASSERT_EQ(servers[0]->getMinKnownCommittedVersion(), 0);
+	ASSERT_EQ(merged->getMaxKnownVersion(), 500);
+	ASSERT_EQ(merged->getMinKnownCommittedVersion(), 100);
+
+	// Another replica's stronger certificate does not advance the tagged read frontier.
+	reply.end = 151;
+	reply.maxKnownVersion = 800;
+	reply.minKnownCommittedVersion = 150;
+	updateCursorWithReply(servers[0].getPtr(), reply);
+	merged->calcHasMessage();
+	ASSERT(!merged->hasMessage());
+	ASSERT_EQ(merged->version().version, 101);
+	ASSERT_EQ(merged->currentCursor, 0);
+	ASSERT_EQ(merged->getMaxKnownVersion(), 800);
+	ASSERT_EQ(merged->getMinKnownCommittedVersion(), 150);
+	return Void();
+}
+
+TEST_CASE("/NativeCDC/SetPeekEmptyCommittedFrontier") {
+	std::vector<Reference<LogSet>> logSets;
+	std::vector<std::vector<Reference<ServerPeekCursor>>> servers(2);
+	for (int i = 0; i < servers.size(); ++i) {
+		auto logSet = makeReference<LogSet>();
+		logSet->logServers.resize(2);
+		logSet->tLogReplicationFactor = 1;
+		logSet->tLogPolicy = makeReference<PolicyOne>();
+		logSet->tLogLocalities.resize(2);
+		logSet->updateLocalitySet(logSet->tLogLocalities);
+		logSets.push_back(logSet);
+		for (int j = 0; j < 2; ++j) {
+			servers[i].push_back(
+			    makeReference<ServerPeekCursor>(Reference<AsyncVar<OptionalInterface<TLogInterface>>>(),
+			                                    Tag(tagLocalityCDC, 0),
+			                                    0,
+			                                    1000,
+			                                    false,
+			                                    false));
+		}
+	}
+	auto merged =
+	    makeReference<SetPeekCursor>(logSets, servers, LogMessageVersion(0), 0, 1, Optional<LogMessageVersion>(), true);
+	ASSERT_EQ(merged->getMinKnownCommittedVersion(), 0);
+
+	TLogPeekReply reply;
+	reply.end = 101;
+	reply.maxKnownVersion = 500;
+	reply.minKnownCommittedVersion = 100;
+	updateCursorWithReply(servers[0][1].getPtr(), reply);
+	merged->calcHasMessage();
+	ASSERT(!merged->hasMessage());
+	ASSERT_EQ(merged->version().version, 101);
+	ASSERT_EQ(merged->currentSet, 0);
+	ASSERT_EQ(merged->currentCursor, 0);
+	ASSERT_EQ(servers[0][0]->getMinKnownCommittedVersion(), 0);
+	ASSERT_EQ(merged->getMaxKnownVersion(), 500);
+	ASSERT_EQ(merged->getMinKnownCommittedVersion(), 100);
+
+	// A fallback set can know more is committed without changing the selected set's read frontier.
+	reply.end = 201;
+	reply.maxKnownVersion = 800;
+	reply.minKnownCommittedVersion = 200;
+	updateCursorWithReply(servers[1][1].getPtr(), reply);
+	merged->calcHasMessage();
+	ASSERT(!merged->hasMessage());
+	ASSERT_EQ(merged->version().version, 101);
+	ASSERT_EQ(merged->currentSet, 0);
+	ASSERT_EQ(merged->currentCursor, 0);
+	ASSERT_EQ(merged->getMaxKnownVersion(), 800);
+	ASSERT_EQ(merged->getMinKnownCommittedVersion(), 200);
+	return Void();
+}
+
+TEST_CASE("/NativeCDC/ReplayPeekCommittedEpochBoundary") {
+	auto makeServerCursor = [](Version committedVersion) {
+		auto cursor = makeReference<ServerPeekCursor>(
+		    Reference<AsyncVar<OptionalInterface<TLogInterface>>>(), Tag(tagLocalityCDC, 0), 0, 100, false, false);
+		cursor->results.minKnownCommittedVersion = committedVersion;
+		return cursor;
+	};
+
+	auto current =
+	    makeReference<MergedPeekCursor>(std::vector<Reference<ServerPeekCursor>>{ makeServerCursor(100) }, 0);
+	auto completed =
+	    makeReference<MergedPeekCursor>(std::vector<Reference<ServerPeekCursor>>{ makeServerCursor(10) }, 0);
+	auto replay = makeReference<ReplayMultiCursor>(std::vector<Reference<IReplayPeekCursor>>{ current, completed },
+	                                               std::vector<LogMessageVersion>{ LogMessageVersion(50) },
+	                                               false);
+
+	ASSERT_EQ(replay->getMinKnownCommittedVersion(), 49);
+	replay->advanceTo(LogMessageVersion(50));
+	ASSERT_EQ(replay->getMinKnownCommittedVersion(), 100);
+	return Void();
 }
 
 BufferedCursor::BufferedCursor(std::vector<Reference<IPeekCursor>> cursors,
@@ -1678,7 +1962,7 @@ Future<Void> bufferedGetMore(BufferedCursor* self, TaskPriority taskID) {
 
 	self->messageVersion = LogMessageVersion(minVersion);
 	self->messageIndex = 0;
-	self->hasNextMessage = self->messages.size() > 0;
+	self->hasNextMessage = !self->messages.empty();
 
 	co_await yield();
 	if (self->canDiscardPopped && self->poppedVersion > self->version().version) {
@@ -1686,11 +1970,11 @@ Future<Void> bufferedGetMore(BufferedCursor* self, TaskPriority taskID) {
 		    .detail("Version", self->version().version)
 		    .detail("Popped", self->poppedVersion);
 		self->messageVersion = std::max(self->messageVersion, LogMessageVersion(self->poppedVersion));
-		for (auto cursor : self->discardableCursors) {
+		for (const auto& cursor : self->discardableCursors) {
 			cursor->advanceTo(self->messageVersion);
 		}
 		self->messageIndex = self->messages.size();
-		if (self->messages.size() > 0 &&
+		if (!self->messages.empty() &&
 		    self->messages[self->messages.size() - 1].version.version < self->poppedVersion) {
 			self->hasNextMessage = false;
 		} else {

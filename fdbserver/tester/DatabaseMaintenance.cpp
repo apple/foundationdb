@@ -28,7 +28,7 @@
 #include "flow/Trace.h"
 #include "fdbrpc/sim_validation.h"
 #include "fdbclient/ManagementAPI.h"
-#include "fdbclient/NativeAPI.actor.h"
+#include "fdbclient/NativeAPI.h"
 #include "fdbclient/SystemData.h"
 #include "fdbserver/core/QuietDatabase.h"
 #include "DatabaseMaintenance.h"
@@ -67,7 +67,7 @@ Future<Void> clearData(Database cx) {
 			break;
 		} catch (Error& e) {
 			TraceEvent(SevWarn, "TesterClearingDatabaseError", tr.trState->readOptions.get().debugID.get()).error(e);
-			TraceEvent("ClearData_Loop1_Catch").detail("Phase", "Loop1_Error").detail("ErrorCode", e.code());
+			TraceEvent("ClearData_Loop1_Catch").error(e).detail("Phase", "Loop1_Error");
 			err = e;
 		}
 
@@ -109,7 +109,7 @@ Future<Void> clearData(Database cx) {
 		} catch (Error& e) {
 			TraceEvent(SevWarn, "TesterCheckDatabaseClearedError", tr.trState->readOptions.get().debugID.get())
 			    .error(e);
-			TraceEvent("ClearData_Loop2_Catch").detail("Phase", "Loop2_Error").detail("ErrorCode", e.code());
+			TraceEvent("ClearData_Loop2_Catch").error(e).detail("Phase", "Loop2_Error");
 			caughtError = e;
 			needsErrorHandling = true;
 		}
@@ -233,11 +233,12 @@ std::vector<PerfMetric> aggregateMetrics(std::vector<std::vector<PerfMetric>> me
 }
 
 void logMetrics(std::vector<PerfMetric> metrics) {
-	for (int idx = 0; idx < metrics.size(); idx++)
+	for (int idx = 0; idx < metrics.size(); idx++) {
 		TraceEvent("Metric")
 		    .detail("Name", metrics[idx].name())
 		    .detail("Value", metrics[idx].value())
 		    .detail("Formatted", format(metrics[idx].format_code().c_str(), metrics[idx].value()));
+	}
 }
 
 Future<Void> checkConsistencyScanAfterTest(Database cx, TesterConsistencyScanState* csState) {

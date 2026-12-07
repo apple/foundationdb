@@ -56,9 +56,21 @@ public:
 	double MAX_CLIENT_STATUS_AGE;
 	int MAX_COMMIT_PROXY_CONNECTIONS;
 	int MAX_GRV_PROXY_CONNECTIONS;
+	// MonitorLeader::shrinkProxyList clears its cached sampled-subset (lastCommitProxies /
+	// lastGrvProxies) on iterations where the recruited count is below MAX_*_PROXY_CONNECTIONS,
+	// so the cache stops pinning a killed proxy's RequestStream (peer) refs after the recruited
+	// count drops back under the cap. Off by default (opt-in mitigation); randomized in
+	// simulation; StalePeerTest forces it on.
+	bool SHRINK_PROXY_LIST_CLEAR_CACHE_BELOW_THRESHOLD;
+	// When true, monitorClientDBInfoChange calls DatabaseContext::updateProxies() the instant
+	// clientInfo's proxy list changes, rebuilding cx->commitProxies/grvProxies immediately so a
+	// killed proxy's RequestStream is dropped on rotation rather than on the next transaction's
+	// lazy getCommitProxies()/getGrvProxies(). Off by default; randomized in simulation;
+	// StalePeerTest forces it on.
+	bool DBCONTEXT_EAGER_PROXY_UPDATE;
 	double STATUS_IDLE_TIMEOUT;
 	double STATUS_TIMEOUT;
-	double GRPC_CTL_SERVICE_DEFAULT_TIMEOUT; // Default timeout for gRPC FDBCTL service requests
+	double GRPC_SERVICE_DEFAULT_TIMEOUT; // Default timeout for gRPC fdbgrpc service requests
 	bool SEND_ENTIRE_VERSION_VECTOR;
 
 	// wrong_shard_server sometimes comes from the only nonfailed server, so we need to avoid a fast spin
@@ -90,6 +102,11 @@ public:
 	int64_t CHANGE_FEED_CACHE_FLUSH_BYTES;
 	double CHANGE_FEED_CACHE_EXPIRE_TIME;
 	int64_t CHANGE_FEED_CACHE_LIMIT_BYTES;
+	bool ENABLE_NATIVE_CDC;
+	int NATIVE_CDC_TAG_COUNT;
+	double NATIVE_CDC_STATUS_TIMEOUT;
+	int64_t NATIVE_CDC_ORDERED_BUFFER_BYTES;
+	int64_t NATIVE_CDC_ORDERED_REPLY_BYTES;
 
 	int MAX_BATCH_SIZE;
 	double GRV_BATCH_TIMEOUT;
@@ -102,9 +119,35 @@ public:
 	double LOCATION_CACHE_ENDPOINT_FAILURE_GRACE_PERIOD;
 	double LOCATION_CACHE_FAILED_ENDPOINT_RETRY_INTERVAL;
 
+	// Main switch for the stale-peer location-cache evictor: proactively evicts a storage
+	// server address from the location cache when its persistent connect-failed count advances,
+	// releasing the dead SS's stream refs. Off by default (opt-in mitigation); randomized in
+	// simulation; StalePeerTest forces it on.
+	bool LOCATION_CACHE_PEER_EVICTOR_ENABLED;
+	// Base interval, in seconds, between locationCachePeerEvictor sweeps.
+	// Value must be > 0, evictor will assert otherwise.
+	double LOCATION_CACHE_PEER_EVICTOR_DELAY;
+	// In the locationCachePeerEvictor sweep, evict an address whose persistent connect-failed
+	// count advanced by more than this since the previous sweep.
+	// 0 = any new connect failure counts.
+	// Value must be >= 0, evictor will assert otherwise.
+	//
+	// NOTE: this threshold must be less than the expected number of connect failures
+	// a dead endpoint generates in one evictor interval, otherwise eviction never triggers.
+	// Expected failures per interval ~ LOCATION_CACHE_PEER_EVICTOR_DELAY /
+	//                                   (SERVER_REQUEST_INTERVAL + CONNECTION_MONITOR_TIMEOUT)
+	int LOCATION_CACHE_PEER_EVICTOR_FAILED_THRESHOLD;
+	// Number of location cache ranges the address-based invalidation scan processes
+	// before yielding to the main event loop.
+	// Value must be >= 1 (evictor will assert otherwise).
+	// If this value is > LOCATION_CACHE_EVICTION_SIZE, then this will boil down to blocking
+	// invalidation without any yields in between.
+	int LOCATION_CACHE_PEER_EVICTOR_SCAN_CHUNK;
+
 	int GET_RANGE_SHARD_LIMIT;
 	int WARM_RANGE_SHARD_LIMIT;
 	int STORAGE_METRICS_SHARD_LIMIT;
+	int STORAGE_METRICS_LARGE_RANGE_SHARD_LIMIT;
 	int SHARD_COUNT_LIMIT;
 	double STORAGE_METRICS_UNFAIR_SPLIT_LIMIT;
 	double STORAGE_METRICS_TOO_MANY_SHARDS_DELAY;
@@ -158,6 +201,7 @@ public:
 
 	// Backup
 	int BACKUP_LOCAL_FILE_WRITE_BLOCK;
+	int BACKUP_MANIFEST_CHUNK_SIZE;
 	int BACKUP_CONCURRENT_DELETES;
 	int BACKUP_SIMULATED_LIMIT_BYTES;
 	int BACKUP_GET_RANGE_LIMIT_BYTES;
@@ -166,6 +210,7 @@ public:
 	double BACKUP_RANGE_MINWAIT;
 	double BULKDUMP_JOB_TIMEOUT;
 	double BULKLOAD_JOB_TIMEOUT;
+	bool BULKLOAD_RESTORE_SIM_INCOMPLETE_DATASET;
 	int BACKUP_SNAPSHOT_DISPATCH_INTERVAL_SEC;
 	int BACKUP_DEFAULT_SNAPSHOT_INTERVAL_SEC;
 	int BACKUP_SHARD_TASK_LIMIT;
@@ -192,9 +237,13 @@ public:
 	int BACKUP_DISPATCH_ADDTASK_SIZE;
 	bool BACKUP_ALLOW_DRYRUN;
 	int RESTORE_DISPATCH_ADDTASK_SIZE;
+	int RESTORE_DISPATCH_TX_SIZE; // Target bytes for partitioned restore range-task dispatch.
 	int RESTORE_DISPATCH_BATCH_SIZE;
 	int RESTORE_WRITE_TX_SIZE;
+	bool RESTORE_RANGE_READ_BEFORE_CLEAR; // clear a range-file restore span only if it holds keys
+	bool RESTORE_RANGE_DISABLE_RYW; // disable read-your-writes in the range-file restore write transactions
 	int RESTORE_PARTITIONED_BATCH_VERSION_SIZE;
+	int RESTORE_PARTITIONED_LOG_FILE_PAGE_SIZE; // Log files read per getRange while selecting a window's log files.
 	int APPLY_MAX_LOCK_BYTES;
 	int APPLY_MIN_LOCK_BYTES;
 	int APPLY_BLOCK_SIZE;
@@ -207,7 +256,9 @@ public:
 	int RESTORE_RANGES_READ_BATCH;
 
 	// interval for version directory bucketing in range-partitioned backup.
-	int64_t BACKUP_RANGE_PARTITIONED_VDIR_INTERVAL;
+	int64_t RANGE_PARTITIONED_BACKUP_VDIR_INTERVAL;
+	// Number of contiguous user keyspace partitions for range-partitioned backup.
+	int BACKUP_NUM_OF_PARTITIONS;
 	bool BACKUP_CONTAINER_LOCAL_ALLOW_RELATIVE_PATH;
 	bool ENABLE_REPLICA_CONSISTENCY_CHECK_ON_BACKUP_READS;
 	int BACKUP_CONSISTENCY_CHECK_REQUIRED_REPLICAS;

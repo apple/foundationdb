@@ -19,7 +19,6 @@
  */
 
 #include "fdbclient/CommitProxyInterface.h"
-#include "fdbclient/DatabaseConfiguration.h"
 #include "fdbrpc/simulator.h"
 #include "flow/EncryptUtils.h"
 #include "flow/FastRef.h"
@@ -39,13 +38,15 @@
 #include "fdbclient/KeyRangeMap.h"
 #include "fdbclient/Knobs.h"
 #include "fdbclient/ManagementAPI.h"
+#include "fdbclient/RangeLock.h"
 #include "PartitionedLogIterator.h"
-#include "RestoreInterface.h"
 #include "fdbclient/Status.h"
 #include "fdbclient/SystemData.h"
 #include "fdbclient/TaskBucket.h"
+#include "FileBackupAgentFileFormat.h"
 #include "flow/network.h"
 #include "flow/Trace.h"
+#include "flow/UnitTest.h"
 #include "flow/Util.h"
 
 #include <cinttypes>
@@ -53,7 +54,7 @@
 #include <ctime>
 #include <climits>
 #include "flow/IAsyncFile.h"
-#include "flow/genericactors.actor.h"
+#include "flow/genericactors.h"
 #include "flow/Hash3.h"
 #include "flow/xxhash.h"
 
@@ -70,9 +71,21 @@ std::atomic<int> g_bulkDumpTaskCompleteCount(0);
 std::atomic<int> g_bulkLoadRestoreTaskCompleteCount(0);
 
 // Helper function to monitor BulkDump job completion
-// Returns true if job completed successfully, false if timed out
+// Returns true if the job completed, false if it failed or stopped making progress for timeoutDuration.
+//
+// The budget is a no-progress window, not a total duration. A dump advances one bounded slice per
+// scheduling round (the SS returns after SS_BULKDUMP_BATCH_COUNT_MAX_PER_REQUEST batches and the
+// remainder is re-dispatched on a later round), so total time scales with the size of the range and
+// with how finely it is sharded -- not with the health of the job. A wall-clock budget therefore fails
+// dumps that are advancing perfectly well, while still not catching a job that is truly wedged sooner
+// than the budget. Measuring absence of progress separates the two.
 Future<bool> monitorBulkDumpJobCompletion(Database cx, UID jobId, double timeoutDuration, double pollInterval) {
-	double timeoutStart = now();
+	double lastProgressTime = now();
+	size_t lastCompleteCount = 0;
+	// Counting completed ranges walks the job's bulkdump metadata, so it must be sampled far more
+	// coarsely than the liveness poll.
+	double progressCheckInterval = std::max(pollInterval, timeoutDuration / 10);
+	double lastProgressCheck = now();
 	Transaction tr(cx);
 
 	while (true) {
@@ -85,8 +98,32 @@ Future<bool> monitorBulkDumpJobCompletion(Database cx, UID jobId, double timeout
 				co_return true; // Job completed successfully
 			}
 
-			if (now() - timeoutStart > timeoutDuration) {
-				co_return false; // Timed out
+			if (now() - lastProgressCheck >= progressCheckInterval) {
+				lastProgressCheck = now();
+				// A sample that fails carries no information: leave the window running rather than
+				// letting a transient read error either fail the backup or extend its deadline.
+				try {
+					BulkDumpTaskCounts counts = co_await getBulkDumpTaskCounts(cx, currentJob.get().getJobRange());
+					if (counts.error > 0) {
+						TraceEvent(SevWarn, "BulkDumpJobFailed")
+						    .detail("BulkDumpJobId", jobId)
+						    .detail("ErrorTasks", counts.error);
+						co_return false;
+					}
+					if (counts.complete > lastCompleteCount) {
+						lastCompleteCount = counts.complete;
+						lastProgressTime = now();
+					}
+				} catch (Error& e) {
+					if (e.code() == error_code_actor_cancelled) {
+						throw;
+					}
+					TraceEvent(SevWarn, "BulkDumpProgressCheckFailed").error(e).detail("BulkDumpJobId", jobId);
+				}
+			}
+
+			if (now() - lastProgressTime > timeoutDuration) {
+				co_return false; // No progress within the window
 			}
 
 			co_await delay(pollInterval);
@@ -155,6 +192,9 @@ Future<bool> verifyBulkDumpDatasetCompleteness(Reference<IBackupContainer> bc, s
 		}
 
 	} catch (Error& e) {
+		if (e.code() == error_code_actor_cancelled) {
+			throw;
+		}
 		TraceEvent(SevWarn, "BulkLoadVerifyDatasetError").error(e).detail("BulkDumpJobId", bulkDumpJobId);
 		co_return false;
 	}
@@ -165,13 +205,6 @@ Future<bool> verifyBulkDumpDatasetCompleteness(Reference<IBackupContainer> bc, s
 // because SERVER_KNOBS are not accessible from fdbclient.
 
 Optional<std::string> fileBackupAgentProxy = Optional<std::string>();
-
-#define SevFRTestInfo SevVerbose
-// #define SevFRTestInfo SevInfo
-
-static std::string boolToYesOrNo(bool val) {
-	return val ? std::string("Yes") : std::string("No");
-}
 
 static std::string versionToString(Optional<Version> version) {
 	if (version.present())
@@ -239,12 +272,96 @@ Key FileBackupAgent::getPauseKey() {
 	return backupAgent.taskBucket->getPauseKey();
 }
 
+Future<bool> FileBackupAgent::isBackupUnderBulkLoadJob(Reference<ReadYourWritesTransaction> tr,
+                                                       MutationLogType mutationLogType,
+                                                       Standalone<VectorRef<KeyRangeRef>> ranges) {
+	if (mutationLogType != MutationLogType::DEFAULT) {
+		co_return co_await isRangeUnderBulkLoadJob(tr, normalKeys);
+	}
+	for (const auto& range : ranges) {
+		if (co_await isRangeUnderBulkLoadJob(tr, range)) {
+			co_return true;
+		}
+	}
+	co_return false;
+}
+
+Optional<std::string> FileBackupAgent::bulkLoadRestoreRefusal(Key tagName,
+                                                              Standalone<VectorRef<KeyRangeRef>> ranges,
+                                                              Key addPrefix,
+                                                              Key removePrefix,
+                                                              OnlyApplyMutationLogs onlyApplyMutationLogs,
+                                                              Optional<std::string> encryptionKeyFileName,
+                                                              bool useRangeFileRestore) {
+	if (useRangeFileRestore) {
+		return {};
+	}
+
+	// Same one-range limit as bulkdump: the bulkload job that ingests the SSTs carries a single range.
+	// BulkLoadRestoreTaskFunc indexes range 0 on the strength of this check.
+	KeyRangeMap<int> restoreRangeSet;
+	for (auto& range : ranges) {
+		restoreRangeSet.insert(range, 1);
+	}
+	restoreRangeSet.coalesce(allKeys);
+	int rangeCount = 0;
+	for (auto& restoreRange : restoreRangeSet.ranges()) {
+		if (restoreRange.value()) {
+			++rangeCount;
+		}
+	}
+	if (rangeCount != 1) {
+		TraceEvent(SevWarnAlways, "FBA_SubmitRestoreBulkLoadRangeCount")
+		    .detail("TagName", tagName)
+		    .detail("RangeCount", rangeCount);
+		return fmt::format("--mode bulkload requires exactly one key range, but {} remain after coalescing "
+		                   "adjacent ranges. Use --mode rangefile, or run one restore per range.",
+		                   rangeCount);
+	}
+
+	// Mirror of the backup-side rejection. A bulkload restore ingests the snapshot via SST, which is
+	// precisely the range data --incremental declines, and StartFullRestoreTaskFunc picks the bulkload
+	// branch without consulting the flag. Accepting the pair would restore the whole snapshot the
+	// caller asked to skip, then overwrite their setting so even status misreports it.
+	if (onlyApplyMutationLogs) {
+		TraceEvent(SevWarnAlways, "FBA_SubmitRestoreBulkLoadIncremental").detail("TagName", tagName);
+		return std::string("--incremental cannot be combined with --mode bulkload; bulkload restores the "
+		                   "snapshot that --incremental skips. Use --mode rangefile for a logs-only restore.");
+	}
+
+	// Mirror of the backup-side encryption refusal. Nothing on the SST path can decrypt, so a
+	// bulkload restore of an encrypted backup cannot work; refusing here says so plainly instead of
+	// failing later with an abort that blames the backup for having no bulkdump data.
+	if (encryptionKeyFileName.present()) {
+		TraceEvent(SevWarnAlways, "FBA_SubmitRestoreBulkLoadEncryption").detail("TagName", tagName);
+		return std::string("--encryption-key-file cannot be combined with --mode bulkload; the SST files a "
+		                   "bulkload restore ingests are not encrypted. Use --mode rangefile.");
+	}
+
+	// A bulkload restore ingests SST files into the key range they were dumped from and has no way to
+	// rewrite keys, so a prefix cannot reach the snapshot. Log replay applies it regardless, so
+	// accepting the pair would split the result across two key spaces: snapshot at the original
+	// keys, mutations at the prefixed ones.
+	if (!addPrefix.empty() || !removePrefix.empty()) {
+		TraceEvent(SevWarnAlways, "FBA_SubmitRestoreBulkLoadPrefix")
+		    .detail("TagName", tagName)
+		    .detail("AddPrefix", addPrefix)
+		    .detail("RemovePrefix", removePrefix);
+		return std::string("--add-prefix and --remove-prefix cannot be combined with --mode bulkload; the SST "
+		                   "files it ingests cannot be rewritten to a new prefix, so only the mutation log would "
+		                   "be prefixed and the restored data would be split across two key spaces. Use --mode "
+		                   "rangefile.");
+	}
+	return {};
+}
+
 Future<std::vector<KeyBackedTag>> TagUidMap::getAll_impl(TagUidMap* tagsMap,
                                                          Reference<ReadYourWritesTransaction> tr,
                                                          Snapshot snapshot) {
 	Key prefix = tagsMap->prefix; // Copying it here as tagsMap lifetime is not tied to this actor
 	TagMap::RangeResultType tagPairs = co_await tagsMap->getRange(tr, std::string(), {}, 1e6, snapshot);
 	std::vector<KeyBackedTag> results;
+	results.reserve(tagPairs.results.size());
 	for (auto& p : tagPairs.results)
 		results.push_back(KeyBackedTag(p.first, prefix));
 	co_return results;
@@ -254,64 +371,72 @@ KeyBackedTag::KeyBackedTag(std::string tagName, StringRef tagMapPrefix)
   : KeyBackedProperty<UidAndAbortedFlagT>(TagUidMap(tagMapPrefix).getProperty(tagName)), tagName(tagName),
     tagMapPrefix(tagMapPrefix) {}
 
-// Lists all backups and find if any partitioned backup is running.
-Future<bool> anyPartitionedBackupRunning(Reference<ReadYourWritesTransaction> tr) {
+namespace {
+struct RunningBackup {
+	std::string tagName;
+	BackupConfig config;
+};
+} // namespace
+
+// Returns the tag and config of every backup whose state is runnable, read in the caller's transaction.
+static Future<std::vector<RunningBackup>> getRunningBackups(Reference<ReadYourWritesTransaction> tr) {
 	tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
 	tr->setOption(FDBTransactionOptions::LOCK_AWARE);
 	std::vector<KeyBackedTag> tags = co_await getAllBackupTags(tr);
 
-	std::vector<Future<Optional<UidAndAbortedFlagT>>> futures;
+	std::vector<Future<Optional<UidAndAbortedFlagT>>> uids;
+	uids.reserve(tags.size());
 	for (const auto& tag : tags) {
-		futures.push_back(tag.get(tr));
+		uids.push_back(tag.get(tr));
 	}
+	co_await waitForAll(uids);
 
-	co_await waitForAll(futures);
-	int i = 0;
-	for (i = 0; i < futures.size(); i++) {
-		if (futures[i].get().present()) {
-			Optional<MutationLogType> mutationLogType;
-			EBackupState eState;
-			BackupConfig config(futures[i].get().get().first);
+	std::vector<RunningBackup> backups;
+	std::vector<Future<EBackupState>> states;
+	for (int i = 0; i < uids.size(); i++) {
+		if (uids[i].get().present()) {
+			backups.push_back(RunningBackup{ tags[i].tagName, BackupConfig(uids[i].get().get().first) });
+			states.push_back(backups.back().config.stateEnum().getD(tr, Snapshot::False, EBackupState::STATE_NEVERRAN));
+		}
+	}
+	co_await waitForAll(states);
 
-			co_await (store(eState, config.stateEnum().getD(tr, Snapshot::False, EBackupState::STATE_NEVERRAN)) &&
-			          store(mutationLogType, config.mutationLogType().get(tr)));
-			if (FileBackupAgent::isRunnable(eState) &&
-			    mutationLogType.orDefault(MutationLogType::DEFAULT) == MutationLogType::PARTITIONED_LOG) {
-				co_return true;
-			}
+	std::vector<RunningBackup> running;
+	for (int i = 0; i < backups.size(); i++) {
+		if (FileBackupAgent::isRunnable(states[i].get())) {
+			running.push_back(std::move(backups[i]));
+		}
+	}
+	co_return running;
+}
+
+// Returns true if a runnable backup uses the given mutation log type.
+static Future<bool> anyBackupRunningWithLogType(Reference<ReadYourWritesTransaction> tr, MutationLogType logType) {
+	std::vector<RunningBackup> backups = co_await getRunningBackups(tr);
+	for (auto& backup : backups) {
+		Optional<MutationLogType> mutationLogType = co_await backup.config.mutationLogType().get(tr);
+		if (mutationLogType.orDefault(MutationLogType::DEFAULT) == logType) {
+			co_return true;
 		}
 	}
 	co_return false;
 }
 
-// Lists all backups and find if any range-partitioned backup is running.
-Future<bool> anyRangePartitionedBackupRunning(Reference<ReadYourWritesTransaction> tr) {
-	tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-	tr->setOption(FDBTransactionOptions::LOCK_AWARE);
-	std::vector<KeyBackedTag> tags = co_await getAllBackupTags(tr);
-
-	std::vector<Future<Optional<UidAndAbortedFlagT>>> futures;
-	for (const auto& tag : tags) {
-		futures.push_back(tag.get(tr));
-	}
-
-	co_await waitForAll(futures);
-	int i = 0;
-	for (i = 0; i < futures.size(); i++) {
-		if (futures[i].get().present()) {
-			Optional<MutationLogType> mutationLogType;
-			EBackupState eState;
-			BackupConfig config(futures[i].get().get().first);
-
-			co_await (store(eState, config.stateEnum().getD(tr, Snapshot::False, EBackupState::STATE_NEVERRAN)) &&
-			          store(mutationLogType, config.mutationLogType().get(tr)));
-			if (FileBackupAgent::isRunnable(eState) &&
-			    mutationLogType.orDefault(MutationLogType::DEFAULT) == MutationLogType::RANGE_PARTITIONED_LOG) {
-				co_return true;
-			}
+Future<Optional<std::string>> FileBackupAgent::findRunningBackupAtLocation(Reference<ReadYourWritesTransaction> tr,
+                                                                           Reference<IBackupContainer> bc,
+                                                                           std::string excludeTag) {
+	std::vector<RunningBackup> backups = co_await getRunningBackups(tr);
+	std::string location = bc->getLocation();
+	for (auto& backup : backups) {
+		if (backup.tagName == excludeTag) {
+			continue;
+		}
+		Optional<Reference<IBackupContainer>> other = co_await backup.config.backupContainer().get(tr);
+		if (other.present() && other.get() && other.get()->getLocation() == location) {
+			co_return backup.tagName;
 		}
 	}
-	co_return false;
+	co_return Optional<std::string>();
 }
 
 class RestoreConfig : public KeyBackedTaskConfig {
@@ -337,6 +462,9 @@ public:
 	KeyBackedProperty<bool> bulkLoadComplete() { return configSpace.pack(__FUNCTION__sr); }
 	// Original BulkLoad mode before restore enabled it - used to restore state after completion/crash
 	KeyBackedProperty<int> originalBulkLoadMode() { return configSpace.pack(__FUNCTION__sr); }
+	// Set while this restore may own the live bulkload job. A job id is the dump job id, so it does not by itself
+	// distinguish this restore's job from another restore of the same backup.
+	KeyBackedProperty<bool> bulkLoadJobSubmitted() { return configSpace.pack(__FUNCTION__sr); }
 	// XXX: Remove restoreRange() once it is safe to remove. It has been changed to restoreRanges
 	KeyBackedProperty<KeyRange> restoreRange() { return configSpace.pack(__FUNCTION__sr); }
 	// XXX: Changed to restoreRangeSet. It can be removed.
@@ -368,18 +496,13 @@ public:
 	KeyBackedBinaryValue<int64_t> bulkLoadTotalTasks() { return configSpace.pack(__FUNCTION__sr); }
 
 	Future<std::vector<KeyRange>> getRestoreRangesOrDefault(Reference<ReadYourWritesTransaction> tr) {
-		return getRestoreRangesOrDefault_impl(this, tr);
-	}
-
-	static Future<std::vector<KeyRange>> getRestoreRangesOrDefault_impl(RestoreConfig* self,
-	                                                                    Reference<ReadYourWritesTransaction> tr) {
 		std::vector<KeyRange> ranges;
-		int batchSize = BUGGIFY ? 1 : CLIENT_KNOBS->RESTORE_RANGES_READ_BATCH;
+		int batchSize = buggify() ? 1 : CLIENT_KNOBS->RESTORE_RANGES_READ_BATCH;
 		Optional<KeyRange> begin;
 		Arena arena;
 		while (true) {
 			KeyBackedSet<KeyRange>::RangeResultType rangeResult =
-			    co_await self->restoreRangeSet().getRange(tr, begin, {}, batchSize);
+			    co_await restoreRangeSet().getRange(tr, begin, {}, batchSize);
 			ranges.insert(ranges.end(), rangeResult.results.begin(), rangeResult.results.end());
 			if (!rangeResult.more) {
 				break;
@@ -390,10 +513,9 @@ public:
 
 		// fall back to original fields if the new field is empty
 		if (ranges.empty()) {
-			std::vector<KeyRange> _ranges = co_await self->restoreRanges().getD(tr);
-			ranges = _ranges;
+			ranges = co_await restoreRanges().getD(tr);
 			if (ranges.empty()) {
-				KeyRange range = co_await self->restoreRange().getD(tr);
+				KeyRange range = co_await restoreRange().getD(tr);
 				ranges.push_back(range);
 			}
 		}
@@ -544,26 +666,75 @@ public:
 		           });
 	}
 
-	static Future<Version> getCurrentVersion_impl(RestoreConfig* self, Reference<ReadYourWritesTransaction> tr) {
-		ERestoreState status = co_await self->stateEnum().getD(tr);
+	Future<Version> getCurrentVersion(Reference<ReadYourWritesTransaction> tr) {
+		ERestoreState status = co_await stateEnum().getD(tr);
 		Version version = -1;
 		if (status == ERestoreState::RUNNING) {
-			version = co_await self->getApplyBeginVersion(tr);
+			version = co_await getApplyBeginVersion(tr);
 		} else if (status == ERestoreState::COMPLETED) {
-			version = co_await self->restoreVersion().getD(tr);
+			version = co_await restoreVersion().getD(tr);
 		}
 		co_return version;
 	}
 
-	Future<Version> getCurrentVersion(Reference<ReadYourWritesTransaction> tr) {
-		return getCurrentVersion_impl(this, tr);
+	// Everything the status renderers need, read once. The text and JSON renderers are pure functions
+	// over this, so every read is issued before the first suspension.
+	struct StatusSnapshot {
+		UID uid;
+		std::string tag;
+		std::string stateText;
+		ERestoreState state;
+		bool useRangeFile;
+
+		int64_t fileCount;
+		int64_t fileBlockCount;
+		int64_t fileBlocksDispatched;
+		int64_t fileBlocksFinished;
+		int64_t bytesWritten;
+
+		int64_t submittedTasks;
+		int64_t triggeredTasks;
+		int64_t runningTasks;
+		int64_t totalTasks;
+
+		Version currentVersion;
+		Version applyLag;
+		Version firstConsistentVersion;
+		Version restoreVersion;
+		Version readVersion;
+
+		std::pair<std::string, Version> lastError;
+
+		std::vector<KeyRange> ranges;
+		Key addPrefix;
+		Key removePrefix;
+		Key url;
+		bool bulkLoadComplete;
+		MutationLogType mutationLogType;
+	};
+
+	static Future<StatusSnapshot> getStatusSnapshot_impl(RestoreConfig restore,
+	                                                     Reference<ReadYourWritesTransaction> tr);
+	Future<StatusSnapshot> getStatusSnapshot(Reference<ReadYourWritesTransaction> tr) {
+		return getStatusSnapshot_impl(*this, tr);
 	}
+
+	static std::string renderProgressText(const StatusSnapshot& s);
+	static std::string renderFullStatusText(const StatusSnapshot& s);
+	static JsonBuilderObject renderStatusJSON(const StatusSnapshot& s);
+	static std::pair<const char*, const char*> statusPhases(const StatusSnapshot& s);
+	static double avgBytesPerTask(const StatusSnapshot& s);
 
 	static Future<std::string> getProgress_impl(RestoreConfig restore, Reference<ReadYourWritesTransaction> tr);
 	Future<std::string> getProgress(Reference<ReadYourWritesTransaction> tr) { return getProgress_impl(*this, tr); }
 
 	static Future<std::string> getFullStatus_impl(RestoreConfig restore, Reference<ReadYourWritesTransaction> tr);
 	Future<std::string> getFullStatus(Reference<ReadYourWritesTransaction> tr) { return getFullStatus_impl(*this, tr); }
+
+	static Future<JsonBuilderObject> getStatusJSON_impl(RestoreConfig restore, Reference<ReadYourWritesTransaction> tr);
+	Future<JsonBuilderObject> getStatusJSON(Reference<ReadYourWritesTransaction> tr) {
+		return getStatusJSON_impl(*this, tr);
+	}
 };
 
 using RestoreFile = RestoreConfig::RestoreFile;
@@ -633,8 +804,62 @@ Future<std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t>> getBulk
 	co_return std::make_tuple(completedTasks, submittedTasks, triggeredTasks, runningTasks, totalTasks, completedBytes);
 }
 
+// Record a terminal bulkload-restore failure in the restore's own state and abort it.
+//
+// ABORTED is what makes the failure stick: throwing alone leaves the restore retryable, so the retry
+// re-reads the same finished job and reaches the same terminal condition. ABORTED also puts the restore
+// outside isRunnable(), which makes abortRestore() return before reaching its unlockDatabase() call -- so
+// this must release the lock itself, or a failed restore leaves the database locked with no route out
+// through the restore API. The commit retries because an unpersisted ABORTED loses both properties.
+//
+// The restore's queued tasks are dropped only when the tag's aborted flag is set, which is what
+// abortRestore() does for a runnable restore. ABORTED alone leaves them valid, so the task bucket re-runs the
+// failed bulkload task, resubmitting the job over and over. The tag is cancelled only while it still points
+// at this restore: submitRestore() repoints a tag at a newer uid, and a lingering task of this restore must
+// not flag that one.
+Future<Void> abortBulkLoadRestore(Database cx, RestoreConfig restore, std::string message) {
+	co_await restore.logError(cx, restore_bulkload_failed(), message);
+	auto abortTr = makeReference<ReadYourWritesTransaction>(cx);
+	while (true) {
+		Error err;
+		try {
+			abortTr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+			abortTr->setOption(FDBTransactionOptions::LOCK_AWARE);
+			restore.stateEnum().set(abortTr, ERestoreState::ABORTED);
+			restore.clearApplyMutationsKeys(abortTr);
+			std::string tagName = co_await restore.tag().getD(abortTr);
+			Optional<UidAndAbortedFlagT> tagState = co_await makeRestoreTag(tagName).get(abortTr);
+			if (tagState.present() && tagState.get().first == restore.getUid()) {
+				co_await makeRestoreTag(tagName).cancel(abortTr);
+			}
+			// No live job of this restore remains, so a later abort on this tag must not match another
+			// restore's job with the same id.
+			restore.bulkLoadJobSubmitted().clear(abortTr);
+			bool unlockDB = co_await restore.unlockDBAfterRestore().getD(abortTr, Snapshot::False, true);
+			if (unlockDB) {
+				co_await unlockDatabase(abortTr, restore.getUid());
+			}
+			co_await abortTr->commit();
+			co_return;
+		} catch (Error& e) {
+			if (e.code() == error_code_actor_cancelled) {
+				throw;
+			}
+			err = e;
+		}
+		co_await abortTr->onError(err);
+	}
+}
+
 // Monitor BulkLoad job completion and update restore progress counters
 // restoreUid is used to update the RestoreConfig progress
+//
+// Returns false when the job stops making progress for timeoutDuration, not when it has simply been
+// running that long. A restore's duration is a function of how much data it moves, so a wall-clock budget
+// aborts large restores that are advancing normally -- BULKLOAD_JOB_TIMEOUT's own comment concedes as much
+// ("large DBs may take days" against a 24 hour default). The task counters this loop already maintains for
+// the status display are exactly the progress signal needed, so measuring absence of progress costs
+// nothing extra here.
 Future<bool> monitorBulkLoadJobCompletionWithProgress(Database cx,
                                                       UID jobId,
                                                       UID restoreUid,
@@ -642,7 +867,9 @@ Future<bool> monitorBulkLoadJobCompletionWithProgress(Database cx,
                                                       double timeoutDuration,
                                                       double pollInterval,
                                                       bool lockAware) {
-	double timeoutStart = now();
+	double lastProgressTime = now();
+	int64_t lastCompletedTasks = -1;
+	int64_t lastCompletedBytes = -1;
 	RestoreConfig restore(restoreUid);
 
 	while (true) {
@@ -650,12 +877,91 @@ Future<bool> monitorBulkLoadJobCompletionWithProgress(Database cx,
 		bool stillRunning = currentJob.present() && currentJob.get().getJobId() == jobId;
 
 		if (!stillRunning) {
+			// The job's live metadata is gone, which says the job manager finished walking the job
+			// range -- not that every task succeeded. A job that ends with a task in Error is
+			// archived to history in the same transaction that clears the live metadata, so treating
+			// "no longer running" as success reports a restore complete while part of the key space
+			// was never ingested. Consult the archived phase before declaring success.
+			// lockAware: the restore holds the database lock while it runs, so a plain read here
+			// retries on database_locked until its transaction gives up, and the caller waits forever.
+			std::vector<BulkLoadJobState> history;
+			Optional<Error> historyReadError;
+			try {
+				history = co_await getBulkLoadJobFromHistory(cx, lockAware);
+			} catch (Error& e) {
+				if (e.code() == error_code_actor_cancelled) {
+					throw;
+				}
+				historyReadError = e;
+			}
+			if (historyReadError.present()) {
+				// Fail closed. The tempting argument is that every task reported done, so the restore is
+				// very likely fine -- but the task counters reporting completion while a task's range was
+				// never ingested is the exact failure this check exists to catch, so they cannot be the
+				// grounds for skipping it. getBulkLoadJobFromHistory retries every retryable error
+				// indefinitely, so reaching here means a non-retryable one, not a transient blip: the
+				// least safe moment to assume success.
+				//
+				// The cost is real and is why this is logged loudly rather than quietly: a restore whose
+				// data is intact can be failed because a system-keyspace read was unavailable. Retrying
+				// the restore is the remedy.
+				TraceEvent(SevWarnAlways, "BulkLoadRestoreJobOutcomeUnknown")
+				    .error(historyReadError.get())
+				    .detail("RestoreUID", restoreUid)
+				    .detail("BulkLoadJobId", jobId)
+				    .detail("Reason",
+				            "Could not read the archived bulkload job phase, so the restore's outcome is "
+				            "unverifiable; failing closed rather than reporting success")
+				    .detail("Cost", "A restore whose data is intact may be failed by this; retry the restore")
+				    .detail("TasksReportedComplete", lastCompletedTasks)
+				    .detail("BytesReportedComplete", lastCompletedBytes);
+				co_await abortBulkLoadRestore(
+				    cx,
+				    restore,
+				    "BulkLoad restore failed: the archived bulkload job phase could not be read, so the "
+				    "restore's outcome could not be verified");
+				throw restore_bulkload_failed();
+			}
+			// Complete is the only phase that attests every task was ingested: the job manager sets it
+			// via setCompletePhase() only after walking the whole job range with no task in Error.
+			// Error and Cancelled both reach history with the live metadata already cleared -- a cancel
+			// wipes job and task metadata in the same transaction that archives -- so anything other
+			// than Complete, including a job missing from history altogether, leaves part of the key
+			// space unaccounted for and must fail the restore rather than report success.
+			Optional<BulkLoadJobPhase> archivedPhase;
+			for (const auto& job : history) {
+				if (job.getJobId() == jobId) {
+					archivedPhase = job.getPhase();
+					break;
+				}
+			}
+			if (!archivedPhase.present() || archivedPhase.get() != BulkLoadJobPhase::Complete) {
+				// A task that could not be loaded is a property of this restore, not a defect in the
+				// code, so this is not SevError: the restore failing is the signal, and a SevError
+				// would additionally fail any simulation that provokes the condition.
+				TraceEvent(SevWarnAlways, "BulkLoadRestoreJobDidNotComplete")
+				    .detail("RestoreUID", restoreUid)
+				    .detail("BulkLoadJobId", jobId)
+				    .detail("JobPhase",
+				            archivedPhase.present() ? convertBulkLoadJobPhaseToString(archivedPhase.get())
+				                                    : "AbsentFromHistory")
+				    .detail("TasksReportedComplete", lastCompletedTasks)
+				    .detail("BytesReportedComplete", lastCompletedBytes);
+				co_await abortBulkLoadRestore(
+				    cx, restore, "BulkLoad restore failed: the bulkload job did not complete");
+				throw restore_bulkload_failed();
+			}
 			co_return true;
 		}
 
 		// Update progress based on completed bulkload tasks
 		try {
 			auto [completed, submitted, triggered, running, total, bytes] = co_await getBulkLoadTaskProgress(cx, jobId);
+			if (completed > lastCompletedTasks || bytes > lastCompletedBytes) {
+				lastCompletedTasks = completed;
+				lastCompletedBytes = bytes;
+				lastProgressTime = now();
+			}
 			if (total > 0) {
 				// For bulkload restores, fileBlockCount is 0, so use task count as "blocks"
 				// This provides meaningful progress tracking for the restore status display
@@ -666,7 +972,7 @@ Future<bool> monitorBulkLoadJobCompletionWithProgress(Database cx,
 				int64_t blocksDispatched =
 				    totalBlocks > 0 ? (totalBlocks * (completed + inProgress)) / total : (completed + inProgress);
 
-				Reference<ReadYourWritesTransaction> tr(new ReadYourWritesTransaction(cx));
+				auto tr = makeReference<ReadYourWritesTransaction>(cx);
 				tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
 				if (lockAware) {
 					tr->setOption(FDBTransactionOptions::LOCK_AWARE);
@@ -696,19 +1002,23 @@ Future<bool> monitorBulkLoadJobCompletionWithProgress(Database cx,
 				    .detail("BytesWritten", bytes);
 			}
 		} catch (Error& e) {
+			if (e.code() == error_code_actor_cancelled) {
+				throw;
+			}
 			// Log but don't fail - progress updates are best-effort
 			TraceEvent(SevWarn, "BulkLoadRestoreProgressError").error(e).detail("JobId", jobId);
 		}
 
-		if (now() - timeoutStart > timeoutDuration) {
-			co_return false; // Timed out
+		if (now() - lastProgressTime > timeoutDuration) {
+			co_return false; // No progress within the window
 		}
 
 		co_await delay(pollInterval);
 	}
 }
 
-Future<std::string> RestoreConfig::getProgress_impl(RestoreConfig restore, Reference<ReadYourWritesTransaction> tr) {
+Future<RestoreConfig::StatusSnapshot> RestoreConfig::getStatusSnapshot_impl(RestoreConfig restore,
+                                                                            Reference<ReadYourWritesTransaction> tr) {
 	tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
 	tr->setOption(FDBTransactionOptions::LOCK_AWARE);
 
@@ -717,7 +1027,6 @@ Future<std::string> RestoreConfig::getProgress_impl(RestoreConfig restore, Refer
 	Future<int64_t> fileBlocksDispatched = restore.filesBlocksDispatched().getD(tr);
 	Future<int64_t> fileBlocksFinished = restore.fileBlocksFinished().getD(tr);
 	Future<int64_t> bytesWritten = restore.bytesWritten().getD(tr);
-	Future<StringRef> status = restore.stateText(tr);
 	Future<Version> currentVersion = restore.getCurrentVersion(tr);
 	Future<Version> lag = restore.getApplyVersionLag(tr);
 	Future<Version> firstConsistentVersion = restore.firstConsistentVersion().getD(tr);
@@ -728,121 +1037,218 @@ Future<std::string> RestoreConfig::getProgress_impl(RestoreConfig restore, Refer
 	Future<int64_t> runningTasks = restore.bulkLoadRunningTasks().getD(tr);
 	Future<int64_t> totalTasks = restore.bulkLoadTotalTasks().getD(tr);
 	Future<Optional<bool>> useRangeFileRestore = restore.useRangeFileRestore().get(tr);
-
-	UID uid = restore.getUid();
-	co_await (success(fileCount) && success(fileBlockCount) && success(fileBlocksDispatched) &&
-	          success(fileBlocksFinished) && success(bytesWritten) && success(status) && success(currentVersion) &&
-	          success(lag) && success(firstConsistentVersion) && success(tag) && success(lastError) &&
-	          success(submittedTasks) && success(triggeredTasks) && success(runningTasks) && success(totalTasks) &&
-	          success(useRangeFileRestore));
-
-	bool useRangeFile = !useRangeFileRestore.get().present() || useRangeFileRestore.get().get();
-
-	std::string errstr = "None";
-	if (lastError.get().second != 0)
-		errstr = format("'%s' %" PRId64 "s ago.\n",
-		                lastError.get().first.c_str(),
-		                (tr->getReadVersion().get() - lastError.get().second) / CLIENT_KNOBS->CORE_VERSIONSPERSECOND);
-
-	TraceEvent("FileRestoreProgress")
-	    .detail("RestoreUID", uid)
-	    .detail("Tag", tag.get())
-	    .detail("State", status.get().toString())
-	    .detail("FileCount", fileCount.get())
-	    .detail("FileBlocksFinished", fileBlocksFinished.get())
-	    .detail("FileBlocksTotal", fileBlockCount.get())
-	    .detail("FileBlocksInProgress", fileBlocksDispatched.get() - fileBlocksFinished.get())
-	    .detail("SubmittedTasks", submittedTasks.get())
-	    .detail("TriggeredTasks", triggeredTasks.get())
-	    .detail("RunningTasks", runningTasks.get())
-	    .detail("TotalTasks", totalTasks.get())
-	    .detail("BytesWritten", bytesWritten.get())
-	    .detail("CurrentVersion", currentVersion.get())
-	    .detail("FirstConsistentVersion", firstConsistentVersion.get())
-	    .detail("ApplyLag", lag.get());
-
-	std::string progressStr;
-	if (useRangeFile) {
-		progressStr = format("Tag: %s  UID: %s  State: %s\n",
-		                     tag.get().c_str(),
-		                     uid.toString().c_str(),
-		                     status.get().toString().c_str());
-		progressStr += format(" Blocks: %lld/%lld complete\n", fileBlocksFinished.get(), fileBlockCount.get());
-		progressStr += format(" Files: %lld\n", fileCount.get());
-		progressStr += format(" Bytes written: %s\n", formatBytesHumanReadable(bytesWritten.get()).c_str());
-		progressStr += format(" Apply version lag: %s\n", versionToString(lag.get()).c_str());
-	} else {
-		progressStr = format("Tag: %s  UID: %s  State: %s\n",
-		                     tag.get().c_str(),
-		                     uid.toString().c_str(),
-		                     status.get().toString().c_str());
-		progressStr += format(" Tasks submitted: %lld  triggered: %lld  running: %lld\n",
-		                      submittedTasks.get(),
-		                      triggeredTasks.get(),
-		                      runningTasks.get());
-		progressStr += format(" Tasks triggered: %lld / %lld total\n", triggeredTasks.get(), totalTasks.get());
-		progressStr += format(" Bytes written: %s\n", formatBytesHumanReadable(bytesWritten.get()).c_str());
-		double avgBytesPerTask = triggeredTasks.get() > 0 ? (double)bytesWritten.get() / triggeredTasks.get() : 0;
-		if (avgBytesPerTask > 0) {
-			progressStr += format(" Avg bytes/task: %s\n", formatBytesHumanReadable((int64_t)avgBytesPerTask).c_str());
-		}
-	}
-
-	co_return progressStr;
-}
-
-Future<std::string> RestoreConfig::getFullStatus_impl(RestoreConfig restore, Reference<ReadYourWritesTransaction> tr) {
-	tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-	tr->setOption(FDBTransactionOptions::LOCK_AWARE);
-
 	Future<std::vector<KeyRange>> ranges = restore.getRestoreRangesOrDefault(tr);
 	Future<Key> addPrefix = restore.addPrefix().getD(tr);
 	Future<Key> removePrefix = restore.removePrefix().getD(tr);
 	Future<Key> url = restore.sourceContainerURL().getD(tr);
 	Future<Version> restoreVersion = restore.restoreVersion().getD(tr);
-	Future<std::string> progress = restore.getProgress(tr);
 	Future<ERestoreState> restoreState = restore.stateEnum().getD(tr);
-	Future<Optional<bool>> useRangeFileRestore = restore.useRangeFileRestore().get(tr);
 	Future<Optional<bool>> bulkLoadComplete = restore.bulkLoadComplete().get(tr);
+	Future<MutationLogType> mutationLogType =
+	    restore.mutationLogType().getD(tr, Snapshot::False, MutationLogType::DEFAULT);
+	Future<Version> readVersion = tr->getReadVersion();
 
-	// restore might no longer be valid after the first wait so make sure it is not needed anymore.
-	co_await (success(ranges) && success(addPrefix) && success(removePrefix) && success(url) &&
-	          success(restoreVersion) && success(progress) && success(restoreState) && success(useRangeFileRestore) &&
-	          success(bulkLoadComplete));
+	UID uid = restore.getUid();
+	co_await (success(fileCount) && success(fileBlockCount) && success(fileBlocksDispatched) &&
+	          success(fileBlocksFinished) && success(bytesWritten) && success(currentVersion) && success(lag) &&
+	          success(firstConsistentVersion) && success(tag) && success(lastError) && success(submittedTasks) &&
+	          success(triggeredTasks) && success(runningTasks) && success(totalTasks) && success(useRangeFileRestore) &&
+	          success(ranges) && success(addPrefix) && success(removePrefix) && success(url) &&
+	          success(restoreVersion) && success(restoreState) && success(bulkLoadComplete) &&
+	          success(mutationLogType) && success(readVersion));
 
-	std::string returnStr;
-	returnStr = format("%s  URL: %s", progress.get().c_str(), url.get().toString().c_str());
-	for (auto& range : ranges.get()) {
+	StatusSnapshot s;
+	s.uid = uid;
+	s.tag = tag.get();
+	s.state = restoreState.get();
+	s.stateText = FileBackupAgent::restoreStateText(s.state).toString();
+	s.useRangeFile = !useRangeFileRestore.get().present() || useRangeFileRestore.get().get();
+	s.fileCount = fileCount.get();
+	s.fileBlockCount = fileBlockCount.get();
+	s.fileBlocksDispatched = fileBlocksDispatched.get();
+	s.fileBlocksFinished = fileBlocksFinished.get();
+	s.bytesWritten = bytesWritten.get();
+	s.submittedTasks = submittedTasks.get();
+	s.triggeredTasks = triggeredTasks.get();
+	s.runningTasks = runningTasks.get();
+	s.totalTasks = totalTasks.get();
+	s.currentVersion = currentVersion.get();
+	s.applyLag = lag.get();
+	s.firstConsistentVersion = firstConsistentVersion.get();
+	s.restoreVersion = restoreVersion.get();
+	s.readVersion = readVersion.get();
+	s.lastError = lastError.get();
+	s.ranges = ranges.get();
+	s.addPrefix = addPrefix.get();
+	s.removePrefix = removePrefix.get();
+	s.url = url.get();
+	s.bulkLoadComplete = bulkLoadComplete.get().present() && bulkLoadComplete.get().get();
+	s.mutationLogType = mutationLogType.get();
+
+	TraceEvent("FileRestoreProgress")
+	    .detail("RestoreUID", s.uid)
+	    .detail("Tag", s.tag)
+	    .detail("State", s.stateText)
+	    .detail("FileCount", s.fileCount)
+	    .detail("FileBlocksFinished", s.fileBlocksFinished)
+	    .detail("FileBlocksTotal", s.fileBlockCount)
+	    .detail("FileBlocksInProgress", s.fileBlocksDispatched - s.fileBlocksFinished)
+	    .detail("SubmittedTasks", s.submittedTasks)
+	    .detail("TriggeredTasks", s.triggeredTasks)
+	    .detail("RunningTasks", s.runningTasks)
+	    .detail("TotalTasks", s.totalTasks)
+	    .detail("BytesWritten", s.bytesWritten)
+	    .detail("CurrentVersion", s.currentVersion)
+	    .detail("FirstConsistentVersion", s.firstConsistentVersion)
+	    .detail("ApplyLag", s.applyLag);
+
+	co_return s;
+}
+
+std::string RestoreConfig::renderProgressText(const StatusSnapshot& s) {
+	std::string progressStr =
+	    format("Tag: %s  UID: %s  State: %s\n", s.tag.c_str(), s.uid.toString().c_str(), s.stateText.c_str());
+	if (s.useRangeFile) {
+		progressStr += format(" Blocks: %lld/%lld complete\n", s.fileBlocksFinished, s.fileBlockCount);
+		progressStr += format(" Files: %lld\n", s.fileCount);
+		progressStr += format(" Bytes written: %s\n", formatBytesHumanReadable(s.bytesWritten).c_str());
+		progressStr += format(" Apply version lag: %s\n", versionToString(s.applyLag).c_str());
+	} else {
+		progressStr += format(" Tasks submitted: %lld  triggered: %lld  running: %lld\n",
+		                      s.submittedTasks,
+		                      s.triggeredTasks,
+		                      s.runningTasks);
+		progressStr += format(" Tasks triggered: %lld / %lld total\n", s.triggeredTasks, s.totalTasks);
+		progressStr += format(" Bytes written: %s\n", formatBytesHumanReadable(s.bytesWritten).c_str());
+		double avg = avgBytesPerTask(s);
+		if (avg > 0) {
+			progressStr += format(" Avg bytes/task: %s\n", formatBytesHumanReadable((int64_t)avg).c_str());
+		}
+	}
+	return progressStr;
+}
+
+// {snapshot, mutation log} phase, or {nullptr, nullptr} when the state has no phase to report.
+std::pair<const char*, const char*> RestoreConfig::statusPhases(const StatusSnapshot& s) {
+	if (s.state == ERestoreState::COMPLETED) {
+		return { "complete", "complete" };
+	}
+	if (s.state != ERestoreState::RUNNING) {
+		return { nullptr, nullptr };
+	}
+	if (s.useRangeFile) {
+		return { "in_progress", "in_progress" };
+	}
+	return { s.bulkLoadComplete ? "complete" : "in_progress", s.bulkLoadComplete ? "in_progress" : "not_started" };
+}
+
+// Average bytes per triggered task, or 0 when there is none to report. The quotient is a double because an integer
+// one rounds a sub-one average to zero, which would wrongly suppress the field.
+double RestoreConfig::avgBytesPerTask(const StatusSnapshot& s) {
+	return s.triggeredTasks > 0 ? (double)s.bytesWritten / s.triggeredTasks : 0;
+}
+
+std::string RestoreConfig::renderFullStatusText(const StatusSnapshot& s) {
+	std::string returnStr = format("%s  URL: %s", renderProgressText(s).c_str(), s.url.toString().c_str());
+	for (auto& range : s.ranges) {
 		returnStr += format("  Range: '%s'-'%s'", printable(range.begin).c_str(), printable(range.end).c_str());
 	}
 	returnStr += format("  AddPrefix: '%s'  RemovePrefix: '%s'  Version: %lld",
-	                    printable(addPrefix.get()).c_str(),
-	                    printable(removePrefix.get()).c_str(),
-	                    restoreVersion.get());
+	                    printable(s.addPrefix).c_str(),
+	                    printable(s.removePrefix).c_str(),
+	                    s.restoreVersion);
 
-	// Add enhanced status fields for BulkLoad integration
-	bool usingBulkLoad = useRangeFileRestore.get().present() && !useRangeFileRestore.get().get();
-	std::string snapshotMethod = usingBulkLoad ? "bulkload" : "rangefile";
-	returnStr += format("  Snapshot Method: %s", snapshotMethod.c_str());
+	returnStr += format("  Snapshot Method: %s", s.useRangeFile ? "rangefile" : "bulkload");
+	returnStr += format("  Mutation Log Type: %s", mutationLogTypeToString(s.mutationLogType).c_str());
 
-	// Add phase status information
-	ERestoreState currentState = restoreState.get();
-	bool bulkLoadDone = bulkLoadComplete.get().present() && bulkLoadComplete.get().get();
-
-	if (currentState == ERestoreState::RUNNING) {
-		if (usingBulkLoad) {
-			std::string snapshotPhase = bulkLoadDone ? "complete" : "in_progress";
-			returnStr += format("  Snapshot Phase: %s", snapshotPhase.c_str());
-			std::string mutationPhase = bulkLoadDone ? "in_progress" : "not_started";
-			returnStr += format("  Mutation Log Phase: %s", mutationPhase.c_str());
-		} else {
-			returnStr += "  Snapshot Phase: in_progress  Mutation Log Phase: in_progress";
-		}
-	} else if (currentState == ERestoreState::COMPLETED) {
-		returnStr += "  Snapshot Phase: complete  Mutation Log Phase: complete";
+	auto [snapshotPhase, mutationLogPhase] = statusPhases(s);
+	if (snapshotPhase != nullptr) {
+		returnStr += format("  Snapshot Phase: %s  Mutation Log Phase: %s", snapshotPhase, mutationLogPhase);
 	}
 
-	co_return returnStr;
+	return returnStr;
+}
+
+JsonBuilderObject RestoreConfig::renderStatusJSON(const StatusSnapshot& s) {
+	JsonBuilderObject doc;
+	doc.setKey("Tag", s.tag);
+	doc.setKey("UID", s.uid.toString());
+	doc.setKey("State", s.stateText);
+	doc.setKey("SnapshotMethod", s.useRangeFile ? "rangefile" : "bulkload");
+	doc.setKey("MutationLogType", mutationLogTypeToString(s.mutationLogType));
+	doc.setKey("URL", s.url.toString());
+
+	JsonBuilderArray rangeList;
+	for (auto& range : s.ranges) {
+		JsonBuilderObject r;
+		r.setKey("Begin", printable(range.begin));
+		r.setKey("End", printable(range.end));
+		rangeList.push_back(r);
+	}
+	doc.setKey("Ranges", rangeList);
+
+	doc.setKey("AddPrefix", printable(s.addPrefix));
+	doc.setKey("RemovePrefix", printable(s.removePrefix));
+	doc.setKey("RestoreVersion", s.restoreVersion);
+	doc.setKey("CurrentVersion", s.currentVersion);
+	doc.setKey("FirstConsistentVersion", s.firstConsistentVersion);
+	doc.setKey("BytesWritten", s.bytesWritten);
+
+	// The two snapshot engines report progress in different units; emit only the one that applies so a
+	// consumer cannot mistake an absent counter for a zeroed one.
+	if (s.useRangeFile) {
+		JsonBuilderObject blocks;
+		blocks.setKey("Finished", s.fileBlocksFinished);
+		blocks.setKey("Total", s.fileBlockCount);
+		blocks.setKey("InProgress", s.fileBlocksDispatched - s.fileBlocksFinished);
+		doc.setKey("Blocks", blocks);
+		doc.setKey("FileCount", s.fileCount);
+		doc.setKey("ApplyVersionLag", s.applyLag);
+	} else {
+		JsonBuilderObject tasks;
+		tasks.setKey("Submitted", s.submittedTasks);
+		tasks.setKey("Triggered", s.triggeredTasks);
+		tasks.setKey("Running", s.runningTasks);
+		tasks.setKey("Total", s.totalTasks);
+		doc.setKey("Tasks", tasks);
+		// Emitted as an integer to match the rest of the document: JsonBuilder renders doubles with "%g",
+		// which would lose precision on a large average.
+		double avg = avgBytesPerTask(s);
+		if (avg > 0) {
+			doc.setKey("AvgBytesPerTask", (int64_t)avg);
+		}
+	}
+
+	auto [snapshotPhase, mutationLogPhase] = statusPhases(s);
+	if (snapshotPhase != nullptr) {
+		doc.setKey("SnapshotPhase", snapshotPhase);
+		doc.setKey("MutationLogPhase", mutationLogPhase);
+	}
+
+	if (s.lastError.second != 0) {
+		JsonBuilderObject err;
+		err.setKey("Message", s.lastError.first);
+		err.setKey("SecondsAgo", (s.readVersion - s.lastError.second) / CLIENT_KNOBS->CORE_VERSIONSPERSECOND);
+		doc.setKey("LastError", err);
+	}
+
+	return doc;
+}
+
+Future<std::string> RestoreConfig::getProgress_impl(RestoreConfig restore, Reference<ReadYourWritesTransaction> tr) {
+	StatusSnapshot s = co_await getStatusSnapshot_impl(restore, tr);
+	co_return renderProgressText(s);
+}
+
+Future<std::string> RestoreConfig::getFullStatus_impl(RestoreConfig restore, Reference<ReadYourWritesTransaction> tr) {
+	StatusSnapshot s = co_await getStatusSnapshot_impl(restore, tr);
+	co_return renderFullStatusText(s);
+}
+
+Future<JsonBuilderObject> RestoreConfig::getStatusJSON_impl(RestoreConfig restore,
+                                                            Reference<ReadYourWritesTransaction> tr) {
+	StatusSnapshot s = co_await getStatusSnapshot_impl(restore, tr);
+	co_return renderStatusJSON(s);
 }
 
 // two buffers are alternatively serving data and reading data from file
@@ -1078,7 +1484,7 @@ PartitionedLogIteratorSimple::PartitionedLogIteratorSimple(Reference<IBackupCont
                                                            std::vector<RestoreConfig::RestoreFile> _files,
                                                            std::vector<Version> _endVersions)
   : bc(_bc), tag(_tag), endVersions(_endVersions), files(std::move(_files)), bufferOffset(0) {
-	bufferCapacity = BATCH_READ_BLOCK_COUNT * BLOCK_SIZE;
+	bufferCapacity = static_cast<size_t>(BATCH_READ_BLOCK_COUNT) * BLOCK_SIZE;
 	buffer = std::shared_ptr<char[]>(new char[bufferCapacity]());
 	fileOffset = 0;
 	fileIndex = 0;
@@ -1497,367 +1903,10 @@ FileBackupAgent::FileBackupAgent()
 
 namespace fileBackup {
 
-// Return a block of contiguous padding bytes, growing if needed.
-Value makePadding(int size) {
-	static Value pad;
-	if (pad.size() < size) {
-		pad = makeString(size);
-		memset(mutateString(pad), '\xff', pad.size());
-	}
-
-	return pad.substr(0, size);
-}
-
-struct IRangeFileWriter {
-public:
-	virtual Future<Void> padEnd(bool final) = 0;
-
-	virtual Future<Void> writeKV(Key k, Value v) = 0;
-
-	virtual Future<Void> writeKey(Key k) = 0;
-
-	virtual Future<Void> finish() = 0;
-
-	virtual ~IRangeFileWriter() = default;
-};
-
-// File Format handlers.
-// Both Range and Log formats are designed to be readable starting at any BACKUP_RANGEFILE_BLOCK_SIZE boundary
-// so they can be read in parallel.
-//
-// Writer instances must be kept alive while any member actors are in progress.
-//
-// RangeFileWriter must be used as follows:
-//   1 - writeKey(key) the queried key range begin
-//   2 - writeKV(k, v) each kv pair to restore
-//   3 - writeKey(key) the queried key range end
-//	 4 - finish()
-//
-// RangeFileWriter will insert the required padding, header, and extra
-// end/begin keys around the 1MB boundaries as needed.
-//
-// Example:
-//   The range a-z is queries and returns c-j which covers 3 blocks.
-//   The client code writes keys in this sequence:
-//             a c d e f g h i j z
-//
-//   H = header   P = padding   a...z = keys  v = value | = block boundary
-//
-//   Encoded file:  H a cv dv ev P | H e ev fv gv hv P | H h hv iv jv z
-//   Decoded in blocks yields:
-//           Block 1: range [a, e) with kv pairs cv, dv
-//           Block 2: range [e, h) with kv pairs ev, fv, gv
-//           Block 3: range [h, z) with kv pairs hv, iv, jv
-//
-//   NOTE: All blocks except for the final block will have one last
-//   value which will not be used.  This isn't actually a waste since
-//   if the next KV pair wouldn't fit within the block after the value
-//   then the space after the final key to the next 1MB boundary would
-//   just be padding anyway.
-struct RangeFileWriter : public IRangeFileWriter {
-	explicit RangeFileWriter(Reference<IBackupFile> file = Reference<IBackupFile>(), int blockSize = 0)
-	  : file(file), blockSize(blockSize), blockEnd(0), fileVersion(BACKUP_AGENT_SNAPSHOT_FILE_VERSION) {}
-
-	// Handles the first block and internal blocks.  Ends current block if needed.
-	// The final flag is used in simulation to pad the file's final block to a whole block size
-	static Future<Void> newBlock(RangeFileWriter* self, int bytesNeeded, bool final = false) {
-		// Write padding to finish current block if needed
-		int bytesLeft = self->blockEnd - self->file->size();
-		if (bytesLeft > 0) {
-			Value paddingFFs = makePadding(bytesLeft);
-			co_await self->file->append(paddingFFs.begin(), bytesLeft);
-		}
-
-		if (final) {
-			ASSERT(g_network->isSimulated());
-			co_return;
-		}
-
-		// Set new blockEnd
-		self->blockEnd += self->blockSize;
-
-		// write Header
-		co_await self->file->append((uint8_t*)&self->fileVersion, sizeof(self->fileVersion));
-
-		// If this is NOT the first block then write duplicate stuff needed from last block
-		if (self->blockEnd > self->blockSize) {
-			co_await self->file->appendStringRefWithLen(self->lastKey);
-			co_await self->file->appendStringRefWithLen(self->lastKey);
-			co_await self->file->appendStringRefWithLen(self->lastValue);
-		}
-
-		// There must now be room in the current block for bytesNeeded or the block size is too small
-		if (self->file->size() + bytesNeeded > self->blockEnd)
-			throw backup_bad_block_size();
-
-		co_return;
-	}
-
-	// Used in simulation only to create backup file sizes which are an integer multiple of the block size
-	Future<Void> padEnd(bool final) override {
-		ASSERT(g_network->isSimulated());
-		if (file->size() > 0) {
-			return newBlock(this, 0, final);
-		}
-		return Void();
-	}
-
-	// Ends the current block if necessary based on bytesNeeded.
-	Future<Void> newBlockIfNeeded(int bytesNeeded) {
-		if (file->size() + bytesNeeded > blockEnd)
-			return newBlock(this, bytesNeeded);
-		return Void();
-	}
-
-	// Start a new block if needed, then write the key and value
-	static Future<Void> writeKV_impl(RangeFileWriter* self, Key k, Value v) {
-		int toWrite = sizeof(int32_t) + k.size() + sizeof(int32_t) + v.size();
-		co_await self->newBlockIfNeeded(toWrite);
-		co_await self->file->appendStringRefWithLen(k);
-		co_await self->file->appendStringRefWithLen(v);
-		self->lastKey = k;
-		self->lastValue = v;
-		co_return;
-	}
-
-	Future<Void> writeKV(Key k, Value v) override { return writeKV_impl(this, k, v); }
-
-	// Write begin key or end key.
-	static Future<Void> writeKey_impl(RangeFileWriter* self, Key k) {
-		int toWrite = sizeof(uint32_t) + k.size();
-		co_await self->newBlockIfNeeded(toWrite);
-		co_await self->file->appendStringRefWithLen(k);
-		co_return;
-	}
-
-	Future<Void> writeKey(Key k) override { return writeKey_impl(this, k); }
-
-	Future<Void> finish() override { return Void(); }
-
-	Reference<IBackupFile> file;
-	int blockSize;
-
-private:
-	int64_t blockEnd;
-	uint32_t fileVersion;
-	Key lastKey;
-	Key lastValue;
-};
-
-void decodeKVPairs(StringRefReader* reader, Standalone<VectorRef<KeyValueRef>>* results) {
-	// Read begin key, if this fails then block was invalid.
-	uint32_t kLen = reader->consumeNetworkUInt32();
-	const uint8_t* k = reader->consume(kLen);
-	results->push_back(results->arena(), KeyValueRef(KeyRef(k, kLen), ValueRef()));
-	KeyRef prevKey = KeyRef(k, kLen);
-	// Read kv pairs and end key
-	while (1) {
-		// Read a key.
-		kLen = reader->consumeNetworkUInt32();
-		k = reader->consume(kLen);
-
-		// If eof reached or first value len byte is 0xFF then a valid block end was reached.
-		if (reader->eof() || *reader->rptr == 0xFF) {
-			results->push_back(results->arena(), KeyValueRef(KeyRef(k, kLen), ValueRef()));
-			break;
-		}
-
-		// Read a value, which must exist or the block is invalid
-		uint32_t vLen = reader->consumeNetworkUInt32();
-		const uint8_t* v = reader->consume(vLen);
-
-		results->push_back(results->arena(), KeyValueRef(KeyRef(k, kLen), ValueRef(v, vLen)));
-
-		// If eof reached or first byte of next key len is 0xFF then a valid block end was reached.
-		if (reader->eof() || *reader->rptr == 0xFF)
-			break;
-	}
-
-	// Make sure any remaining bytes in the block are 0xFF
-	for (auto b : reader->remainder())
-		if (b != 0xFF)
-			throw restore_corrupted_data_padding();
-}
-
 static Reference<IBackupContainer> getBackupContainerWithProxy(Reference<IBackupContainer> _bc) {
 	Reference<IBackupContainer> bc = IBackupContainer::openContainer(
 	    _bc->getURL(), fileBackupAgentProxy, _bc->getEncryptionKeyFileName(), _bc->getEncryptionBlockSize());
 	return bc;
-}
-
-Standalone<VectorRef<KeyValueRef>> decodeRangeFileBlock(const Standalone<StringRef>& buf) {
-	Standalone<VectorRef<KeyValueRef>> results({}, buf.arena());
-	StringRefReader reader(buf, restore_corrupted_data());
-
-	// Read header, currently only decoding BACKUP_AGENT_SNAPSHOT_FILE_VERSION
-	if (reader.consume<int32_t>() != BACKUP_AGENT_SNAPSHOT_FILE_VERSION)
-		throw restore_unsupported_file_version();
-
-	// Read begin key, if this fails then block was invalid.
-	uint32_t beginKeyLen = reader.consumeNetworkUInt32();
-	const uint8_t* beginKey = reader.consume(beginKeyLen);
-	results.push_back(results.arena(), KeyValueRef(KeyRef(beginKey, beginKeyLen), ValueRef()));
-
-	// Read kv pairs and end key
-	while (1) {
-		// If eof reached or first value len byte is 0xFF then a valid block end was reached.
-		if (reader.eof() || *reader.rptr == 0xFF) {
-			break;
-		}
-
-		// Read a key, which must exist or the block is invalid
-		uint32_t kLen = reader.consumeNetworkUInt32();
-		const uint8_t* k = reader.consume(kLen);
-
-		// If eof reached or first value len byte is 0xFF then a valid block end was reached.
-		if (reader.eof() || *reader.rptr == 0xFF) {
-			// The last block in the file, will have Read End key.
-			results.push_back(results.arena(), KeyValueRef(KeyRef(k, kLen), ValueRef()));
-			break;
-		}
-
-		// Read a value, which must exist or the block is invalid
-		uint32_t vLen = reader.consumeNetworkUInt32();
-		const uint8_t* v = reader.consume(vLen);
-		results.push_back(results.arena(), KeyValueRef(KeyRef(k, kLen), ValueRef(v, vLen)));
-	}
-
-	// Make sure any remaining bytes in the block are 0xFF
-	for (auto b : reader.remainder())
-		if (b != 0xFF)
-			throw restore_corrupted_data_padding();
-
-	return results;
-}
-
-Future<Standalone<VectorRef<KeyValueRef>>> decodeRangeFileBlock(Reference<IAsyncFile> file,
-                                                                int64_t offset,
-                                                                int len,
-                                                                Database cx) {
-	Standalone<StringRef> buf = makeString(len);
-	int rLen = co_await uncancellable(holdWhile(buf, file->read(mutateString(buf), len, offset)));
-	if (rLen != len)
-		throw restore_bad_read();
-
-	simulateBlobFailure();
-
-	Standalone<VectorRef<KeyValueRef>> results({}, buf.arena());
-	StringRefReader reader(buf, restore_corrupted_data());
-	Arena arena;
-	try {
-		int32_t file_version = reader.consume<int32_t>();
-		if (file_version != BACKUP_AGENT_SNAPSHOT_FILE_VERSION) {
-			throw restore_unsupported_file_version();
-		}
-		decodeKVPairs(&reader, &results);
-		co_return results;
-	} catch (Error& e) {
-		TraceEvent(SevWarn, "FileRestoreDecodeRangeFileBlockFailed")
-		    .error(e)
-		    .detail("Filename", file->getFilename())
-		    .detail("BlockOffset", offset)
-		    .detail("BlockLen", len)
-		    .detail("ErrorRelativeOffset", reader.rptr - buf.begin())
-		    .detail("ErrorAbsoluteOffset", reader.rptr - buf.begin() + offset);
-		throw;
-	}
-}
-
-// Very simple format compared to KeyRange files.
-// Header, [Key, Value]... Key len
-struct LogFileWriter {
-	explicit LogFileWriter(Reference<IBackupFile> file = Reference<IBackupFile>(), int blockSize = 0)
-	  : file(file), blockSize(blockSize), blockEnd(0) {}
-
-	// Start a new block if needed, then write the key and value
-	static Future<Void> writeKV_impl(LogFileWriter* self, Key k, Value v) {
-		// If key and value do not fit in this block, end it and start a new one
-		int toWrite = sizeof(int32_t) + k.size() + sizeof(int32_t) + v.size();
-		if (self->file->size() + toWrite > self->blockEnd) {
-			// Write padding if needed
-			int bytesLeft = self->blockEnd - self->file->size();
-			if (bytesLeft > 0) {
-				Value paddingFFs = makePadding(bytesLeft);
-				co_await self->file->append(paddingFFs.begin(), bytesLeft);
-			}
-
-			// Set new blockEnd
-			self->blockEnd += self->blockSize;
-
-			// write the block header
-			co_await self->file->append((uint8_t*)&BACKUP_AGENT_MLOG_VERSION, sizeof(BACKUP_AGENT_MLOG_VERSION));
-		}
-
-		co_await self->file->appendStringRefWithLen(k);
-		co_await self->file->appendStringRefWithLen(v);
-
-		// At this point we should be in whatever the current block is or the block size is too small
-		if (self->file->size() > self->blockEnd)
-			throw backup_bad_block_size();
-
-		co_return;
-	}
-
-	Future<Void> writeKV(Key k, Value v) { return writeKV_impl(this, k, v); }
-
-	Reference<IBackupFile> file;
-	int blockSize;
-
-private:
-	int64_t blockEnd;
-};
-
-// input: a string of [param1, param2], [param1, param2] ..., [param1, param2]
-// output: a vector of [param1, param2] after removing the length info
-Standalone<VectorRef<KeyValueRef>> decodeMutationLogFileBlock(const Standalone<StringRef>& buf) {
-	Standalone<VectorRef<KeyValueRef>> results({}, buf.arena());
-	StringRefReader reader(buf, restore_corrupted_data());
-
-	// Read header, currently only decoding version BACKUP_AGENT_MLOG_VERSION
-	if (reader.consume<int32_t>() != BACKUP_AGENT_MLOG_VERSION)
-		throw restore_unsupported_file_version();
-
-	// Read k/v pairs.  Block ends either at end of last value exactly or with 0xFF as first key len byte.
-	while (1) {
-		// If eof reached or first key len bytes is 0xFF then end of block was reached.
-		if (reader.eof() || *reader.rptr == 0xFF)
-			break;
-
-		// Read key and value.  If anything throws then there is a problem.
-		uint32_t kLen = reader.consumeNetworkUInt32();
-		const uint8_t* k = reader.consume(kLen);
-		uint32_t vLen = reader.consumeNetworkUInt32();
-		const uint8_t* v = reader.consume(vLen);
-
-		results.push_back(results.arena(), KeyValueRef(KeyRef(k, kLen), ValueRef(v, vLen)));
-	}
-
-	// Make sure any remaining bytes in the block are 0xFF
-	for (auto b : reader.remainder())
-		if (b != 0xFF)
-			throw restore_corrupted_data_padding();
-
-	return results;
-}
-
-Future<Standalone<VectorRef<KeyValueRef>>> decodeMutationLogFileBlock(Reference<IAsyncFile> file,
-                                                                      int64_t offset,
-                                                                      int len) {
-	Standalone<StringRef> buf = makeString(len);
-	int rLen = co_await file->read(mutateString(buf), len, offset);
-	if (rLen != len)
-		throw restore_bad_read();
-
-	try {
-		co_return decodeMutationLogFileBlock(buf);
-	} catch (Error& e) {
-		TraceEvent(SevWarn, "FileRestoreCorruptLogFileBlock")
-		    .error(e)
-		    .detail("Filename", file->getFilename())
-		    .detail("BlockOffset", offset)
-		    .detail("BlockLen", len);
-		throw;
-	}
 }
 
 Future<Void> checkTaskVersion(Database cx, Reference<Task> task, StringRef name, uint32_t version) {
@@ -2071,7 +2120,7 @@ static Future<Key> addBackupTask(StringRef name,
 	tr->setOption(FDBTransactionOptions::LOCK_AWARE);
 
 	Key doneKey = co_await completionKey.get(tr, taskBucket);
-	Reference<Task> task(new Task(name, version, doneKey, priority));
+	auto task = makeReference<Task>(name, version, doneKey, priority);
 
 	// Bind backup config to new task
 	// allow this new task to find the config(keyspace) of the parent task
@@ -2211,7 +2260,7 @@ struct BackupRangeTaskFunc : BackupTaskFuncBase {
 		if (range.empty())
 			co_return false;
 
-		Reference<ReadYourWritesTransaction> tr(new ReadYourWritesTransaction(cx));
+		auto tr = makeReference<ReadYourWritesTransaction>(cx);
 		BackupConfig backup(task);
 		bool usedFile = false;
 
@@ -2289,7 +2338,7 @@ struct BackupRangeTaskFunc : BackupTaskFuncBase {
 	                             Reference<TaskBucket> taskBucket,
 	                             Reference<FutureBucket> futureBucket,
 	                             Reference<Task> task) {
-		Reference<FlowLock> lock(new FlowLock(CLIENT_KNOBS->BACKUP_LOCK_BYTES));
+		auto lock = makeReference<FlowLock>(CLIENT_KNOBS->BACKUP_LOCK_BYTES);
 
 		co_await checkTaskVersion(cx, task, BackupRangeTaskFunc::name, BackupRangeTaskFunc::version);
 
@@ -2336,9 +2385,6 @@ struct BackupRangeTaskFunc : BackupTaskFuncBase {
 		                                ReadLowPriority(CLIENT_KNOBS->BACKUP_READS_USE_LOW_PRIORITY));
 		std::unique_ptr<IRangeFileWriter> rangeFile;
 		BackupConfig backup(task);
-		Arena arena;
-
-		DatabaseConfiguration config = co_await getDatabaseConfiguration(cx);
 
 		// Don't need to check keepRunning(task) here because we will do that while finishing each output file, but
 		// if bc is false then clearly the backup is no longer in progress
@@ -2372,7 +2418,7 @@ struct BackupRangeTaskFunc : BackupTaskFuncBase {
 					Key nextKey = done ? endKey : keyAfter(lastKey);
 					co_await rangeFile->writeKey(nextKey);
 
-					if (BUGGIFY) {
+					if (buggify()) {
 						co_await rangeFile->padEnd(true);
 					}
 
@@ -2402,12 +2448,12 @@ struct BackupRangeTaskFunc : BackupTaskFuncBase {
 				outVersion = values.second;
 				// block size must be at least large enough for 3 max size keys and 2 max size values + overhead so
 				// 250k conservatively.
-				int blockSize =
-				    BUGGIFY ? deterministicRandom()->randomInt(250e3, 4e6) : CLIENT_KNOBS->BACKUP_RANGEFILE_BLOCK_SIZE;
+				int blockSize = buggify() ? deterministicRandom()->randomInt(250e3, 4e6)
+				                          : CLIENT_KNOBS->BACKUP_RANGEFILE_BLOCK_SIZE;
 				Version snapshotBeginVersion{ 0 };
 				int64_t snapshotRangeFileCount{ 0 };
 
-				Reference<ReadYourWritesTransaction> tr(new ReadYourWritesTransaction(cx));
+				auto tr = makeReference<ReadYourWritesTransaction>(cx);
 				while (true) {
 					Error err;
 					try {
@@ -2575,11 +2621,11 @@ struct BackupSnapshotDispatchTask : BackupTaskFuncBase {
 	                             Reference<TaskBucket> taskBucket,
 	                             Reference<FutureBucket> futureBucket,
 	                             Reference<Task> task) {
-		Reference<FlowLock> lock(new FlowLock(CLIENT_KNOBS->BACKUP_LOCK_BYTES));
+		auto lock = makeReference<FlowLock>(CLIENT_KNOBS->BACKUP_LOCK_BYTES);
 		co_await checkTaskVersion(cx, task, name, version);
 
 		double startTime = timer();
-		Reference<ReadYourWritesTransaction> tr(new ReadYourWritesTransaction(cx));
+		auto tr = makeReference<ReadYourWritesTransaction>(cx);
 
 		// The shard map will use 3 values classes.  Exactly SKIP, exactly DONE, then any number >= NOT_DONE_MIN
 		// which will mean not done. This is to enable an efficient coalesce() call to squash adjacent ranges which
@@ -2782,8 +2828,9 @@ struct BackupSnapshotDispatchTask : BackupTaskFuncBase {
 		for (; iShard != iShardEnd; ++iShard) {
 			if (iShard->value() == DONE) {
 				++countShardsDone;
-			} else if (iShard->value() >= NOT_DONE_MIN)
+			} else if (iShard->value() >= NOT_DONE_MIN) {
 				++countShardsNotDone;
+			}
 
 			co_await yield();
 		}
@@ -2820,12 +2867,13 @@ struct BackupSnapshotDispatchTask : BackupTaskFuncBase {
 
 		// In simulation, use snapshot interval / 5 to ensure multiple dispatches run
 		// Otherwise, use the knob for the number of seconds between snapshot dispatch tasks.
-		if (g_network->isSimulated())
+		if (g_network->isSimulated()) {
 			nextDispatchVersion =
 			    recentReadVersion + CLIENT_KNOBS->CORE_VERSIONSPERSECOND * (snapshotIntervalSeconds / 5.0);
-		else
+		} else {
 			nextDispatchVersion = recentReadVersion + CLIENT_KNOBS->CORE_VERSIONSPERSECOND *
 			                                              CLIENT_KNOBS->BACKUP_SNAPSHOT_DISPATCH_INTERVAL_SEC;
+		}
 
 		// If nextDispatchVersion is greater than snapshotTargetEndVersion (which could be in the past) then just
 		// use the greater of recentReadVersion or snapshotTargetEndVersion.  Any range tasks created in this
@@ -2840,11 +2888,12 @@ struct BackupSnapshotDispatchTask : BackupTaskFuncBase {
 		// timeElapsed is between 0 and 1 and represents what portion of the shards we should have completed by now
 		double timeElapsed;
 		Version snapshotScheduledVersionInterval = snapshotTargetEndVersion - snapshotBeginVersion;
-		if (snapshotTargetEndVersion > snapshotBeginVersion)
+		if (snapshotTargetEndVersion > snapshotBeginVersion) {
 			timeElapsed = std::min(
 			    1.0, (double)(nextDispatchVersion - snapshotBeginVersion) / (snapshotScheduledVersionInterval));
-		else
+		} else {
 			timeElapsed = 1.0;
+		}
 
 		int countExpectedShardsDone = countAllShards * timeElapsed;
 		int countShardsToDispatch = std::max<int>(0, countExpectedShardsDone - countShardsDone);
@@ -2896,8 +2945,8 @@ struct BackupSnapshotDispatchTask : BackupTaskFuncBase {
 			std::vector<KeyRange> rangesToAdd;
 
 			// Limit number of tasks added per transaction
-			int taskBatchSize = BUGGIFY ? deterministicRandom()->randomInt(1, countShardsToDispatch + 1)
-			                            : CLIENT_KNOBS->BACKUP_DISPATCH_ADDTASK_SIZE;
+			int taskBatchSize = buggify() ? deterministicRandom()->randomInt(1, countShardsToDispatch + 1)
+			                              : CLIENT_KNOBS->BACKUP_DISPATCH_ADDTASK_SIZE;
 			int added = 0;
 
 			while (countShardsToDispatch > 0 && added < taskBatchSize && shardMap.size() > 0) {
@@ -3152,7 +3201,7 @@ struct BackupLogRangeTaskFunc : BackupTaskFuncBase {
 	                             Reference<TaskBucket> taskBucket,
 	                             Reference<FutureBucket> futureBucket,
 	                             Reference<Task> task) {
-		Reference<FlowLock> lock(new FlowLock(CLIENT_KNOBS->BACKUP_LOCK_BYTES));
+		auto lock = makeReference<FlowLock>(CLIENT_KNOBS->BACKUP_LOCK_BYTES);
 
 		co_await checkTaskVersion(cx, task, BackupLogRangeTaskFunc::name, BackupLogRangeTaskFunc::version);
 
@@ -3162,7 +3211,7 @@ struct BackupLogRangeTaskFunc : BackupTaskFuncBase {
 		BackupConfig config(task);
 		Reference<IBackupContainer> bc;
 
-		Reference<ReadYourWritesTransaction> tr(new ReadYourWritesTransaction(cx));
+		auto tr = makeReference<ReadYourWritesTransaction>(cx);
 		while (true) {
 			tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
 			tr->setOption(FDBTransactionOptions::LOCK_AWARE);
@@ -3210,7 +3259,7 @@ struct BackupLogRangeTaskFunc : BackupTaskFuncBase {
 		// Block size must be at least large enough for 1 max size key, 1 max size value, and overhead, so
 		// conservatively 125k.
 		int blockSize =
-		    BUGGIFY ? deterministicRandom()->randomInt(125e3, 4e6) : CLIENT_KNOBS->BACKUP_LOGFILE_BLOCK_SIZE;
+		    buggify() ? deterministicRandom()->randomInt(125e3, 4e6) : CLIENT_KNOBS->BACKUP_LOGFILE_BLOCK_SIZE;
 		Reference<IBackupFile> outFile = co_await bc->writeLogFile(beginVersion, endVersion, blockSize);
 		LogFileWriter logFile(outFile, blockSize);
 
@@ -3519,9 +3568,10 @@ struct BackupLogsDispatchTask : BackupTaskFuncBase {
 			co_return;
 		}
 
-		Version endVersion = std::max<Version>(tr->getReadVersion().get() + 1,
-		                                       beginVersion + (CLIENT_KNOBS->BACKUP_MAX_LOG_RANGES - 1) *
-		                                                          CLIENT_KNOBS->LOG_RANGE_BLOCK_SIZE);
+		Version endVersion =
+		    std::max<Version>(tr->getReadVersion().get() + 1,
+		                      beginVersion + static_cast<Version>(CLIENT_KNOBS->BACKUP_MAX_LOG_RANGES - 1) *
+		                                         CLIENT_KNOBS->LOG_RANGE_BLOCK_SIZE);
 
 		TraceEvent("FileBackupLogDispatch")
 		    .suppressFor(60)
@@ -3531,8 +3581,9 @@ struct BackupLogsDispatchTask : BackupTaskFuncBase {
 
 		Reference<TaskFuture> logDispatchBatchFuture = futureBucket->future(tr);
 
-		// If a snapshot has ended for this backup then mutations are higher priority to reduce backup lag
-		int priority = latestSnapshotEndVersion.present() ? 1 : 0;
+		// If a snapshot has ended for this backup then mutations are higher priority to reduce backup lag.
+		// Priority 2 also puts them ahead of other backups' initial snapshot range tasks (priority 1).
+		int priority = latestSnapshotEndVersion.present() ? 2 : 0;
 
 		if (!mutationLogType.present() || mutationLogType.get() == MutationLogType::DEFAULT) {
 			// Add the initial log range task to read/copy the mutations and the next logs dispatch task which will
@@ -3707,15 +3758,14 @@ struct BackupSnapshotManifest : BackupTaskFuncBase {
 	                             Reference<Task> task) {
 		BackupConfig config(task);
 		Reference<IBackupContainer> bc;
-		DatabaseConfiguration dbConfig;
 
-		Reference<ReadYourWritesTransaction> tr(new ReadYourWritesTransaction(cx));
+		auto tr = makeReference<ReadYourWritesTransaction>(cx);
 
 		// Read the entire range file map into memory, then walk it backwards from its last entry to produce a list
 		// of non overlapping key range files
 		std::map<Key, BackupConfig::RangeSlice> localmap;
 		Key startKey;
-		int batchSize = BUGGIFY ? 1 : 1000000;
+		int batchSize = buggify() ? 1 : 1000000;
 
 		while (true) {
 			Error err;
@@ -3724,7 +3774,6 @@ struct BackupSnapshotManifest : BackupTaskFuncBase {
 				tr->setOption(FDBTransactionOptions::LOCK_AWARE);
 
 				co_await taskBucket->keepRunning(tr, task);
-				dbConfig = co_await getDatabaseConfiguration(cx);
 
 				if (!bc) {
 					// Backup container must be present if we're still here
@@ -4010,12 +4059,10 @@ struct BulkDumpTaskFunc : BackupTaskFuncBase {
 					// Enable BulkDump mode at the DD level before submitting the job
 					co_await setBulkDumpMode(cx, 1);
 
-					// Configure BulkDump job for the full keyspace
-					// BulkDump/BulkLoad requires the load range to be a subset of the dump range.
-					// Using normalKeys for both ensures compatibility regardless of user-specified ranges.
+					// submitBackup rejects a multi-range bulkdump, so the caller's coverage is this one range.
 					// Store data under data/<container>/bulkdump_data/ to be consistent with backup container layout
 					std::string bulkDumpRoot = getBackupDataPath(bc->getURL(), "bulkdump_data");
-					bulkDumpJob = createBulkDumpJob(normalKeys, bulkDumpRoot, BulkLoadType::SST, transportMethod);
+					bulkDumpJob = createBulkDumpJob(backupRanges[0], bulkDumpRoot, BulkLoadType::SST, transportMethod);
 
 					// Submit the BulkDump job
 					co_await submitBulkDumpJob(cx, bulkDumpJob);
@@ -4035,12 +4082,27 @@ struct BulkDumpTaskFunc : BackupTaskFuncBase {
 				                                                       CLIENT_KNOBS->BULKDUMP_JOB_TIMEOUT,
 				                                                       5.0); // Poll every 5 seconds
 
+				// A bulkdump that did not finish leaves no keyspace snapshot, and therefore no bulkDumpJobId
+				// for a bulkload restore to locate its data. Reporting the backup as successful in that
+				// state claims delivery of something that was asked for and not produced: the caller finds
+				// out only much later, when a restore aborts with BulkLoadRestoreNoBulkDumpJobId and
+				// appears to blame the restore for a backup-side omission hours earlier.
+				//
+				// This also restores symmetry the path had lost. The dataset-completeness check below fails
+				// the backup for the same class of problem, but it sits inside the `completed` branch and so
+				// never ran on this route -- a timeout was the one way to skip every check and still report
+				// success. Mode restoration needs no handling here; the catch below already does it on the
+				// error path.
 				if (!completed) {
-					TraceEvent(SevWarn, "BulkDumpTaskTimeout")
+					TraceEvent(SevError, "BulkDumpTaskTimeout")
 					    .detail("BackupUID", config.getUid())
 					    .detail("BulkDumpJobId", bulkDumpJob.getJobId())
-					    .detail("TimeoutDuration", 300.0);
+					    .detail("TimeoutDuration", CLIENT_KNOBS->BULKDUMP_JOB_TIMEOUT)
+					    .detail("Reason",
+					            "BulkDump failed or made no progress within the timeout; backup would not be "
+					            "bulkload-restorable");
 					Params.timeoutOccurred().set(task, true);
+					throw backup_error();
 				}
 
 				TraceEvent("BulkDumpTaskComplete")
@@ -4071,33 +4133,37 @@ struct BulkDumpTaskFunc : BackupTaskFuncBase {
 
 					// Build beginEndKeys from backup ranges
 					std::vector<std::pair<Key, Key>> beginEndKeys;
+					beginEndKeys.reserve(backupRanges.size());
 					for (const auto& range : backupRanges) {
 						beginEndKeys.emplace_back(range.begin, range.end);
 					}
 
-					// Create BulkDump snapshot metadata
-					// Note: totalBytes and totalKeys are set to 0 here. Unlike traditional range file backups
-					// which accumulate fileSize from each RangeSlice, BulkDump writes its data to manifest files
-					// in the backup container (one per shard). To get accurate byte/key counts, we would need to:
-					//   1. List all manifest files under bc->getURL()/bulkDumpJobId/
-					//   2. Read each BulkLoadManifest and call getTotalBytes()/getKeyCount()
-					//   3. Aggregate the totals
-					// For now, zeros are acceptable since the critical field is bulkDumpJobId which BulkLoad
-					// uses to locate the data. TODO: Fix. The byte counts are informational for status display.
-					SnapshotMetadata metadata =
-					    SnapshotMetadata::bulkDump(bulkDumpJob.getJobId().toString(), snapshotVersion, 0, 0);
+					// Storage servers choose a read version for each SST batch independently.
+					auto batches =
+					    co_await BackupContainerFileSystem::readBulkDumpRanges(bc, bulkDumpJob.getJobId().toString());
+					if (batches.front().range.begin != backupRanges.front().begin ||
+					    batches.back().range.end != backupRanges.front().end) {
+						throw backup_error();
+					}
+					auto bounds = std::minmax_element(batches.begin(), batches.end(), [](const auto& a, const auto& b) {
+						return a.version < b.version;
+					});
+					SnapshotMetadata metadata = SnapshotMetadata::bulkDump(
+					    bulkDumpJob.getJobId().toString(), bounds.first->version, bounds.second->version, 0);
+					Params.snapshotVersion().set(task, metadata.endVersion);
 
 					// Write the snapshot file - empty file list since BulkDump uses job manifests, not range files
 					co_await bc->writeKeyspaceSnapshotFile({}, // No individual range files for BulkDump
 					                                       beginEndKeys,
-					                                       0, // See comment above about totalBytes
+					                                       0, // BulkDump descriptors do not list individual SST sizes.
 					                                       IncludeKeyRangeMap::False,
 					                                       metadata);
 
 					TraceEvent("BulkDumpTaskWroteSnapshot")
 					    .detail("BackupUID", config.getUid())
 					    .detail("BulkDumpJobId", bulkDumpJob.getJobId())
-					    .detail("SnapshotVersion", snapshotVersion)
+					    .detail("BeginVersion", metadata.beginVersion)
+					    .detail("EndVersion", metadata.endVersion)
 					    .detail("RangeCount", backupRanges.size());
 				}
 
@@ -4118,6 +4184,9 @@ struct BulkDumpTaskFunc : BackupTaskFuncBase {
 					co_await setBulkDumpMode(cx, originalBulkDumpMode);
 				}
 			} catch (Error& e2) {
+				if (e2.code() == error_code_actor_cancelled) {
+					throw;
+				}
 				TraceEvent(SevWarn, "BulkDumpTaskRestoreModeError").error(e2);
 			}
 			throw savedError;
@@ -4219,7 +4288,7 @@ struct StartFullBackupTaskFunc : BackupTaskFuncBase {
 	                             Reference<Task> task) {
 		co_await checkTaskVersion(cx, task, StartFullBackupTaskFunc::name, StartFullBackupTaskFunc::version);
 
-		Reference<ReadYourWritesTransaction> tr(new ReadYourWritesTransaction(cx));
+		auto tr = makeReference<ReadYourWritesTransaction>(cx);
 		BackupConfig config(task);
 		Future<Optional<MutationLogType>> mutationLogType;
 		while (true) {
@@ -4241,11 +4310,42 @@ struct StartFullBackupTaskFunc : BackupTaskFuncBase {
 			if (mutationLogType.get().get() == MutationLogType::PARTITIONED_LOG) {
 				co_await enableBackupWorker(cx);
 			} else if (mutationLogType.get().get() == MutationLogType::RANGE_PARTITIONED_LOG) {
-				co_await enableRangeBackupWorker(cx);
+				co_await enableRangePartitionedBackupWorker(cx);
 			}
 		}
 
-		// Get start version after backup worker are enabled
+		// Wait for backupPartitionListKey to appear before reading the backup's start version. Not strictly
+		// required for restore correctness (restore uses snapshotBeginVersion, which is set later in _finish
+		// via initNewSnapshot; by then workers are up via backupStartedKey/allWorkerStarted coordination, so
+		// snapshotBeginVersion >= PartitionMap version). But this keeps Params.beginVersion in backupStartedKey
+		// honest about when workers actually start capturing mutations.
+		if (mutationLogType.get().present() && mutationLogType.get().get() == MutationLogType::RANGE_PARTITIONED_LOG) {
+			while (true) {
+				Error err;
+				Future<Void> watchFuture;
+				try {
+					tr->reset();
+					tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+					tr->setOption(FDBTransactionOptions::LOCK_AWARE);
+
+					Optional<Value> partitionList = co_await tr->get(backupPartitionListKey);
+					if (partitionList.present()) {
+						break;
+					}
+
+					tr->set(backupPartitionRequiredKey, backupPartitionRequiredValue(1));
+					watchFuture = tr->watch(backupPartitionListKey);
+					co_await tr->commit();
+					co_await watchFuture;
+				} catch (Error& e) {
+					err = e;
+				}
+				co_await tr->onError(err);
+			}
+		}
+
+		// Get a start version to pass as backup's start version in UID of backup in backupStartedKey after backup
+		// workers are enabled.
 		while (true) {
 			Error err;
 			try {
@@ -4263,7 +4363,37 @@ struct StartFullBackupTaskFunc : BackupTaskFuncBase {
 			co_await tr->onError(err);
 		}
 
-		// Set the "backupStartedKey" and wait for all backup worker started
+		// Coordinate between BackupAgent and BackupWorkers using two paired keys, so neither gets stuck if a watch is
+		// silently lost.
+		//
+		//   - backupStartedKey: BackupAgent writes the new UID; BackupWorkers watch this key. Tells workers a new
+		//   backup exists.
+		//   - BackupConfig(uid).allWorkerStarted: workers set this once they've all registered the backup; BackupAgent
+		//   watches it. Tells BackupAgent it's safe to snapshot.
+		//
+		// Why both are needed: each side needs to know the other has acted before proceeding. If only one key existed,
+		// a lost watch on EITHER side would leave one party stuck — BackupAgent snapshotting too early (worker hasn't
+		// registered yet -> gap, backup not restorable) or BackupAgent never snapshotting (worker registered but
+		// BackupAgent has no signal). With both keys, each side has a separate signal it can poll/retry, so a lost
+		// watch only delays progress, never breaks it.
+		//
+		// Watch-loss recovery:
+		//   (1) Worker misses its watch on backupStartedKey:
+		//       Workers never register the backup, so allWorkerStarted is never set.
+		//       BackupAgent's task times out, gets reassigned, re-reads backupStartedKey, keeps
+		//       the original version and waits again.
+		//
+		//   (2) BackupAgent misses its watch on allWorkerStarted:
+		//       Workers already set the key, but BackupAgent stays parked. Task times out and
+		//       retries; the new exec finds allWorkerStarted already true, skips the watch, and
+		//       the snapshot reads at the cluster's current version when it actually runs.
+		//
+		// beginVersion (stored in backupStartedKey) stays the same across retries — it's a
+		// logical marker, not where the snapshot reads. The snapshot task does its own
+		// getReadVersion() when it runs, so the actual snapshot version moves forward across
+		// retries. Restorability depends on the snapshot version: by the time the snapshot
+		// runs, workers have already registered the backup and their mutation logs cover the
+		// snapshot's range, so the backup is restorable.
 		tr->reset();
 		while (true) {
 			Future<Void> watchFuture;
@@ -4279,13 +4409,15 @@ struct StartFullBackupTaskFunc : BackupTaskFuncBase {
 				co_await (success(started) && success(taskStarted) && success(mutationLogType));
 
 				if (!mutationLogType.get().present() || mutationLogType.get().get() == MutationLogType::DEFAULT) {
-					co_return; // Skip if not using partitioned logs
+					co_return; // Skip if not using partitioned or range partitioned logs
 				}
 
 				std::vector<std::pair<UID, Version>> ids;
 				if (started.get().present()) {
 					ids = decodeBackupStartedValue(started.get().get());
 				}
+
+				// Add this backup's UID and start version to backupStartedKey.
 				const UID uid = config.getUid();
 				auto it = std::find_if(
 				    ids.begin(), ids.end(), [uid](const std::pair<UID, Version>& p) { return p.first == uid; });
@@ -4294,7 +4426,6 @@ struct StartFullBackupTaskFunc : BackupTaskFuncBase {
 				} else {
 					Params.beginVersion().set(task, it->second);
 				}
-
 				tr->set(backupStartedKey, encodeBackupStartedValue(ids));
 
 				// The task may be restarted. Set the watch if started key has NOT been set.
@@ -4473,97 +4604,45 @@ struct BulkLoadRestoreTaskFunc : RestoreTaskFuncBase {
 		{
 			Error savedError;
 			try {
-				// Open backup container for metadata access
-				Reference<IBackupContainer> bcRef = IBackupContainer::openContainer(backupUrl, {}, {}, 0);
-
 				// Get restore ranges using a transaction
-				Reference<ReadYourWritesTransaction> tr(new ReadYourWritesTransaction(cx));
+				auto tr = makeReference<ReadYourWritesTransaction>(cx);
 				tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
 				tr->setOption(FDBTransactionOptions::LOCK_AWARE);
+
+				// Take the container from the restore config rather than reopening it from the bare URL:
+				// the config's codec round-trips the proxy, encryption key file and block size the caller
+				// supplied, and reopening dropped all three. Losing the proxy made a proxied container
+				// unreadable here, and the resulting abort blamed the backup for having no bulkdump data.
+				Reference<IBackupContainer> bcRef = co_await restore.sourceContainer().getOrThrow(tr);
+
 				std::vector<KeyRange> restoreRanges = co_await restore.getRestoreRangesOrDefault(tr);
 
-				// If bulkDumpJobId is empty, read it from the snapshot file metadata
 				if (bulkDumpJobId.empty()) {
-					// Use the backup container we already opened to find the snapshot file for our restore version
-					auto* bcfsPtr = dynamic_cast<BackupContainerFileSystem*>(bcRef.getPtr());
-					if (bcfsPtr != nullptr) {
-						Reference<BackupContainerFileSystem> bcfs =
-						    Reference<BackupContainerFileSystem>::addRef(bcfsPtr);
-						std::vector<KeyspaceSnapshotFile> snapshots = co_await bcfs->listKeyspaceSnapshots();
-						int snapIdx = snapshots.size() - 1;
-						while (snapIdx >= 0 && bulkDumpJobId.empty()) {
-							// For BulkDump snapshots: beginVersion == endVersion == snapshotVersion
-							// Accept any snapshot that is at or before our restore version
-							if (snapshots[snapIdx].endVersion <= restoreVersion) {
-								// Read the snapshot file to get bulkDumpJobId
-								std::string snapFileName = snapshots[snapIdx].fileName;
-								Reference<IAsyncFile> snapFile = co_await bcfs->readFile(snapFileName);
-								int64_t snapSize = co_await snapFile->size();
-								Standalone<StringRef> snapBuf = makeString(snapSize);
-								int bytesRead = co_await snapFile->read(mutateString(snapBuf), snapSize, 0);
-								if (bytesRead == snapSize) {
-									json_spirit::mValue json;
-									if (json_spirit::read_string(snapBuf.toString(), json)) {
-										JSONDoc doc(json);
-										std::string jobId;
-										if (doc.tryGet("bulkDumpJobId", jobId) && !jobId.empty()) {
-											bulkDumpJobId = jobId;
-											TraceEvent("BulkLoadRestoreFoundJobId")
-											    .detail("RestoreUID", restore.getUid())
-											    .detail("BulkDumpJobId", bulkDumpJobId)
-											    .detail("SnapshotFile", snapFileName);
-										}
-									}
-								}
-							}
-							snapIdx--;
-						}
-					}
+					// A restore dispatched before per-range versions were recorded cannot safely resume.
+					co_await abortBulkLoadRestore(
+					    cx, restore, "Restart the bulkload restore to initialize its SST versions");
+					throw restore_bulkload_failed();
 				}
-
-				// Create BulkLoad job from the BulkDump data
-				// BulkDump stores data under data/<container>/bulkdump_data/ subdirectory.
-				// DD appends the jobId via getBulkLoadJobRoot(jobRoot, jobId) when accessing files.
 				std::string jobRoot = getBackupDataPath(backupUrl, "bulkdump_data");
-				UID dumpJobUid;
-				if (!bulkDumpJobId.empty()) {
-					dumpJobUid = UID::fromString(bulkDumpJobId);
-				} else {
-					// No BulkDump job ID found - this is a permanent error for BulkLoad restore.
-					// Abort the restore immediately instead of retrying forever.
-					TraceEvent(SevError, "BulkLoadRestoreNoBulkDumpJobId")
-					    .detail("RestoreUID", restore.getUid())
-					    .detail("BackupUrl", backupUrl)
-					    .detail("Action", "Aborting restore - backup is not BulkLoad compatible");
-					co_await restore.logError(
-					    cx, restore_missing_data(), "BulkLoad restore failed: backup has no bulkdump data", nullptr);
-					// Abort the restore by setting state to ABORTED
-					Reference<ReadYourWritesTransaction> abortTr(new ReadYourWritesTransaction(cx));
-					abortTr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-					abortTr->setOption(FDBTransactionOptions::LOCK_AWARE);
-					restore.stateEnum().set(abortTr, ERestoreState::ABORTED);
-					co_await abortTr->commit();
-					throw restore_missing_data();
-				}
+				UID dumpJobUid = UID::fromString(bulkDumpJobId);
 
 				// Verify BulkDump dataset completeness before proceeding
 				bool datasetComplete = co_await verifyBulkDumpDatasetCompleteness(bcRef, bulkDumpJobId);
+				if (g_network->isSimulated() && CLIENT_KNOBS->BULKLOAD_RESTORE_SIM_INCOMPLETE_DATASET) {
+					datasetComplete = false;
+				}
 				if (!datasetComplete) {
 					// Dataset is incomplete - abort the restore permanently
-					TraceEvent(SevError, "BulkLoadRestoreDatasetIncomplete")
+					TraceEvent(SevWarnAlways, "BulkLoadRestoreDatasetIncomplete")
 					    .detail("RestoreUID", restore.getUid())
 					    .detail("BulkDumpJobId", bulkDumpJobId)
 					    .detail("BackupUrl", backupUrl)
 					    .detail("Action", "Aborting restore - bulkdump dataset is incomplete");
-					co_await restore.logError(
-					    cx, restore_missing_data(), "BulkLoad restore failed: bulkdump dataset incomplete", nullptr);
-					// Abort the restore by setting state to ABORTED
-					Reference<ReadYourWritesTransaction> abortTr(new ReadYourWritesTransaction(cx));
-					abortTr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-					abortTr->setOption(FDBTransactionOptions::LOCK_AWARE);
-					restore.stateEnum().set(abortTr, ERestoreState::ABORTED);
-					co_await abortTr->commit();
-					throw restore_missing_data();
+					co_await abortBulkLoadRestore(
+					    cx,
+					    restore,
+					    "BulkLoad restore failed: bulkdump dataset incomplete; retry with --mode rangefile");
+					throw restore_bulkload_failed();
 				}
 				TraceEvent("BulkLoadRestoreDatasetVerified")
 				    .detail("RestoreUID", restore.getUid())
@@ -4573,9 +4652,16 @@ struct BulkLoadRestoreTaskFunc : RestoreTaskFuncBase {
 				BulkLoadTransportMethod loadTransportMethod =
 				    isBlobstoreUrl(backupUrl) ? BulkLoadTransportMethod::BLOBSTORE : BulkLoadTransportMethod::CP;
 
-				// BulkLoad range must match the BulkDump range (normalKeys)
-				// The actual restore ranges will be applied via mutation log replay
-				BulkLoadJobState bulkLoadJob = createBulkLoadJob(dumpJobUid, normalKeys, jobRoot, loadTransportMethod);
+				// submitRestore rejects a multi-range bulkload, so range 0 is the caller's whole request.
+				//
+				// TODO(BulkLoad): reject a restore range the backup never covered. Until the ranges were
+				// plumbed through, dump and load were both normalKeys, so an out-of-range request could not
+				// arise; now it submits a job over a range with no manifests and loads nothing rather than
+				// failing. The dump's actual coverage is the "ranges" array of the keyspace snapshot
+				// (written at BackupContainerFileSystem.cpp:236-243), i.e. the same JSONDoc parsed above for
+				// bulkDumpJobId, so the containment check needs no extra read.
+				BulkLoadJobState bulkLoadJob =
+				    createBulkLoadJob(dumpJobUid, restoreRanges[0], jobRoot, loadTransportMethod);
 
 				TraceEvent("BulkLoadRestoreJobCreated")
 				    .detail("RestoreUID", restore.getUid())
@@ -4589,8 +4675,16 @@ struct BulkLoadRestoreTaskFunc : RestoreTaskFuncBase {
 				    .detail("RestoreUID", restore.getUid())
 				    .detail("Owner", "BulkLoad");
 
-				// Note: BulkLoad configuration validation (shard_encode_location_metadata, enable_read_lock_on_range)
-				// is performed by the BulkLoad system on the server side when the job is submitted.
+				// TODO(BulkLoad): no precondition validation happens here today.
+				// submitBulkLoadJob() does not check that the cluster has
+				// shard_encode_location_metadata=1 and enable_read_lock_on_range=1, nor
+				// that the storage engine supports SST ingestion. If those preconditions
+				// are not met, setBulkLoadMode + submitBulkLoadJob both succeed but the
+				// Data Distributor never dispatches any tasks, leaving the restore in
+				// "State: running, Tasks: 0/0" indefinitely. Validation needs to live
+				// somewhere with real cluster-side knob visibility (DD or a commit proxy);
+				// it cannot be done from fdbclient because SERVER_KNOBS here are this
+				// process's local defaults, not the running cluster's actual config.
 
 				// Read the original BulkLoad mode from config (saved by StartFullRestoreTaskFunc before task creation).
 				// This is persisted in the database so we can restore the correct mode even after a crash.
@@ -4604,8 +4698,32 @@ struct BulkLoadRestoreTaskFunc : RestoreTaskFuncBase {
 				    .detail("RestoreUID", restore.getUid())
 				    .detail("BulkLoadJobId", bulkLoadJob.getJobId());
 
+				// Recorded before the submit so an abort landing mid-submit still finds the job to cancel.
+				co_await runRYWTransaction(cx, [&](Reference<ReadYourWritesTransaction> markerTr) -> Future<Void> {
+					markerTr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+					markerTr->setOption(FDBTransactionOptions::LOCK_AWARE);
+					restore.bulkLoadJobSubmitted().set(markerTr, true);
+					return Void();
+				});
+
 				// Submit BulkLoad job (must be lockAware since DB is locked during restore)
-				co_await submitBulkLoadJob(cx, bulkLoadJob, true /* lockAware */);
+				bool underBackup = false;
+				try {
+					co_await submitBulkLoadJob(cx, bulkLoadJob, true /* lockAware */);
+				} catch (Error& e) {
+					if (e.code() != error_code_bulkload_range_under_backup) {
+						throw;
+					}
+					underBackup = true;
+				}
+				if (underBackup) {
+					// A retry fails the same way while the backup runs, and the restore holds the database lock.
+					co_await abortBulkLoadRestore(
+					    cx,
+					    restore,
+					    "A backup or DR covers the restore range; stop it, or restore with --mode rangefile");
+					throw restore_bulkload_failed();
+				}
 
 				TraceEvent("BulkLoadRestoreJobSubmitted")
 				    .detail("RestoreUID", restore.getUid())
@@ -4629,7 +4747,8 @@ struct BulkLoadRestoreTaskFunc : RestoreTaskFuncBase {
 					TraceEvent(SevWarn, "BulkLoadRestoreTimeout")
 					    .detail("RestoreUID", restore.getUid())
 					    .detail("BulkLoadJobId", bulkLoadJob.getJobId())
-					    .detail("TimeoutDuration", CLIENT_KNOBS->BULKLOAD_JOB_TIMEOUT);
+					    .detail("TimeoutDuration", CLIENT_KNOBS->BULKLOAD_JOB_TIMEOUT)
+					    .detail("Reason", "BulkLoad restore made no progress within the timeout");
 					// Restore original BulkLoad mode before throwing
 					if (originalBulkLoadMode != 1) {
 						co_await setBulkLoadMode(cx, originalBulkLoadMode);
@@ -4663,6 +4782,9 @@ struct BulkLoadRestoreTaskFunc : RestoreTaskFuncBase {
 					co_await setBulkLoadMode(cx, originalBulkLoadMode);
 				}
 			} catch (Error& e2) {
+				if (e2.code() == error_code_actor_cancelled) {
+					throw;
+				}
 				TraceEvent(SevWarn, "BulkLoadRestoreRestoreModeError").error(e2);
 			}
 			throw savedError;
@@ -4689,18 +4811,6 @@ struct BulkLoadRestoreTaskFunc : RestoreTaskFuncBase {
 			restore.fileBlocksFinished().set(tr, totalBlocks);
 		}
 
-		// Set firstConsistentVersion if not already set
-		// For BulkLoad restore, this is the snapshot version from the BulkDump
-		Version firstConsistentVer =
-		    co_await restore.firstConsistentVersion().getD(tr, Snapshot::False, invalidVersion);
-		if (firstConsistentVer == invalidVersion) {
-			// Get the restore version as the first consistent version
-			Version restoreVer = co_await restore.restoreVersion().getD(tr, Snapshot::False, invalidVersion);
-			if (restoreVer != invalidVersion) {
-				restore.firstConsistentVersion().set(tr, restoreVer);
-			}
-		}
-
 		TraceEvent("BulkLoadRestoreTaskFinished")
 		    .detail("RestoreUID", restore.getUid())
 		    .detail("TotalBlocks", totalBlocks)
@@ -4721,7 +4831,7 @@ struct BulkLoadRestoreTaskFunc : RestoreTaskFuncBase {
 	                           TaskCompletionKey completionKey,
 	                           Reference<TaskFuture> waitFor = Reference<TaskFuture>()) {
 		Key doneKey = co_await completionKey.get(tr, taskBucket);
-		Reference<Task> task(new Task(BulkLoadRestoreTaskFunc::name, BulkLoadRestoreTaskFunc::version, doneKey));
+		auto task = makeReference<Task>(BulkLoadRestoreTaskFunc::name, BulkLoadRestoreTaskFunc::version, doneKey);
 
 		// Set task parameters
 		Params.restoreVersion().set(task, restoreVersion);
@@ -4783,7 +4893,7 @@ struct RestoreCompleteTaskFunc : RestoreTaskFuncBase {
 	                           TaskCompletionKey completionKey,
 	                           Reference<TaskFuture> waitFor = Reference<TaskFuture>()) {
 		Key doneKey = co_await completionKey.get(tr, taskBucket);
-		Reference<Task> task(new Task(RestoreCompleteTaskFunc::name, RestoreCompleteTaskFunc::version, doneKey));
+		auto task = makeReference<Task>(RestoreCompleteTaskFunc::name, RestoreCompleteTaskFunc::version, doneKey);
 
 		// Get restore config from parent task and bind it to new task
 		co_await RestoreConfig(parentTask).toTask(tr, task);
@@ -4831,6 +4941,52 @@ struct RestoreFileTaskFuncBase : RestoreTaskFuncBase {
 	}
 };
 
+// Optional observer for the deterministic writer recovery simulation. The size limit applies only to
+// writer transactions, so task setup and unrelated cluster activity retain their normal limits.
+struct RestoreWriterTestState {
+	int rejections = 0;
+	int commits = 0;
+	int committedRecords = 0;
+	int lastRejectedLimit = 0;
+	int lastCommittedLimit = 0;
+	std::vector<int> batchLimits;
+	std::vector<int> batchCommits;
+
+	void beginBatch(int limit) {
+		if (lastCommittedLimit) {
+			ASSERT_EQ(limit, lastCommittedLimit);
+		}
+		batchLimits.push_back(limit);
+		batchCommits.push_back(0);
+	}
+
+	Future<Void> commit(Reference<ReadYourWritesTransaction> tr, int limit, int records) {
+		ASSERT(g_network->isSimulated());
+		int64_t sizeLimit = 4096;
+		tr->setOption(FDBTransactionOptions::SIZE_LIMIT, StringRef((uint8_t*)&sizeLimit, sizeof(sizeLimit)));
+		try {
+			co_await tr->commit();
+		} catch (Error& e) {
+			if (e.code() == error_code_transaction_too_large) {
+				++rejections;
+				lastRejectedLimit = limit;
+			}
+			throw;
+		}
+		ASSERT_GT(rejections, 0);
+		ASSERT_LT(limit, lastRejectedLimit);
+		if (lastCommittedLimit) {
+			ASSERT_LE(limit, lastCommittedLimit);
+		}
+		lastCommittedLimit = limit;
+		++commits;
+		committedRecords += records;
+		if (!batchCommits.empty()) {
+			++batchCommits.back();
+		}
+	}
+};
+
 struct RestoreRangeTaskFunc : RestoreFileTaskFuncBase {
 	static struct : InputParams {
 		// The range of data that the (possibly empty) data represented, which is set if it intersects the target
@@ -4860,7 +5016,8 @@ struct RestoreRangeTaskFunc : RestoreFileTaskFuncBase {
 	static Future<Void> _execute(Database cx,
 	                             Reference<TaskBucket> taskBucket,
 	                             Reference<FutureBucket> futureBucket,
-	                             Reference<Task> task) {
+	                             Reference<Task> task,
+	                             RestoreWriterTestState* test = nullptr) {
 		RestoreConfig restore(task);
 
 		RestoreFile rangeFile = Params.inputFile().get(task);
@@ -4876,7 +5033,7 @@ struct RestoreRangeTaskFunc : RestoreFileTaskFuncBase {
 		    .detail("ReadOffset", readOffset)
 		    .detail("ReadLen", readLen);
 
-		Reference<ReadYourWritesTransaction> tr(new ReadYourWritesTransaction(cx));
+		auto tr = makeReference<ReadYourWritesTransaction>(cx);
 		Future<Reference<IBackupContainer>> bc;
 		Future<std::vector<KeyRange>> restoreRanges;
 		Future<Key> addPrefix;
@@ -4918,8 +5075,6 @@ struct RestoreRangeTaskFunc : RestoreFileTaskFuncBase {
 			}
 			throw;
 		}
-		Arena arena;
-		DatabaseConfiguration config = co_await getDatabaseConfiguration(cx);
 
 		// First and last key are the range for this file
 		KeyRange fileRange;
@@ -4967,8 +5122,8 @@ struct RestoreRangeTaskFunc : RestoreFileTaskFuncBase {
 
 			int start = 0;
 			int end = data.size();
-			int dataSizeLimit =
-			    BUGGIFY ? deterministicRandom()->randomInt(256 * 1024, 10e6) : CLIENT_KNOBS->RESTORE_WRITE_TX_SIZE;
+			int dataSizeLimit = !test && buggify() ? deterministicRandom()->randomInt(256 * 1024, 10e6)
+			                                       : CLIENT_KNOBS->RESTORE_WRITE_TX_SIZE;
 
 			tr->reset();
 			while (true) {
@@ -4976,6 +5131,11 @@ struct RestoreRangeTaskFunc : RestoreFileTaskFuncBase {
 				try {
 					tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
 					tr->setOption(FDBTransactionOptions::LOCK_AWARE);
+					// With RYW the clear below is split into one clear per gap between the sets, doubling the
+					// storage mutations. Without it the clear stays one mutation, applied before the sets.
+					if (CLIENT_KNOBS->RESTORE_RANGE_DISABLE_RYW) {
+						tr->setOption(FDBTransactionOptions::READ_YOUR_WRITES_DISABLE);
+					}
 
 					int i = start;
 					int txBytes = 0;
@@ -4996,7 +5156,21 @@ struct RestoreRangeTaskFunc : RestoreFileTaskFuncBase {
 					                 : data[start].key.removePrefix(removePrefix.get()).withPrefix(addPrefix.get()),
 					    (iend == end) ? fileRange.end
 					                  : data[iend].key.removePrefix(removePrefix.get()).withPrefix(addPrefix.get()));
-					tr->clear(trRange);
+					// A clear in the same transaction as the sets makes the storage server split it around every
+					// set. A span with no keys has nothing to remove, so skip the clear; a span that has keys (a
+					// re-applied block, the validation prefix, an overlapping file) is cleared as before. The read is
+					// not a snapshot read, and the span stays in the write conflict set either way, so two
+					// transactions cannot both see an overlapping span empty and both skip the clear.
+					bool clearSpan = true;
+					if (CLIENT_KNOBS->RESTORE_RANGE_READ_BEFORE_CLEAR) {
+						RangeResult existing = co_await tr->getRange(trRange, 1);
+						clearSpan = !existing.empty();
+					}
+					if (clearSpan) {
+						tr->clear(trRange);
+					} else {
+						tr->addWriteConflictRange(trRange);
+					}
 
 					for (; i < iend; ++i) {
 						tr->setOption(FDBTransactionOptions::NEXT_WRITE_NO_WRITE_CONFLICT_RANGE);
@@ -5013,7 +5187,7 @@ struct RestoreRangeTaskFunc : RestoreFileTaskFuncBase {
 
 					co_await checkLock;
 
-					co_await tr->commit();
+					co_await (test ? test->commit(tr, dataSizeLimit, i - start) : tr->commit());
 
 					TraceEvent("FileRestoreCommittedRange")
 					    .suppressFor(60)
@@ -5042,14 +5216,16 @@ struct RestoreRangeTaskFunc : RestoreFileTaskFuncBase {
 				} catch (Error& e) {
 					err = e;
 				}
-				if (err.code() == error_code_transaction_too_large)
+				if (err.code() == error_code_transaction_too_large && dataSizeLimit > 1) {
 					dataSizeLimit /= 2;
-				else
+					tr->reset();
+				} else {
 					co_await tr->onError(err);
+				}
 			}
 		}
 		if (!originalFileRanges.empty()) {
-			if (BUGGIFY && restoreRanges.get().size() == 1) {
+			if (buggify() && restoreRanges.get().size() == 1) {
 				Params.originalFileRange().set(task, originalFileRanges[0]);
 			} else {
 				Params.originalFileRanges().set(task, originalFileRanges);
@@ -5089,7 +5265,7 @@ struct RestoreRangeTaskFunc : RestoreFileTaskFuncBase {
 	                           TaskCompletionKey completionKey,
 	                           Reference<TaskFuture> waitFor = Reference<TaskFuture>()) {
 		Key doneKey = co_await completionKey.get(tr, taskBucket);
-		Reference<Task> task(new Task(RestoreRangeTaskFunc::name, RestoreRangeTaskFunc::version, doneKey));
+		auto task = makeReference<Task>(RestoreRangeTaskFunc::name, RestoreRangeTaskFunc::version, doneKey);
 
 		// Create a restore config from the current task and bind it to the new task.
 		co_await RestoreConfig(parentTask).toTask(tr, task);
@@ -5198,6 +5374,10 @@ void AccumulatedMutations::addChunk(int chunkNumber, const KeyValueRef& kv) {
 }
 
 bool AccumulatedMutations::isComplete() const {
+	return getCompleteMutations().present();
+}
+
+Optional<StringRef> AccumulatedMutations::getCompleteMutations() const {
 	if (lastChunkNumber >= 0) {
 		StringRefReader reader(serializedMutations, restore_corrupted_data());
 
@@ -5207,10 +5387,12 @@ bool AccumulatedMutations::isComplete() const {
 		}
 
 		uint32_t vLen = reader.consume<uint32_t>();
-		return vLen == reader.remainder().size();
+		if (vLen == reader.remainder().size()) {
+			return StringRef(serializedMutations);
+		}
 	}
 
-	return false;
+	return {};
 }
 
 // Returns true if a complete chunk contains any MutationRefs which intersect with any
@@ -5278,7 +5460,8 @@ std::vector<KeyValueRef> filterLogMutationKVPairs(VectorRef<KeyValueRef> data, c
 
 		// If the mutations are incomplete or match one of the ranges, include in results.
 		if (!m.isComplete() || m.matchesAnyRange(filters)) {
-			output.insert(output.end(), m.kvs.begin(), m.kvs.end());
+			const auto& chunks = m.getChunks();
+			output.insert(output.end(), chunks.begin(), chunks.end());
 		}
 	}
 
@@ -5295,7 +5478,8 @@ struct RestoreLogDataTaskFunc : RestoreFileTaskFuncBase {
 	static Future<Void> _execute(Database cx,
 	                             Reference<TaskBucket> taskBucket,
 	                             Reference<FutureBucket> futureBucket,
-	                             Reference<Task> task) {
+	                             Reference<Task> task,
+	                             RestoreWriterTestState* test = nullptr) {
 		RestoreConfig restore(task);
 
 		RestoreFile logFile = Params.inputFile().get(task);
@@ -5312,7 +5496,7 @@ struct RestoreLogDataTaskFunc : RestoreFileTaskFuncBase {
 		    .detail("ReadOffset", readOffset)
 		    .detail("ReadLen", readLen);
 
-		Reference<ReadYourWritesTransaction> tr(new ReadYourWritesTransaction(cx));
+		auto tr = makeReference<ReadYourWritesTransaction>(cx);
 		Reference<IBackupContainer> bc;
 		std::vector<KeyRange> ranges;
 
@@ -5349,8 +5533,8 @@ struct RestoreLogDataTaskFunc : RestoreFileTaskFuncBase {
 
 		int start = 0;
 		int end = dataFiltered.size();
-		int dataSizeLimit =
-		    BUGGIFY ? deterministicRandom()->randomInt(256 * 1024, 10e6) : CLIENT_KNOBS->RESTORE_WRITE_TX_SIZE;
+		int dataSizeLimit = !test && buggify() ? deterministicRandom()->randomInt(256 * 1024, 10e6)
+		                                       : CLIENT_KNOBS->RESTORE_WRITE_TX_SIZE;
 
 		tr->reset();
 		while (true) {
@@ -5379,7 +5563,7 @@ struct RestoreLogDataTaskFunc : RestoreFileTaskFuncBase {
 				// Add to bytes written count
 				restore.bytesWritten().atomicOp(tr, txBytes, MutationRef::Type::AddValue);
 
-				co_await tr->commit();
+				co_await (test ? test->commit(tr, dataSizeLimit, i - start) : tr->commit());
 
 				TraceEvent("FileRestoreCommittedLog")
 				    .suppressFor(60)
@@ -5404,10 +5588,12 @@ struct RestoreLogDataTaskFunc : RestoreFileTaskFuncBase {
 			} catch (Error& e) {
 				err = e;
 			}
-			if (err.code() == error_code_transaction_too_large)
+			if (err.code() == error_code_transaction_too_large && dataSizeLimit > 1) {
 				dataSizeLimit /= 2;
-			else
+				tr->reset();
+			} else {
 				co_await tr->onError(err);
+			}
 		}
 	}
 
@@ -5435,7 +5621,7 @@ struct RestoreLogDataTaskFunc : RestoreFileTaskFuncBase {
 	                           TaskCompletionKey completionKey,
 	                           Reference<TaskFuture> waitFor = Reference<TaskFuture>()) {
 		Key doneKey = co_await completionKey.get(tr, taskBucket);
-		Reference<Task> task(new Task(RestoreLogDataTaskFunc::name, RestoreLogDataTaskFunc::version, doneKey));
+		auto task = makeReference<Task>(RestoreLogDataTaskFunc::name, RestoreLogDataTaskFunc::version, doneKey);
 
 		// Create a restore config from the current task and bind it to the new task.
 		// RestoreConfig(parentTask) creates prefix of : fileRestorePrefixRange.begin/uid->config/[uid]
@@ -5659,22 +5845,26 @@ struct RestoreLogDataPartitionedTaskFunc : RestoreFileTaskFuncBase {
 	}
 
 	// Writes backup mutations to the database
-	static Future<Void> writeMutations(Database cx,
-	                                   std::vector<Standalone<VectorRef<KeyValueRef>>> mutations,
-	                                   Key mutationLogPrefix,
-	                                   Reference<Task> task,
-	                                   Reference<TaskBucket> taskBucket) {
-		Reference<ReadYourWritesTransaction> tr(new ReadYourWritesTransaction(cx));
+	static Future<int> writeMutations(Database cx,
+	                                  std::vector<Standalone<VectorRef<KeyValueRef>>> mutations,
+	                                  Key mutationLogPrefix,
+	                                  Reference<Task> task,
+	                                  Reference<TaskBucket> taskBucket,
+	                                  int txBytesLimit,
+	                                  RestoreWriterTestState* test = nullptr) {
+		auto tr = makeReference<ReadYourWritesTransaction>(cx);
 		Standalone<VectorRef<KeyValueRef>> oldFormatMutations;
 		int mutationIndex = 0;
 		int mutationCount = 0;
 		int txBytes = 0;
-		int txBytesLimit = CLIENT_KNOBS->RESTORE_WRITE_TX_SIZE;
 
 		for (const auto& data : mutations) {
 			oldFormatMutations.append(oldFormatMutations.arena(), data.begin(), data.size());
 		}
 		int totalMutation = oldFormatMutations.size();
+		if (test && totalMutation > 0) {
+			test->beginBatch(txBytesLimit);
+		}
 
 		// multiple transactions are needed, so this has to be in a _execute method rather than
 		// a _finish method
@@ -5701,7 +5891,7 @@ struct RestoreLogDataPartitionedTaskFunc : RestoreFileTaskFuncBase {
 					++mutationCount;
 				}
 				co_await taskBucket->keepRunning(tr, task);
-				co_await tr->commit();
+				co_await (test ? test->commit(tr, txBytesLimit, mutationCount) : tr->commit());
 
 				int64_t oldBytes = Params.bytesWritten().get(task);
 				Params.bytesWritten().set(task, oldBytes + txBytes);
@@ -5711,23 +5901,26 @@ struct RestoreLogDataPartitionedTaskFunc : RestoreFileTaskFuncBase {
 				    .detail("TotalMutation", totalMutation)
 				    .detail("Bytes", txBytes);
 				mutationIndex += mutationCount; // update mutationIndex after the commit succeeds
+				tr->reset();
 				continue;
 			} catch (Error& e) {
 				err = e;
 			}
-			if (err.code() == error_code_transaction_too_large) {
+			if (err.code() == error_code_transaction_too_large && txBytesLimit > 1 && mutationCount > 1) {
 				txBytesLimit /= 2;
+				tr->reset();
 			} else {
 				co_await tr->onError(err);
 			}
 		}
-		co_return;
+		co_return txBytesLimit;
 	}
 
 	static Future<Void> _execute(Database cx,
 	                             Reference<TaskBucket> taskBucket,
 	                             Reference<FutureBucket> futureBucket,
-	                             Reference<Task> task) {
+	                             Reference<Task> task,
+	                             RestoreWriterTestState* test = nullptr) {
 		RestoreConfig restore(task);
 
 		int64_t maxTagID = Params.maxTagID().get(task);
@@ -5735,7 +5928,7 @@ struct RestoreLogDataPartitionedTaskFunc : RestoreFileTaskFuncBase {
 		Version begin = Params.beginVersion().get(task);
 		Version end = Params.endVersion().get(task);
 
-		Reference<ReadYourWritesTransaction> tr(new ReadYourWritesTransaction(cx));
+		auto tr = makeReference<ReadYourWritesTransaction>(cx);
 		Reference<IBackupContainer> bc;
 		std::vector<KeyRange> ranges; // this is the actual KV, not version
 		while (true) {
@@ -5805,6 +5998,7 @@ struct RestoreLogDataPartitionedTaskFunc : RestoreFileTaskFuncBase {
 		Future<Void> reader = readLogData(mutationStream, iterators, begin, end);
 
 		std::vector<Standalone<VectorRef<KeyValueRef>>> mutations;
+		int txBytesLimit = std::max(1, CLIENT_KNOBS->RESTORE_WRITE_TX_SIZE);
 		int64_t totalBytes = 0;
 		Standalone<VectorRef<KeyValueRef>> oneVersionData;
 		while (true) {
@@ -5815,8 +6009,9 @@ struct RestoreLogDataPartitionedTaskFunc : RestoreFileTaskFuncBase {
 
 				// batching mutations from multiple versions together before writing to the database
 				int64_t bytes = oneVersionData.expectedSize();
-				if (totalBytes + bytes > CLIENT_KNOBS->RESTORE_WRITE_TX_SIZE) {
-					co_await writeMutations(cx, mutations, restore.mutationLogPrefix(), task, taskBucket);
+				if (totalBytes + bytes > txBytesLimit) {
+					txBytesLimit = co_await writeMutations(
+					    cx, mutations, restore.mutationLogPrefix(), task, taskBucket, txBytesLimit, test);
 					mutations.clear();
 					totalBytes = 0;
 				}
@@ -5828,7 +6023,8 @@ struct RestoreLogDataPartitionedTaskFunc : RestoreFileTaskFuncBase {
 			}
 			if (err.code() == error_code_end_of_stream) {
 				if (!mutations.empty()) {
-					co_await writeMutations(cx, mutations, restore.mutationLogPrefix(), task, taskBucket);
+					txBytesLimit = co_await writeMutations(
+					    cx, mutations, restore.mutationLogPrefix(), task, taskBucket, txBytesLimit, test);
 				}
 				break;
 			} else {
@@ -5876,8 +6072,8 @@ struct RestoreLogDataPartitionedTaskFunc : RestoreFileTaskFuncBase {
 	                           TaskCompletionKey completionKey,
 	                           Reference<TaskFuture> waitFor = Reference<TaskFuture>()) {
 		Key doneKey = co_await completionKey.get(tr, taskBucket);
-		Reference<Task> task(
-		    new Task(RestoreLogDataPartitionedTaskFunc::name, RestoreLogDataPartitionedTaskFunc::version, doneKey));
+		auto task = makeReference<Task>(
+		    RestoreLogDataPartitionedTaskFunc::name, RestoreLogDataPartitionedTaskFunc::version, doneKey);
 
 		// Create a restore config from the current task and bind it to the new task.
 		// RestoreConfig(parentTask) createsa prefix of : fileRestorePrefixRange.begin/uid->config/[uid]
@@ -5912,29 +6108,209 @@ struct RestoreLogDataPartitionedTaskFunc : RestoreFileTaskFuncBase {
 StringRef RestoreLogDataPartitionedTaskFunc::name = "restore_log_data_partitioned"_sr;
 REGISTER_TASKFUNC(RestoreLogDataPartitionedTaskFunc);
 
-// each task can be partitioned to smaller ranges because commit proxy would
-// only start to commit alog/ prefix mutations to original prefix when
-// the final version is set, but do it in a single task for now for simplicity
+// Runs the actual writers against a database, including the partitioned reader's batch handoff.
+Future<Void> testRestoreWriterRecovery(Database cx) {
+	ASSERT(g_network->isSimulated());
+	ASSERT_EQ(CLIENT_KNOBS->RESTORE_WRITE_TX_SIZE, 16384);
+	constexpr int recordCount = 96;
+	const int blockSize = CLIENT_KNOBS->BACKUP_LOGFILE_BLOCK_SIZE;
+	KeyRange dataRange = KeyRangeRef("restore-writer/"_sr, "restore-writer0"_sr);
+	for (int writer = 0; writer < 3; ++writer) {
+		RestoreConfig restore(deterministicRandom()->randomUniqueID());
+		Reference<IBackupContainer> bc = IBackupContainer::openContainer(
+		    "file://" + abspath("simfdb/restore-writer-" + restore.getUid().toString()), {}, {}, 0);
+		co_await bc->create();
+		Reference<IBackupFile> file;
+		StringRef taskName;
+		if (writer == 0) {
+			taskName = RestoreRangeTaskFunc::name;
+			file = co_await bc->writeRangeFile(1, 0, 1, blockSize);
+		} else if (writer == 1) {
+			taskName = RestoreLogDataTaskFunc::name;
+			file = co_await bc->writeLogFile(1, recordCount + 1, blockSize);
+		} else {
+			taskName = RestoreLogDataPartitionedTaskFunc::name;
+			file = co_await bc->writeTaggedLogFile(1, recordCount + 1, blockSize, 0, 1);
+			co_await file->append((uint8_t*)&PARTITIONED_MLOG_VERSION, sizeof(PARTITIONED_MLOG_VERSION));
+		}
+		fileBackup::RangeFileWriter rangeWriter(file, blockSize);
+		fileBackup::LogFileWriter logWriter(file, blockSize);
+		std::map<Key, Value> expected;
+		if (writer == 0) {
+			co_await rangeWriter.writeKey(dataRange.begin);
+		}
+		for (int i = 0; i < recordCount; ++i) {
+			Key key = StringRef(format("restore-writer/%04d", i));
+			Value value = StringRef(std::string(512, 'a' + i % 26));
+			if (writer == 0) {
+				co_await rangeWriter.writeKV(key, value);
+				expected[key] = value;
+			} else {
+				Standalone<VectorRef<VersionedMutation>> versionMutations;
+				VersionedMutation vm;
+				vm.version = i + 1;
+				vm.subsequence = 0;
+				vm.mutation = MutationRef(MutationRef::SetValue, key, value);
+				versionMutations.push_back_deep(versionMutations.arena(), vm);
+				auto oldFormat = generateOldFormatMutations(vm.version, { versionMutations });
+				ASSERT_EQ(oldFormat.size(), 1);
+				expected[oldFormat[0].key.withPrefix(restore.mutationLogPrefix())] = oldFormat[0].value;
+				if (writer == 1) {
+					co_await logWriter.writeKV(oldFormat[0].key, oldFormat[0].value);
+				} else {
+					BinaryWriter mutation(AssumeVersion(g_network->protocolVersion()));
+					mutation << vm.mutation;
+					BinaryWriter header(Unversioned());
+					header << bigEndian64(vm.version) << bigEndian32(vm.subsequence)
+					       << bigEndian32(mutation.getLength());
+					co_await file->append(header.getData(), header.getLength());
+					co_await file->append(mutation.getData(), mutation.getLength());
+				}
+			}
+		}
+		if (writer == 0) {
+			co_await rangeWriter.writeKey(dataRange.end);
+			co_await rangeWriter.finish();
+		}
+		co_await file->finish();
+		ASSERT_LT(file->size(), blockSize);
+		if (writer == 0) {
+			// A bare range file is not a complete backup; deletion requires a snapshot manifest or log.
+			std::vector<std::string> snapshotFiles{ file->getFileName() };
+			std::vector<std::pair<Key, Key>> snapshotRanges{ { dataRange.begin, dataRange.end } };
+			co_await bc->writeKeyspaceSnapshotFile(
+			    snapshotFiles, snapshotRanges, file->size(), IncludeKeyRangeMap::True);
+		}
+		RestoreFile input{ 1, file->getFileName(), writer == 0, blockSize, file->size(), recordCount + 1, 0, 1 };
+		auto task = makeReference<Task>(taskName, 1);
+		RestoreFileTaskFuncBase::InputParams::inputFile().set(task, input);
+		RestoreFileTaskFuncBase::InputParams::readOffset().set(task, 0);
+		RestoreFileTaskFuncBase::InputParams::readLen().set(task, file->size());
+		RestoreLogDataPartitionedTaskFunc::Params.logs().set(task, { input });
+		RestoreLogDataPartitionedTaskFunc::Params.maxTagID().set(task, 0);
+		RestoreLogDataPartitionedTaskFunc::Params.beginVersion().set(task, 1);
+		RestoreLogDataPartitionedTaskFunc::Params.endVersion().set(task, recordCount + 1);
+		RestoreLogDataPartitionedTaskFunc::Params.bytesWritten().set(task, 0);
+		KeyBackedTaskConfig::TaskParams.uid().set(task, restore.getUid());
+		Key taskPrefix = "writer-tasks/"_sr.withPrefix(restore.mutationLogPrefix());
+		auto taskBucket = makeReference<TaskBucket>(Subspace(taskPrefix), AccessSystemKeys::True);
+		co_await runRYWTransaction(cx, [&](Reference<ReadYourWritesTransaction> tr) {
+			tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+			restore.sourceContainer().set(tr, bc);
+			restore.restoreRange().set(tr, dataRange);
+			restore.bytesWritten().set(tr, 0);
+			taskBucket->addTask(
+			    tr, task, restore.sourceContainer().key, TupleCodec<Reference<IBackupContainer>>::pack(bc));
+			return Future<Void>(Void());
+		});
+		// An unknown commit result can leave the task leased; retry until its lease expires and it is requeued.
+		while (true) {
+			task = co_await taskBucket->getOne(cx);
+			if (task) {
+				break;
+			}
+			co_await delay(1.0);
+		}
+		RestoreWriterTestState test;
+		if (writer == 0) {
+			while (true) {
+				try {
+					co_await RestoreRangeTaskFunc::_execute(cx, taskBucket, {}, task, &test);
+					break;
+				} catch (Error& e) {
+					// The direct call bypasses TaskBucket's retry of transient errors injected by the range decoder.
+					// Only restart before writing, so retries cannot hide a writer failure or duplicate the counters.
+					if (test.commits != 0 ||
+					    (e.code() != error_code_http_request_failed && e.code() != error_code_connection_failed &&
+					     e.code() != error_code_timed_out && e.code() != error_code_lookup_failed)) {
+						throw;
+					}
+				}
+				co_await delay(1.0);
+			}
+		} else if (writer == 1) {
+			co_await RestoreLogDataTaskFunc::_execute(cx, taskBucket, {}, task, &test);
+		} else {
+			co_await RestoreLogDataPartitionedTaskFunc::_execute(cx, taskBucket, {}, task, &test);
+			ASSERT_GE(test.batchLimits.size(), 3);
+			ASSERT_EQ(test.batchLimits.front(), CLIENT_KNOBS->RESTORE_WRITE_TX_SIZE);
+			ASSERT_GT(test.batchCommits.front(), 1);
+			for (int i = 1; i < test.batchLimits.size(); ++i) {
+				ASSERT_EQ(test.batchLimits[i], test.lastCommittedLimit);
+				ASSERT_GT(test.batchCommits[i], 0);
+			}
+		}
+		ASSERT_GT(test.rejections, 0);
+		ASSERT_GT(test.commits, 1);
+		ASSERT_EQ(test.committedRecords, recordCount);
+		KeyRange outputRange = writer == 0 ? dataRange : prefixRange(restore.mutationLogPrefix());
+		co_await taskBucket->clear(cx);
+		RangeResult rows = co_await runRYWTransaction(cx, [&](Reference<ReadYourWritesTransaction> tr) {
+			tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+			return tr->getRange(outputRange, recordCount + 1);
+		});
+		ASSERT(!rows.more);
+		ASSERT_EQ(rows.size(), expected.size());
+		int i = 0;
+		for (const auto& [key, value] : expected) {
+			ASSERT_EQ(rows[i].key, key);
+			ASSERT_EQ(rows[i].value, value);
+			++i;
+		}
+		// A successful cleanup with an unknown commit result must not retry verification against deleted data.
+		co_await runRYWTransaction(cx, [&](Reference<ReadYourWritesTransaction> tr) -> Future<Void> {
+			tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+			tr->clear(outputRange);
+			restore.clear(tr);
+			return Void();
+		});
+		co_await bc->deleteContainer();
+		TraceEvent("RestoreWriterRecoveryTestPassed")
+		    .detail("Writer", writer)
+		    .detail("Rejections", test.rejections)
+		    .detail("Commits", test.commits)
+		    .detail("Batches", test.batchLimits.size())
+		    .detail("ReducedLimit", test.lastCommittedLimit);
+	}
+}
+
+// Dispatch each version batch across bounded transactions. Commit proxies apply the loaded mutations only after
+// all range and log tasks in the batch complete.
 struct RestoreDispatchPartitionedTaskFunc : RestoreTaskFuncBase {
 	static StringRef name;
-	static constexpr uint32_t version = 1;
+	// Version 2 adds a range-file cursor. Older agents must not run continuation tasks because they would
+	// dispatch the range files again from the beginning of the version batch.
+	static constexpr uint32_t version = 2;
 	StringRef getName() const override { return name; };
 
 	static struct {
 		static TaskParam<Version> beginVersion() { return __FUNCTION__sr; }
 		static TaskParam<Version> firstVersion() { return __FUNCTION__sr; }
 		static TaskParam<Version> endVersion() { return __FUNCTION__sr; }
+		// The version window stays fixed across dispatch transactions. This cursor identifies the next
+		// snapshot block within it; a version alone cannot distinguish files or blocks at the same version.
+		static TaskParam<Version> beginRangeVersion() { return __FUNCTION__sr; }
+		static TaskParam<std::string> beginRangeFile() { return __FUNCTION__sr; }
+		static TaskParam<int64_t> beginRangeBlock() { return __FUNCTION__sr; }
+		static TaskParam<int> dispatchTaskLimit() { return __FUNCTION__sr; }
 	} Params;
 
-	static Future<Void> _finish(Reference<ReadYourWritesTransaction> tr,
-	                            Reference<TaskBucket> taskBucket,
-	                            Reference<FutureBucket> futureBucket,
-	                            Reference<Task> task) {
+	static Future<Void> dispatch(Reference<ReadYourWritesTransaction> tr,
+	                             Reference<TaskBucket> taskBucket,
+	                             Reference<FutureBucket> futureBucket,
+	                             Reference<Task> task,
+	                             int taskBatchSize) {
 		RestoreConfig restore(task);
 
 		Version beginVersion = Params.beginVersion().get(task);
 		Version firstVersion = Params.firstVersion().get(task);
 		Version endVersion = Params.endVersion().get(task);
+		// Version 1 tasks have no cursor and start a new batch. A cursor marks a continuation which is joined
+		// to the existing batch future until all range-file blocks have been dispatched.
+		bool addingToExistingBatch = Params.beginRangeVersion().exists(task);
+		Version beginRangeVersion = Params.beginRangeVersion().getOrDefault(task, beginVersion);
+		std::string beginRangeFile = Params.beginRangeFile().getOrDefault(task);
+		int64_t beginRangeBlock = Params.beginRangeBlock().getOrDefault(task);
 		Reference<IBackupContainer> _bc = co_await restore.sourceContainer().getOrThrow(tr);
 		Reference<IBackupContainer> bc = getBackupContainerWithProxy(_bc);
 		Reference<TaskFuture> onDone = futureBucket->unpack(task->params[Task::reservedTaskParamKeyDone]);
@@ -5961,7 +6337,9 @@ struct RestoreDispatchPartitionedTaskFunc : RestoreTaskFuncBase {
 		// this is to guarantee commit proxy is catching up doing apply alog -> normal key
 		// with this  backupFile -> alog process
 		// If starting a new batch and the apply lag is too large then re-queue and wait
-		if (applyLag > (BUGGIFY ? 1 : CLIENT_KNOBS->CORE_VERSIONSPERSECOND * 300)) {
+		// This requeue path has no cursor or completion dependency. Continuations must preserve both,
+		// so apply backpressure only before starting a new version batch.
+		if (!addingToExistingBatch && applyLag > (buggify() ? 1 : CLIENT_KNOBS->CORE_VERSIONSPERSECOND * 300)) {
 			// Wait a small amount of time and then re-add this same task.
 			co_await delay(FLOW_KNOBS->PREVENT_FAST_SPIN_DELAY);
 			co_await RestoreDispatchPartitionedTaskFunc::addTask(
@@ -5977,27 +6355,10 @@ struct RestoreDispatchPartitionedTaskFunc : RestoreTaskFuncBase {
 			co_return;
 		}
 
-		// Get a batch of files.  We're targeting batchSize blocks(30k) being dispatched so query for batchSize(150)
-		// files (each of which is 0 or more blocks).
-		// lets say files have [10, 20), [20, 30) then if our range is [15, 25], we need to include both files,
-		// because [15, 20] is included in the first file, and [20, 25] is included in the second file
-		// say we have b and e
-		// as a result, the first file(inclusive): largest file whose begin <= b,
-		// the last file(exclusive): smallest file whose begin > e
-		// because of the encoding, version comes before the type of files(log or range),
-		// begin needs to start from the beginning --
-		// if we have a 3 files, (log,100,200), (range, 180), (log, 200, 300), then if we want to restore[190, 250]
-		// it would stop at (range, 180) and not looking at (log, 100, 200)
-		Optional<RestoreConfig::RestoreFile> beginLogInclude = Optional<RestoreConfig::RestoreFile>{};
-		// because of the encoding of RestoreFile, we use greaterThanOrEqual(end + 1) instead of greaterThan(end)
-		// because RestoreFile::pack has the version at the most significant position, and keyAfter(end) does not result
-		// in a end+1
-		Optional<RestoreConfig::RestoreFile> endLogExclude = co_await restore.logFileSet().seekGreaterOrEqual(
-		    tr, RestoreConfig::RestoreFile({ endVersion + 1, "", false }));
-		RestoreConfig::FileSetT::RangeResultType logFiles =
-		    co_await restore.logFileSet().getRange(tr, beginLogInclude, endLogExclude, fileLimit);
-		Optional<RestoreConfig::RestoreFile> beginRangeInclude = co_await restore.rangeFileSet().seekGreaterOrEqual(
-		    tr, RestoreConfig::RestoreFile({ beginVersion, "", true }));
+		// Use the saved cursor as an inclusive key even past the last file. A seek returning no entry
+		// would turn into an unbounded getRange start and redispatch files from the beginning.
+		Optional<RestoreConfig::RestoreFile> beginRangeInclude =
+		    Optional<RestoreConfig::RestoreFile>({ beginRangeVersion, beginRangeFile, true });
 		// greaterThanOrEqual(end + 1) instead of greaterThan(end)
 		// because RestoreFile::pack has the version at the most significant position, and keyAfter(end) does not result
 		// in a end+1
@@ -6005,30 +6366,24 @@ struct RestoreDispatchPartitionedTaskFunc : RestoreTaskFuncBase {
 		    tr, RestoreConfig::RestoreFile({ endVersion + 1, "", true }));
 		RestoreConfig::FileSetT::RangeResultType rangeFiles =
 		    co_await restore.rangeFileSet().getRange(tr, beginRangeInclude, endRangeExclude, fileLimit);
-		int64_t maxTagID = 0;
-		std::vector<RestoreConfig::RestoreFile> logs;
 		std::vector<RestoreConfig::RestoreFile> ranges;
-		for (const auto& f : logFiles.results) {
-			if (f.endVersion > beginVersion) {
-				// skip all files whose endVersion is smaller or equal to beginVersion
-				logs.push_back(f);
-				maxTagID = std::max(maxTagID, f.tagId);
-			}
-		}
 		for (const auto& f : rangeFiles.results) {
 			// the getRange might get out-of-bound range file because log files need them to work
 			if (f.version >= beginVersion && f.version < endVersion) {
 				ranges.push_back(f);
 			}
 		}
-		// allPartsDone will be set once all block tasks in the current batch are finished.
-		// create a new future for the new batch
-		Reference<TaskFuture> allPartsDone = futureBucket->future(tr);
-		restore.batchFuture().set(tr, allPartsDone->pack());
-
-		// if there are no files, if i am not the last batch, then on to the next batch
-		// if there are no files and i am the last batch, then just wait for applying to finish
-		// do we need this files.results.size() == 0 at all?
+		// All dispatch transactions for this version window share one completion future. Each continuation
+		// also joins it, so workers finishing one chunk cannot release the batch while more blocks remain
+		// undispatched. Creating a new future here would separate those dependencies.
+		Reference<TaskFuture> allPartsDone;
+		if (addingToExistingBatch) {
+			Key fKey = co_await restore.batchFuture().getD(tr);
+			allPartsDone = makeReference<TaskFuture>(futureBucket, fKey);
+		} else {
+			allPartsDone = futureBucket->future(tr);
+			restore.batchFuture().set(tr, allPartsDone->pack());
+		}
 		if (beginVersion > restoreVersion) {
 			if (applyLag == 0) {
 				// i am the last batch
@@ -6060,12 +6415,12 @@ struct RestoreDispatchPartitionedTaskFunc : RestoreTaskFuncBase {
 			co_return;
 		}
 
-		// if we reach here, this batch is not empty(i.e. we have range and/or mutation files in this)
-		// Start moving through the file list and queuing up blocks.  Only queue up to RESTORE_DISPATCH_ADDTASK_SIZE
-		// blocks per Dispatch task and target batchSize total per batch but a batch must end on a complete version
-		// boundary so exceed the limit if necessary to reach the end of a version of files.
+		// Queue a bounded number of range-file blocks in this transaction. The version batch remains open across
+		// continuation tasks, so the next batch cannot advance the apply version until every block is finished.
 		std::vector<Future<Key>> addTaskFutures;
 		int i = 0;
+		int blocksDispatched = 0;
+		int logFilesSelected = 0;
 		// need to process all range files, keep using the same RestoreRangeTaskFunc as non-partitioned restore.
 		// this can be done first, because they are not overlap within a restore uid
 		// each task will read the file, restore those key to their original keys after clear that range
@@ -6076,8 +6431,12 @@ struct RestoreDispatchPartitionedTaskFunc : RestoreTaskFuncBase {
 		// after each RestoreDispatchPartitionedTaskFunc, keyVersionMap will be clear if mutation version is larger.
 		for (; i < ranges.size(); ++i) {
 			RestoreConfig::RestoreFile& f = ranges[i];
+			beginRangeVersion = f.version;
+			beginRangeFile = f.fileName;
 			// For each block of the file
-			for (int64_t j = 0; j < f.fileSize; j += f.blockSize) {
+			int64_t j = beginRangeBlock * f.blockSize;
+			bool txFull = false;
+			for (; j < f.fileSize && blocksDispatched < taskBatchSize && !txFull; j += f.blockSize) {
 				addTaskFutures.push_back(RestoreRangeTaskFunc::addTask(tr,
 				                                                       taskBucket,
 				                                                       task,
@@ -6085,23 +6444,125 @@ struct RestoreDispatchPartitionedTaskFunc : RestoreTaskFuncBase {
 				                                                       j,
 				                                                       std::min<int64_t>(f.blockSize, f.fileSize - j),
 				                                                       TaskCompletionKey::joinWith(allPartsDone)));
+				++beginRangeBlock;
+				++blocksDispatched;
+				// addTask may yield before adding its metadata; wait so the size check includes those writes.
+				// This serializes task creation and may slow dispatch, but avoids accumulating unmeasured writes.
+				co_await addTaskFutures.back();
+				txFull = tr->getApproximateSize() >= CLIENT_KNOBS->RESTORE_DISPATCH_TX_SIZE;
+			}
+			if (j < f.fileSize) {
+				break;
+			}
+			// The next query must start after this file, including when the file was empty.
+			beginRangeFile += '\x00';
+			beginRangeBlock = 0;
+			if (blocksDispatched == taskBatchSize ||
+			    tr->getApproximateSize() >= CLIENT_KNOBS->RESTORE_DISPATCH_TX_SIZE) {
+				break;
 			}
 		}
-		addTaskFutures.push_back(RestoreLogDataPartitionedTaskFunc::addTask(
-		    tr, taskBucket, task, maxTagID, logs, beginVersion, endVersion, TaskCompletionKey::joinWith(allPartsDone)));
-		// even if file exsists, but they are empty, in this case just start the next batch
+		if (!ranges.empty()) {
+			CODE_PROBE(true, "Partitioned restore dispatch continued");
+			// Query again from the saved cursor even if this page was fully consumed. An empty page proves all
+			// range files in the version batch have been dispatched, including batches with more than one page of
+			// files.
+			addTaskFutures.push_back(RestoreDispatchPartitionedTaskFunc::addTask(
+			    tr,
+			    taskBucket,
+			    task,
+			    firstVersion,
+			    beginVersion,
+			    endVersion,
+			    TaskCompletionKey::joinWith(allPartsDone),
+			    Reference<TaskFuture>(),
+			    Optional<RestoreConfig::RestoreFile>({ beginRangeVersion, beginRangeFile, true }),
+			    beginRangeBlock));
+		} else {
+			// Log files are only needed after all snapshot blocks in this window have been dispatched.
+			// The set is ordered by begin version, so a file that overlaps the window can start before beginVersion
+			// and the whole window's files must be read regardless of how many there are. Silently dropping any of
+			// them loses mutations.
+			// RestoreFile::pack has the version first and real file names are non-empty, so these pivots sort before
+			// every file with that version.
+			auto pivot = [](Version v) { return RestoreConfig::RestoreFile({ v, "", false }); };
+			int pageSize = std::max(1, CLIENT_KNOBS->RESTORE_PARTITIONED_LOG_FILE_PAGE_SIZE);
 
-		addTaskFutures.push_back(RestoreDispatchPartitionedTaskFunc::addTask(tr,
-		                                                                     taskBucket,
-		                                                                     task,
-		                                                                     firstVersion,
-		                                                                     endVersion,
-		                                                                     nextEndVersion,
-		                                                                     TaskCompletionKey::noSignal(),
-		                                                                     allPartsDone));
+			// Files starting at or before beginVersion: walk backwards until every tag has produced a file ending at
+			// or before beginVersion. Within a tag, files are contiguous and their end versions do not decrease
+			// with their begin versions, so no earlier file of that tag can overlap the window. Log files of
+			// different epochs do not overlap in version space, so a tag id closed by a newer epoch's file cannot
+			// have an older-epoch file overlapping the window either. If the tag count is unknown the walk reaches
+			// the start of the set.
+			std::vector<RestoreConfig::RestoreFile> logs;
+			std::set<int64_t> closedTags;
+			Optional<RestoreConfig::RestoreFile> backwardEnd = pivot(beginVersion + 1);
+			bool moreBackward = true;
+			while (moreBackward) {
+				RestoreConfig::FileSetT::RangeResultType page = co_await restore.logFileSet().getRange(
+				    tr, Optional<RestoreConfig::RestoreFile>{}, backwardEnd, pageSize, Snapshot::False, Reverse::True);
+				moreBackward = page.more && !page.results.empty();
+				for (const auto& f : page.results) {
+					if (f.endVersion > beginVersion) {
+						if (!closedTags.contains(f.tagId)) {
+							logs.push_back(f);
+						}
+					} else {
+						closedTags.insert(f.tagId);
+					}
+					if (f.totalTags > 0 && closedTags.size() >= static_cast<size_t>(f.totalTags)) {
+						moreBackward = false;
+						break;
+					}
+				}
+				if (!page.results.empty()) {
+					backwardEnd = page.results.back();
+				}
+			}
+			std::reverse(logs.begin(), logs.end());
+
+			// Files starting inside the window.
+			Optional<RestoreConfig::RestoreFile> forwardBegin = pivot(beginVersion + 1);
+			Optional<RestoreConfig::RestoreFile> forwardEnd = pivot(endVersion + 1);
+			bool moreForward = true;
+			while (moreForward) {
+				RestoreConfig::FileSetT::RangeResultType page =
+				    co_await restore.logFileSet().getRange(tr, forwardBegin, forwardEnd, pageSize);
+				moreForward = page.more && !page.results.empty();
+				logs.insert(logs.end(), page.results.begin(), page.results.end());
+				if (!page.results.empty()) {
+					forwardBegin = page.results.back();
+					forwardBegin.get().fileName += '\x00';
+				}
+			}
+			int64_t maxTagID = 0;
+			for (const auto& f : logs) {
+				maxTagID = std::max(maxTagID, f.tagId);
+			}
+			logFilesSelected = logs.size();
+			addTaskFutures.push_back(
+			    RestoreLogDataPartitionedTaskFunc::addTask(tr,
+			                                               taskBucket,
+			                                               task,
+			                                               maxTagID,
+			                                               logs,
+			                                               beginVersion,
+			                                               endVersion,
+			                                               TaskCompletionKey::joinWith(allPartsDone)));
+			addTaskFutures.push_back(RestoreDispatchPartitionedTaskFunc::addTask(tr,
+			                                                                     taskBucket,
+			                                                                     task,
+			                                                                     firstVersion,
+			                                                                     endVersion,
+			                                                                     nextEndVersion,
+			                                                                     TaskCompletionKey::noSignal(),
+			                                                                     allPartsDone));
+		}
 
 		co_await waitForAll(addTaskFutures);
-		co_await taskBucket->finish(tr, task);
+		// Add the next blocker before releasing this continuation's blocker, in case all block tasks finished.
+		Future<Void> setDone = addingToExistingBatch ? onDone->set(tr, taskBucket) : Void();
+		co_await (setDone && taskBucket->finish(tr, task));
 
 		TraceEvent("FileRestorePartitionDispatch")
 		    .detail("RestoreUID", restore.getUid())
@@ -6109,7 +6570,11 @@ struct RestoreDispatchPartitionedTaskFunc : RestoreTaskFuncBase {
 		    .detail("EndVersion", endVersion)
 		    .detail("NextEndVersion", nextEndVersion)
 		    .detail("ApplyLag", applyLag)
-		    .detail("Decision", "dispatch_batch_complete");
+		    .detail("Decision", ranges.empty() ? "dispatch_batch_complete" : "dispatch_range_chunk")
+		    .detail("BlocksDispatched", blocksDispatched)
+		    .detail("LogFiles", logFilesSelected)
+		    .detail("TaskLimit", taskBatchSize)
+		    .detail("TransactionBytes", tr->getApproximateSize());
 
 		co_return;
 	}
@@ -6121,19 +6586,34 @@ struct RestoreDispatchPartitionedTaskFunc : RestoreTaskFuncBase {
 	                           Version beginVersion,
 	                           Version endVersion,
 	                           TaskCompletionKey completionKey = TaskCompletionKey::noSignal(),
-	                           Reference<TaskFuture> waitFor = Reference<TaskFuture>()) {
+	                           Reference<TaskFuture> waitFor = Reference<TaskFuture>(),
+	                           Optional<RestoreConfig::RestoreFile> rangeStart = Optional<RestoreConfig::RestoreFile>(),
+	                           int64_t beginRangeBlock = 0) {
 		Key doneKey = co_await completionKey.get(tr, taskBucket);
 
 		// Use high priority for dispatch tasks that have to queue more blocks for the current batch
-		unsigned int priority = 0;
-		Reference<Task> task(new Task(
-		    RestoreDispatchPartitionedTaskFunc::name, RestoreDispatchPartitionedTaskFunc::version, doneKey, priority));
+		unsigned int priority = rangeStart.present() ? 1 : 0;
+		auto task = makeReference<Task>(
+		    RestoreDispatchPartitionedTaskFunc::name, RestoreDispatchPartitionedTaskFunc::version, doneKey, priority);
 
 		// Create a config from the parent task and bind it to the new task
 		co_await RestoreConfig(parentTask).toTask(tr, task);
 		Params.firstVersion().set(task, firstVersion);
 		Params.beginVersion().set(task, beginVersion);
 		Params.endVersion().set(task, endVersion);
+		// Preserve reductions for continuations and requeues of this window. Later windows may have smaller
+		// task metadata, so let them start with the configured limit again.
+		int taskLimit = CLIENT_KNOBS->RESTORE_DISPATCH_ADDTASK_SIZE;
+		if (Params.beginVersion().getOrDefault(parentTask, invalidVersion) == beginVersion &&
+		    Params.endVersion().getOrDefault(parentTask, invalidVersion) == endVersion) {
+			taskLimit = Params.dispatchTaskLimit().getOrDefault(parentTask, taskLimit);
+		}
+		Params.dispatchTaskLimit().set(task, taskLimit);
+		if (rangeStart.present()) {
+			Params.beginRangeVersion().set(task, rangeStart.get().version);
+			Params.beginRangeFile().set(task, rangeStart.get().fileName);
+			Params.beginRangeBlock().set(task, beginRangeBlock);
+		}
 
 		if (!waitFor) {
 			co_return taskBucket->addTask(tr, task);
@@ -6143,21 +6623,241 @@ struct RestoreDispatchPartitionedTaskFunc : RestoreTaskFuncBase {
 		co_return "OnSetAddTask"_sr;
 	}
 
+	// TaskBucket commits after finish() returns, outside the dispatcher's error handling. Own the commit
+	// here so oversized or expired transactions can rebuild a smaller dispatch. New tasks, their continuation cursor,
+	// and retirement of the current task must commit together to make retries safe.
+	static Future<Void> dispatchWithRetry(Database cx,
+	                                      Reference<TaskBucket> taskBucket,
+	                                      Reference<FutureBucket> futureBucket,
+	                                      Reference<Task> task,
+	                                      std::function<void(int)> beforeCommitForTest = {}) {
+		auto tr = makeReference<ReadYourWritesTransaction>(cx);
+		int taskBatchSize =
+		    std::max(1, Params.dispatchTaskLimit().getOrDefault(task, CLIENT_KNOBS->RESTORE_DISPATCH_ADDTASK_SIZE));
+		// Dispatch commits also retire the task. Keep its timeout key stable until the commit is resolved.
+		co_await task->extendMutex.take();
+		FlowLock::Releaser releaser(task->extendMutex, 1);
+		while (true) {
+			Error err;
+			try {
+				taskBucket->setOptions(tr);
+				// A previous attempt may have committed despite returning commit_unknown_result.
+				if (co_await taskBucket->isFinished(tr, task)) {
+					co_return;
+				}
+				co_await taskBucket->keepRunning(tr, task);
+				Params.dispatchTaskLimit().set(task, taskBatchSize);
+				co_await dispatch(tr, taskBucket, futureBucket, task, taskBatchSize);
+				if (beforeCommitForTest) {
+					ASSERT(g_network->isSimulated());
+					beforeCommitForTest(taskBatchSize);
+				} else if (taskBatchSize > 1 && buggify()) {
+					throw transaction_too_large();
+				}
+				co_await tr->commit();
+				co_return;
+			} catch (Error& e) {
+				err = e;
+			}
+			bool reduceTaskLimit = taskBatchSize > 1 && (err.code() == error_code_transaction_too_large ||
+			                                             err.code() == error_code_transaction_too_old);
+			if (reduceTaskLimit) {
+				// The failed transaction persisted neither tasks nor cursor. Rebuild from the current task's
+				// original cursor, with fewer blocks; the successor receives the new cursor only on commit.
+				// Serial task creation can also exhaust the transaction lifetime without hitting the byte limit.
+				int oldLimit = taskBatchSize;
+				taskBatchSize /= 2;
+				CODE_PROBE(err.code() == error_code_transaction_too_large,
+				           "Partitioned restore dispatch shrank after transaction_too_large");
+				CODE_PROBE(err.code() == error_code_transaction_too_old,
+				           "Partitioned restore dispatch shrank after transaction_too_old");
+				TraceEvent("FileRestorePartitionDispatchResize")
+				    .detail("RestoreUID", RestoreConfig(task).getUid())
+				    .detail("ErrorCode", err.code())
+				    .detail("OldTaskLimit", oldLimit)
+				    .detail("NewTaskLimit", taskBatchSize);
+			}
+			if (reduceTaskLimit && err.code() == error_code_transaction_too_large) {
+				tr->reset();
+			} else {
+				// Preserve the normal retry delay for transaction_too_old, including at the minimum task limit.
+				co_await tr->onError(err);
+			}
+			if (reduceTaskLimit) {
+				// Persist the smaller limit under the current lease so a handoff cannot restore the original batch.
+				// Keep the timeout key stable: an earlier dispatch may have committed with an unknown result.
+				Params.dispatchTaskLimit().set(task, taskBatchSize);
+				co_await runRYWTransaction(cx, [=](Reference<ReadYourWritesTransaction> resizeTr) {
+					return taskBucket->updateTaskParam(
+					    resizeTr, task, Params.dispatchTaskLimit().key, TupleCodec<int>::pack(taskBatchSize));
+				});
+			}
+		}
+	}
+
 	Future<Void> execute(Database cx,
 	                     Reference<TaskBucket> tb,
 	                     Reference<FutureBucket> fb,
 	                     Reference<Task> task) override {
-		return Void();
-	};
+		return dispatchWithRetry(cx, tb, fb, task);
+	}
 	Future<Void> finish(Reference<ReadYourWritesTransaction> tr,
 	                    Reference<TaskBucket> tb,
 	                    Reference<FutureBucket> fb,
 	                    Reference<Task> task) override {
-		return _finish(tr, tb, fb, task);
-	};
+		// Dispatch and task retirement are committed together by execute().
+		return Void();
+	}
 };
 StringRef RestoreDispatchPartitionedTaskFunc::name = "restore_dispatch_partitioned"_sr;
 REGISTER_TASKFUNC(RestoreDispatchPartitionedTaskFunc);
+
+Future<Void> testRestoreDispatchRecovery(Database cx) {
+	ASSERT(g_network->isSimulated());
+	using Dispatch = RestoreDispatchPartitionedTaskFunc;
+	RestoreConfig restore(deterministicRandom()->randomUniqueID());
+	std::string tagName = "dispatch-recovery-" + restore.getUid().toString();
+	Reference<IBackupContainer> bc =
+	    IBackupContainer::openContainer("file://" + abspath("simfdb/" + tagName), {}, {}, 0);
+	Subspace testSpace("dispatch-recovery/"_sr.withPrefix(restore.mutationLogPrefix()));
+	auto taskBucket = makeReference<TaskBucket>(testSpace.get("tasks"_sr), AccessSystemKeys::True);
+	auto futureBucket = makeReference<FutureBucket>(testSpace.get("futures"_sr), AccessSystemKeys::True);
+	// Dispatch reads only this metadata; the range tasks are inspected without reading a backup file.
+	RestoreFile file{ 1, "range-file", true, 4096, 32LL * 4096 };
+	auto task = makeReference<Task>(Dispatch::name, Dispatch::version);
+	KeyBackedTaskConfig::TaskParams.uid().set(task, restore.getUid());
+	TaskBucket::setValidationCondition(
+	    task, restore.sourceContainer().key, TupleCodec<Reference<IBackupContainer>>::pack(bc));
+	Dispatch::Params.firstVersion().set(task, 1);
+	Dispatch::Params.beginVersion().set(task, 1);
+	Dispatch::Params.endVersion().set(task, 2);
+	Dispatch::Params.dispatchTaskLimit().set(task, 16);
+	co_await runRYWTransaction(cx, [&](Reference<ReadYourWritesTransaction> tr) -> Future<Void> {
+		tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+		// Replacing the isolated setup also makes an unknown commit result safe to retry.
+		tr->clear(testSpace.range());
+		restore.sourceContainer().set(tr, bc);
+		restore.tag().set(tr, tagName);
+		makeRestoreTag(tagName).set(tr, { restore.getUid(), false });
+		restore.restoreVersion().set(tr, 2);
+		restore.rangeFileSet().insert(tr, file);
+		taskBucket->addTask(tr, task);
+		return Void();
+	});
+	while (true) {
+		task = co_await taskBucket->getOne(cx);
+		if (task) {
+			break;
+		}
+		co_await delay(1.0);
+	}
+	int rejectedLimit = 0;
+	int ageFailures = 0;
+	bool handedOff = false;
+	auto beforeCommit = [&](int limit) {
+		// Model persistent latency: retrying an expired chunk unchanged must fail this test promptly.
+		if (rejectedLimit) {
+			ASSERT_LT(limit, rejectedLimit);
+		}
+		if (limit > 4) {
+			rejectedLimit = limit;
+			++ageFailures;
+			throw transaction_too_old();
+		}
+		if (!handedOff) {
+			handedOff = true;
+			throw task_interrupted();
+		}
+	};
+	try {
+		co_await Dispatch::dispatchWithRetry(cx, taskBucket, futureBucket, task, beforeCommit);
+		ASSERT(false);
+	} catch (Error& e) {
+		if (e.code() != error_code_task_interrupted || !handedOff) {
+			throw;
+		}
+	}
+	// Drop the in-memory task and let a new owner reclaim its persisted parameters after the lease expires.
+	task.clear();
+	while (true) {
+		task = co_await taskBucket->getOne(cx);
+		if (task) {
+			break;
+		}
+		co_await delay(1.0);
+	}
+	ASSERT_LE(Dispatch::Params.dispatchTaskLimit().get(task), 4);
+	co_await Dispatch::dispatchWithRetry(cx, taskBucket, futureBucket, task, beforeCommit);
+	ASSERT_GT(ageFailures, 0);
+	int committedLimit = Dispatch::Params.dispatchTaskLimit().get(task);
+	ASSERT_LE(committedLimit, 4);
+	auto tr = makeReference<ReadYourWritesTransaction>(cx);
+	while (true) {
+		Error err;
+		try {
+			tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+			ASSERT(co_await taskBucket->isFinished(tr, task));
+			ASSERT_EQ(co_await taskBucket->getTaskCount(tr), committedLimit + 1);
+			Subspace space = taskBucket->getAvailableSpace(1);
+			RangeResult rows = co_await tr->getRange(space.range(), 1000);
+			ASSERT(!rows.empty() && !rows.more);
+			auto continuation = makeReference<Task>();
+			Key key = space.unpack(rows[0].key).getString(0);
+			for (const auto& row : rows) {
+				Tuple tuple = space.unpack(row.key);
+				ASSERT_EQ(tuple.getString(0), key);
+				continuation->params[tuple.getString(1)] = row.value;
+			}
+			ASSERT_EQ(continuation->params[Task::reservedTaskParamKeyType], Dispatch::name);
+			ASSERT_EQ(Dispatch::Params.beginRangeVersion().get(continuation), file.version);
+			ASSERT_EQ(Dispatch::Params.beginRangeFile().get(continuation), file.fileName);
+			ASSERT_EQ(Dispatch::Params.beginRangeBlock().get(continuation), committedLimit);
+			ASSERT_EQ(Dispatch::Params.dispatchTaskLimit().get(continuation), committedLimit);
+			space = taskBucket->getAvailableSpace();
+			rows = co_await tr->getRange(space.range(), 1000);
+			ASSERT(!rows.more);
+			std::set<int64_t> offsets;
+			std::vector<Key> rangeDoneKeys;
+			for (const auto& row : rows) {
+				if (space.unpack(row.key).getString(1) == RestoreRangeTaskFunc::Params.readOffset().key) {
+					ASSERT(offsets.insert(TupleCodec<int64_t>::unpack(row.value)).second);
+				}
+				if (space.unpack(row.key).getString(1) == Task::reservedTaskParamKeyDone) {
+					rangeDoneKeys.push_back(row.value);
+				}
+			}
+			ASSERT_EQ(offsets.size(), committedLimit);
+			for (int i = 0; i < committedLimit; ++i) {
+				ASSERT(offsets.count(i * file.blockSize));
+			}
+			Key batchKey = co_await restore.batchFuture().getOrThrow(tr);
+			auto batch = futureBucket->unpack(batchKey);
+			ASSERT(!(co_await batch->isSet(tr)));
+			ASSERT_EQ(rangeDoneKeys.size(), committedLimit);
+			for (const auto& key : rangeDoneKeys) {
+				co_await futureBucket->unpack(key)->set(tr, taskBucket);
+			}
+			// Finishing every dispatched block must still leave the continuation holding the batch open.
+			ASSERT(!(co_await batch->isSet(tr)));
+			co_await futureBucket->unpack(continuation->params[Task::reservedTaskParamKeyDone])->set(tr, taskBucket);
+			ASSERT(co_await batch->isSet(tr));
+			break;
+		} catch (Error& e) {
+			err = e;
+		}
+		co_await tr->onError(err);
+	}
+	co_await runRYWTransaction(cx, [&](Reference<ReadYourWritesTransaction> tr) -> Future<Void> {
+		tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+		tr->clear(testSpace.range());
+		makeRestoreTag(tagName).clear(tr);
+		restore.clear(tr);
+		return Void();
+	});
+	TraceEvent("RestoreDispatchRecoveryTestPassed")
+	    .detail("AgeFailures", ageFailures)
+	    .detail("CommittedTaskLimit", committedLimit);
+}
 
 struct RestoreDispatchTaskFunc : RestoreTaskFuncBase {
 	static StringRef name;
@@ -6203,7 +6903,7 @@ struct RestoreDispatchTaskFunc : RestoreTaskFuncBase {
 		int64_t batchSize = Params.batchSize().get(task);
 
 		// If starting a new batch and the apply lag is too large then re-queue and wait
-		if (!addingToExistingBatch && applyLag > (BUGGIFY ? 1 : CLIENT_KNOBS->CORE_VERSIONSPERSECOND * 300)) {
+		if (!addingToExistingBatch && applyLag > (buggify() ? 1 : CLIENT_KNOBS->CORE_VERSIONSPERSECOND * 300)) {
 			// Wait a small amount of time and then re-add this same task.
 			co_await delay(FLOW_KNOBS->PREVENT_FAST_SPIN_DELAY);
 			co_await RestoreDispatchTaskFunc::addTask(
@@ -6224,7 +6924,7 @@ struct RestoreDispatchTaskFunc : RestoreTaskFuncBase {
 		std::string beginFile = Params.beginFile().getOrDefault(task);
 		// Get a batch of files.  We're targeting batchSize blocks being dispatched so query for batchSize files
 		// (each of which is 0 or more blocks).
-		int taskBatchSize = BUGGIFY ? 1 : CLIENT_KNOBS->RESTORE_DISPATCH_ADDTASK_SIZE;
+		int taskBatchSize = buggify() ? 1 : CLIENT_KNOBS->RESTORE_DISPATCH_ADDTASK_SIZE;
 		RestoreConfig::FileSetT::RangeResultType files = co_await restore.fileSet().getRange(
 		    tr, Optional<RestoreConfig::RestoreFile>({ beginVersion, beginFile }), {}, taskBatchSize);
 
@@ -6407,8 +7107,9 @@ struct RestoreDispatchTaskFunc : RestoreTaskFuncBase {
 			if (i == 0) {
 				batchSize *= 2;
 				decision = "increased_batch_size";
-			} else
+			} else {
 				decision = "all_files_were_empty";
+			}
 
 			TraceEvent("FileRestoreDispatch")
 			    .detail("RestoreUID", restore.getUid())
@@ -6456,7 +7157,7 @@ struct RestoreDispatchTaskFunc : RestoreTaskFuncBase {
 
 		// If more blocks need to be dispatched in this batch then add a follow-on task that is part of the
 		// allPartsDone group which will won't wait to run and will add more block tasks.
-		if (remainingInBatch > 0)
+		if (remainingInBatch > 0) {
 			addTaskFutures.push_back(RestoreDispatchTaskFunc::addTask(tr,
 			                                                          taskBucket,
 			                                                          task,
@@ -6466,7 +7167,7 @@ struct RestoreDispatchTaskFunc : RestoreTaskFuncBase {
 			                                                          batchSize,
 			                                                          remainingInBatch,
 			                                                          TaskCompletionKey::joinWith(allPartsDone)));
-		else // Otherwise, add a follow-on task to continue after all previously dispatched blocks are done
+		} else { // Otherwise, add a follow-on task to continue after all previously dispatched blocks are done
 			addTaskFutures.push_back(RestoreDispatchTaskFunc::addTask(tr,
 			                                                          taskBucket,
 			                                                          task,
@@ -6477,6 +7178,7 @@ struct RestoreDispatchTaskFunc : RestoreTaskFuncBase {
 			                                                          0,
 			                                                          TaskCompletionKey::noSignal(),
 			                                                          allPartsDone));
+		}
 
 		co_await waitForAll(addTaskFutures);
 
@@ -6515,8 +7217,8 @@ struct RestoreDispatchTaskFunc : RestoreTaskFuncBase {
 
 		// Use high priority for dispatch tasks that have to queue more blocks for the current batch
 		auto priority = (remainingInBatch > 0) ? 1u : 0u;
-		Reference<Task> task(
-		    new Task(RestoreDispatchTaskFunc::name, RestoreDispatchTaskFunc::version, doneKey, priority));
+		auto task =
+		    makeReference<Task>(RestoreDispatchTaskFunc::name, RestoreDispatchTaskFunc::version, doneKey, priority);
 
 		// Create a config from the parent task and bind it to the new task
 		co_await RestoreConfig(parentTask).toTask(tr, task);
@@ -6559,8 +7261,9 @@ Future<std::string> restoreStatus(Reference<ReadYourWritesTransaction> tr, Key t
 	if (tagName.empty()) {
 		std::vector<KeyBackedTag> t = co_await getAllRestoreTags(tr);
 		tags = t;
-	} else
+	} else {
 		tags.push_back(makeRestoreTag(tagName.toString()));
+	}
 
 	// If no tags found, return helpful message
 	if (tags.empty()) {
@@ -6578,6 +7281,32 @@ Future<std::string> restoreStatus(Reference<ReadYourWritesTransaction> tr, Key t
 	}
 
 	co_return result;
+}
+
+Future<std::string> restoreStatusJSON(Reference<ReadYourWritesTransaction> tr, Key tagName) {
+	tr->setOption(FDBTransactionOptions::PRIORITY_SYSTEM_IMMEDIATE);
+	tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+	tr->setOption(FDBTransactionOptions::LOCK_AWARE);
+
+	std::vector<KeyBackedTag> tags;
+	if (tagName.empty()) {
+		tags = co_await getAllRestoreTags(tr);
+	} else {
+		tags.push_back(makeRestoreTag(tagName.toString()));
+	}
+
+	JsonBuilderObject doc;
+	doc.setKey("SchemaVersion", "1.0.0");
+
+	JsonBuilderArray restores;
+	for (int i = 0; i < tags.size(); ++i) {
+		UidAndAbortedFlagT u = co_await tags[i].getD(tr);
+		JsonBuilderObject restoreDoc = co_await RestoreConfig(u.first).getStatusJSON(tr);
+		restores.push_back(restoreDoc);
+	}
+	doc.setKey("Restores", restores);
+
+	co_return doc.getJson();
 }
 
 Future<ERestoreState> abortRestore(Reference<ReadYourWritesTransaction> tr, Key tagName) {
@@ -6610,8 +7339,80 @@ Future<ERestoreState> abortRestore(Reference<ReadYourWritesTransaction> tr, Key 
 	co_return ERestoreState::ABORTED;
 }
 
+// Aborting cancels the restore's tasks, so nothing is left to finish or clean up the bulkload job the restore
+// submitted: the job and its exclusive range lock on the restore range would outlive the restore. Must run after the
+// abort commits, which releases the database lock; cancelBulkLoadJob is not lock-aware.
+Future<Void> cancelBulkLoadOfRestore(Database cx, UID restoreUid) {
+	RestoreConfig restore(restoreUid);
+	auto tr = makeReference<ReadYourWritesTransaction>(cx);
+	bool useRangeFileRestore = true;
+	bool submitted = false;
+	std::string bulkDumpJobId;
+	int originalBulkLoadMode = 0;
+	while (true) {
+		Error err;
+		try {
+			tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+			tr->setOption(FDBTransactionOptions::LOCK_AWARE);
+			useRangeFileRestore = co_await restore.useRangeFileRestore().getD(tr, Snapshot::False, true);
+			bulkDumpJobId = co_await restore.bulkDumpJobId().getD(tr, Snapshot::False, "");
+			originalBulkLoadMode = co_await restore.originalBulkLoadMode().getD(tr, Snapshot::False, 0);
+			submitted = co_await restore.bulkLoadJobSubmitted().getD(tr, Snapshot::False, false);
+			break;
+		} catch (Error& e) {
+			err = e;
+		}
+		co_await tr->onError(err);
+	}
+	if (useRangeFileRestore || bulkDumpJobId.empty() || !submitted) {
+		co_return;
+	}
+
+	Optional<BulkLoadJobState> aliveJob;
+	{
+		Transaction jobTr(cx);
+		while (true) {
+			Error err;
+			try {
+				jobTr.setOption(FDBTransactionOptions::LOCK_AWARE);
+				aliveJob = co_await getSubmittedBulkLoadJob(&jobTr);
+				break;
+			} catch (Error& e) {
+				err = e;
+			}
+			co_await jobTr.onError(err);
+		}
+	}
+
+	// The cluster-wide mode is only ours to reset if we cancelled our own job.
+	if (aliveJob.present() && aliveJob.get().getJobId() == UID::fromString(bulkDumpJobId)) {
+		Error cancelError;
+		try {
+			co_await cancelBulkLoadJob(cx, aliveJob.get().getJobId());
+		} catch (Error& e) {
+			cancelError = e;
+		}
+		// A different job took over between the read and the cancel; it is not ours.
+		if (cancelError.isValid() && cancelError.code() != error_code_bulkload_task_outdated) {
+			throw cancelError;
+		}
+		if (!cancelError.isValid() && originalBulkLoadMode != 1) {
+			co_await setBulkLoadMode(cx, originalBulkLoadMode);
+		}
+	}
+
+	// Without this, re-running abort on this tag would cancel a later restore's job that has the same id.
+	co_await runRYWTransaction(cx, [&](Reference<ReadYourWritesTransaction> markerTr) -> Future<Void> {
+		markerTr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+		markerTr->setOption(FDBTransactionOptions::LOCK_AWARE);
+		restore.bulkLoadJobSubmitted().clear(markerTr);
+		return Void();
+	});
+}
+
 Future<ERestoreState> abortRestore(Database cx, Key tagName) {
 	auto tr = makeReference<ReadYourWritesTransaction>(cx);
+	UID restoreUid;
 
 	while (true) {
 		Error err;
@@ -6620,6 +7421,8 @@ Future<ERestoreState> abortRestore(Database cx, Key tagName) {
 			if (estate != ERestoreState::ABORTED) {
 				co_return estate;
 			}
+			Optional<UidAndAbortedFlagT> current = co_await makeRestoreTag(tagName.toString()).get(tr);
+			restoreUid = current.get().first;
 			co_await tr->commit();
 			break;
 		} catch (Error& e) {
@@ -6627,6 +7430,8 @@ Future<ERestoreState> abortRestore(Database cx, Key tagName) {
 		}
 		co_await tr->onError(err);
 	}
+
+	co_await cancelBulkLoadOfRestore(cx, restoreUid);
 
 	tr = makeReference<ReadYourWritesTransaction>(cx);
 
@@ -6663,13 +7468,14 @@ struct StartFullRestoreTaskFunc : RestoreTaskFuncBase {
 	                             Reference<TaskBucket> taskBucket,
 	                             Reference<FutureBucket> futureBucket,
 	                             Reference<Task> task) {
-		Reference<ReadYourWritesTransaction> tr(new ReadYourWritesTransaction(cx));
+		auto tr = makeReference<ReadYourWritesTransaction>(cx);
 		RestoreConfig restore(task);
 		Version restoreVersion{ 0 };
 		Version beginVersion{ 0 };
 		Reference<IBackupContainer> bc;
 		std::vector<KeyRange> ranges;
 		bool logsOnly{ false };
+		bool useRangeFileRestore{ true };
 		bool inconsistentSnapshotOnly{ false };
 
 		while (true) {
@@ -6683,6 +7489,7 @@ struct StartFullRestoreTaskFunc : RestoreTaskFuncBase {
 
 				restoreVersion = co_await restore.restoreVersion().getOrThrow(tr);
 				ranges = co_await restore.getRestoreRangesOrDefault(tr);
+				useRangeFileRestore = co_await restore.useRangeFileRestore().getD(tr, Snapshot::False, true);
 				logsOnly = co_await restore.onlyApplyMutationLogs().getD(tr, Snapshot::False, false);
 				inconsistentSnapshotOnly = co_await restore.inconsistentSnapshotOnly().getD(tr, Snapshot::False, false);
 				co_await taskBucket->keepRunning(tr, task);
@@ -6697,6 +7504,9 @@ struct StartFullRestoreTaskFunc : RestoreTaskFuncBase {
 				}
 				restore.stateEnum().set(tr, ERestoreState::STARTING);
 				restore.fileSet().clear(tr);
+				if (!useRangeFileRestore) {
+					restore.logFileSet().clear(tr);
+				}
 				restore.fileBlockCount().clear(tr);
 				restore.fileCount().clear(tr);
 				Reference<IBackupContainer> _bc = co_await restore.sourceContainer().getOrThrow(tr);
@@ -6721,7 +7531,7 @@ struct StartFullRestoreTaskFunc : RestoreTaskFuncBase {
 				    .detail("RestoreVersion", restoreVersion)
 				    .detail("Dest", destVersion);
 				if (destVersion <= restoreVersion) {
-					CODE_PROBE(true, "Forcing restored cluster to higher version");
+					CODE_PROBE(true, "Forcing restored cluster to higher version", probe::decoration::rare);
 					tr->set(minRequiredCommitVersionKey, BinaryWriter::toValue(restoreVersion + 1, Unversioned()));
 					co_await tr->commit();
 					tr->reset();
@@ -6736,17 +7546,22 @@ struct StartFullRestoreTaskFunc : RestoreTaskFuncBase {
 		}
 
 		Version firstConsistentVersion = invalidVersion;
-		if (beginVersion == invalidVersion) {
-			beginVersion = 0;
-		}
 		Standalone<VectorRef<KeyRangeRef>> keyRangesFilter;
 		for (auto const& r : ranges) {
 			keyRangesFilter.push_back_deep(keyRangesFilter.arena(), KeyRangeRef(r));
 		}
 		Optional<RestorableFileSet> restorable =
-		    co_await bc->getRestoreSet(restoreVersion, keyRangesFilter, logsOnly, beginVersion);
-		if (!restorable.present())
+		    co_await bc->getRestoreSet(restoreVersion, keyRangesFilter, logsOnly, beginVersion, !useRangeFileRestore);
+		if (!restorable.present()) {
+			if (!useRangeFileRestore) {
+				co_await restore.logError(cx,
+				                          restore_missing_data(),
+				                          "BulkLoad restore failed: backup has no restorable bulkdump data; "
+				                          "retry with --mode rangefile",
+				                          nullptr);
+			}
 			throw restore_missing_data();
+		}
 
 		// Convert the two lists in restorable (logs and ranges) to a single list of RestoreFiles.
 		// Order does not matter, they will be put in order when written to the restoreFileMap below.
@@ -6779,7 +7594,9 @@ struct StartFullRestoreTaskFunc : RestoreTaskFuncBase {
 				}
 			}
 		} else {
-			// In logs-only (incremental) mode, the firstConsistentVersion should just be restore.beginVersion().
+			if (beginVersion == invalidVersion) {
+				beginVersion = 0;
+			}
 			firstConsistentVersion = beginVersion;
 		}
 		if (!inconsistentSnapshotOnly) {
@@ -6788,6 +7605,40 @@ struct StartFullRestoreTaskFunc : RestoreTaskFuncBase {
 				    { f.beginVersion, f.fileName, false, f.blockSize, f.fileSize, f.endVersion, f.tagId, f.totalTags });
 				logFiles.push_back(
 				    { f.beginVersion, f.fileName, false, f.blockSize, f.fileSize, f.endVersion, f.tagId, f.totalTags });
+			}
+		}
+		if (!useRangeFileRestore) {
+			if (!inconsistentSnapshotOnly || restorable.get().snapshot.isSingleVersion()) {
+				firstConsistentVersion = restorable.get().snapshot.endVersion;
+			}
+			// Only log mutations newer than the SST covering their key may be applied.
+			// Initialize the map before dispatch can run, in bounded, retryable transactions.
+			const auto& batches = restorable.get().bulkDumpRanges;
+			tr->reset();
+			for (size_t i = 0; i < batches.size();) {
+				Error err;
+				try {
+					tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+					tr->setOption(FDBTransactionOptions::LOCK_AWARE);
+					co_await taskBucket->keepRunning(tr, task);
+					size_t next = i;
+					int bytes = 0;
+					for (; next < batches.size() && next - i < 32 && bytes < 1e6; ++next) {
+						const auto& batch = batches[next];
+						co_await krmSetRange(tr,
+						                     restore.applyMutationsMapPrefix(),
+						                     batch.range,
+						                     BinaryWriter::toValue(batch.version, Unversioned()));
+						bytes += batch.range.expectedSize() + sizeof(Version);
+					}
+					co_await tr->commit();
+					i = next;
+					tr->reset();
+					continue;
+				} catch (Error& e) {
+					err = e;
+				}
+				co_await tr->onError(err);
 			}
 		}
 		// First version for which log data should be applied
@@ -6799,7 +7650,21 @@ struct StartFullRestoreTaskFunc : RestoreTaskFuncBase {
 			try {
 				tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
 				tr->setOption(FDBTransactionOptions::LOCK_AWARE);
+				if (logsOnly && !restorable.get().logs.empty()) {
+					// A container-wide description can reflect a different log layout from this interval.
+					const bool partitioned = restorable.get().logs.front().isPartitionedLog();
+					const auto layout =
+					    co_await restore.mutationLogType().getD(tr, Snapshot::False, MutationLogType::DEFAULT);
+					if (partitioned != (layout == MutationLogType::PARTITIONED_LOG)) {
+						restore.mutationLogType().set(
+						    tr, partitioned ? MutationLogType::PARTITIONED_LOG : MutationLogType::DEFAULT);
+					}
+				}
 				restore.firstConsistentVersion().set(tr, firstConsistentVersion);
+				if (!useRangeFileRestore) {
+					co_await taskBucket->keepRunning(tr, task);
+					restore.bulkDumpJobId().set(tr, restorable.get().bulkDumpJobId);
+				}
 				co_await tr->commit();
 				break;
 			} catch (Error& e) {
@@ -6972,6 +7837,9 @@ struct StartFullRestoreTaskFunc : RestoreTaskFuncBase {
 		mutationLogType = co_await restore.mutationLogType().getD(tr, Snapshot::False, MutationLogType::DEFAULT);
 		restoreVersion = co_await restore.restoreVersion().getOrThrow(tr);
 
+		// Set only on the bulkload path: the log dispatch below waits for the SST ingest to finish.
+		Reference<TaskFuture> bulkLoadDone;
+
 		if (!useRangeFileRestore) {
 			// Use BulkLoad for range data restoration, then apply logs
 			Reference<IBackupContainer> bc = co_await restore.sourceContainer().getOrThrow(tr);
@@ -6993,7 +7861,7 @@ struct StartFullRestoreTaskFunc : RestoreTaskFuncBase {
 			    .detail("RestoreVersion", restoreVersion);
 
 			// Create a future that BulkLoad will signal when done
-			Reference<TaskFuture> bulkLoadDone = futureBucket->future(tr);
+			bulkLoadDone = futureBucket->future(tr);
 
 			// Add BulkLoad task for range data
 			co_await BulkLoadRestoreTaskFunc::addTask(tr,
@@ -7003,12 +7871,22 @@ struct StartFullRestoreTaskFunc : RestoreTaskFuncBase {
 			                                          bc->getURL(),
 			                                          bulkDumpJobId,
 			                                          TaskCompletionKey::signal(bulkLoadDone));
+		}
 
-			// After BulkLoad completes, run RestoreDispatch to apply mutation logs
-			// Set onlyApplyMutationLogs so it only processes logs, not range files
-			restore.onlyApplyMutationLogs().set(tr, true);
-
-			// Add RestoreDispatch task that waits for BulkLoad to complete
+		// The log replay is independent of where the range data came from, so the dispatcher follows the
+		// container's log layout on both paths.
+		if (mutationLogType == MutationLogType::PARTITIONED_LOG) {
+			Version endVersion =
+			    std::min(firstVersion + CLIENT_KNOBS->RESTORE_PARTITIONED_BATCH_VERSION_SIZE, restoreVersion);
+			co_await RestoreDispatchPartitionedTaskFunc::addTask(tr,
+			                                                     taskBucket,
+			                                                     task,
+			                                                     firstVersion,
+			                                                     firstVersion,
+			                                                     endVersion,
+			                                                     TaskCompletionKey::noSignal(),
+			                                                     bulkLoadDone);
+		} else {
 			co_await RestoreDispatchTaskFunc::addTask(tr,
 			                                          taskBucket,
 			                                          task,
@@ -7019,16 +7897,6 @@ struct StartFullRestoreTaskFunc : RestoreTaskFuncBase {
 			                                          0,
 			                                          TaskCompletionKey::noSignal(),
 			                                          bulkLoadDone);
-		} else if (mutationLogType == MutationLogType::PARTITIONED_LOG) {
-			// Traditional restore with partitioned logs
-			Version endVersion =
-			    std::min(firstVersion + CLIENT_KNOBS->RESTORE_PARTITIONED_BATCH_VERSION_SIZE, restoreVersion);
-			co_await RestoreDispatchPartitionedTaskFunc::addTask(
-			    tr, taskBucket, task, firstVersion, firstVersion, endVersion);
-		} else {
-			// Traditional restore with non-partitioned logs
-			co_await RestoreDispatchTaskFunc::addTask(
-			    tr, taskBucket, task, 0, "", 0, CLIENT_KNOBS->RESTORE_DISPATCH_BATCH_SIZE);
 		}
 
 		// Initialize apply mutations map.
@@ -7038,7 +7906,13 @@ struct StartFullRestoreTaskFunc : RestoreTaskFuncBase {
 			//  If this is an incremental restore, we need to set the applyMutationsMapPrefix
 			//  to the earliest log version so no mutations are missed
 			Value versionEncoded = BinaryWriter::toValue(Params.firstVersion().get(task), Unversioned());
-			co_await krmSetRange(tr, restore.applyMutationsMapPrefix(), normalKeys, versionEncoded);
+			std::vector<KeyRange> ranges = co_await restore.getRestoreRangesOrDefault(tr);
+			std::vector<Future<Void>> updateMap;
+			updateMap.reserve(ranges.size());
+			for (const auto& range : ranges) {
+				updateMap.push_back(krmSetRange(tr, restore.applyMutationsMapPrefix(), range, versionEncoded));
+			}
+			co_await waitForAll(updateMap);
 		}
 
 		co_await taskBucket->finish(tr, task);
@@ -7054,7 +7928,7 @@ struct StartFullRestoreTaskFunc : RestoreTaskFuncBase {
 		tr->setOption(FDBTransactionOptions::LOCK_AWARE);
 
 		Key doneKey = co_await completionKey.get(tr, taskBucket);
-		Reference<Task> task(new Task(StartFullRestoreTaskFunc::name, StartFullRestoreTaskFunc::version, doneKey));
+		auto task = makeReference<Task>(StartFullRestoreTaskFunc::name, StartFullRestoreTaskFunc::version, doneKey);
 
 		RestoreConfig restore(uid);
 		// Bind the restore config to the new task
@@ -7111,7 +7985,7 @@ public:
 		KeyBackedTag tag = makeBackupTag(tagName);
 
 		while (true) {
-			Reference<ReadYourWritesTransaction> tr(new ReadYourWritesTransaction(cx));
+			auto tr = makeReference<ReadYourWritesTransaction>(cx);
 			tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
 			tr->setOption(FDBTransactionOptions::LOCK_AWARE);
 
@@ -7199,7 +8073,7 @@ public:
 		// PARTITIONED_LOG and RANGE_PARTITIONED_LOG backups are mutually exclusive: backup worker
 		// recruitment is determined by the active non-default type, so both cannot run concurrently.
 		if (mutationLogType == MutationLogType::PARTITIONED_LOG) {
-			if (co_await anyRangePartitionedBackupRunning(tr)) {
+			if (co_await anyBackupRunningWithLogType(tr, MutationLogType::RANGE_PARTITIONED_LOG)) {
 				TraceEvent(SevError, "FBA_SubmitBackupMutationLogTypeConflict")
 				    .detail("TagName", tagName)
 				    .detail("RequestedType", mutationLogTypeToString(MutationLogType::PARTITIONED_LOG))
@@ -7210,7 +8084,7 @@ public:
 				throw backup_error();
 			}
 		} else if (mutationLogType == MutationLogType::RANGE_PARTITIONED_LOG) {
-			if (co_await anyPartitionedBackupRunning(tr)) {
+			if (co_await anyBackupRunningWithLogType(tr, MutationLogType::PARTITIONED_LOG)) {
 				TraceEvent(SevError, "FBA_SubmitBackupMutationLogTypeConflict")
 				    .detail("TagName", tagName)
 				    .detail("RequestedType", mutationLogTypeToString(MutationLogType::RANGE_PARTITIONED_LOG))
@@ -7225,6 +8099,73 @@ public:
 		BackupConfig config(deterministicRandom()->randomUniqueID());
 		UID uid = config.getUid();
 
+		KeyRangeMap<int> backupRangeSet;
+		for (auto& backupRange : backupRanges) {
+			backupRangeSet.insert(backupRange, 1);
+		}
+
+		backupRangeSet.coalesce(allKeys);
+		std::vector<KeyRange> normalizedRanges;
+
+		for (auto& backupRange : backupRangeSet.ranges()) {
+			if (backupRange.value()) {
+				normalizedRanges.push_back(KeyRange(KeyRangeRef(backupRange.range().begin, backupRange.range().end)));
+			}
+		}
+
+		// A bulkdump job carries exactly one key range and the cluster admits one bulk job at a time, so
+		// several disjoint ranges cannot be expressed as a single snapshot. Rejecting here is what keeps
+		// the restore honest: the dump would otherwise widen to normalKeys and a later bulkload restore
+		// would overwrite every key between the caller's ranges. BulkDumpTaskFunc indexes range 0 on the
+		// strength of this check.
+		if (snapshotMode != static_cast<int>(SnapshotMode::RANGEFILE) && normalizedRanges.size() != 1) {
+			TraceEvent(SevWarnAlways, "FBA_SubmitBackupBulkDumpRangeCount")
+			    .detail("TagName", tagName)
+			    .detail("SnapshotMode", snapshotMode)
+			    .detail("RangeCount", normalizedRanges.size());
+			fprintf(stderr,
+			        "ERROR: --mode bulkdump and --mode both require exactly one key range, but %d remain after "
+			        "coalescing adjacent ranges. Use --mode rangefile, or run one backup per range.\n",
+			        static_cast<int>(normalizedRanges.size()));
+			throw backup_error();
+		}
+
+		// --incremental suppresses the snapshot entirely (StartFullBackupTaskFunc skips the whole snapshot
+		// block), so pairing it with a bulkdump mode asks for an SST snapshot and for no snapshot at once.
+		// Taken silently, it yields a log-only backup that no bulkload restore can use, and the operator
+		// only discovers that when the restore aborts much later.
+		if (snapshotMode != static_cast<int>(SnapshotMode::RANGEFILE) && incrementalBackupOnly) {
+			TraceEvent(SevWarnAlways, "FBA_SubmitBackupBulkDumpIncremental")
+			    .detail("TagName", tagName)
+			    .detail("SnapshotMode", snapshotMode);
+			fprintf(stderr,
+			        "ERROR: --incremental cannot be combined with --mode bulkdump or --mode both; it suppresses "
+			        "the snapshot those modes should produce.\n");
+			throw backup_error();
+		}
+
+		// Encryption is applied by the container file wrappers, which the SST path does not go through:
+		// there is no encryption anywhere in BulkDumpUtil/BulkSstFiles. A bulkdump under an encryption
+		// key would encrypt the logs and the manifest and leave the bulk data in the clear, so an
+		// operator who believes the backup is encrypted would be wrong about most of its bytes. Refuse
+		// until the SST path can encrypt; see design/bulkload-restore-integration.md.
+		if (snapshotMode != static_cast<int>(SnapshotMode::RANGEFILE) && encryptionKeyFileName.present()) {
+			TraceEvent(SevWarnAlways, "FBA_SubmitBackupBulkDumpEncryption")
+			    .detail("TagName", tagName)
+			    .detail("SnapshotMode", snapshotMode);
+			fprintf(stderr,
+			        "ERROR: --encryption-key-file cannot be combined with --mode bulkdump or --mode both; the "
+			        "SST files those modes produce are not encrypted, so the backup would be only partly "
+			        "encrypted. Use --mode rangefile.\n");
+			throw backup_error();
+		}
+
+		// A load commits no mutations, so a backup starting under it would never log the loaded data.
+		if (co_await FileBackupAgent::isBackupUnderBulkLoadJob(tr, mutationLogType, backupRanges)) {
+			TraceEvent(SevWarnAlways, "FBA_SubmitBackupBulkLoadRunning").detail("TagName", tagName);
+			throw backup_range_under_bulkload();
+		}
+
 		// This check will ensure that current backupUid is later than the last backup Uid
 		Standalone<StringRef> nowStr = BackupAgentBase::getCurrentTime();
 		std::string backupContainer = outContainer.toString();
@@ -7237,6 +8178,22 @@ public:
 
 		Reference<IBackupContainer> bc =
 		    IBackupContainer::openContainer(backupContainer, proxy, encryptionKeyFileName, encryptionBlockSize);
+
+		// Two backups writing the same files would corrupt each other. The tagName of the backup we are
+		// starting is skipped. It's okay to skip because if it were already running, backup_duplicate
+		// would have been thrown above.
+		Optional<std::string> conflictingTag = co_await FileBackupAgent::findRunningBackupAtLocation(tr, bc, tagName);
+		if (conflictingTag.present()) {
+			TraceEvent(SevWarnAlways, "FBA_SubmitBackupLocationInUse")
+			    .detail("TagName", tagName)
+			    .detail("ConflictingTag", conflictingTag.get())
+			    .detail("Location", bc->getLocation());
+			fprintf(stderr,
+			        "ERROR: The backup location is already in use by the running backup on tag `%s'.\n",
+			        printable(StringRef(conflictingTag.get())).c_str());
+			throw backup_error();
+		}
+
 		try {
 			// Use longer timeout for blobstore:// URLs in simulation to handle slow S3 mock operations
 			double createTimeout = (g_network->isSimulated() && isBlobstoreUrl(backupContainer)) ? 300.0 : 30.0;
@@ -7257,20 +8214,6 @@ public:
 			throw backup_error();
 		}
 
-		KeyRangeMap<int> backupRangeSet;
-		for (auto& backupRange : backupRanges) {
-			backupRangeSet.insert(backupRange, 1);
-		}
-
-		backupRangeSet.coalesce(allKeys);
-		std::vector<KeyRange> normalizedRanges;
-
-		for (auto& backupRange : backupRangeSet.ranges()) {
-			if (backupRange.value()) {
-				normalizedRanges.push_back(KeyRange(KeyRangeRef(backupRange.range().begin, backupRange.range().end)));
-			}
-		}
-
 		config.clear(tr);
 
 		Key destUidValue(BinaryWriter::toValue(uid, Unversioned()));
@@ -7286,8 +8229,7 @@ public:
 				if (uidRange == targetRange) {
 					destUidValue = it.value;
 					found = true;
-					CODE_PROBE(targetRange == getDefaultBackupSharedRange(),
-					           "Backup mutation sharing with default backup");
+					CODE_PROBE(isDefaultBackup(normalizedRanges), "Backup mutation sharing with default backup");
 					break;
 				}
 			}
@@ -7344,6 +8286,18 @@ public:
 	                                  Optional<std::string> encryptionKeyFileName,
 	                                  int encryptionBlockSize,
 	                                  bool useRangeFileRestore = true) {
+		if (auto refusal = FileBackupAgent::bulkLoadRestoreRefusal(tagName,
+		                                                           ranges,
+		                                                           addPrefix,
+		                                                           removePrefix,
+		                                                           onlyApplyMutationLogs,
+		                                                           encryptionKeyFileName,
+		                                                           useRangeFileRestore);
+		    refusal.present()) {
+			fprintf(stderr, "ERROR: %s\n", refusal.get().c_str());
+			throw restore_error();
+		}
+
 		KeyRangeMap<int> restoreRangeSet;
 		for (auto& range : ranges) {
 			restoreRangeSet.insert(range, 1);
@@ -7387,7 +8341,9 @@ public:
 			oldRestore.clear(tr);
 		}
 
-		if (!onlyApplyMutationLogs) {
+		// Bulkload restore (useRangeFileRestore=false) overwrites each shard via the range-lock
+		// mechanism in DD, so a non-empty destination is expected and required — skip the precheck.
+		if (!onlyApplyMutationLogs && useRangeFileRestore) {
 			int index{ 0 };
 			for (index = 0; index < restoreRanges.size(); index++) {
 				KeyRange restoreIntoRange = KeyRangeRef(restoreRanges[index].begin, restoreRanges[index].end)
@@ -7422,7 +8378,7 @@ public:
 		restore.unlockDBAfterRestore().set(tr, unlockDB);
 		restore.mutationLogType().set(tr, mutationLogType);
 		restore.useRangeFileRestore().set(tr, useRangeFileRestore);
-		if (BUGGIFY && restoreRanges.size() == 1) {
+		if (buggify() && restoreRanges.size() == 1) {
 			restore.restoreRange().set(tr, restoreRanges[0]);
 		} else {
 			for (auto& range : restoreRanges) {
@@ -7446,7 +8402,7 @@ public:
 	static Future<ERestoreState> waitRestore(Database cx, Key tagName, Verbose verbose) {
 		ERestoreState status;
 		while (true) {
-			Reference<ReadYourWritesTransaction> tr(new ReadYourWritesTransaction(cx));
+			auto tr = makeReference<ReadYourWritesTransaction>(cx);
 			Error err;
 			try {
 				tr->setOption(FDBTransactionOptions::PRIORITY_SYSTEM_IMMEDIATE);
@@ -7456,10 +8412,11 @@ public:
 				KeyBackedTag tag = makeRestoreTag(tagName.toString());
 				Optional<UidAndAbortedFlagT> current = co_await tag.get(tr);
 				if (!current.present()) {
-					if (verbose)
+					if (verbose) {
 						printf("waitRestore: Tag: %s  State: %s\n",
 						       tagName.toString().c_str(),
 						       FileBackupAgent::restoreStateText(ERestoreState::UNINITIALIZED).toString().c_str());
+					}
 					co_return ERestoreState::UNINITIALIZED;
 				}
 
@@ -7578,25 +8535,32 @@ public:
 	}
 
 	static Future<Void> checkAndDisableBackupWorkers(Database cx) {
-		bool running = co_await runRYWTransaction(
-		    cx, [=](Reference<ReadYourWritesTransaction> tr) { return anyPartitionedBackupRunning(tr); });
+		bool running = co_await runRYWTransaction(cx, [=](Reference<ReadYourWritesTransaction> tr) {
+			return anyBackupRunningWithLogType(tr, MutationLogType::PARTITIONED_LOG);
+		});
 		if (!running) {
 			co_await disableBackupWorker(cx);
 		}
 		co_return;
 	}
 
-	static Future<Void> checkAndDisableRangeBackupWorkers(Database cx) {
-		bool running = co_await runRYWTransaction(
-		    cx, [=](Reference<ReadYourWritesTransaction> tr) { return anyRangePartitionedBackupRunning(tr); });
+	static Future<Void> checkAndDisableRangePartitionedBackupWorkers(Database cx) {
+		bool running = co_await runRYWTransaction(cx, [=](Reference<ReadYourWritesTransaction> tr) -> Future<bool> {
+			bool r = co_await anyBackupRunningWithLogType(tr, MutationLogType::RANGE_PARTITIONED_LOG);
+			if (!r) {
+				// Last range-partitioned backup just finished. Ask DD to clear the partition list.
+				tr->set(backupPartitionRequiredKey, backupPartitionRequiredValue(2));
+			}
+			co_return r;
+		});
 		if (!running) {
-			co_await disableRangeBackupWorker(cx);
+			co_await disableRangePartitionedBackupWorker(cx);
 		}
 		co_return;
 	}
 
 	static Future<Void> changePause(FileBackupAgent* backupAgent, Database db, bool pause) {
-		Reference<ReadYourWritesTransaction> tr(new ReadYourWritesTransaction(db));
+		auto tr = makeReference<ReadYourWritesTransaction>(db);
 
 		while (true) {
 			Error err;
@@ -7652,7 +8616,7 @@ public:
 	}
 
 	static Future<std::string> getStatusJSON(FileBackupAgent* backupAgent, Database cx, std::string tagName) {
-		Reference<ReadYourWritesTransaction> tr(new ReadYourWritesTransaction(cx));
+		auto tr = makeReference<ReadYourWritesTransaction>(cx);
 
 		while (true) {
 			Error err;
@@ -7693,10 +8657,13 @@ public:
 					if (backupState != EBackupState::STATE_NEVERRAN) {
 						Reference<IBackupContainer> bc;
 						TimestampedVersion latestRestorable;
+						MutationLogType mutationLogType;
 
 						co_await (
 						    store(latestRestorable, getTimestampedVersion(tr, config.getLatestRestorableVersion(tr))) &&
-						    store(bc, config.backupContainer().getOrThrow(tr)));
+						    store(bc, config.backupContainer().getOrThrow(tr)) &&
+						    store(mutationLogType,
+						          config.mutationLogType().getD(tr, Snapshot::False, MutationLogType::DEFAULT)));
 						bc = fileBackup::getBackupContainerWithProxy(bc);
 
 						doc.setKey("Restorable", latestRestorable.present());
@@ -7711,6 +8678,7 @@ public:
 							doc.setKey("LatestRestorablePoint", o);
 						}
 						doc.setKey("DestinationURL", bc->getURL());
+						doc.setKey("MutationLogType", mutationLogTypeToString(mutationLogType));
 					}
 
 					if (backupState == EBackupState::STATE_RUNNING_DIFFERENTIAL ||
@@ -7819,30 +8787,9 @@ public:
 							bdDoc.setKey("RunningTasks", bdProgress.runningTasks);
 							bdDoc.setKey("ErrorTasks", bdProgress.errorTasks);
 							bdDoc.setKey("ProgressPercent", bdProgress.progressPercent());
-							bdDoc.setKey("TotalBytes", bdProgress.totalBytes);
 							bdDoc.setKey("CompletedBytes", bdProgress.completedBytes);
 							bdDoc.setKey("AvgBytesPerSecond", bdProgress.avgBytesPerSecond());
-							if (bdProgress.etaSeconds().present()) {
-								bdDoc.setKey("EstimatedSecondsRemaining", bdProgress.etaSeconds().get());
-							}
 							bdDoc.setKey("ElapsedSeconds", bdProgress.elapsedSeconds);
-
-							// Add stalled tasks if any
-							if (!bdProgress.stalledTasks.empty()) {
-								JsonBuilderArray stalledArray;
-								for (const auto& stalled : bdProgress.stalledTasks) {
-									JsonBuilderObject stalledDoc;
-									stalledDoc.setKey("TaskId", stalled.taskId.toString());
-									stalledDoc.setKey("Range", stalled.range.toString());
-									stalledDoc.setKey("StalledSeconds", stalled.stalledSeconds);
-									stalledDoc.setKey("RestartCount", stalled.restartCount);
-									if (!stalled.lastError.empty()) {
-										stalledDoc.setKey("LastError", stalled.lastError);
-									}
-									stalledArray.push_back(stalledDoc);
-								}
-								bdDoc.setKey("StalledTasks", stalledArray);
-							}
 
 							doc.setKey("BulkDumpProgress", bdDoc);
 						}
@@ -7860,6 +8807,7 @@ public:
 						errDoc.setKey("Message", msg.c_str());
 						errDoc.setKey("RelativeSeconds",
 						              (ver - recentReadVersion) / CLIENT_KNOBS->CORE_VERSIONSPERSECOND);
+						errorList.push_back(errDoc);
 					}
 					doc.setKey("Errors", errorList);
 				}
@@ -7876,7 +8824,7 @@ public:
 	                                     Database cx,
 	                                     ShowErrors showErrors,
 	                                     std::string tagName) {
-		Reference<ReadYourWritesTransaction> tr(new ReadYourWritesTransaction(cx));
+		auto tr = makeReference<ReadYourWritesTransaction>(cx);
 		std::string statusText;
 
 		while (true) {
@@ -7966,10 +8914,18 @@ public:
 					}
 					statusText += format("Snapshot Mode: %s\n", snapshotModeText.c_str());
 
-					// Check if backup is BulkLoad compatible (has bulkdump_data/)
-					Optional<std::string> bulkDumpJobIdOpt = co_await config.bulkDumpJobId().get(tr);
-					bool bulkLoadCompatible = bulkDumpJobIdOpt.present() && !bulkDumpJobIdOpt.get().empty();
-					statusText += format("BulkLoad Compatible: %s\n", bulkLoadCompatible ? "yes" : "no");
+					MutationLogType mutationLogType =
+					    co_await config.mutationLogType().getD(tr, Snapshot::False, MutationLogType::DEFAULT);
+					statusText += format("Mutation Log Type: %s\n", mutationLogTypeToString(mutationLogType).c_str());
+
+					// Check if backup is BulkLoad compatible (has bulkdump_data/).
+					// In rangefile mode no bulkdump task ever runs, so the answer is
+					// always "no" and the line carries no information — skip it.
+					if (snapshotModeValue != 0) {
+						Optional<std::string> bulkDumpJobIdOpt = co_await config.bulkDumpJobId().get(tr);
+						bool bulkLoadCompatible = bulkDumpJobIdOpt.present() && !bulkDumpJobIdOpt.get().empty();
+						statusText += format("BulkLoad Compatible: %s\n", bulkLoadCompatible ? "yes" : "no");
+					}
 
 					bool showBulkDump = (snapshotModeValue == 1 || snapshotModeValue == 2);
 					bool showRangeFile = (snapshotModeValue == 0 || snapshotModeValue == 2);
@@ -8015,9 +8971,10 @@ public:
 								                     bdProgress.completeTasks,
 								                     bdProgress.totalTasks,
 								                     bdProgress.progressPercent());
-								statusText += format(
-								    " Bytes: %s\n",
-								    formatBytesProgress(bdProgress.completedBytes, bdProgress.totalBytes).c_str());
+								// Empty Optional, not {}: {} picks the int64_t overload and prints a "/ 0" total.
+								statusText +=
+								    format(" Bytes: %s\n",
+								           formatBytesProgress(bdProgress.completedBytes, Optional<int64_t>()).c_str());
 
 								double throughput = bdProgress.avgBytesPerSecond();
 								if (throughput > 0) {
@@ -8028,28 +8985,6 @@ public:
 									statusText +=
 									    format(" Elapsed: %s\n",
 									           formatDurationHumanReadable((int)bdProgress.elapsedSeconds).c_str());
-								}
-
-								if (bdProgress.etaSeconds().present()) {
-									statusText +=
-									    format(" ETA: %s\n",
-									           formatDurationHumanReadable((int)bdProgress.etaSeconds().get()).c_str());
-								}
-
-								if (!bdProgress.stalledTasks.empty()) {
-									statusText += format("\nWARNING: %zu stalled tasks (no progress > 60s):\n",
-									                     bdProgress.stalledTasks.size());
-									for (const auto& stalled : bdProgress.stalledTasks) {
-										statusText += format(" Task %s: %s, stalled %.0fs, %d restarts\n",
-										                     stalled.taskId.shortString().c_str(),
-										                     stalled.range.toString().c_str(),
-										                     stalled.stalledSeconds,
-										                     stalled.restartCount);
-										if (!stalled.lastError.empty()) {
-											statusText +=
-											    format("           Last error: %s\n", stalled.lastError.c_str());
-										}
-									}
 								}
 							} else {
 								statusText += " Status: pending\n";
@@ -8108,15 +9043,16 @@ public:
 						}
 
 						if (!recentErrors.empty()) {
-							if (latestRestorableVersion.present())
+							if (latestRestorableVersion.present()) {
 								statusText +=
 								    format("Recent Errors (since latest restorable point %s ago)\n",
 								           secondsToTimeFormat((recentReadVersion - latestRestorableVersion.get()) /
 								                               CLIENT_KNOBS->CORE_VERSIONSPERSECOND)
 								               .c_str()) +
 								    recentErrors;
-							else
+							} else {
 								statusText += "Recent Errors (since initialization)\n" + recentErrors;
+							}
 						}
 						if (!pastErrors.empty())
 							statusText += "Older Errors\n" + pastErrors;
@@ -8232,8 +9168,9 @@ public:
 		}
 
 		printf("Backup Description\n%s", desc.toString().c_str());
-		if (targetVersion == invalidVersion && desc.maxRestorableVersion.present())
+		if (useRangeFileRestore && targetVersion == invalidVersion && desc.maxRestorableVersion.present()) {
 			targetVersion = desc.maxRestorableVersion.get();
+		}
 
 		if (targetVersion == invalidVersion && onlyApplyMutationLogs && desc.contiguousLogEnd.present()) {
 			targetVersion = desc.contiguousLogEnd.get() - 1;
@@ -8243,8 +9180,8 @@ public:
 		if (!beginVersions.empty()) {
 			beginVersion = *std::min_element(beginVersions.begin(), beginVersions.end());
 		}
-		Optional<RestorableFileSet> restoreSet =
-		    co_await bc->getRestoreSet(targetVersion, ranges, onlyApplyMutationLogs, beginVersion);
+		Optional<RestorableFileSet> restoreSet = co_await bc->getRestoreSet(
+		    targetVersion, ranges, onlyApplyMutationLogs, beginVersion, !useRangeFileRestore);
 
 		if (!restoreSet.present()) {
 			TraceEvent(SevWarn, "FileBackupAgentRestoreNotPossible")
@@ -8254,11 +9191,13 @@ public:
 			throw restore_invalid_version();
 		}
 
+		targetVersion = restoreSet.get().targetVersion;
+
 		if (verbose) {
 			printf("Restoring backup to version: %lld\n", (long long)targetVersion);
 		}
 
-		Reference<ReadYourWritesTransaction> tr(new ReadYourWritesTransaction(cx));
+		auto tr = makeReference<ReadYourWritesTransaction>(cx);
 		while (true) {
 			Error err;
 			try {
@@ -8313,7 +9252,6 @@ public:
 	                                     Key removePrefix) {
 		auto ryw_tr = makeReference<ReadYourWritesTransaction>(cx);
 		BackupConfig backupConfig;
-		DatabaseConfiguration config = co_await getDatabaseConfiguration(cx);
 		while (true) {
 			Error err;
 			try {
@@ -8654,6 +9592,10 @@ Future<std::string> FileBackupAgent::restoreStatus(Reference<ReadYourWritesTrans
 	return fileBackup::restoreStatus(tr, tagName);
 }
 
+Future<std::string> FileBackupAgent::restoreStatusJSON(Reference<ReadYourWritesTransaction> tr, Key tagName) {
+	return fileBackup::restoreStatusJSON(tr, tagName);
+}
+
 Future<ERestoreState> FileBackupAgent::waitRestore(Database cx, Key tagName, Verbose verbose) {
 	return FileBackupAgentImpl::waitRestore(cx, tagName, verbose);
 };
@@ -8699,8 +9641,8 @@ Future<Void> FileBackupAgent::checkAndDisableBackupWorkers(Database cx) {
 	return FileBackupAgentImpl::checkAndDisableBackupWorkers(cx);
 }
 
-Future<Void> FileBackupAgent::checkAndDisableRangeBackupWorkers(Database cx) {
-	return FileBackupAgentImpl::checkAndDisableRangeBackupWorkers(cx);
+Future<Void> FileBackupAgent::checkAndDisableRangePartitionedBackupWorkers(Database cx) {
+	return FileBackupAgentImpl::checkAndDisableRangePartitionedBackupWorkers(cx);
 }
 
 Future<std::string> FileBackupAgent::getStatus(Database cx, ShowErrors showErrors, std::string tagName) {
@@ -8735,90 +9677,45 @@ Future<Void> FileBackupAgent::changePause(Database db, bool pause) {
 	return FileBackupAgentImpl::changePause(this, db, pause);
 }
 
-// Fast Restore addPrefix test helper functions
-static std::pair<bool, bool> insideValidRange(KeyValueRef kv,
-                                              Standalone<VectorRef<KeyRangeRef>> restoreRanges,
-                                              Standalone<VectorRef<KeyRangeRef>> backupRanges) {
-	bool insideRestoreRange = false;
-	bool insideBackupRange = false;
-	for (auto& range : restoreRanges) {
-		TraceEvent(SevFRTestInfo, "InsideValidRestoreRange")
-		    .detail("Key", kv.key)
-		    .detail("Range", range)
-		    .detail("Inside", (kv.key >= range.begin && kv.key < range.end));
-		if (kv.key >= range.begin && kv.key < range.end) {
-			insideRestoreRange = true;
-			break;
+TEST_CASE("/backup/restore/bulkLoadRestoreRefusal") {
+	auto refusal = [](std::vector<KeyRange> ranges,
+	                  Key addPrefix,
+	                  Key removePrefix,
+	                  OnlyApplyMutationLogs onlyApplyMutationLogs,
+	                  Optional<std::string> encryptionKeyFileName,
+	                  bool useRangeFileRestore) {
+		Standalone<VectorRef<KeyRangeRef>> rangeRefs;
+		for (auto& range : ranges) {
+			rangeRefs.push_back_deep(rangeRefs.arena(), range);
 		}
-	}
-	for (auto& range : backupRanges) {
-		TraceEvent(SevFRTestInfo, "InsideValidBackupRange")
-		    .detail("Key", kv.key)
-		    .detail("Range", range)
-		    .detail("Inside", (kv.key >= range.begin && kv.key < range.end));
-		if (kv.key >= range.begin && kv.key < range.end) {
-			insideBackupRange = true;
-			break;
-		}
-	}
-	return std::make_pair(insideBackupRange, insideRestoreRange);
-}
+		return FileBackupAgent::bulkLoadRestoreRefusal("tag"_sr,
+		                                               rangeRefs,
+		                                               addPrefix,
+		                                               removePrefix,
+		                                               onlyApplyMutationLogs,
+		                                               encryptionKeyFileName,
+		                                               useRangeFileRestore)
+		    .orDefault("");
+	};
+	const std::vector<KeyRange> one = { KeyRangeRef("a"_sr, "b"_sr) };
+	const auto full = OnlyApplyMutationLogs::False, incremental = OnlyApplyMutationLogs::True;
+	const Optional<std::string> noKey, key = std::string("key");
+	const bool rangefile = true, bulkload = false;
 
-// Write [begin, end) in kvs to DB
-static Future<Void> writeKVs(Database cx, Standalone<VectorRef<KeyValueRef>> kvs, int begin, int end) {
-	co_await runRYWTransaction(cx, [=](Reference<ReadYourWritesTransaction> tr) -> Future<Void> {
-		tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-		tr->setOption(FDBTransactionOptions::LOCK_AWARE);
-		int index = begin;
-		while (index < end) {
-			TraceEvent(SevFRTestInfo, "TransformDatabaseContentsWriteKV")
-			    .detail("Index", index)
-			    .detail("KVs", kvs.size())
-			    .detail("Key", kvs[index].key)
-			    .detail("Value", kvs[index].value);
-			tr->set(kvs[index].key, kvs[index].value);
-			++index;
-		}
-		return Void();
-	});
+	ASSERT(refusal(one, "p"_sr, "a"_sr, full, noKey, rangefile).empty());
+	ASSERT(refusal(one, Key(), Key(), full, noKey, bulkload).empty());
+	ASSERT(refusal(one, "p"_sr, Key(), full, noKey, bulkload).starts_with("--add-prefix"));
+	ASSERT(refusal(one, Key(), "a"_sr, full, noKey, bulkload).starts_with("--add-prefix"));
+	ASSERT(refusal(one, "p"_sr, "a"_sr, full, noKey, bulkload).starts_with("--add-prefix"));
 
-	// Sanity check data has been written to DB
-	ReadYourWritesTransaction tr(cx);
-	while (true) {
-		Error err;
-		try {
-			tr.setOption(FDBTransactionOptions::READ_SYSTEM_KEYS);
-			tr.setOption(FDBTransactionOptions::READ_LOCK_AWARE);
-			KeyRef k1 = kvs[begin].key;
-			KeyRef k2 = end < kvs.size() ? kvs[end].key : allKeys.end;
-			TraceEvent(SevFRTestInfo, "TransformDatabaseContentsWriteKVReadBack")
-			    .detail("Range", KeyRangeRef(k1, k2))
-			    .detail("Begin", begin)
-			    .detail("End", end);
-			RangeResult readKVs = co_await tr.getRange(KeyRangeRef(k1, k2), CLIENT_KNOBS->TOO_MANY);
-			ASSERT(!readKVs.empty() || begin == end);
-			break;
-		} catch (Error& e) {
-			err = e;
-		}
-		TraceEvent("TransformDatabaseContentsWriteKVReadBackError").error(err);
-		co_await tr.onError(err);
-	}
+	ASSERT(refusal(one, Key(), Key(), incremental, noKey, bulkload).starts_with("--incremental"));
+	ASSERT(refusal(one, Key(), Key(), full, key, bulkload).starts_with("--encryption-key-file"));
+	ASSERT(refusal(one, Key(), Key(), incremental, key, rangefile).empty());
 
-	TraceEvent(SevFRTestInfo, "TransformDatabaseContentsWriteKVDone").detail("Begin", begin).detail("End", end);
-}
+	const std::vector<KeyRange> adjacent = { KeyRangeRef("a"_sr, "b"_sr), KeyRangeRef("b"_sr, "c"_sr) };
+	const std::vector<KeyRange> disjoint = { KeyRangeRef("a"_sr, "b"_sr), KeyRangeRef("c"_sr, "d"_sr) };
+	ASSERT(refusal(adjacent, Key(), Key(), full, noKey, bulkload).empty());
+	ASSERT(refusal(disjoint, Key(), Key(), full, noKey, bulkload).starts_with("--mode bulkload"));
 
-void simulateBlobFailure() {
-	if (BUGGIFY && deterministicRandom()->random01() < 0.01) { // Simulate blob failures
-		double i = deterministicRandom()->random01();
-		if (i < 0.5) {
-			throw http_request_failed();
-		} else if (i < 0.7) {
-			throw connection_failed();
-		} else if (i < 0.8) {
-			throw timed_out();
-		} else if (i < 0.9) {
-			throw lookup_failed();
-		}
-	}
+	return Void();
 }

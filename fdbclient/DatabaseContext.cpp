@@ -18,7 +18,7 @@
  * limitations under the License.
  */
 
-#include "fdbclient/NativeAPI.actor.h"
+#include "fdbclient/NativeAPI.h"
 
 #include <functional>
 #include <iterator>
@@ -26,6 +26,8 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "fdbclient/Knobs.h"
@@ -34,8 +36,8 @@
 #include "fdbclient/FDBOptions.g.h"
 #include "fdbclient/FDBTypes.h"
 #include "fdbrpc/MultiInterface.h"
+#include "fdbrpc/FlowTransport.h"
 
-#include "fdbclient/AnnotateActor.h"
 #include "fdbclient/ClusterInterface.h"
 #include "fdbclient/CoordinationInterface.h"
 #include "fdbclient/CommitTransaction.h"
@@ -56,7 +58,7 @@
 #include "flow/IRandom.h"
 #include "flow/Trace.h"
 #include "flow/flow.h"
-#include "flow/genericactors.actor.h"
+#include "flow/genericactors.h"
 #include "flow/Platform.h"
 #include "fdbclient/Tracing.h"
 #include "flow/network.h"
@@ -113,13 +115,19 @@ int32_t DatabaseContext::decreaseWatchRefCount(KeyRef key, const Version& versio
 	versionSet.erase(versionIter);
 
 	const auto count = versionSet.size();
-	// The metadata might be deleted somewhere else, before calling this decreaseWatchRefCount
-	if (auto metadata = getWatchMetadata(key); metadata.isValid() && versionSet.size() == 0) {
-		// It is a *must* to cancel the watchFutureSS manually. watchFutureSS waits for watchStorageServerResp, which
-		// holds a reference to the metadata. If the ACTOR is not cancelled, it indirectly holds a Future waiting for
-		// itself.
-		metadata->watchFutureSS.cancel();
-		deleteWatchMetadata(key);
+
+	if (count == 0) {
+		// The entry is now empty, so remove it from the counter map entirely
+		watchCounterMap.erase(mapKeyIter);
+
+		// The metadata might be deleted somewhere else, before calling this decreaseWatchRefCount
+		if (auto metadata = getWatchMetadata(key); metadata.isValid()) {
+			// It is a *must* to cancel the watchFutureSS manually. watchFutureSS waits for watchStorageServerResp,
+			// which holds a reference to the metadata. If the ACTOR is not cancelled, it indirectly holds a Future
+			// waiting for itself.
+			metadata->watchFutureSS.cancel();
+			deleteWatchMetadata(key);
+		}
 	}
 
 	return count;
@@ -224,6 +232,7 @@ void DatabaseContext::getLatestCommitVersion(const StorageServerInterface& ssi,
 	if (readVersion > ssVersionVectorCache.getMaxVersion()) {
 		TraceEvent(SevError, "ReadVersionExceedsVersionVectorMax")
 		    .detail("ReadVersion", readVersion)
+		    .setMaxFieldLength(495)
 		    .detail("VersionVector", ssVersionVectorCache.toString());
 		if (g_network->isSimulated()) {
 			ASSERT(false);
@@ -247,8 +256,11 @@ void DatabaseContext::getLatestCommitVersions(const Reference<LocationInfo>& loc
 	latestCommitVersions.clear();
 
 	if (info->readOptions.present() && info->readOptions.get().debugID.present()) {
-		g_traceBatch.addEvent(
-		    "TransactionDebug", info->readOptions.get().debugID.get().first(), "NativeAPI.getLatestCommitVersions");
+		g_traceBatch.addEvent("TransactionDebug",
+		                      info->readOptions.get().debugID.get().first(),
+		                      "NativeAPI.getLatestCommitVersions",
+		                      info->spanContext.traceID,
+		                      info->spanContext.spanID);
 	}
 
 	if (!info->readVersionObtainedFromGrvProxy) {
@@ -265,6 +277,7 @@ void DatabaseContext::getLatestCommitVersions(const Reference<LocationInfo>& loc
 		} else {
 			TraceEvent(SevError, "GetLatestCommitVersions")
 			    .detail("ReadVersion", info->readVersion())
+			    .setMaxFieldLength(495)
 			    .detail("VersionVector", ssVersionVectorCache.toString());
 			ASSERT(false);
 		}
@@ -516,17 +529,17 @@ Future<Void> tssLogger(DatabaseContext* cx) {
 
 		// Log each TSS pair separately
 		for (const auto& it : cx->tssMetrics) {
-			if (it.second->detailedMismatches.size()) {
+			if (!it.second->detailedMismatches.empty()) {
 				cx->tssMismatchStream.send(
 				    std::pair<UID, std::vector<DetailedTSSMismatch>>(it.first, it.second->detailedMismatches));
 			}
 
 			// Do error histograms as separate event
-			if (it.second->ssErrorsByCode.size()) {
+			if (!it.second->ssErrorsByCode.empty()) {
 				traceTSSErrors("TSS_SSErrors", it.first, it.second->ssErrorsByCode);
 			}
 
-			if (it.second->tssErrorsByCode.size()) {
+			if (!it.second->tssErrorsByCode.empty()) {
 				traceTSSErrors("TSS_TSSErrors", it.first, it.second->tssErrorsByCode);
 			}
 
@@ -558,7 +571,7 @@ Future<Void> databaseLogger(DatabaseContext* cx) {
 	while (true) {
 		co_await delay(CLIENT_KNOBS->SYSTEM_MONITOR_INTERVAL, TaskPriority::FlushTrace);
 
-		bool logMetrics = !g_network->isSimulated() || BUGGIFY_WITH_PROB(0.01);
+		bool logMetrics = !g_network->isSimulated() || buggify(0.01);
 		if (logMetrics) {
 			TraceEvent ev("TransactionMetrics", cx->dbId);
 
@@ -614,13 +627,19 @@ struct TrInfoChunk {
 static const Key CLIENT_LATENCY_INFO_PREFIX = "client_latency/"_sr;
 static const Key CLIENT_LATENCY_INFO_CTR_PREFIX = "client_latency_counter/"_sr;
 
+static void resetClientStatusTransaction(Transaction* tr) {
+	tr->reset();
+	// Profiling maintenance must not generate more records for itself to persist.
+	tr->trState->trLogInfo.clear();
+}
+
 static Future<Void> transactionInfoCommitActor(Transaction* tr, std::vector<TrInfoChunk>* chunks) {
 	const Key clientLatencyAtomicCtr = CLIENT_LATENCY_INFO_CTR_PREFIX.withPrefix(fdbClientInfoPrefixRange.begin);
 	int retryCount = 0;
 	while (true) {
 		Error err;
 		try {
-			tr->reset();
+			resetClientStatusTransaction(tr);
 			tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
 			tr->setOption(FDBTransactionOptions::LOCK_AWARE);
 			[[maybe_unused]] Future<Standalone<StringRef>> vstamp = tr->getVersionstamp();
@@ -654,7 +673,7 @@ static Future<Void> delExcessClntTxnEntriesActor(Transaction* tr, int64_t client
 	while (true) {
 		Error err;
 		try {
-			tr->reset();
+			resetClientStatusTransaction(tr);
 			tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
 			tr->setOption(FDBTransactionOptions::LOCK_AWARE);
 			Optional<Value> ctrValue = co_await tr->get(KeyRef(clientLatencyAtomicCtr), Snapshot::True);
@@ -731,12 +750,12 @@ static Future<Void> clientStatusUpdateActor(DatabaseContext* cx) {
 			std::vector<TrInfoChunk> trChunksQ;
 			for (auto& entry : cx->clientStatusUpdater.outStatusQ) {
 				auto& bw = entry.second;
-				int64_t value_size_limit = BUGGIFY
+				int64_t value_size_limit = buggify()
 				                               ? deterministicRandom()->randomInt(1e3, CLIENT_KNOBS->VALUE_SIZE_LIMIT)
 				                               : CLIENT_KNOBS->VALUE_SIZE_LIMIT;
 				int num_chunks = (bw.getLength() + value_size_limit - 1) / value_size_limit;
 				std::string random_id = deterministicRandom()->randomAlphaNumeric(16);
-				std::string user_provided_id = entry.first.size() ? entry.first + "/" : "";
+				std::string user_provided_id = !entry.first.empty() ? entry.first + "/" : "";
 				for (int i = 0; i < num_chunks; i++) {
 					TrInfoChunk chunk;
 					BinaryWriter chunkBW(Unversioned());
@@ -758,12 +777,12 @@ static Future<Void> clientStatusUpdateActor(DatabaseContext* cx) {
 
 			// Commit the chunks splitting into different transactions if needed
 			int64_t dataSizeLimit =
-			    BUGGIFY ? deterministicRandom()->randomInt(200e3, 1.5 * CLIENT_KNOBS->TRANSACTION_SIZE_LIMIT)
-			            : 0.8 * CLIENT_KNOBS->TRANSACTION_SIZE_LIMIT;
-			std::vector<TrInfoChunk>::iterator tracking_iter = trChunksQ.begin();
+			    buggify() ? deterministicRandom()->randomInt(200e3, 1.5 * CLIENT_KNOBS->TRANSACTION_SIZE_LIMIT)
+			              : 0.8 * CLIENT_KNOBS->TRANSACTION_SIZE_LIMIT;
+			auto tracking_iter = trChunksQ.begin();
 			ASSERT(commitQ.empty() && (txBytes == 0));
 			while (true) {
-				std::vector<TrInfoChunk>::iterator iter = tracking_iter;
+				auto iter = tracking_iter;
 				txBytes = 0;
 				commitQ.clear();
 				try {
@@ -847,8 +866,12 @@ Future<Void> assertFailure(GrvProxyInterface remote, Future<ErrorOr<GetReadVersi
 Future<Void> attemptGRVFromOldProxies(std::vector<GrvProxyInterface> oldProxies,
                                       std::vector<GrvProxyInterface> newProxies) {
 	auto debugID = nondeterministicRandom()->randomUniqueID();
-	g_traceBatch.addEvent("AttemptGRVFromOldProxyDebug", debugID.first(), "NativeAPI.attemptGRVFromOldProxies.Start");
 	Span span("NAPI:VerifyCausalReadRisky"_loc);
+	g_traceBatch.addEvent("AttemptGRVFromOldProxyDebug",
+	                      debugID.first(),
+	                      "NativeAPI.attemptGRVFromOldProxies.Start",
+	                      span.context.traceID,
+	                      span.context.spanID);
 	std::vector<Future<Void>> replies;
 	replies.reserve(oldProxies.size());
 	GetReadVersionRequest req(
@@ -861,8 +884,8 @@ Future<Void> attemptGRVFromOldProxies(std::vector<GrvProxyInterface> oldProxies,
 			evt.detail(k.c_str(), proxies[i].id());
 		}
 	};
-	traceProxies(oldProxies, "OldProxy"s);
-	traceProxies(newProxies, "NewProxy"s);
+	traceProxies(oldProxies, std::string{ "OldProxy" });
+	traceProxies(newProxies, std::string{ "NewProxy" });
 	evt.log();
 	for (auto& i : oldProxies) {
 		req.reply = ReplyPromise<GetReadVersionReply>();
@@ -905,6 +928,13 @@ static Future<Void> monitorClientDBInfoChange(DatabaseContext* cx,
 				// Clear the version vector to ensure the latest commit versions are received.
 				cx->ssVersionVectorCache.clear();
 				proxiesChangeTrigger->trigger();
+				// Eagerly rebuild the published proxy ModelInterface the instant the
+				// proxy list changes, so a killed proxy's RequestStream is dropped from
+				// cx->commitProxies/grvProxies on clientInfo rotation rather than waiting
+				// for the next transaction's lazy getCommitProxies()/getGrvProxies().
+				if (CLIENT_KNOBS->DBCONTEXT_EAGER_PROXY_UPDATE) {
+					cx->updateProxies();
+				}
 			}
 		} else if (res.index() == 1) {
 			UNSTOPPABLE_ASSERT(false);
@@ -912,41 +942,6 @@ static Future<Void> monitorClientDBInfoChange(DatabaseContext* cx,
 			UNREACHABLE();
 		}
 	}
-}
-
-void updateLocationCacheWithCaches(DatabaseContext* self,
-                                   const std::map<UID, StorageServerInterface>& removed,
-                                   const std::map<UID, StorageServerInterface>& added) {
-	// TODO: this needs to be more clever in the future
-	auto ranges = self->locationCache.ranges();
-	for (auto iter = ranges.begin(); iter != ranges.end(); ++iter) {
-		if (iter->value() && iter->value()->hasCaches) {
-			auto& val = iter->value();
-			std::vector<Reference<ReferencedInterface<StorageServerInterface>>> interfaces;
-			interfaces.reserve(val->size() - removed.size() + added.size());
-			for (int i = 0; i < val->size(); ++i) {
-				const auto& interf = (*val)[i];
-				if (removed.count(interf->interf.id()) == 0) {
-					interfaces.emplace_back(interf);
-				}
-			}
-			for (const auto& p : added) {
-				interfaces.push_back(makeReference<ReferencedInterface<StorageServerInterface>>(p.second));
-			}
-			iter->value() = makeReference<LocationInfo>(interfaces, true);
-		}
-	}
-}
-
-Reference<LocationInfo> addCaches(const Reference<LocationInfo>& loc,
-                                  const std::vector<Reference<ReferencedInterface<StorageServerInterface>>>& other) {
-	std::vector<Reference<ReferencedInterface<StorageServerInterface>>> interfaces;
-	interfaces.reserve(loc->size() + other.size());
-	for (int i = 0; i < loc->size(); ++i) {
-		interfaces.emplace_back((*loc)[i]);
-	}
-	interfaces.insert(interfaces.end(), other.begin(), other.end());
-	return makeReference<LocationInfo>(interfaces, true);
 }
 
 static Future<Void> handleTssMismatches(DatabaseContext* cx) {
@@ -1146,6 +1141,179 @@ void DatabaseContext::initializeSpecialCounters() {
 	specialCounter(cc, "WatchMapSize", [this] { return watchMap.size(); });
 }
 
+// Evicts cached ranges mapping to any server address in the input addresses set
+// Yields every LOCATION_CACHE_PEER_EVICTOR_SCAN_CHUNK ranges
+static Future<Void> invalidateCacheByAddresses(DatabaseContext* self, std::unordered_set<NetworkAddress> addresses) {
+	// Initial checks
+	if (addresses.empty()) {
+		co_return;
+	}
+	int rangeChunkThreshold = CLIENT_KNOBS->LOCATION_CACHE_PEER_EVICTOR_SCAN_CHUNK;
+	ASSERT(rangeChunkThreshold >= 1);
+
+	// State across phase 1 and phase 2 below
+	std::vector<KeyRange> rangesToInvalidate;
+	double startT = now();
+
+	// Phase 1: scan the cache in chunks, and compute invalid ranges
+	TraceEvent("LocationCacheInvalidatedByAddresses_Phase1_Begin")
+	    .detail("DbId", self->dbId)
+	    .detail("AddressCount", addresses.size());
+	Key cursor = allKeys.begin;
+	int phase1RangesScanned = 0;
+	int phase1Yields = 0;
+
+	for (;;) {
+		TraceEvent("LocationCacheInvalidatedByAddresses_Phase1_ChunkIter")
+		    .suppressFor(5.0)
+		    .detail("DbId", self->dbId)
+		    .detail("AddressCount", addresses.size())
+		    .detail("InvalidatedRanges", rangesToInvalidate.size())
+		    .detail("RangeChunkThreshold", rangeChunkThreshold)
+		    .detail("Phase1RangesScanned", phase1RangesScanned)
+		    .detail("Phase1Yields", phase1Yields);
+
+		// Process as many ranges as possible within chunk threshold
+		auto scan = self->locationCache.scanAddresses(addresses, cursor, rangeChunkThreshold, rangesToInvalidate);
+		phase1RangesScanned += scan.rangesScanned;
+
+		if (!scan.more) {
+			TraceEvent("LocationCacheInvalidatedByAddresses_Phase1_End")
+			    .detail("DbId", self->dbId)
+			    .detail("AddressCount", addresses.size())
+			    .detail("InvalidatedRanges", rangesToInvalidate.size())
+			    .detail("RangeChunkThreshold", rangeChunkThreshold)
+			    .detail("Phase1RangesScanned", phase1RangesScanned)
+			    .detail("Phase1Yields", phase1Yields)
+			    .detail("Phase1Duration", now() - startT);
+			break;
+		}
+
+		++phase1Yields;
+		TraceEvent("LocationCacheInvalidatedByAddresses_Phase1_Yield")
+		    .suppressFor(5.0)
+		    .detail("DbId", self->dbId)
+		    .detail("AddressCount", addresses.size())
+		    .detail("InvalidatedRanges", rangesToInvalidate.size())
+		    .detail("RangeChunkThreshold", rangeChunkThreshold)
+		    .detail("Phase1RangesScanned", phase1RangesScanned)
+		    .detail("Phase1Yields", phase1Yields);
+		co_await yield();
+	}
+
+	// Phase 2: invalidate the cache based on invalid ranges computed in Phase 1
+	TraceEvent("LocationCacheInvalidatedByAddresses_Phase2_Begin")
+	    .detail("DbId", self->dbId)
+	    .detail("AddressCount", addresses.size())
+	    .detail("InvalidatedRanges", rangesToInvalidate.size());
+	int phase2Idx = 0;
+	int phase2Yields = 0;
+	double phase2StartT = now();
+	for (; phase2Idx < rangesToInvalidate.size(); phase2Idx++) {
+		self->locationCache.invalidateExact(rangesToInvalidate[phase2Idx]);
+		if ((phase2Idx + 1) % rangeChunkThreshold == 0) {
+			++phase2Yields;
+			TraceEvent("LocationCacheInvalidatedByAddresses_Phase2_Yield")
+			    .suppressFor(5.0)
+			    .detail("DbId", self->dbId)
+			    .detail("AddressCount", addresses.size())
+			    .detail("InvalidatedRanges", rangesToInvalidate.size())
+			    .detail("RangeChunkThreshold", rangeChunkThreshold)
+			    .detail("Phase2RangesScanned", phase2Idx + 1)
+			    .detail("Phase2Yields", phase2Yields);
+			co_await yield();
+		}
+	}
+	TraceEvent("LocationCacheInvalidatedByAddresses_Phase2_End")
+	    .detail("DbId", self->dbId)
+	    .detail("AddressCount", addresses.size())
+	    .detail("InvalidatedRanges", rangesToInvalidate.size())
+	    .detail("RangeChunkThreshold", rangeChunkThreshold)
+	    .detail("Phase2RangesScanned", phase2Idx)
+	    .detail("Phase2Yields", phase2Yields)
+	    .detail("Phase2Duration", now() - phase2StartT)
+	    .detail("OverallDuration", now() - startT);
+
+	co_return;
+}
+
+// Periodically samples FlowTransport's persistent per-address connect-failed
+// counter and evicts any address whose count advanced since the previous tick
+// (a "flap"). This is a direct ConnectionTimeout (CTO) signal: every connect failure increments
+// the counter, and any positive delta within an evictor interval indicates an
+// address that is still being targeted by RPCs but cannot establish a
+// connection.
+static Future<Void> locationCachePeerEvictorActor(DatabaseContext* cx) {
+	double evictorDelay = CLIENT_KNOBS->LOCATION_CACHE_PEER_EVICTOR_DELAY;
+	int evictorFailedThreshold = CLIENT_KNOBS->LOCATION_CACHE_PEER_EVICTOR_FAILED_THRESHOLD;
+	ASSERT(evictorDelay > 0);
+	ASSERT(evictorFailedThreshold >= 0);
+	// Per-address snapshot of FlowTransport's persistent connect-failed counter
+	// taken on the previous tick. The delta to the current count is the flap
+	// signal: a positive delta means the address is still being targeted by RPCs
+	// but cannot connect.
+	std::unordered_map<NetworkAddress, int64_t> lastConnectFailedSnapshot;
+	for (;;) {
+		try {
+			co_await delay(evictorDelay);
+
+			std::unordered_set<NetworkAddress> deadAddressSet;
+			const auto& persistent = FlowTransport::transport().getPersistentConnectFailedCounts();
+			for (const auto& [addr, cur] : persistent) {
+				if (!addr.isValid()) {
+					continue;
+				}
+				int64_t prev = 0;
+				auto snapIt = lastConnectFailedSnapshot.find(addr);
+				if (snapIt != lastConnectFailedSnapshot.end()) {
+					prev = snapIt->second;
+				}
+				// If the persistent counter went backwards, the entry was TTL-pruned and re-added
+				// since the last sweep (its count reset to a small value). Count from zero in that
+				// case so a genuine post-reset connect failure isn't missed for a sweep.
+				int64_t delta = (cur.count >= prev) ? (cur.count - prev) : cur.count;
+				lastConnectFailedSnapshot[addr] = cur.count;
+				if (delta > evictorFailedThreshold) {
+					TraceEvent("LocationCachePeerEvictor_FoundDeadAddr")
+					    .suppressFor(5.0)
+					    .detail("DbId", cx->dbId)
+					    .detail("Addr", addr)
+					    .detail("ConnectFailedDelta", delta)
+					    .detail("ConnectFailedTotal", cur.count);
+					deadAddressSet.insert(addr);
+				}
+			}
+			// Drop snapshot entries for addrs FlowTransport no longer reports a counter
+			// for, so this map stays bounded alongside the persistent one.
+			for (auto it = lastConnectFailedSnapshot.begin(); it != lastConnectFailedSnapshot.end();) {
+				if (persistent.find(it->first) == persistent.end()) {
+					TraceEvent("LocationCachePeerEvictor_ClearAddrInSnapshot")
+					    .suppressFor(5.0)
+					    .detail("DbId", cx->dbId)
+					    .detail("Addr", it->first);
+					it = lastConnectFailedSnapshot.erase(it);
+				} else {
+					++it;
+				}
+			}
+			if (!deadAddressSet.empty()) {
+				TraceEvent("LocationCachePeerEvictor_DeadAddrSummary")
+				    .detail("DbId", cx->dbId)
+				    .detail("DeadAddrSetSize", deadAddressSet.size());
+			}
+			co_await invalidateCacheByAddresses(cx, deadAddressSet);
+		} catch (Error& e) {
+			// actor_cancelled must propagate so ~DatabaseContext can tear down the
+			// evictor; any other error should not kill the loop (that would stop the
+			// eviction sweep).
+			if (e.code() == error_code_actor_cancelled) {
+				throw;
+			}
+			TraceEvent(SevWarn, "LocationCachePeerEvictor_Error").error(e).detail("DbId", cx->dbId);
+		}
+	}
+}
+
 DatabaseContext::DatabaseContext(Reference<AsyncVar<Reference<IClusterConnectionRecord>>> connectionRecord,
                                  Reference<AsyncVar<ClientDBInfo>> clientInfo,
                                  Reference<AsyncVar<Optional<ClientLeaderRegInterface>> const> coordinator,
@@ -1203,7 +1371,7 @@ DatabaseContext::DatabaseContext(Reference<AsyncVar<Reference<IClusterConnection
 
 	DisabledTraceEvent("DatabaseContextCreated", dbId).backtrace();
 
-	connected = (clientInfo->get().commitProxies.size() && clientInfo->get().grvProxies.size())
+	connected = (!clientInfo->get().commitProxies.empty() && !clientInfo->get().grvProxies.empty())
 	                ? Void()
 	                : clientInfo->onChange();
 
@@ -1213,8 +1381,8 @@ DatabaseContext::DatabaseContext(Reference<AsyncVar<Reference<IClusterConnection
 	snapshotRywEnabled = apiVersion.hasSnapshotRYW() ? 1 : 0;
 
 	logger = databaseLogger(this) && tssLogger(this);
-	locationCacheSize = g_network->isSimulated() ? CLIENT_KNOBS->LOCATION_CACHE_EVICTION_SIZE_SIM
-	                                             : CLIENT_KNOBS->LOCATION_CACHE_EVICTION_SIZE;
+	locationCache.setCapacity(g_network->isSimulated() ? CLIENT_KNOBS->LOCATION_CACHE_EVICTION_SIZE_SIM
+	                                                   : CLIENT_KNOBS->LOCATION_CACHE_EVICTION_SIZE);
 
 	getValueSubmitted.init("NativeAPI.GetValueSubmitted"_sr);
 	getValueCompleted.init("NativeAPI.GetValueCompleted"_sr);
@@ -1222,6 +1390,9 @@ DatabaseContext::DatabaseContext(Reference<AsyncVar<Reference<IClusterConnection
 	clientDBInfoMonitor = monitorClientDBInfoChange(this, clientInfo, &proxiesChangeTrigger);
 	tssMismatchHandler = handleTssMismatches(this);
 	clientStatusUpdater.actor = clientStatusUpdateActor(this);
+	if (CLIENT_KNOBS->LOCATION_CACHE_PEER_EVICTOR_ENABLED) {
+		locationCachePeerEvictor = locationCachePeerEvictorActor(this);
+	}
 
 	smoothMidShardSize.reset(CLIENT_KNOBS->INIT_MID_SHARD_BYTES);
 	globalConfig = std::make_unique<GlobalConfig>(this);
@@ -1443,7 +1614,7 @@ DatabaseContext::DatabaseContext(Reference<AsyncVar<Reference<IClusterConnection
 	throttleExpirer = recurring(std::bind_front(&DatabaseContext::expireThrottles, this),
 	                            CLIENT_KNOBS->TAG_THROTTLE_EXPIRATION_INTERVAL);
 
-	if (BUGGIFY) {
+	if (buggify()) {
 		DatabaseContext::debugUseTags = true;
 	}
 
@@ -1516,6 +1687,11 @@ DatabaseContext::~DatabaseContext() {
 	clientDBInfoMonitor.cancel();
 	monitorTssInfoChange.cancel();
 	tssMismatchHandler.cancel();
+	logger.cancel();
+	clientStatusUpdater.actor.cancel();
+	throttleExpirer.cancel();
+	statusLeaderMon.cancel();
+	locationCachePeerEvictor.cancel();
 
 	if (grvUpdateHandler.isValid()) {
 		grvUpdateHandler.cancel();
@@ -1526,7 +1702,7 @@ DatabaseContext::~DatabaseContext() {
 	for (auto it = server_interf.begin(); it != server_interf.end(); it = server_interf.erase(it))
 		it->second->notifyContextDestroyed();
 	ASSERT_ABORT(server_interf.empty());
-	locationCache.insert(allKeys, Reference<LocationInfo>());
+	locationCache.clear();
 
 	DisabledTraceEvent("DatabaseContextDestructed", dbId).backtrace();
 }

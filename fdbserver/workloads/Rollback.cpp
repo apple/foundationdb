@@ -19,7 +19,7 @@
  */
 
 #include "flow/DeterministicRandom.h"
-#include "fdbclient/NativeAPI.actor.h"
+#include "fdbclient/NativeAPI.h"
 #include "fdbserver/core/TesterInterface.h"
 #include "fdbserver/tester/workloads.h"
 #include "fdbrpc/simulator.h"
@@ -35,7 +35,7 @@ struct RollbackWorkload : FailureInjectionWorkload {
 	static constexpr auto NAME = "Rollback";
 
 	bool enableFailures = false, multiple = true, enabled;
-	double meanDelay = 20.0, clogDuration = clogDuration = 3.0, testDuration = 10.0;
+	double meanDelay = 20.0, clogDuration = 3.0, testDuration = 10.0;
 
 	RollbackWorkload(WorkloadContext const& wcx, NoOptions) : FailureInjectionWorkload(wcx) {}
 
@@ -56,10 +56,11 @@ struct RollbackWorkload : FailureInjectionWorkload {
 
 	Future<Void> setup(Database const& cx) override { return Void(); }
 	Future<Void> start(Database const& cx) override {
-		if (g_simulator == g_network && enabled)
+		if (g_simulator == g_network && enabled) {
 			return timeout(reportErrors(rollbackFailureWorker(cx, this, meanDelay), "RollbackFailureWorkerError"),
 			               testDuration,
 			               Void());
+		}
 		return Void();
 	}
 	Future<bool> check(Database const& cx) override { return true; }
@@ -79,12 +80,14 @@ struct RollbackWorkload : FailureInjectionWorkload {
 		int utIndex = deterministicRandom()->randomInt(0, tlogs.size());
 		NetworkAddress uncloggedTLog = tlogs[utIndex].address();
 
-		for (int t = 0; t < tlogs.size(); t++)
-			if (t != utIndex)
+		for (int t = 0; t < tlogs.size(); t++) {
+			if (t != utIndex) {
 				if (tlogs[t].address().ip == proxy.address().ip) {
 					TraceEvent(SevInfo, "UnableToTriggerRollback").detail("Reason", "proxy-clogged tLog shared IPs");
 					co_return;
 				}
+			}
+		}
 
 		TraceEvent("AttemptingToTriggerRollback")
 		    .detail("CommitProxy", proxy.address())

@@ -407,7 +407,7 @@ public:
 		if constexpr (is_fb_function<Ar>) {
 			// Suppress vtable collection. Save and load are implemented via the specializations below
 		} else {
-			if (Ar::isDeserializing) {
+			if constexpr (Ar::isDeserializing) {
 				cache = Standalone<StringRef>();
 				cacheType = SerializeType::None;
 				serializer(ar, data);
@@ -416,7 +416,7 @@ public:
 					cache = BinaryWriter::toValue(data, AssumeVersion(g_network->protocolVersion()));
 					cacheType = SerializeType::Binary;
 				}
-				ar.serializeBytes(const_cast<uint8_t*>(cache.begin()), cache.size());
+				ar.serializeBytes(cache.begin(), cache.size());
 			}
 		}
 	}
@@ -656,9 +656,8 @@ class LineageReference : public Reference<ActorLineage> {
 public:
 	LineageReference() : Reference<ActorLineage>(nullptr), actorName_(""), allocated_(false) {}
 	explicit LineageReference(ActorLineage* ptr) : Reference<ActorLineage>(ptr), actorName_(""), allocated_(false) {}
-	explicit(false) LineageReference(const LineageReference& r)
-	  : Reference<ActorLineage>(r), actorName_(""), allocated_(false) {}
-	explicit(false) LineageReference(LineageReference&& r)
+	LineageReference(const LineageReference& r) : Reference<ActorLineage>(r), actorName_(""), allocated_(false) {}
+	LineageReference(LineageReference&& r)
 	  : Reference<ActorLineage>(r.getPtr()), actorName_(r.actorName_), allocated_(r.allocated_) {
 		r.setPtrUnsafe(nullptr);
 		r.actorName_ = "";
@@ -858,8 +857,9 @@ public:
 			promises = 0;
 			if (!futures)
 				destroy();
-		} else
+		} else {
 			--promises;
+		}
 	}
 	void delFutureRef() {
 		if (!--futures) {
@@ -937,7 +937,7 @@ public:
 	void set(const void* _Nonnull pointerToContinuationInstance, Future<T> f, const void* _Nonnull thisPointer) {
 		// Verify Swift did not make a copy of the `self` value for this method
 		// call.
-		assert(this == thisPointer);
+		ASSERT_ABORT(this == thisPointer);
 
 		// FIXME: Propagate `SwiftCC` to Swift using forward
 		// interop, without relying on passing it via a `void *`
@@ -1008,16 +1008,12 @@ public:
 	Future(Never) : sav(new SAV<T>(1, 0)) { sav->send(Never()); }
 	Future(const Error& error) : sav(new SAV<T>(1, 0)) { sav->sendError(error); }
 
-#ifndef NO_INTELLISENSE
-	template <class U>
-	    requires(std::is_assignable_v<T, U>)
-	Future(const U&) {}
-#endif
-
 	~Future() {
 		if (sav)
 			sav->delFutureRef();
 	}
+	// Acquiring the incoming reference first keeps the shared state alive during self-assignment.
+	// NOLINTNEXTLINE(bugprone-unhandled-self-assignment)
 	void operator=(const Future<T>& rhs) {
 		if (rhs.sav)
 			rhs.sav->addFutureRef();
@@ -1123,6 +1119,8 @@ public:
 			sav->delPromiseRef();
 	}
 
+	// Acquiring the incoming reference first keeps the shared state alive during self-assignment.
+	// NOLINTNEXTLINE(bugprone-unhandled-self-assignment)
 	void operator=(const Promise& rhs) {
 		if (rhs.sav)
 			rhs.sav->addPromiseRef();
@@ -1239,8 +1237,9 @@ struct NotifiedQueue : private SingleCallback<T>
 		if (!--promises) {
 			if (futures) {
 				sendError(broken_promise());
-			} else
+			} else {
 				destroy();
+			}
 		}
 	}
 	void delFutureRef() {
@@ -1262,9 +1261,9 @@ struct NotifiedQueue : private SingleCallback<T>
 		ASSERT(SingleCallback<T>::next == this);
 		cb->insert(this);
 	}
-	virtual void unwait() override { delFutureRef(); }
-	virtual void fire(T const&) override { ASSERT(false); }
-	virtual void fire(T&&) override { ASSERT(false); }
+	void unwait() override { delFutureRef(); }
+	void fire(T const&) override { ASSERT(false); }
+	void fire(T&&) override { ASSERT(false); }
 
 protected:
 	T popImpl() {
@@ -1286,6 +1285,20 @@ protected:
 	bool shouldFireImmediately() { return SingleCallback<T>::next != this; }
 };
 
+// Global callback for futureRef tracking release, set by FlowTransport at init
+inline void (*g_futureRefReleasedCallback)(int64_t id) = nullptr;
+
+// Global callback for futureRef tracking copy, set by FlowTransport at init.
+// Given the source FutureStream's tracking id, registers a brand-new tracked
+// ref (cloning the source's addr/token) and returns its id. A copied
+// FutureStream is a distinct ref (it bumps the queue's future ref count), so it
+// needs its own tracking id rather than sharing the source's -- otherwise
+// copies would go untracked (the move ctor propagates the id, but a copy can't
+// steal it). The flow layer has no endpoint context of its own, so this defers
+// to FlowTransport, which holds the source record's addr/token. Returns -1 when
+// the source isn't tracked or observability is off.
+inline int64_t (*g_futureRefCopiedCallback)(int64_t srcId) = nullptr;
+
 template <class T>
 class SWIFT_SENDABLE FutureStream {
 public:
@@ -1299,26 +1312,56 @@ public:
 	void addCallbackAndClear(SingleCallback<T>* cb) {
 		queue->addCallbackAndDelFutureRef(cb);
 		queue = nullptr;
+		if (FLOW_KNOBS->STALE_PEER_OBSERVABILITY && m_futureRefTrackingId >= 0 && g_futureRefReleasedCallback) {
+			g_futureRefReleasedCallback(m_futureRefTrackingId);
+		}
+		m_futureRefTrackingId = -1;
 	}
-	FutureStream() : queue(nullptr) {}
-	FutureStream(const FutureStream& rhs) : queue(rhs.queue) { queue->addFutureRef(); }
-	FutureStream(FutureStream&& rhs) noexcept : queue(rhs.queue) { rhs.queue = 0; }
+	FutureStream() : queue(nullptr), m_futureRefTrackingId(-1) {}
+	FutureStream(const FutureStream& rhs) : queue(rhs.queue), m_futureRefTrackingId(-1) {
+		queue->addFutureRef();
+		if (FLOW_KNOBS->STALE_PEER_OBSERVABILITY && rhs.m_futureRefTrackingId >= 0 && g_futureRefCopiedCallback) {
+			m_futureRefTrackingId = g_futureRefCopiedCallback(rhs.m_futureRefTrackingId);
+		}
+	}
+	FutureStream(FutureStream&& rhs) noexcept : queue(rhs.queue), m_futureRefTrackingId(rhs.m_futureRefTrackingId) {
+		rhs.queue = 0;
+		rhs.m_futureRefTrackingId = -1;
+	}
 	~FutureStream() {
 		if (queue)
 			queue->delFutureRef();
+		if (FLOW_KNOBS->STALE_PEER_OBSERVABILITY && m_futureRefTrackingId >= 0 && g_futureRefReleasedCallback) {
+			g_futureRefReleasedCallback(m_futureRefTrackingId);
+		}
 	}
 	void operator=(const FutureStream& rhs) {
+		if (this == &rhs) {
+			return;
+		}
 		rhs.queue->addFutureRef();
 		if (queue)
 			queue->delFutureRef();
+		if (FLOW_KNOBS->STALE_PEER_OBSERVABILITY && m_futureRefTrackingId >= 0 && g_futureRefReleasedCallback) {
+			g_futureRefReleasedCallback(m_futureRefTrackingId);
+		}
 		queue = rhs.queue;
+		m_futureRefTrackingId = -1;
+		if (FLOW_KNOBS->STALE_PEER_OBSERVABILITY && rhs.m_futureRefTrackingId >= 0 && g_futureRefCopiedCallback) {
+			m_futureRefTrackingId = g_futureRefCopiedCallback(rhs.m_futureRefTrackingId);
+		}
 	}
 	void operator=(FutureStream&& rhs) noexcept {
 		if (rhs.queue != queue) {
 			if (queue)
 				queue->delFutureRef();
+			if (FLOW_KNOBS->STALE_PEER_OBSERVABILITY && m_futureRefTrackingId >= 0 && g_futureRefReleasedCallback) {
+				g_futureRefReleasedCallback(m_futureRefTrackingId);
+			}
 			queue = rhs.queue;
+			m_futureRefTrackingId = rhs.m_futureRefTrackingId;
 			rhs.queue = nullptr;
+			rhs.m_futureRefTrackingId = -1;
 		}
 	}
 	bool operator==(const FutureStream& rhs) { return rhs.queue == queue; }
@@ -1331,10 +1374,14 @@ public:
 		return queue->error;
 	}
 
-	explicit FutureStream(NotifiedQueue<T>* queue) : queue(queue) {}
+	explicit FutureStream(NotifiedQueue<T>* queue) : queue(queue), m_futureRefTrackingId(-1) {}
+	FutureStream(NotifiedQueue<T>* queue, int64_t trackingId) : queue(queue), m_futureRefTrackingId(trackingId) {}
+
+	int64_t getFutureRefTrackingId() const { return m_futureRefTrackingId; }
 
 private:
 	NotifiedQueue<T>* queue;
+	int64_t m_futureRefTrackingId;
 };
 
 template <class Request>
@@ -1415,6 +1462,8 @@ public:
 	PromiseStream() : queue(new NotifiedQueue<T>(0, 1)) {}
 	PromiseStream(const PromiseStream& rhs) : queue(rhs.queue) { queue->addPromiseRef(); }
 	PromiseStream(PromiseStream&& rhs) noexcept : queue(rhs.queue) { rhs.queue = 0; }
+	// Acquiring the incoming reference first keeps the shared state alive during self-assignment.
+	// NOLINTNEXTLINE(bugprone-unhandled-self-assignment)
 	void operator=(const PromiseStream& rhs) {
 		rhs.queue->addPromiseRef();
 		if (queue)
@@ -1532,13 +1581,13 @@ struct Actor<void> {
 
 template <class ActorType, int CallbackNumber, class ValueType>
 struct ActorCallback : Callback<ValueType> {
-	virtual void fire(ValueType const& value) override {
+	void fire(ValueType const& value) override {
 #ifdef ENABLE_SAMPLING
 		LineageScope _(static_cast<ActorType*>(this)->lineageAddr());
 #endif
 		static_cast<ActorType*>(this)->a_callback_fire(this, value);
 	}
-	virtual void error(Error e) override {
+	void error(Error e) override {
 #ifdef ENABLE_SAMPLING
 		LineageScope _(static_cast<ActorType*>(this)->lineageAddr());
 #endif
@@ -1601,5 +1650,5 @@ void bindDeterministicRandomToOpenssl();
 #endif
 
 #include "flow/Coroutines.h"
-#include "flow/genericactors.actor.h"
+#include "flow/genericactors.h"
 #endif

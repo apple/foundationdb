@@ -294,7 +294,7 @@ Value accumulativeChecksumValue(const AccumulativeChecksumState& acsState) {
 
 AccumulativeChecksumState decodeAccumulativeChecksum(const ValueRef& value) {
 	AccumulativeChecksumState acsState;
-	ObjectReader reader(value.begin(), IncludeVersion());
+	ObjectReader reader(value, IncludeVersion());
 	reader.deserialize(acsState);
 	return acsState;
 }
@@ -387,7 +387,7 @@ Value auditStorageStateValue(const AuditStorageState& auditStorageState) {
 
 AuditStorageState decodeAuditStorageState(const ValueRef& value) {
 	AuditStorageState auditState;
-	ObjectReader reader(value.begin(), IncludeVersion());
+	ObjectReader reader(value, IncludeVersion());
 	reader.deserialize(auditState);
 	return auditState;
 }
@@ -414,13 +414,21 @@ UID decodeCheckpointKey(const KeyRef& key) {
 
 CheckpointMetaData decodeCheckpointValue(const ValueRef& value) {
 	CheckpointMetaData checkpoint;
-	ObjectReader reader(value.begin(), IncludeVersion());
+	ObjectReader reader(value, IncludeVersion());
 	reader.deserialize(checkpoint);
 	return checkpoint;
 }
 
 // "\xff/dataMoves/[[UID]] := [[DataMoveMetaData]]"
 const KeyRangeRef dataMoveKeys("\xff/dataMoves/"_sr, "\xff/dataMoves0"_sr);
+
+// See declaration in SystemData.h. Written ("old") and cleared by DD from
+// rewriteShardEncodedMetadata; cleared on re-forward by
+// clearStaleShardEncodedRewriteSentinel.
+const KeyRef shardEncodeMigrationCompleteKey = "\xff/dd/shard_encode_migration_complete"_sr;
+const ValueRef shardEncodeMigrationValueOld = "old"_sr;
+const ValueRef shardEncodeMigrationValueNew = "new"_sr;
+
 Key dataMoveKeyFor(UID dataMoveId) {
 	BinaryWriter wr(Unversioned());
 	wr.serializeBytes(dataMoveKeys.begin);
@@ -441,7 +449,7 @@ UID decodeDataMoveKey(const KeyRef& key) {
 
 DataMoveMetaData decodeDataMoveValue(const ValueRef& value) {
 	DataMoveMetaData dataMove;
-	ObjectReader reader(value.begin(), IncludeVersion());
+	ObjectReader reader(value, IncludeVersion());
 	reader.deserialize(dataMove);
 	return dataMove;
 }
@@ -538,6 +546,18 @@ bool serverHasKey(ValueRef storedValue) {
 	return assigned;
 }
 
+// See declaration in SystemData.h.
+bool isServerKeysUnassigned(const ValueRef& value) {
+	// Empty values are KRM boundary sentinels. serverKeysFalse ("not
+	// assigned") is written by both flavors on the drop-side of a move.
+	return value.empty() || value == serverKeysFalse;
+}
+
+// See declaration in SystemData.h.
+bool isServerKeysOldFormatAssigned(const ValueRef& value) {
+	return value == serverKeysTrue || value == serverKeysTrueEmptyRange;
+}
+
 Value serverKeysValue(const UID& id) {
 	if (!id.isValid()) {
 		return serverKeysFalse;
@@ -604,7 +624,7 @@ void decodeServerKeysValue(const ValueRef& value,
                            DataMovementReason& dataMoveReason) {
 	dataMoveType = DataMoveType::LOGICAL;
 	dataMoveReason = DataMovementReason::INVALID;
-	if (value.empty()) {
+	if (value.empty() || value == serverKeysFalse) {
 		assigned = false;
 		emptyRange = false;
 		id = UID();
@@ -616,10 +636,6 @@ void decodeServerKeysValue(const ValueRef& value,
 		assigned = true;
 		emptyRange = true;
 		id = anonymousShardId;
-	} else if (value == serverKeysFalse) {
-		assigned = false;
-		emptyRange = false;
-		id = UID();
 	} else {
 		BinaryReader rd(value, IncludeVersion());
 		ASSERT(rd.protocolVersion().hasShardEncodeLocationMetaData());
@@ -658,7 +674,7 @@ UID decodeServerMetadataKey(const KeyRef& key) {
 
 StorageMetadataType decodeServerMetadataValue(const KeyRef& value) {
 	StorageMetadataType type;
-	ObjectReader rd(value.begin(), IncludeVersion());
+	ObjectReader rd(value, IncludeVersion());
 	rd.deserialize(type);
 	return type;
 }
@@ -771,6 +787,268 @@ int8_t decodeTagLocalityListValue(ValueRef const& value) {
 	return s;
 }
 
+const KeyRangeRef cdcStreamNameKeys("\xff/cdc/name/"_sr, "\xff/cdc/name0"_sr);
+const KeyRef cdcMaxStreamIdKey = "\xff/cdc/maxStreamId"_sr;
+const KeyRangeRef cdcStreamKeys("\xff/cdc/keys/"_sr, "\xff/cdc/keys0"_sr);
+const KeyRangeRef cdcTagHistoryKeys("\xff/cdc/tagHistory/"_sr, "\xff/cdc/tagHistory0"_sr);
+const KeyRangeRef cdcTagLoadKeys("\xff\x02/cdc/tagLoad/"_sr, "\xff\x02/cdc/tagLoad0"_sr);
+const KeyRangeRef cdcTagOwnerKeys("\xff\x02/cdc/tagOwner/"_sr, "\xff\x02/cdc/tagOwner0"_sr);
+const KeyRangeRef cdcMinVersionKeys("\xff\x02/cdc/minVersion/"_sr, "\xff\x02/cdc/minVersion0"_sr);
+const KeyRangeRef cdcRetiredTagPopKeys("\xff/cdc/retiredTagPop/"_sr, "\xff/cdc/retiredTagPop0"_sr);
+const KeyRangeRef cdcRetiredTagPopVersionKeys("\xff\x02/cdc/retiredTagPopVersion/"_sr,
+                                              "\xff\x02/cdc/retiredTagPopVersion0"_sr);
+const KeyRangeRef cdcProxyKeys("\xff/cdc/proxies/"_sr, "\xff/cdc/proxies0"_sr);
+const KeyRef cdcProxyAssignmentChangeKey = "\xff/cdc/proxyAssignmentChange"_sr;
+
+Key cdcStreamNameKeyFor(KeyRef const& streamName) {
+	return streamName.withPrefix(cdcStreamNameKeys.begin);
+}
+
+Key decodeCDCStreamNameKey(KeyRef const& key) {
+	return key.removePrefix(cdcStreamNameKeys.begin);
+}
+
+Value cdcStreamNameValue(CDCStreamId streamId) {
+	BinaryWriter wr(IncludeVersion(ProtocolVersion::withNativeCdc()));
+	wr << streamId;
+	return wr.toValue();
+}
+
+CDCStreamId decodeCDCStreamNameValue(ValueRef const& value) {
+	CDCStreamId streamId;
+	BinaryReader reader(value, IncludeVersion());
+	ASSERT_WE_THINK(reader.protocolVersion().hasNativeCdc());
+	reader >> streamId;
+	return streamId;
+}
+
+Value cdcMaxStreamIdValue(CDCStreamId streamId) {
+	return cdcStreamNameValue(streamId);
+}
+
+CDCStreamId decodeCDCMaxStreamIdValue(ValueRef const& value) {
+	return decodeCDCStreamNameValue(value);
+}
+
+Key cdcStreamKeyFor(CDCStreamId streamId) {
+	BinaryWriter wr(Unversioned());
+	wr.serializeBytes(cdcStreamKeys.begin);
+	wr << streamId;
+	return wr.toValue();
+}
+
+CDCStreamId decodeCDCStreamKey(KeyRef const& key) {
+	CDCStreamId streamId;
+	BinaryReader reader(key.removePrefix(cdcStreamKeys.begin), Unversioned());
+	reader >> streamId;
+	return streamId;
+}
+
+Value cdcStreamKeysValue(std::vector<KeyRange> const& ranges) {
+	BinaryWriter wr(IncludeVersion(ProtocolVersion::withNativeCdc()));
+	wr << ranges;
+	return wr.toValue();
+}
+
+std::vector<KeyRange> decodeCDCStreamKeysValue(ValueRef const& value) {
+	std::vector<KeyRange> ranges;
+	BinaryReader reader(value, IncludeVersion());
+	ASSERT_WE_THINK(reader.protocolVersion().hasNativeCdc());
+	reader >> ranges;
+	return ranges;
+}
+
+static Key cdcTagHistoryPrefixFor(CDCStreamId streamId) {
+	BinaryWriter wr(Unversioned());
+	wr.serializeBytes(cdcTagHistoryKeys.begin);
+	wr << streamId;
+	return wr.toValue();
+}
+
+Key cdcTagHistoryKeyFor(CDCStreamId streamId, Version version, Tag tag) {
+	BinaryWriter wr(Unversioned());
+	wr.serializeBytes(cdcTagHistoryPrefixFor(streamId));
+
+	Version encodedVersion = bigEndian64(version);
+	Key versionBytes = makeString(sizeof(encodedVersion));
+	memcpy(mutateString(versionBytes), &encodedVersion, sizeof(encodedVersion));
+	wr.serializeBytes(versionBytes);
+	wr << tag;
+	return wr.toValue();
+}
+
+KeyRange cdcTagHistoryRangeFor(CDCStreamId streamId) {
+	return prefixRange(cdcTagHistoryPrefixFor(streamId));
+}
+
+CDCTagHistoryEntry decodeCDCTagHistoryKey(KeyRef const& key) {
+	CDCStreamId streamId;
+	Version encodedVersion;
+	Tag tag;
+	BinaryReader reader(key.removePrefix(cdcTagHistoryKeys.begin), Unversioned());
+	reader >> streamId >> encodedVersion >> tag;
+	return CDCTagHistoryEntry(streamId, bigEndian64(encodedVersion), tag);
+}
+
+CDCTagHistoryEntry decodeCDCTagHistoryEntry(KeyRef const& key, ValueRef const& value) {
+	CDCTagHistoryEntry result = decodeCDCTagHistoryKey(key);
+	if (!value.empty()) {
+		if (value.size() != sizeof(Version) + sizeof(uint16_t)) {
+			throw serialization_failed();
+		}
+		const Version committedVersion = decodeCDCMinVersionValue(value);
+		if (committedVersion <= result.version) {
+			throw serialization_failed();
+		}
+		result.version = committedVersion;
+	}
+	return result;
+}
+
+Key cdcTagLoadKeyFor(Tag tag) {
+	BinaryWriter wr(Unversioned());
+	wr.serializeBytes(cdcTagLoadKeys.begin);
+	wr << tag;
+	return wr.toValue();
+}
+
+Tag decodeCDCTagLoadKey(KeyRef const& key) {
+	Tag tag;
+	BinaryReader reader(key.removePrefix(cdcTagLoadKeys.begin), Unversioned());
+	reader >> tag;
+	return tag;
+}
+
+Value cdcTagLoadValue(CDCTagLoadSample const& sample) {
+	BinaryWriter wr(IncludeVersion(ProtocolVersion::withNativeCdc()));
+	wr << sample.assignmentChange << sample.sampleVersion << sample.validThrough << sample.bytesWrittenPerKSecond;
+	return wr.toValue();
+}
+
+CDCTagLoadSample decodeCDCTagLoadValue(ValueRef const& value) {
+	CDCTagLoadSample sample;
+	BinaryReader reader(value, IncludeVersion());
+	ASSERT_WE_THINK(reader.protocolVersion().hasNativeCdc());
+	reader >> sample.assignmentChange >> sample.sampleVersion >> sample.validThrough >> sample.bytesWrittenPerKSecond;
+	return sample;
+}
+
+Key cdcTagOwnerKeyFor(Tag tag) {
+	BinaryWriter wr(Unversioned());
+	wr.serializeBytes(cdcTagOwnerKeys.begin);
+	wr << tag;
+	return wr.toValue();
+}
+
+Tag decodeCDCTagOwnerKey(KeyRef const& key) {
+	Tag tag;
+	BinaryReader reader(key.removePrefix(cdcTagOwnerKeys.begin), Unversioned());
+	reader >> tag;
+	return tag;
+}
+
+Value cdcTagOwnerValue(CDCStreamId streamId) {
+	return cdcStreamNameValue(streamId);
+}
+
+CDCStreamId decodeCDCTagOwnerValue(ValueRef const& value) {
+	return decodeCDCStreamNameValue(value);
+}
+
+Key cdcMinVersionKeyFor(CDCStreamId streamId) {
+	BinaryWriter wr(Unversioned());
+	wr.serializeBytes(cdcMinVersionKeys.begin);
+	wr << streamId;
+	return wr.toValue();
+}
+
+CDCStreamId decodeCDCMinVersionKey(KeyRef const& key) {
+	CDCStreamId streamId;
+	BinaryReader reader(key.removePrefix(cdcMinVersionKeys.begin), Unversioned());
+	reader >> streamId;
+	return streamId;
+}
+
+Value cdcMinVersionValue(Version version) {
+	BinaryWriter wr(IncludeVersion(ProtocolVersion::withNativeCdc()));
+	wr << version;
+	return wr.toValue();
+}
+
+Value cdcVersionstampedMinVersionValue() {
+	// Ten placeholder bytes followed by the versionstamp offset at byte zero.
+	return "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"_sr;
+}
+
+Version decodeCDCMinVersionValue(ValueRef const& value) {
+	if (value.size() == sizeof(Version) + sizeof(uint16_t)) {
+		Versionstamp versionstamp;
+		BinaryReader reader(value, Unversioned());
+		reader >> versionstamp;
+		return versionstamp.version;
+	}
+
+	Version version;
+	BinaryReader reader(value, IncludeVersion());
+	ASSERT_WE_THINK(reader.protocolVersion().hasNativeCdc());
+	reader >> version;
+	return version;
+}
+
+Key cdcRetiredTagPopKeyFor(Tag tag) {
+	BinaryWriter wr(Unversioned());
+	wr.serializeBytes(cdcRetiredTagPopKeys.begin);
+	wr << tag;
+	return wr.toValue();
+}
+
+Tag decodeCDCRetiredTagPopKey(KeyRef const& key) {
+	Tag tag;
+	BinaryReader reader(key.removePrefix(cdcRetiredTagPopKeys.begin), Unversioned());
+	reader >> tag;
+	return tag;
+}
+
+Key cdcRetiredTagPopVersionKeyFor(Tag tag) {
+	BinaryWriter wr(Unversioned());
+	wr.serializeBytes(cdcRetiredTagPopVersionKeys.begin);
+	wr << tag;
+	return wr.toValue();
+}
+
+Tag decodeCDCRetiredTagPopVersionKey(KeyRef const& key) {
+	Tag tag;
+	BinaryReader reader(key.removePrefix(cdcRetiredTagPopVersionKeys.begin), Unversioned());
+	reader >> tag;
+	return tag;
+}
+
+static Key cdcProxyPrefixFor(CDCStreamId streamId) {
+	BinaryWriter wr(Unversioned());
+	wr.serializeBytes(cdcProxyKeys.begin);
+	wr << streamId;
+	return wr.toValue();
+}
+
+Key cdcProxyKeyFor(CDCStreamId streamId, UID proxyId) {
+	BinaryWriter wr(Unversioned());
+	wr.serializeBytes(cdcProxyPrefixFor(streamId));
+	wr << proxyId;
+	return wr.toValue();
+}
+
+KeyRange cdcProxyRangeFor(CDCStreamId streamId) {
+	return prefixRange(cdcProxyPrefixFor(streamId));
+}
+
+std::pair<CDCStreamId, UID> decodeCDCProxyKey(KeyRef const& key) {
+	CDCStreamId streamId;
+	UID proxyId;
+	BinaryReader reader(key.removePrefix(cdcProxyKeys.begin), Unversioned());
+	reader >> streamId >> proxyId;
+	return { streamId, proxyId };
+}
+
 const KeyRangeRef datacenterReplicasKeys("\xff\x02/datacenterReplicas/"_sr, "\xff\x02/datacenterReplicas0"_sr);
 const KeyRef datacenterReplicasPrefix = datacenterReplicasKeys.begin;
 
@@ -848,7 +1126,7 @@ UID decodeServerListKey(KeyRef const& key) {
 
 StorageServerInterface decodeServerListValueFB(ValueRef const& value) {
 	StorageServerInterface s;
-	ObjectReader reader(value.begin(), IncludeVersion());
+	ObjectReader reader(value, IncludeVersion());
 	reader.deserialize(s);
 	return s;
 }
@@ -870,7 +1148,7 @@ Value swVersionValue(SWVersion const& swversion) {
 
 SWVersion decodeSWVersionValue(ValueRef const& value) {
 	SWVersion s;
-	ObjectReader reader(value.begin(), IncludeVersion());
+	ObjectReader reader(value, IncludeVersion());
 	reader.deserialize(s);
 	return s;
 }
@@ -920,7 +1198,7 @@ const KeyRangeRef configKeys("\xff/conf/"_sr, "\xff/conf0"_sr);
 const KeyRef configKeysPrefix = configKeys.begin;
 
 const KeyRef backupWorkerEnabledKey("\xff/conf/backup_worker_enabled"_sr);
-const KeyRef rangeBackupWorkerEnabledKey("\xff/conf/range_backup_worker_enabled"_sr);
+const KeyRef rangePartitionedBackupWorkerEnabledKey("\xff/conf/range_partitioned_backup_worker_enabled"_sr);
 const KeyRef perpetualStorageWiggleKey("\xff/conf/perpetual_storage_wiggle"_sr);
 const KeyRef perpetualStorageWiggleLocalityKey("\xff/conf/perpetual_storage_wiggle_locality"_sr);
 // The below two are there for compatible upgrade and downgrade. After 7.3, the perpetual wiggle related keys should use
@@ -1060,6 +1338,32 @@ WorkerBackupStatus decodeBackupProgressValue(const ValueRef& value) {
 	return status;
 }
 
+const KeyRangeRef backupPartitionMapHistoryKeys("\xff\x02/backupPartitionMap/"_sr, "\xff\x02/backupPartitionMap0"_sr);
+
+Key backupPartitionMapHistoryKeyFor(LogEpoch epoch, Version version) {
+	BinaryWriter wr(Unversioned());
+	wr.serializeBytes(backupPartitionMapHistoryKeys.begin);
+	wr << bigEndian64(epoch) << bigEndian64(version);
+	return wr.toValue();
+}
+
+KeyRange backupPartitionMapHistoryRangeFor(LogEpoch epoch) {
+	BinaryWriter beginW(Unversioned());
+	beginW.serializeBytes(backupPartitionMapHistoryKeys.begin);
+	beginW << bigEndian64(epoch);
+	BinaryWriter endW(Unversioned());
+	endW.serializeBytes(backupPartitionMapHistoryKeys.begin);
+	endW << bigEndian64(epoch + 1);
+	return KeyRangeRef(beginW.toValue(), endW.toValue());
+}
+
+std::pair<LogEpoch, Version> decodeBackupPartitionMapHistoryKey(const KeyRef& key) {
+	BinaryReader rd(key.removePrefix(backupPartitionMapHistoryKeys.begin), Unversioned());
+	int64_t epoch, version;
+	rd >> epoch >> version;
+	return { fromBigEndian64(epoch), fromBigEndian64(version) };
+}
+
 Value encodeBackupStartedValue(const std::vector<std::pair<UID, Version>>& ids) {
 	BinaryWriter wr(IncludeVersion(ProtocolVersion::withBackupStartValue()));
 	wr << ids;
@@ -1072,6 +1376,39 @@ std::vector<std::pair<UID, Version>> decodeBackupStartedValue(const ValueRef& va
 	if (!value.empty())
 		reader >> ids;
 	return ids;
+}
+
+const KeyRef backupPartitionRequiredKey = "\xff\x02/backupPartitionRequired"_sr;
+const KeyRef backupPartitionListKey = "\xff\x02/backupPartitionList"_sr;
+
+Value backupPartitionRequiredValue(int8_t requestType) {
+	BinaryWriter wr(Unversioned());
+	wr << requestType;
+	return wr.toValue();
+}
+
+int8_t decodeBackupPartitionRequiredValue(const ValueRef& value) {
+	int8_t requestType = 0;
+	if (!value.empty()) {
+		BinaryReader reader(value, Unversioned());
+		reader >> requestType;
+	}
+	return requestType;
+}
+
+Value encodeBackupPartitionListValue(const std::vector<KeyRange>& partitions) {
+	BinaryWriter wr(IncludeVersion());
+	wr << partitions;
+	return wr.toValue();
+}
+
+std::vector<KeyRange> decodeBackupPartitionListValue(const ValueRef& value) {
+	std::vector<KeyRange> partitions;
+	if (!value.empty()) {
+		BinaryReader reader(value, IncludeVersion());
+		reader >> partitions;
+	}
+	return partitions;
 }
 
 bool mutationForKey(const MutationRef& m, const KeyRef& key) {
@@ -1117,7 +1454,7 @@ Value bulkLoadTaskStateValue(const BulkLoadTaskState& bulkLoadTaskState) {
 
 BulkLoadTaskState decodeBulkLoadTaskState(const ValueRef& value) {
 	BulkLoadTaskState bulkLoadTaskState;
-	ObjectReader reader(value.begin(), IncludeVersion());
+	ObjectReader reader(value, IncludeVersion());
 	reader.deserialize(bulkLoadTaskState);
 	return bulkLoadTaskState;
 }
@@ -1128,7 +1465,7 @@ Value ssBulkLoadMetadataValue(const SSBulkLoadMetadata& ssBulkLoadMetadata) {
 
 SSBulkLoadMetadata decodeSSBulkLoadMetadata(const ValueRef& value) {
 	SSBulkLoadMetadata ssBulkLoadMetadata;
-	ObjectReader reader(value.begin(), IncludeVersion());
+	ObjectReader reader(value, IncludeVersion());
 	reader.deserialize(ssBulkLoadMetadata);
 	return ssBulkLoadMetadata;
 }
@@ -1142,7 +1479,7 @@ Value bulkLoadJobValue(const BulkLoadJobState& bulkLoadJobState) {
 
 BulkLoadJobState decodeBulkLoadJobState(const ValueRef& value) {
 	BulkLoadJobState bulkLoadJobState;
-	ObjectReader reader(value.begin(), IncludeVersion());
+	ObjectReader reader(value, IncludeVersion());
 	reader.deserialize(bulkLoadJobState);
 	return bulkLoadJobState;
 }
@@ -1170,7 +1507,7 @@ Value bulkDumpStateValue(const BulkDumpState& bulkDumpState) {
 
 BulkDumpState decodeBulkDumpState(const ValueRef& value) {
 	BulkDumpState bulkDumpState;
-	ObjectReader reader(value.begin(), IncludeVersion());
+	ObjectReader reader(value, IncludeVersion());
 	reader.deserialize(bulkDumpState);
 	return bulkDumpState;
 }
@@ -1209,7 +1546,7 @@ Value rangeLockStateSetValue(const RangeLockStateSet& rangeLockStateSet) {
 
 RangeLockStateSet decodeRangeLockStateSet(const ValueRef& value) {
 	RangeLockStateSet rangeLockStateSet;
-	ObjectReader reader(value.begin(), IncludeVersion());
+	ObjectReader reader(value, IncludeVersion());
 	reader.deserialize(rangeLockStateSet);
 	return rangeLockStateSet;
 }
@@ -1230,7 +1567,7 @@ Value rangeLockOwnerValue(const RangeLockOwner& rangeLockOwner) {
 
 RangeLockOwner decodeRangeLockOwner(const ValueRef& value) {
 	RangeLockOwner rangeLockOwner;
-	ObjectReader reader(value.begin(), IncludeVersion());
+	ObjectReader reader(value, IncludeVersion());
 	reader.deserialize(rangeLockOwner);
 	return rangeLockOwner;
 }
@@ -1455,6 +1792,7 @@ const KeyRangeRef monitorConfKeys("\xff\x02/monitorConf/"_sr, "\xff\x02/monitorC
 
 const KeyRef healthyZoneKey = "\xff\x02/healthyZone"_sr;
 const StringRef ignoreSSFailuresZoneString = "IgnoreSSFailures"_sr;
+const KeyRef healthyZoneStartVersionKey = "\xff\x02/healthyZoneStartVersion"_sr;
 const KeyRef rebalanceDDIgnoreKey = "\xff\x02/rebalanceDDIgnored"_sr;
 
 Value healthyZoneValue(StringRef const& zoneId, Version version) {
@@ -1508,7 +1846,7 @@ void testSSISerdes(StorageServerInterface const& ssi) {
 	ASSERT(ssi.isTss() == ssi2.isTss());
 	ASSERT(ssi.isAcceptingRequests() == ssi2.isAcceptingRequests());
 	if (ssi.isTss()) {
-		ASSERT(ssi2.tssPairID.get() == ssi2.tssPairID.get());
+		ASSERT(ssi.tssPairID.get() == ssi2.tssPairID.get());
 	}
 	ASSERT(ssi.address() == ssi2.address());
 	ASSERT(ssi.getValue.getEndpoint().token == ssi2.getValue.getEndpoint().token);
@@ -1526,7 +1864,9 @@ TEST_CASE("/SystemData/SerDes/SSI") {
 	StorageServerInterface ssi;
 	ssi.uniqueID = UID(0x1234123412341234, 0x5678567856785678);
 	ssi.locality = localityData;
-	ssi.initEndpoints();
+	// This test only needs a serializable endpoint; registering one requires a FlowTransport instance.
+	ssi.getValue =
+	    PublicRequestStream<GetValueRequest>(Endpoint({ NetworkAddress(IPAddress(0x01010101), 1) }, UID(1, 2)));
 
 	testSSISerdes(ssi);
 
@@ -1645,6 +1985,85 @@ TEST_CASE("noSim/SystemData/DataMoveId") {
 	ASSERT(type == decodeType && reason == decodeReason);
 
 	printf("testing data move ID encoding/decoding complete\n");
+
+	return Void();
+}
+
+TEST_CASE("/SystemData/NativeCDC") {
+	const Key name = "orders"_sr;
+	const CDCStreamId streamId = 42;
+	const std::vector<KeyRange> ranges{ KeyRangeRef("a"_sr, "c"_sr), KeyRangeRef("x"_sr, "z"_sr) };
+	const Version minVersion = 123456789;
+	const Tag tag(tagLocalityCDC, 9);
+	const UID proxyId(1, 2);
+
+	ASSERT_EQ(decodeCDCStreamNameKey(cdcStreamNameKeyFor(name)), name);
+	ASSERT_EQ(decodeCDCStreamNameValue(cdcStreamNameValue(streamId)), streamId);
+	ASSERT_EQ(decodeCDCMaxStreamIdValue(cdcMaxStreamIdValue(streamId)), streamId);
+	ASSERT_EQ(decodeCDCStreamKey(cdcStreamKeyFor(streamId)), streamId);
+	ASSERT(decodeCDCStreamKeysValue(cdcStreamKeysValue(ranges)) == ranges);
+	const Key tagOwnerKey = cdcTagOwnerKeyFor(tag);
+	ASSERT_EQ(decodeCDCTagOwnerKey(tagOwnerKey), tag);
+	ASSERT(cdcTagOwnerKeys.contains(tagOwnerKey));
+	ASSERT(nonMetadataSystemKeys.contains(tagOwnerKey));
+	ASSERT_EQ(decodeCDCTagOwnerValue(cdcTagOwnerValue(streamId)), streamId);
+	ASSERT_EQ(decodeCDCMinVersionKey(cdcMinVersionKeyFor(streamId)), streamId);
+	ASSERT_EQ(decodeCDCMinVersionValue(cdcMinVersionValue(minVersion)), minVersion);
+	ASSERT(nonMetadataSystemKeys.contains(cdcMinVersionKeyFor(streamId)));
+	ASSERT_EQ(cdcVersionstampedMinVersionValue().size(), sizeof(Version) + sizeof(uint16_t) + sizeof(int32_t));
+	ASSERT_EQ(decodeCDCRetiredTagPopKey(cdcRetiredTagPopKeyFor(tag)), tag);
+	ASSERT(cdcRetiredTagPopKeys.contains(cdcRetiredTagPopKeyFor(tag)));
+	ASSERT_EQ(decodeCDCRetiredTagPopVersionKey(cdcRetiredTagPopVersionKeyFor(tag)), tag);
+	ASSERT(cdcRetiredTagPopVersionKeys.contains(cdcRetiredTagPopVersionKeyFor(tag)));
+	ASSERT(nonMetadataSystemKeys.contains(cdcRetiredTagPopVersionKeyFor(tag)));
+
+	const Key tagHistoryKey = cdcTagHistoryKeyFor(streamId, minVersion, tag);
+	const CDCTagHistoryEntry decodedTagHistory = decodeCDCTagHistoryKey(tagHistoryKey);
+	ASSERT_EQ(decodedTagHistory.streamId, streamId);
+	ASSERT_EQ(decodedTagHistory.version, minVersion);
+	ASSERT_EQ(decodedTagHistory.tag, tag);
+	ASSERT(cdcTagHistoryRangeFor(streamId).contains(tagHistoryKey));
+	// Current-tag lookup reads this range in reverse, so version ordering must
+	// remain lexicographic even across a byte boundary.
+	const Key earlierTagHistoryKey = cdcTagHistoryKeyFor(streamId, 255, Tag(tagLocalityCDC, 9));
+	const Key laterTagHistoryKey = cdcTagHistoryKeyFor(streamId, 256, Tag(tagLocalityCDC, 0));
+	ASSERT(earlierTagHistoryKey < laterTagHistoryKey);
+	ASSERT(cdcTagHistoryRangeFor(streamId).contains(laterTagHistoryKey));
+	ASSERT_EQ(decodeCDCTagHistoryEntry(tagHistoryKey, ValueRef()).version, minVersion);
+	const Value committedBoundary = BinaryWriter::toValue(Versionstamp(minVersion + 20, 3), Unversioned());
+	const CDCTagHistoryEntry committedHistory = decodeCDCTagHistoryEntry(tagHistoryKey, committedBoundary);
+	ASSERT_EQ(committedHistory.version, minVersion + 20);
+	ASSERT_EQ(committedHistory.tag, tag);
+	ASSERT_EQ(committedHistory.streamId, streamId);
+	bool invalidBoundaryRejected = false;
+	try {
+		decodeCDCTagHistoryEntry(tagHistoryKey, BinaryWriter::toValue(Versionstamp(minVersion, 0), Unversioned()));
+	} catch (Error& e) {
+		ASSERT_EQ(e.code(), error_code_serialization_failed);
+		invalidBoundaryRejected = true;
+	}
+	ASSERT(invalidBoundaryRejected);
+
+	const CDCTagLoadSample sample{ "assignment"_sr, minVersion, minVersion + 100, 123000 };
+	const CDCTagLoadSample decodedSample = decodeCDCTagLoadValue(cdcTagLoadValue(sample));
+	ASSERT_EQ(decodeCDCTagLoadKey(cdcTagLoadKeyFor(tag)), tag);
+	ASSERT(nonMetadataSystemKeys.contains(cdcTagLoadKeyFor(tag)));
+	ASSERT_EQ(decodedSample.assignmentChange, sample.assignmentChange);
+	ASSERT_EQ(decodedSample.sampleVersion, sample.sampleVersion);
+	ASSERT_EQ(decodedSample.validThrough, sample.validThrough);
+	ASSERT_EQ(decodedSample.bytesWrittenPerKSecond, sample.bytesWrittenPerKSecond);
+
+	const Value serializedTagHistory = ObjectWriter::toValue(decodedTagHistory, Unversioned());
+	const auto deserializedTagHistory =
+	    ObjectReader::fromStringRef<CDCTagHistoryEntry>(serializedTagHistory, Unversioned());
+	ASSERT_EQ(deserializedTagHistory.streamId, streamId);
+	ASSERT_EQ(deserializedTagHistory.version, minVersion);
+	ASSERT_EQ(deserializedTagHistory.tag, tag);
+
+	const auto [proxyStreamId, decodedProxyId] = decodeCDCProxyKey(cdcProxyKeyFor(streamId, proxyId));
+	ASSERT_EQ(proxyStreamId, streamId);
+	ASSERT_EQ(decodedProxyId, proxyId);
+	ASSERT(cdcProxyRangeFor(streamId).contains(cdcProxyKeyFor(streamId, proxyId)));
 
 	return Void();
 }

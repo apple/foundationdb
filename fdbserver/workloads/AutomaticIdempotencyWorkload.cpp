@@ -277,6 +277,7 @@ struct AutomaticIdempotencyWorkload : TestWorkload {
 			Error err;
 			try {
 				std::vector<Future<Optional<Value>>> futures;
+				futures.reserve(keys.size());
 
 				for (auto const& key : keys) {
 					futures.push_back(tr.get(key));
@@ -479,7 +480,7 @@ struct AutomaticIdempotencyWorkload : TestWorkload {
 			    co_await race(testCleanerOneIteration(db, &actors, minAgeSeconds, maxTimestampDelta, &createdTimes),
 			                  actors.getResult());
 			if (choice.index() == 0) {
-				bool done = std::get<0>(std::move(choice));
+				bool done = std::get<0>(choice);
 
 				if (done) {
 					break;

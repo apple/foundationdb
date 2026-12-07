@@ -23,11 +23,11 @@
 #include "fdbclient/SpecialKeySpace.h"
 #include "fdbclient/SystemData.h"
 #include "fdbclient/Tuple.h"
+#include "fdbrpc/FailureMonitor.h"
 #include "flow/Error.h"
+#include "flow/UnitTest.h"
 #include "flow/flow.h"
-#include "flow/genericactors.actor.h"
-
-#include "flow/actorcompiler.h" // This must be the last #include.
+#include "flow/genericactors.h"
 
 const KeyRef fdbClientInfoTxnSampleRate = "config/fdb_client_info/client_txn_sample_rate"_sr;
 const KeyRef fdbClientInfoTxnSizeLimit = "config/fdb_client_info/client_txn_size_limit"_sr;
@@ -71,16 +71,16 @@ Key GlobalConfig::prefixedKey(KeyRef key) {
 	return key.withPrefix(SpecialKeySpace::getModuleRange(SpecialKeySpace::MODULE::GLOBALCONFIG).begin);
 }
 
-Reference<ConfigValue> GlobalConfig::get(KeyRef name) {
+Reference<const ConfigValue> GlobalConfig::get(KeyRef name) {
 	auto it = data.find(name);
 	if (it == data.end()) {
-		return Reference<ConfigValue>();
+		return Reference<const ConfigValue>();
 	}
 	return it->second;
 }
 
-std::map<KeyRef, Reference<ConfigValue>> GlobalConfig::get(KeyRangeRef range) {
-	std::map<KeyRef, Reference<ConfigValue>> results;
+std::map<KeyRef, Reference<const ConfigValue>> GlobalConfig::get(KeyRangeRef range) {
+	std::map<KeyRef, Reference<const ConfigValue>> results;
 	for (const auto& [key, value] : data) {
 		if (range.contains(key)) {
 			results[key] = value;
@@ -128,7 +128,7 @@ void GlobalConfig::insert(KeyRef key, ValueRef value) {
 		data[stableKey] = makeReference<ConfigValue>(std::move(arena), std::move(any));
 
 		if (callbacks.find(stableKey) != callbacks.end()) {
-			callbacks[stableKey](data[stableKey]->value);
+			callbacks[stableKey](data[stableKey]->getValue());
 		}
 	} catch (Error& e) {
 		TraceEvent(SevWarn, "GlobalConfigTupleParseError").detail("What", e.what());
@@ -159,7 +159,7 @@ Future<Version> GlobalConfig::refresh(Version lastKnown, Version largestSeen) {
 	erase(KeyRangeRef(""_sr, "\xff"_sr));
 
 	Backoff backoff(CLIENT_KNOBS->GLOBAL_CONFIG_REFRESH_BACKOFF, CLIENT_KNOBS->GLOBAL_CONFIG_REFRESH_MAX_BACKOFF);
-	loop {
+	while (true) {
 		Error err;
 		try {
 			GlobalConfigRefreshReply reply =
@@ -167,15 +167,22 @@ Future<Version> GlobalConfig::refresh(Version lastKnown, Version largestSeen) {
 			                                           &GrvProxyInterface::refreshGlobalConfig,
 			                                           GlobalConfigRefreshRequest{ lastKnown }),
 			                          CLIENT_KNOBS->GLOBAL_CONFIG_REFRESH_TIMEOUT);
+			// TODO: Remove this max-version exception and the corresponding check in updater()
+			// once compatibility with older cluster controllers that emit the sentinel is no longer required.
+			if (reply.version < largestSeen && largestSeen != std::numeric_limits<Version>::max()) {
+				TraceEvent("GlobalConfigRefreshStaleSnapshot")
+				    .suppressFor(1.0)
+				    .detail("LastKnownVersion", lastKnown)
+				    .detail("LargestSeenVersion", largestSeen)
+				    .detail("ReplyVersion", reply.version);
+				co_await delay(0.25);
+				continue;
+			}
 			for (const auto& kv : reply.result) {
 				KeyRef systemKey = kv.key.removePrefix(globalConfigKeysPrefix);
 				insert(systemKey, kv.value);
 			}
-			if (reply.version >= largestSeen || largestSeen == std::numeric_limits<Version>::max()) {
-				co_return reply.version;
-			}
-			co_await delay(0.25);
-			continue;
+			co_return reply.version;
 		} catch (Error& e) {
 			err = e;
 		}
@@ -189,7 +196,7 @@ Future<Version> GlobalConfig::refresh(Version lastKnown, Version largestSeen) {
 // Applies updates to the local copy of the global configuration when this
 // process receives an updated history.
 Future<Void> GlobalConfig::updater(const ClientDBInfo* dbInfo) {
-	loop {
+	while (true) {
 		Error err;
 		try {
 			if (initialized.canBeSet()) {
@@ -202,9 +209,11 @@ Future<Void> GlobalConfig::updater(const ClientDBInfo* dbInfo) {
 				cx->delref();
 			}
 
-			loop {
+			while (true) {
 				// run one iteration at the beginning
 				co_await delay(0);
+				// Subscribe before processing history so a reentrant DB info update cannot be lost.
+				Future<Void> nextDbInfoChange = dbInfoChanged.onTrigger();
 				if (!dbInfo->history.empty()) {
 					if (lastUpdate < dbInfo->history[0].version) {
 						// This process missed too many global configuration
@@ -245,7 +254,7 @@ Future<Void> GlobalConfig::updater(const ClientDBInfo* dbInfo) {
 				}
 				// In case this actor is canceled in the d'tor of GlobalConfig we can exit here.
 				co_await delay(0);
-				co_await dbInfoChanged.onTrigger();
+				co_await nextDbInfoChange;
 			}
 		} catch (Error& e) {
 			err = e;
@@ -259,4 +268,68 @@ Future<Void> GlobalConfig::updater(const ClientDBInfo* dbInfo) {
 		TraceEvent("GlobalConfigUpdaterError").error(err);
 		co_await delay(1.0);
 	}
+}
+
+namespace {
+
+Future<Void> serveGlobalConfigRefreshSnapshots(GrvProxyInterface grvProxy) {
+	GlobalConfigRefreshRequest initialRequest = co_await grvProxy.refreshGlobalConfig.getFuture();
+	ASSERT_EQ(initialRequest.lastKnown, -1);
+	RangeResult initialData;
+	initialRequest.reply.send(GlobalConfigRefreshReply{ initialData.arena(), 1, initialData });
+
+	GlobalConfigRefreshRequest staleRequest = co_await grvProxy.refreshGlobalConfig.getFuture();
+	ASSERT_EQ(staleRequest.lastKnown, 1);
+	RangeResult staleData;
+	staleData.push_back_deep(
+	    staleData.arena(),
+	    KeyValueRef(fdbClientInfoTxnSampleRate.withPrefix(globalConfigKeysPrefix), Tuple::makeTuple(0.5).pack()));
+	staleRequest.reply.send(GlobalConfigRefreshReply{ staleData.arena(), 2, staleData });
+
+	GlobalConfigRefreshRequest currentRequest = co_await grvProxy.refreshGlobalConfig.getFuture();
+	ASSERT_EQ(currentRequest.lastKnown, 1);
+	RangeResult currentData;
+	currentRequest.reply.send(GlobalConfigRefreshReply{ currentData.arena(), 3, currentData });
+	co_return;
+}
+
+} // namespace
+
+TEST_CASE("/fdbclient/GlobalConfig/RejectsStaleRefreshSnapshot") {
+	GrvProxyInterface grvProxy;
+	grvProxy.provisional = false;
+	grvProxy.initEndpoints();
+	IFailureMonitor::failureMonitor().setStatus(grvProxy.address(), FailureStatus(false));
+	ASSERT(IFailureMonitor::failureMonitor().getState(grvProxy.address()).isAvailable());
+
+	CommitProxyInterface commitProxy;
+	commitProxy.provisional = false;
+	commitProxy.initEndpoints();
+
+	ClientDBInfo initialInfo;
+	initialInfo.id = UID(1, 1);
+	initialInfo.grvProxies.push_back(grvProxy);
+	initialInfo.commitProxies.push_back(commitProxy);
+
+	auto clientInfo = makeReference<AsyncVar<ClientDBInfo>>(initialInfo);
+	int callbackCount = 0;
+	Database db =
+	    DatabaseContext::create(clientInfo, Future<Void>(Never()), LocalityData(), EnableLocalityLoadBalance::False);
+	Future<Void> refreshes = serveGlobalConfigRefreshSnapshots(grvProxy);
+	db->globalConfig->init(Reference<AsyncVar<ClientDBInfo> const>(clientInfo), std::addressof(clientInfo->get()));
+	co_await timeoutError(db->globalConfig->onInitialized(), 5.0);
+
+	db->globalConfig->trigger(fdbClientInfoTxnSampleRate,
+	                          [&callbackCount](std::optional<std::any>) { ++callbackCount; });
+	Future<Void> configChanged = db->globalConfig->onChange();
+	ClientDBInfo currentInfo = clientInfo->get();
+	currentInfo.id = UID(1, 2);
+	currentInfo.history.emplace_back(3);
+	clientInfo->set(currentInfo);
+
+	co_await timeoutError(refreshes, 5.0);
+	co_await timeoutError(configChanged, 5.0);
+	ASSERT_EQ(callbackCount, 0);
+	ASSERT(!db->globalConfig->get(fdbClientInfoTxnSampleRate).isValid());
+	co_return;
 }

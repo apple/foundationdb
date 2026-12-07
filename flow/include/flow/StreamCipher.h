@@ -32,12 +32,11 @@
 #include <vector>
 
 #define AES_256_KEY_LENGTH 32
+#define GCM_TAG_LEN 16
 
 // Wrapper class for openssl implementation of AES GCM
 // encryption/decryption
 class StreamCipherKey : NonCopyable {
-	static UID globalKeyId;
-	static std::unique_ptr<StreamCipherKey> globalKey;
 	static std::unordered_map<UID, StreamCipherKey*> cipherKeys;
 	UID id;
 	std::unique_ptr<uint8_t[]> arr;
@@ -48,15 +47,12 @@ public:
 	~StreamCipherKey();
 
 	int size() const { return keySize; }
-	uint8_t* data() const { return arr.get(); }
+	uint8_t* data() { return arr.get(); }
+	const uint8_t* data() const { return arr.get(); }
 	void initializeKey(uint8_t* data, int len);
 	void initializeRandomTestKey() { deterministicRandom()->randomBytes(arr.get(), keySize); }
 	void reset() { memset(arr.get(), 0, keySize); }
 
-	static bool isGlobalKeyPresent();
-	static void allocGlobalCipherKey();
-	static void initializeGlobalRandomTestKey();
-	static StreamCipherKey const* getGlobalCipherKey();
 	static void cleanup() noexcept;
 };
 
@@ -93,7 +89,7 @@ class DecryptionStreamCipher final : NonCopyable, public ReferenceCounted<Decryp
 public:
 	DecryptionStreamCipher(const StreamCipherKey* key, const StreamCipher::IV& iv);
 	StringRef decrypt(unsigned char const* ciphertext, int len, Arena&);
-	StringRef finish(Arena&);
+	StringRef finish(const uint8_t* tag, Arena&);
 };
 
 class HmacSha256StreamCipher final : NonCopyable, public ReferenceCounted<HmacSha256StreamCipher> {

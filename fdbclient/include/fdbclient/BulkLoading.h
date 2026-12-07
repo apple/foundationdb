@@ -75,9 +75,10 @@ const int bulkLoadManifestFormatVersion = 1;
 // TODO(BulkDump): use this everywhere
 std::string appendToPath(const std::string& path, const std::string& append);
 
-// Constructs a URL with the path modified to include "data/" prefix.
+// Constructs a direct object URL with the path modified to include the backup container's data tree.
 // This is used for BulkDump/BulkLoad to write under the backup container's data directory,
-// consistent with where BackupContainerS3BlobStore stores other backup files.
+// consistent with where BackupContainerBlobStore stores other backup files.  Any object key prefix
+// is materialized in the path and removed from the returned URL's query.
 // Input:  blobstore://creds@host/backup_container?bucket=... , "bulkdump_data"
 // Output: blobstore://creds@host/data/backup_container/bulkdump_data?bucket=...
 std::string getBackupDataPath(const std::string& url, const std::string& suffix);
@@ -104,7 +105,7 @@ struct BulkLoadByteSampleSetting {
 	}
 
 	bool isValid() const {
-		if (method.size() == 0) {
+		if (method.empty()) {
 			return false;
 		}
 		return true;
@@ -214,6 +215,18 @@ public:
 		}
 		if (!hasDataFile() && hasByteSampleFile()) {
 			// If bytes sample file exists, the data file must exist.
+			return false;
+		}
+		// Reject manifest-supplied path fields that could escape the local
+		// staging root via absolute paths or ".." traversal. These fields are
+		// read verbatim from an operator-supplied object store; getFolder()
+		// joins relativePath onto rootPath, and the file-name fields are
+		// appended to that folder, so any of them can drive a path traversal
+		// at the sink (e.g. "[RelativePath]: ../../../../var/lib/foundationdb"
+		// would drive eraseDirectoryRecursive()/file writes outside the root).
+		// Empty fields are allowed (callers treat them as absent).
+		if (!relativePathIsContained(relativePath) || !relativePathIsContained(manifestFileName) ||
+		    !relativePathIsContained(dataFileName) || !relativePathIsContained(byteSampleFileName)) {
 			return false;
 		}
 		return true;
@@ -398,7 +411,7 @@ public:
 			std::string byteSampleFileName = stringRemovePrefix(parts[5], "[ByteSampleFileName]: ");
 			std::string checksumValue = stringRemovePrefix(parts[6], "[ChecksumValue]: ");
 			std::string checksumMethod = stringRemovePrefix(parts[7], "[ChecksumMethod]: ");
-			BulkLoadChecksum checksum(checksumValue, checksumMethod);
+			BulkLoadChecksum checksum(checksumMethod, checksumValue);
 			fileSet =
 			    BulkLoadFileSet(rootPath, relativePath, manifestFileName, dataFileName, byteSampleFileName, checksum);
 			beginKey = getKeyFromHexString(stringRemovePrefix(parts[8], "[BeginKey]: "));
@@ -990,6 +1003,8 @@ public:
 		}
 	}
 
+	size_t getManifestCount() const { return manifestCount; }
+
 	bool isValid() const { return formatVersion > 0 && manifestCount > 0; }
 
 	// Generate human-readable string and the string is stored in the bulkload job-manifest.txt file.
@@ -1061,7 +1076,11 @@ public:
 
 	std::string getManifestRelativePath() const { return manifestRelativePath; }
 
-	bool isValid() const { return beginKey < endKey && version != invalidVersion; }
+	bool isValid() const {
+		return beginKey < endKey && version != invalidVersion && relativePathIsContained(manifestRelativePath);
+	}
+
+	Version getVersion() const { return version; }
 
 	bool hasEmptyData() const { return bytes == 0; }
 

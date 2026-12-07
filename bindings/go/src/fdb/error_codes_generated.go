@@ -40,8 +40,6 @@ var (
 	ErrWrongShardServer = Error{Code: 1001}
 	// Operation result no longer necessary
 	ErrOperationObsolete = Error{Code: 1002}
-	// Cache server is not warm for this range
-	ErrColdCacheServer = Error{Code: 1003}
 	// Operation timed out
 	ErrTimedOut = Error{Code: 1004}
 	// Conflict occurred while changing coordination information
@@ -284,6 +282,14 @@ var (
 	ErrFinishMoveKeysTooManyRetries = Error{Code: 1252}
 	// startMoveKeys exceeded retry limit
 	ErrStartMoveKeysTooManyRetries = Error{Code: 1253}
+	// Cluster recovery terminating because a CDCProxy failed
+	ErrCdcProxyFailed = Error{Code: 1254}
+	// TLog CDC peek reply exceeds configured byte limit
+	ErrCdcTLogPeekReplyTooLarge = Error{Code: 1255}
+	// BulkLoad range is covered by a running backup or DR; stop it before loading
+	ErrBulkloadRangeUnderBackup = Error{Code: 1256}
+	// Backup or DR range is being bulkloaded; retry once the load finishes
+	ErrBackupRangeUnderBulkload = Error{Code: 1257}
 	// Platform error
 	ErrPlatformError = Error{Code: 1500}
 	// Large block allocation failed
@@ -340,6 +346,8 @@ var (
 	ErrRestMaxBaseCipherLen = Error{Code: 1532}
 	// Requested resource was not found
 	ErrResourceNotFound = Error{Code: 1533}
+	// HTTP request rejected because a precondition failed
+	ErrHTTPPreconditionFailed = Error{Code: 1534}
 	// Invalid API call
 	ErrClientInvalidOperation = Error{Code: 2000}
 	// Commit with incomplete read
@@ -458,7 +466,7 @@ var (
 	ErrSpecialKeysNoWriteModuleFound = Error{Code: 2115}
 	// Special key space clear crosses modules
 	ErrSpecialKeysCrossModuleClear = Error{Code: 2116}
-	// Api call through special keys failed. For more information, call get on special key 0xff0xff/error_message to get a json string of the error message.
+	// Api call through special keys failed. For more information, call get - within the same transaction - on special key 0xff0xff/error_message to get a json string of the error message.
 	ErrSpecialKeysAPIFailure = Error{Code: 2117}
 	// Invalid client library metadata.
 	ErrClientLibInvalidMetadata = Error{Code: 2118}
