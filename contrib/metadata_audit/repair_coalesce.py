@@ -1,369 +1,225 @@
 #!/usr/bin/env python3
-"""
-Coalesce uncoalesced serverKeys or keyServers entries.
+"""Repair duplicate interior serverKeys entries and inspect keyServers boundaries.
 
-This script is IDEMPOTENT - running it on an already-healthy KRM does nothing.
-Running it multiple times is safe.
-
-The algorithm:
-1. Scan entries in key order
-2. Find runs of adjacent entries with equivalent values
-3. Delete all but the FIRST entry in each run (it defines where the range starts)
-
-For serverKeys:
-  Adjacent entries with same value (TRUE or FALSE) are redundant.
-
-For keyServers:
-  Adjacent entries pointing to the same set of servers are redundant.
-
-Usage:
-    python3 repair_coalesce.py --type serverKeys [--dry-run] [--cluster-file PATH]
-    python3 repair_coalesce.py --type keyServers [--dry-run] [--cluster-file PATH]
-
-Options:
-    --type TYPE       Required: 'serverKeys' or 'keyServers'
-    --dry-run         Show what would be deleted without actually deleting
-    --yes-i-am-sure   Required to actually make changes (without --dry-run)
-    --server UID      For serverKeys: only process specific server (hex UID)
-    --key-prefix HEX  For keyServers: only process keys with this prefix (hex)
+A keyServers boundary marks a logical shard, even when both teams match.
+Repair within a shard requires its independently established bounds.
 """
 
 import fdb
 import argparse
 import sys
-import struct
 
 from fdb_metadata_utils import (
-    SERVER_KEYS_PREFIX, SERVER_LIST_PREFIX, KEY_SERVERS_PREFIX,
-    SERVER_LIST_END, KEY_SERVERS_END,
-    strinc, take_movekeys_lock, release_movekeys_lock,
-    set_read_transaction_options, set_write_transaction_options,
-    update_movekeys_lock_write,
+    ALL_KEYS_END,
+    KEY_SERVERS_PREFIX,
+    MOVEKEYS_LOCK_WRITE_KEY,
+    SERVER_LIST_END,
+    SERVER_LIST_PREFIX,
+    check_movekeys_lock,
+    is_equal_interior_boundary,
+    key_servers_bounds,
+    new_lock_uid,
+    release_movekeys_lock,
+    server_keys_prefix,
+    set_read_transaction_options,
+    set_write_transaction_options,
+    take_movekeys_lock,
 )
 
 
-def decode_key_servers_value(v):
-    """
-    Decode keyServers value to extract server UIDs.
-    Returns tuple of (src_uids, dest_uids) as frozensets for comparison.
-    """
-    if not v or len(v) < 12:
-        return (frozenset(), frozenset())
-
-    try:
-        pos = 8  # Skip protocol version
-
-        # src vector size
-        if len(v) < pos + 4:
-            return (frozenset(), frozenset())
-        src_count = struct.unpack('<I', v[pos:pos + 4])[0]
-        pos += 4
-
-        # src UIDs
-        src_uids = set()
-        for _ in range(src_count):
-            if len(v) < pos + 16:
-                return (frozenset(src_uids), frozenset())
-            src_uids.add(v[pos:pos + 16])
-            pos += 16
-
-        # dest vector size
-        if len(v) < pos + 4:
-            return (frozenset(src_uids), frozenset())
-        dest_count = struct.unpack('<I', v[pos:pos + 4])[0]
-        pos += 4
-
-        # dest UIDs
-        dest_uids = set()
-        for _ in range(dest_count):
-            if len(v) < pos + 16:
-                return (frozenset(src_uids), frozenset())
-            dest_uids.add(v[pos:pos + 16])
-            pos += 16
-
-        return (frozenset(src_uids), frozenset(dest_uids))
-
-    except Exception:
-        return (frozenset(), frozenset())
+@fdb.transactional
+def get_live_server_uids(tr):
+    set_read_transaction_options(tr)
+    return {
+        k[len(SERVER_LIST_PREFIX) :]
+        for k, _ in tr.get_range(SERVER_LIST_PREFIX, SERVER_LIST_END)
+    }
 
 
-def get_value_key(entry_type, value):
-    """
-    Get a comparable key for the value.
-    For serverKeys: the raw bytes (TRUE/FALSE)
-    For keyServers: tuple of (src_set, dest_set)
-    """
-    if entry_type == 'serverKeys':
-        return value  # Direct byte comparison
-    else:
-        return decode_key_servers_value(value)
+def find_redundant_entries(entries, prefix, previous=None):
+    """Keep the first boundary of each run of identical stored values."""
+    duplicates = []
+    for key, value in entries:
+        if is_equal_interior_boundary(key[len(prefix) :], previous, value):
+            duplicates.append(key)
+        previous = value
+    return duplicates
 
 
-def get_live_server_uids(db):
-    """Get set of server UIDs from serverList."""
+def scan_page(db, prefix, begin, end, owner, limit, single_shard):
+    if owner is not None and prefix == KEY_SERVERS_PREFIX and not single_shard:
+        raise ValueError("A keyServers repair requires known shard bounds")
+
+    write_uid = new_lock_uid() if owner is not None else None
+    result = None
+
     @fdb.transactional
-    def read_serverlist(tr):
-        set_read_transaction_options(tr)
-        uids = set()
-        for k, v in tr.get_range(SERVER_LIST_PREFIX, SERVER_LIST_END):
-            uid = k[len(SERVER_LIST_PREFIX):]
-            uids.add(uid)
-        return uids
-    return read_serverlist(db)
-
-
-def read_entries_batched(db, start, end, prefix_len, batch_size=10000):
-    """Read all entries in a range, batched to avoid transaction limits."""
-    all_entries = []
-    batch_start = start
-
-    while True:
-        @fdb.transactional
-        def read_batch(tr):
-            set_read_transaction_options(tr, timeout_ms=60000)
-            batch = []
-            for k, v in tr.get_range(batch_start, end, limit=batch_size):
-                batch.append((k, v))
-            return batch
-
-        batch = read_batch(db)
-        if not batch:
-            break
-
-        all_entries.extend(batch)
-
-        if len(batch) < batch_size:
-            break
-
-        batch_start = batch[-1][0] + b'\x00'
-
-    return all_entries
-
-
-def find_redundant_entries(entries, entry_type):
-    """
-    Find redundant entries in a list of (key, value) tuples.
-    Returns list of keys to delete.
-
-    KRM semantics: each key marks where a value STARTS.
-    So [key1=TRUE, key2=TRUE, key3=FALSE] means:
-      - [key1, key2) = TRUE
-      - [key2, key3) = TRUE  <- redundant, same as previous
-      - [key3, ...) = FALSE
-
-    We keep the FIRST entry in each run (it defines where the range starts)
-    and delete subsequent entries with the same value.
-
-    IDEMPOTENT: If no adjacent duplicates, returns empty list.
-    """
-    if len(entries) < 2:
-        return []
-
-    to_delete = []
-    i = 0
-
-    while i < len(entries):
-        # Start of a potential run - KEEP this entry (it's the first)
-        run_start = i
-        run_value_key = get_value_key(entry_type, entries[i][1])
-
-        # Find extent of run (adjacent entries with same value)
-        i += 1
-        while i < len(entries):
-            current_value_key = get_value_key(entry_type, entries[i][1])
-            if current_value_key != run_value_key:
-                break
-            i += 1
-
-        run_end = i
-        run_length = run_end - run_start
-
-        # If run has more than 1 entry, delete all but the FIRST
-        # The first entry defines where the range starts
-        if run_length > 1:
-            for j in range(run_start + 1, run_end):
-                to_delete.append(entries[j][0])
-
-    return to_delete
-
-
-def delete_keys_batched(db, keys_to_delete, dry_run=False, batch_size=100):
-    """Delete keys in batches. Returns count deleted."""
-    if dry_run or not keys_to_delete:
-        return 0
-
-    deleted = 0
-    for i in range(0, len(keys_to_delete), batch_size):
-        batch = keys_to_delete[i:i + batch_size]
-
-        @fdb.transactional
-        def do_delete(tr):
+    def scan(tr):
+        nonlocal result
+        if owner is None:
+            set_read_transaction_options(tr)
+        else:
             set_write_transaction_options(tr, timeout_ms=30000)
-            update_movekeys_lock_write(tr)
-            for key in batch:
+            check_movekeys_lock(tr, owner)
+            # The write UID identifies this page on a retry after an ambiguous commit.
+            if result is not None and tr[MOVEKEYS_LOCK_WRITE_KEY].value == write_uid:
+                return result
+
+        entries = [(k, v) for k, v in tr.get_range(begin, end, limit=limit)]
+        previous = None
+        if single_shard:
+            if (
+                not entries
+                or entries[0][0] != begin
+                or not entries[0][1]
+                or tr[end].value is None
+            ):
+                raise ValueError(
+                    "Expected existing shard bounds and a nonempty assignment"
+                )
+            if any(value != entries[0][1] for _, value in entries):
+                raise ValueError("Assignments differ inside the supplied shard")
+        elif entries and begin != prefix:
+            # Include the last surviving boundary before this page in the read conflicts.
+            for _, value in tr.get_range(prefix, begin, limit=1, reverse=True):
+                previous = value
+
+        candidates = find_redundant_entries(entries, prefix, previous)
+        if owner is not None and candidates:
+            tr[MOVEKEYS_LOCK_WRITE_KEY] = write_uid
+            for key in candidates:
                 tr.clear(key)
 
-        do_delete(db)
-        deleted += len(batch)
+        next_begin = (
+            entries[-1][0] + b"\x00" if limit and len(entries) == limit else end
+        )
+        result = next_begin, candidates
+        return result
 
-    return deleted
-
-
-def coalesce_serverkeys(db, server_uid, dry_run=False):
-    """Coalesce serverKeys for a single server. Returns (found, deleted)."""
-    prefix = SERVER_KEYS_PREFIX + server_uid
-    entries = read_entries_batched(db, prefix, strinc(prefix), len(prefix))
-
-    to_delete = find_redundant_entries(entries, 'serverKeys')
-
-    if to_delete and not dry_run:
-        delete_keys_batched(db, to_delete)
-
-    found = len(to_delete)
-    deleted = found if not dry_run else 0
-    return found, deleted
+    return scan(db)
 
 
-def coalesce_keyservers(db, key_prefix=None, dry_run=False):
-    """Coalesce all keyServers entries. Returns (found, deleted)."""
-    start = KEY_SERVERS_PREFIX + (key_prefix or b'')
-    end = KEY_SERVERS_END
+def scan_map(db, prefix, start, end, owner=None, single_shard=False, batch_size=100):
+    if not prefix <= start < end <= prefix + ALL_KEYS_END:
+        raise ValueError("Invalid metadata scan bounds")
+    count = 0
+    limit = 0 if single_shard else batch_size
+    while start < end:
+        start, candidates = scan_page(
+            db, prefix, start, end, owner, limit, single_shard
+        )
+        for key in candidates:
+            action = "Cleared" if owner is not None else "Candidate"
+            print(f"{action} {key[len(prefix):].hex()}")
+        count += len(candidates)
+    return count
 
-    print("    Reading keyServers entries...", flush=True)
-    entries = read_entries_batched(db, start, end, len(KEY_SERVERS_PREFIX))
-    print(f"    Found {len(entries)} entries", flush=True)
 
-    to_delete = find_redundant_entries(entries, 'keyServers')
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--type", "-t", required=True, choices=["serverKeys", "keyServers"]
+    )
+    parser.add_argument("--cluster-file", "-C", help="Path to fdb.cluster file")
+    parser.add_argument("--dry-run", action="store_true", help="Inspect boundaries")
+    parser.add_argument("--yes-i-am-sure", action="store_true", help="Confirm changes")
+    parser.add_argument(
+        "--server", type=bytes.fromhex, help="Specific serverKeys UID (hex)"
+    )
+    keyservers = parser.add_mutually_exclusive_group()
+    keyservers.add_argument(
+        "--key-prefix",
+        type=bytes.fromhex,
+        help="Inspect keyServers under this prefix (hex)",
+    )
+    keyservers.add_argument(
+        "--shard-range",
+        type=bytes.fromhex,
+        nargs=2,
+        metavar=("BEGIN", "END"),
+        help="One independently established logical shard to repair in keyServers (hex)",
+    )
+    parser.add_argument(
+        "--keep-dd-disabled", action="store_true", help="Keep DD disabled after repair"
+    )
+    args = parser.parse_args()
+    if not args.dry_run and not args.yes_i_am_sure:
+        parser.error("Specify --dry-run or --yes-i-am-sure")
+    if args.server is not None and (
+        args.type != "serverKeys" or len(args.server) != 16
+    ):
+        parser.error("--server requires --type serverKeys and a 16-byte UID")
+    if args.type != "keyServers" and (args.key_prefix is not None or args.shard_range):
+        parser.error("--key-prefix and --shard-range require --type keyServers")
+    if args.key_prefix and args.key_prefix >= ALL_KEYS_END:
+        parser.error("--key-prefix is outside the keyspace")
+    if (
+        args.shard_range
+        and not args.shard_range[0] < args.shard_range[1] <= ALL_KEYS_END
+    ):
+        parser.error("Expected shard bounds in ascending order within the keyspace")
+    return args
 
-    if to_delete and not dry_run:
-        print(f"    Deleting {len(to_delete)} redundant entries...", flush=True)
-        delete_keys_batched(db, to_delete)
 
-    found = len(to_delete)
-    deleted = found if not dry_run else 0
-    return found, deleted
+def run(db, args, owner):
+    if args.type == "keyServers":
+        if args.shard_range:
+            start, end = [KEY_SERVERS_PREFIX + k for k in args.shard_range]
+            return scan_map(
+                db, KEY_SERVERS_PREFIX, start, end, owner, single_shard=True
+            )
+        start, end = key_servers_bounds(args.key_prefix)
+        return scan_map(
+            db, KEY_SERVERS_PREFIX, start, min(end, KEY_SERVERS_PREFIX + ALL_KEYS_END)
+        )
+
+    servers = get_live_server_uids(db)
+    if args.server is not None:
+        if args.server not in servers:
+            print(f"Warning: server {args.server.hex()} is absent from serverList")
+        servers = {args.server}
+
+    total = 0
+    for server in sorted(servers):
+        print(f"Scanning server {server.hex()}")
+        prefix = server_keys_prefix(server)
+        total += scan_map(db, prefix, prefix, prefix + ALL_KEYS_END, owner)
+    return total
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        description='Coalesce uncoalesced serverKeys or keyServers entries (IDEMPOTENT)')
-    parser.add_argument('--type', '-t', required=True, choices=['serverKeys', 'keyServers'],
-                        help='Type of entries to coalesce')
-    parser.add_argument('--cluster-file', '-C', help='Path to fdb.cluster file')
-    parser.add_argument('--dry-run', action='store_true', help='Show what would be done')
-    parser.add_argument('--yes-i-am-sure', action='store_true', help='Confirm changes')
-    parser.add_argument('--server', help='For serverKeys: specific server UID (hex)')
-    parser.add_argument('--key-prefix', help='For keyServers: key prefix (hex)')
-    parser.add_argument('--keep-dd-disabled', action='store_true',
-                        help='Do not re-enable DD after repair (use when running multiple repairs)')
-    args = parser.parse_args()
-
-    print("=" * 60)
-    print(f"COALESCE {args.type.upper()} ENTRIES")
-    print("=" * 60)
-    print("\nThis operation is IDEMPOTENT - safe to run multiple times.")
-    print("Running on a healthy KRM will find nothing to delete.")
-
-    if not args.dry_run and not args.yes_i_am_sure:
-        print("\nERROR: Must specify --dry-run or --yes-i-am-sure")
-        return 1
-
-    if args.dry_run:
-        print("\n*** DRY RUN MODE - no changes will be made ***")
-
-    # Connect to FDB
-    if args.cluster_file:
-        db = fdb.open(args.cluster_file)
-    else:
-        db = fdb.open()
-
-    print("\nConnected to FoundationDB")
-
-    # Take MoveKeysLock before modifying
-    prev_dd_mode = None
-    if not args.dry_run:
-        print("\n[1] Disabling DD and taking MoveKeysLock...")
-        try:
-            our_uid, prev_dd_mode = take_movekeys_lock(db)
-            print(f"    Lock acquired (owner: {our_uid.hex()[:16]}...)")
-        except Exception as e:
-            print(f"    ERROR taking lock: {e}")
+    args = parse_args()
+    db = fdb.open(args.cluster_file) if args.cluster_file else fdb.open()
+    report_only = args.type == "keyServers" and not args.shard_range
+    if report_only:
+        print(
+            "Reporting candidates. Equal assignments can belong to distinct logical shards."
+        )
+    if args.dry_run or report_only:
+        total = run(db, args, None)
+        print(f"Found {total} equal interior {args.type} boundaries (read-only)")
+        if report_only and args.yes_i_am_sure and not args.dry_run and total:
+            print(
+                "Supply --shard-range BEGIN END from a known logical shard to repair its interior."
+            )
             return 1
+        return 0
 
-    total_found = 0
-    total_deleted = 0
-
+    owner, prev_mode = take_movekeys_lock(db)
     try:
-        if args.type == 'serverKeys':
-            # Get live servers
-            print("\n[2] Reading serverList (live servers)...")
-            live_uids = get_live_server_uids(db)
-            print(f"    Found {len(live_uids)} live servers")
-
-            # Filter to specific server if requested
-            if args.server:
-                target_uid = bytes.fromhex(args.server)
-                if target_uid not in live_uids:
-                    print(f"    WARNING: Server {args.server} not in serverList")
-                live_uids = {target_uid}
-                print(f"    Filtering to server: {args.server}")
-
-            print(f"\n[3] Scanning serverKeys for uncoalesced entries...")
-            servers_with_issues = 0
-
-            for i, uid in enumerate(sorted(live_uids)):
-                found, deleted = coalesce_serverkeys(db, uid, dry_run=args.dry_run)
-
-                if found > 0:
-                    servers_with_issues += 1
-                    total_found += found
-                    total_deleted += deleted
-                    print(f"    Server {uid.hex()}: {found} redundant entries")
-
-                if (i + 1) % 20 == 0:
-                    print(f"    ... processed {i + 1}/{len(live_uids)} servers", flush=True)
-
-            print(f"\n    Servers with uncoalesced entries: {servers_with_issues}")
-
-        else:  # keyServers
-            key_prefix = bytes.fromhex(args.key_prefix) if args.key_prefix else None
-
-            print(f"\n[2] Scanning keyServers for uncoalesced entries...")
-            total_found, total_deleted = coalesce_keyservers(db, key_prefix, dry_run=args.dry_run)
-
+        mode = "default (enabled)" if prev_mode is None else prev_mode.hex()
+        print(f"Acquired MoveKeysLock {owner.hex()} (previous DD mode {mode})", flush=True)
+        total = run(db, args, owner)
     finally:
-        # Release MoveKeysLock (optionally keep DD disabled)
-        if not args.dry_run:
-            if args.keep_dd_disabled:
-                print("\n[4] Keeping DD disabled (--keep-dd-disabled flag)")
-                print("    DD remains disabled for subsequent repairs")
-                print("    Re-enable manually with: fdbcli --exec \"option on ACCESS_SYSTEM_KEYS; writemode on; set \\xff/dataDistributionMode \\x01\\x00\\x00\\x00\"")
-            else:
-                print("\n[4] Re-enabling DD and releasing MoveKeysLock...")
-                try:
-                    release_movekeys_lock(db, prev_dd_mode)
-                    print("    Lock released, DD re-enabled")
-                except Exception as e:
-                    print(f"    WARNING: Error releasing lock: {e}")
+        if args.keep_dd_disabled:
+            print("Leaving DD mode in place (--keep-dd-disabled)")
+        else:
+            release_movekeys_lock(db, prev_mode, owner)
+            print("Released MoveKeysLock and restored the previous DD mode")
 
-    # Summary
-    print(f"\n" + "=" * 60)
-    if total_found == 0:
-        print("NO REDUNDANT ENTRIES FOUND")
-        print(f"The {args.type} are already properly coalesced.")
-    elif args.dry_run:
-        print("DRY RUN COMPLETE")
-        print(f"Would delete {total_found} redundant {args.type} entries")
-    else:
-        print("COALESCE COMPLETE")
-        print(f"Deleted {total_deleted} redundant {args.type} entries")
-    print("=" * 60)
-
-    # Idempotency note
-    print("\nIDEMPOTENCY CHECK: Running again should find 0 redundant entries.")
-
+    print(f"Deleted {total} redundant {args.type} boundaries")
     return 0
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     sys.exit(main())
