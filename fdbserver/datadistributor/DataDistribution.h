@@ -751,6 +751,11 @@ public:
 		return;
 	}
 
+	bool hasPendingTaskForRange(KeyRangeRef range) const {
+		const auto& task = bulkLoadTaskMap[range.begin];
+		return task.present() && task.get().coreState.getRange() == range && task.get().completeAck.canBeSet();
+	}
+
 	// Get the task which has exactly the same range as the input range
 	Optional<DDBulkLoadEngineTask> getTaskByRange(KeyRange range) const {
 		Optional<DDBulkLoadEngineTask> res;
