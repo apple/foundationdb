@@ -223,7 +223,6 @@ static const std::string checkpointBytesSampleTempFolder = "/metadata_temp";
 static const std::string fetchedCheckpointFolder = "fetchedCheckpoints";
 static const std::string serverBulkDumpFolder = "bulkDumpFiles";
 static const std::string serverBulkLoadFolder = "bulkLoadFiles";
-static const std::string serverFetchKeysSstFolder = "fetchKeysSstFiles";
 static const std::string invalidTeamId = "InvalidTeam";
 
 static const KeyRangeRef persistBulkLoadTaskKeys =
@@ -8075,6 +8074,7 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 							// files would then go into level 0 above it, instead of the last level.
 							// Then write the block's new keys into pending SST files, instead of the write batch.
 							if (!data->storage.clearRangeIfNotEmpty(blockRange)) {
+								CODE_PROBE(true, "fetchKeys skipped the clear of a block range with no keys");
 								++skippedEmptyClears;
 							}
 							if (!blockData.empty()) {
@@ -8088,6 +8088,7 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 								                                                                blockData);
 								pendingSSTBytes += expectedBlockSize;
 								if (pendingSSTBytes >= SERVER_KNOBS->FETCH_KEYS_SST_INGESTION_FILE_BYTES) {
+									CODE_PROBE(true, "fetchKeys ingested a group of pending SST files before the end");
 									co_await ingestFetchedSstFiles(data, pendingSSTPathPrefix);
 									pendingSSTPathPrefix.clear();
 									pendingSSTBytes = 0;
@@ -8224,6 +8225,7 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 
 					CODE_PROBE(true, "fetchkeys has more");
 					CODE_PROBE(!shard->updates.empty(), "Shard has updates");
+					CODE_PROBE(!pendingSSTPathPrefix.empty(), "fetchKeys split its range with SST files pending");
 					ASSERT(otherShard->updates.empty());
 				}
 				break;
@@ -8232,6 +8234,7 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 
 		// Ingest what is still pending. After a split, this is the part of the range this fetch keeps.
 		if (!pendingSSTPathPrefix.empty()) {
+			CODE_PROBE(true, "fetchKeys ingested its last pending SST files after the fetch loop");
 			co_await ingestFetchedSstFiles(data, pendingSSTPathPrefix);
 			pendingSSTPathPrefix.clear();
 		}
@@ -8402,6 +8405,8 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 		    .errorUnsuppressed(e)
 		    .detail("Version", data->version.get());
 		if (!pendingSSTPathPrefix.empty() && !data->shuttingDown) {
+			CODE_PROBE(e.code() == error_code_actor_cancelled, "fetchKeys was cancelled with SST files pending");
+			CODE_PROBE(e.code() != error_code_actor_cancelled, "fetchKeys failed with SST files pending");
 			// Send a request to delete the pending files; there's no need to wait for it. Any files it misses are
 			// deleted the next time the storage server starts.
 			data->storage.getKeyValueStore()->abortPendingSSTFiles(pendingSSTPathPrefix);

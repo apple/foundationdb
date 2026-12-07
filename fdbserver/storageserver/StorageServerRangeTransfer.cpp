@@ -20,6 +20,7 @@
 
 #include "StorageServerRangeTransfer.h"
 
+#include "flow/CodeProbe.h"
 #include "flow/Coroutines.h"
 #include "flow/Trace.h"
 /*
@@ -112,10 +113,12 @@ Future<Void> deleteFilesInRemovedRange(IKeyValueStore* kvStore,
 	// DD may have moved the range back to this server while we waited. If so, it may now hold newly
 	// fetched data, so don't delete its files.
 	if (!stillUnassigned()) {
+		CODE_PROBE(true, "Storage server skipped deleting the files of a removed range that it owns again");
 		co_return;
 	}
 	try {
 		co_await kvStore->deleteFilesInRange(range);
+		CODE_PROBE(true, "Storage server deleted the files of a removed range");
 	} catch (Error& e) {
 		if (e.code() == error_code_actor_cancelled) {
 			throw;
