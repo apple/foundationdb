@@ -59,14 +59,16 @@ _thread_local_storage = threading.local()
 class IFoundationDBKey(Protocol):
     """Protocol for objects that can be used as FDB keys."""
 
-    def as_foundationdb_key(self) -> bytes: ...
+    def as_foundationdb_key(self) -> bytes:
+        ...
 
 
 @runtime_checkable
 class IFoundationDBValue(Protocol):
     """Protocol for objects that can be used as FDB values."""
 
-    def as_foundationdb_value(self) -> bytes: ...
+    def as_foundationdb_value(self) -> bytes:
+        ...
 
 
 # A key accepted by the FDB API: either raw bytes or any object implementing IFoundationDBKey
