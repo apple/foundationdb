@@ -2451,6 +2451,81 @@ Future<Void> monitorRemoteCommitted(ProxyCommitData* self) {
 	}
 }
 
+static Future<Void> sendSnapshotToDistributor(Reference<AsyncVar<ServerDBInfo> const> db, ProxySnapRequest snapReq) {
+	if (!db->get().distributor.present()) {
+		TraceEvent(SevWarnAlways, "DataDistributorNotPresent").detail("Operation", "SnapRequest");
+		throw dd_not_found();
+	}
+	const auto snapRequests = db->get().distributor.get().distributorSnapReq;
+	int snapReqRetry = 0;
+	double snapRetryBackoff = FLOW_KNOBS->PREVENT_FAST_SPIN_DELAY;
+	while (true) {
+		Error err;
+		try {
+			Future<ErrorOr<Void>> ddSnapReq =
+			    snapRequests.tryGetReply(DistributorSnapRequest(snapReq.snapPayload, snapReq.snapUID));
+			co_await throwErrorOr(ddSnapReq);
+			break;
+		} catch (Error& e) {
+			err = e;
+		}
+		TraceEvent("SnapCommitProxy_DDSnapResponseError")
+		    .errorUnsuppressed(err)
+		    .detail("SnapPayload", snapReq.snapPayload)
+		    .detail("SnapUID", snapReq.snapUID)
+		    .detail("Retry", snapReqRetry);
+		// Retry if we have network issues
+		if (err.code() != error_code_request_maybe_delivered ||
+		    ++snapReqRetry > SERVER_KNOBS->SNAP_NETWORK_FAILURE_RETRY_LIMIT)
+			throw err;
+		co_await delay(snapRetryBackoff);
+		// Only the original distributor can deduplicate this retry. A replacement could reuse
+		// storage snapshots taken before TLogs resumed popping.
+		if (!db->get().distributor.present() ||
+		    db->get().distributor.get().distributorSnapReq.getEndpoint() != snapRequests.getEndpoint()) {
+			throw err;
+		}
+		snapRetryBackoff = snapRetryBackoff * 2; // exponential backoff
+	}
+}
+
+TEST_CASE("/fdbserver/commitproxy/Snapshot/RetryAfterDistributorChange") {
+	for (bool replaceDistributor : { false, true }) {
+		DataDistributorInterface original(LocalityData(), UID(1, 1));
+		DataDistributorInterface replacement(LocalityData(), UID(1, 2));
+		ASSERT(original.distributorSnapReq.getEndpoint().getPrimaryAddress() ==
+		       replacement.distributorSnapReq.getEndpoint().getPrimaryAddress());
+
+		ServerDBInfo info;
+		info.distributor = original;
+		auto db = makeReference<AsyncVar<ServerDBInfo>>(info);
+		const UID snapUID(2, 1);
+		auto result = errorOr(sendSnapshotToDistributor(db, ProxySnapRequest("snapshot"_sr, snapUID)));
+		auto first = co_await original.distributorSnapReq.getFuture();
+		ASSERT(first.snapUID == snapUID);
+
+		if (replaceDistributor) {
+			info.distributor = replacement;
+		}
+		db->setUnconditional(info);
+		first.reply.sendError(request_maybe_delivered());
+
+		auto next = co_await race(result, info.distributor.get().distributorSnapReq.getFuture());
+		if (replaceDistributor) {
+			ASSERT_EQ(next.index(), 0);
+			ASSERT(std::get<0>(next).isError());
+			ASSERT_EQ(std::get<0>(next).getError().code(), error_code_request_maybe_delivered);
+		} else {
+			ASSERT_EQ(next.index(), 1);
+			auto& retry = std::get<1>(next);
+			ASSERT(retry.snapUID == snapUID);
+			retry.reply.send(Void());
+			auto success = co_await result;
+			ASSERT(success.present());
+		}
+	}
+}
+
 Future<Void> proxySnapCreate(ProxySnapRequest snapReq, ProxyCommitData* commitData) {
 	TraceEvent("SnapCommitProxy_SnapReqEnter")
 	    .detail("SnapPayload", snapReq.snapPayload)
@@ -2492,36 +2567,7 @@ Future<Void> proxySnapCreate(ProxySnapRequest snapReq, ProxyCommitData* commitDa
 			throw snap_log_anti_quorum_unsupported();
 		}
 
-		int snapReqRetry = 0;
-		double snapRetryBackoff = FLOW_KNOBS->PREVENT_FAST_SPIN_DELAY;
-		while (true) {
-			// send a snap request to DD
-			if (!commitData->db->get().distributor.present()) {
-				TraceEvent(SevWarnAlways, "DataDistributorNotPresent").detail("Operation", "SnapRequest");
-				throw dd_not_found();
-			}
-			Error err;
-			try {
-				Future<ErrorOr<Void>> ddSnapReq =
-				    commitData->db->get().distributor.get().distributorSnapReq.tryGetReply(
-				        DistributorSnapRequest(snapReq.snapPayload, snapReq.snapUID));
-				co_await throwErrorOr(ddSnapReq);
-				break;
-			} catch (Error& e) {
-				err = e;
-			}
-			TraceEvent("SnapCommitProxy_DDSnapResponseError")
-			    .errorUnsuppressed(err)
-			    .detail("SnapPayload", snapReq.snapPayload)
-			    .detail("SnapUID", snapReq.snapUID)
-			    .detail("Retry", snapReqRetry);
-			// Retry if we have network issues
-			if (err.code() != error_code_request_maybe_delivered ||
-			    ++snapReqRetry > SERVER_KNOBS->SNAP_NETWORK_FAILURE_RETRY_LIMIT)
-				throw err;
-			co_await delay(snapRetryBackoff);
-			snapRetryBackoff = snapRetryBackoff * 2; // exponential backoff
-		}
+		co_await sendSnapshotToDistributor(commitData->db, snapReq);
 		snapReq.reply.send(Void());
 	} catch (Error& e) {
 		TraceEvent("SnapCommitProxy_SnapReqError")
