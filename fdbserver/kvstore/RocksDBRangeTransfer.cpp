@@ -23,6 +23,7 @@
 #ifdef WITH_ROCKSDB
 
 #include "RocksDBCommon.h"
+#include "flow/CodeProbe.h"
 #include "flow/Platform.h"
 #include "flow/Trace.h"
 
@@ -43,6 +44,7 @@ rocksdb::Status deleteFilesInRange(rocksdb::DB* db, rocksdb::ColumnFamilyHandle*
 	rocksdb::Status s = rocksdb::DeleteFilesInRange(db, cf, &begin, &end, /*include_end=*/false);
 	if (s.ok()) {
 		db->GetIntProperty(cf, rocksdb::DB::Properties::kTotalSstFilesSize, &sstBytesAfter);
+		CODE_PROBE(sstBytesAfter < sstBytesBefore, "DeleteFilesInRange deleted SST files");
 		TraceEvent("RocksDBDeleteFilesInRange", id)
 		    .detail("Range", range)
 		    .detail("Duration", timer_monotonic() - start)
