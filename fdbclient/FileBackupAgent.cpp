@@ -462,6 +462,9 @@ public:
 	KeyBackedProperty<bool> bulkLoadComplete() { return configSpace.pack(__FUNCTION__sr); }
 	// Original BulkLoad mode before restore enabled it - used to restore state after completion/crash
 	KeyBackedProperty<int> originalBulkLoadMode() { return configSpace.pack(__FUNCTION__sr); }
+	// Set while this restore may own the live bulkload job. A job id is the dump job id, so it does not by itself
+	// distinguish this restore's job from another restore of the same backup.
+	KeyBackedProperty<bool> bulkLoadJobSubmitted() { return configSpace.pack(__FUNCTION__sr); }
 	// XXX: Remove restoreRange() once it is safe to remove. It has been changed to restoreRanges
 	KeyBackedProperty<KeyRange> restoreRange() { return configSpace.pack(__FUNCTION__sr); }
 	// XXX: Changed to restoreRangeSet. It can be removed.
@@ -808,6 +811,12 @@ Future<std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t>> getBulk
 // outside isRunnable(), which makes abortRestore() return before reaching its unlockDatabase() call -- so
 // this must release the lock itself, or a failed restore leaves the database locked with no route out
 // through the restore API. The commit retries because an unpersisted ABORTED loses both properties.
+//
+// The restore's queued tasks are dropped only when the tag's aborted flag is set, which is what
+// abortRestore() does for a runnable restore. ABORTED alone leaves them valid, so the task bucket re-runs the
+// failed bulkload task, resubmitting the job over and over. The tag is cancelled only while it still points
+// at this restore: submitRestore() repoints a tag at a newer uid, and a lingering task of this restore must
+// not flag that one.
 Future<Void> abortBulkLoadRestore(Database cx, RestoreConfig restore, std::string message) {
 	co_await restore.logError(cx, restore_bulkload_failed(), message);
 	auto abortTr = makeReference<ReadYourWritesTransaction>(cx);
@@ -818,6 +827,14 @@ Future<Void> abortBulkLoadRestore(Database cx, RestoreConfig restore, std::strin
 			abortTr->setOption(FDBTransactionOptions::LOCK_AWARE);
 			restore.stateEnum().set(abortTr, ERestoreState::ABORTED);
 			restore.clearApplyMutationsKeys(abortTr);
+			std::string tagName = co_await restore.tag().getD(abortTr);
+			Optional<UidAndAbortedFlagT> tagState = co_await makeRestoreTag(tagName).get(abortTr);
+			if (tagState.present() && tagState.get().first == restore.getUid()) {
+				co_await makeRestoreTag(tagName).cancel(abortTr);
+			}
+			// No live job of this restore remains, so a later abort on this tag must not match another
+			// restore's job with the same id.
+			restore.bulkLoadJobSubmitted().clear(abortTr);
 			bool unlockDB = co_await restore.unlockDBAfterRestore().getD(abortTr, Snapshot::False, true);
 			if (unlockDB) {
 				co_await unlockDatabase(abortTr, restore.getUid());
@@ -4611,25 +4628,21 @@ struct BulkLoadRestoreTaskFunc : RestoreTaskFuncBase {
 
 				// Verify BulkDump dataset completeness before proceeding
 				bool datasetComplete = co_await verifyBulkDumpDatasetCompleteness(bcRef, bulkDumpJobId);
+				if (g_network->isSimulated() && CLIENT_KNOBS->BULKLOAD_RESTORE_SIM_INCOMPLETE_DATASET) {
+					datasetComplete = false;
+				}
 				if (!datasetComplete) {
 					// Dataset is incomplete - abort the restore permanently
-					TraceEvent(SevError, "BulkLoadRestoreDatasetIncomplete")
+					TraceEvent(SevWarnAlways, "BulkLoadRestoreDatasetIncomplete")
 					    .detail("RestoreUID", restore.getUid())
 					    .detail("BulkDumpJobId", bulkDumpJobId)
 					    .detail("BackupUrl", backupUrl)
 					    .detail("Action", "Aborting restore - bulkdump dataset is incomplete");
-					co_await restore.logError(
+					co_await abortBulkLoadRestore(
 					    cx,
-					    restore_missing_data(),
-					    "BulkLoad restore failed: bulkdump dataset incomplete; retry with --mode rangefile",
-					    nullptr);
-					// Abort the restore by setting state to ABORTED
-					auto abortTr = makeReference<ReadYourWritesTransaction>(cx);
-					abortTr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-					abortTr->setOption(FDBTransactionOptions::LOCK_AWARE);
-					restore.stateEnum().set(abortTr, ERestoreState::ABORTED);
-					co_await abortTr->commit();
-					throw restore_missing_data();
+					    restore,
+					    "BulkLoad restore failed: bulkdump dataset incomplete; retry with --mode rangefile");
+					throw restore_bulkload_failed();
 				}
 				TraceEvent("BulkLoadRestoreDatasetVerified")
 				    .detail("RestoreUID", restore.getUid())
@@ -4684,6 +4697,14 @@ struct BulkLoadRestoreTaskFunc : RestoreTaskFuncBase {
 				TraceEvent("BulkLoadRestoreEnabledMode")
 				    .detail("RestoreUID", restore.getUid())
 				    .detail("BulkLoadJobId", bulkLoadJob.getJobId());
+
+				// Recorded before the submit so an abort landing mid-submit still finds the job to cancel.
+				co_await runRYWTransaction(cx, [&](Reference<ReadYourWritesTransaction> markerTr) -> Future<Void> {
+					markerTr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+					markerTr->setOption(FDBTransactionOptions::LOCK_AWARE);
+					restore.bulkLoadJobSubmitted().set(markerTr, true);
+					return Void();
+				});
 
 				// Submit BulkLoad job (must be lockAware since DB is locked during restore)
 				bool underBackup = false;
@@ -6399,6 +6420,7 @@ struct RestoreDispatchPartitionedTaskFunc : RestoreTaskFuncBase {
 		std::vector<Future<Key>> addTaskFutures;
 		int i = 0;
 		int blocksDispatched = 0;
+		int logFilesSelected = 0;
 		// need to process all range files, keep using the same RestoreRangeTaskFunc as non-partitioned restore.
 		// this can be done first, because they are not overlap within a restore uid
 		// each task will read the file, restore those key to their original keys after clear that range
@@ -6458,24 +6480,66 @@ struct RestoreDispatchPartitionedTaskFunc : RestoreTaskFuncBase {
 			    beginRangeBlock));
 		} else {
 			// Log files are only needed after all snapshot blocks in this window have been dispatched.
-			// Include files starting before beginVersion if their end overlaps this window.
-			Optional<RestoreConfig::RestoreFile> beginLogInclude = Optional<RestoreConfig::RestoreFile>{};
-			// because of the encoding of RestoreFile, we use greaterThanOrEqual(end + 1) instead of greaterThan(end)
-			// because RestoreFile::pack has the version at the most significant position, and keyAfter(end) does not
-			// result in a end+1
-			Optional<RestoreConfig::RestoreFile> endLogExclude = co_await restore.logFileSet().seekGreaterOrEqual(
-			    tr, RestoreConfig::RestoreFile({ endVersion + 1, "", false }));
-			RestoreConfig::FileSetT::RangeResultType logFiles =
-			    co_await restore.logFileSet().getRange(tr, beginLogInclude, endLogExclude, fileLimit);
-			int64_t maxTagID = 0;
+			// The set is ordered by begin version, so a file that overlaps the window can start before beginVersion
+			// and the whole window's files must be read regardless of how many there are. Silently dropping any of
+			// them loses mutations.
+			// RestoreFile::pack has the version first and real file names are non-empty, so these pivots sort before
+			// every file with that version.
+			auto pivot = [](Version v) { return RestoreConfig::RestoreFile({ v, "", false }); };
+			int pageSize = std::max(1, CLIENT_KNOBS->RESTORE_PARTITIONED_LOG_FILE_PAGE_SIZE);
+
+			// Files starting at or before beginVersion: walk backwards until every tag has produced a file ending at
+			// or before beginVersion. Within a tag, files are contiguous and their end versions do not decrease
+			// with their begin versions, so no earlier file of that tag can overlap the window. Log files of
+			// different epochs do not overlap in version space, so a tag id closed by a newer epoch's file cannot
+			// have an older-epoch file overlapping the window either. If the tag count is unknown the walk reaches
+			// the start of the set.
 			std::vector<RestoreConfig::RestoreFile> logs;
-			for (const auto& f : logFiles.results) {
-				if (f.endVersion > beginVersion) {
-					// skip all files whose endVersion is smaller or equal to beginVersion
-					logs.push_back(f);
-					maxTagID = std::max(maxTagID, f.tagId);
+			std::set<int64_t> closedTags;
+			Optional<RestoreConfig::RestoreFile> backwardEnd = pivot(beginVersion + 1);
+			bool moreBackward = true;
+			while (moreBackward) {
+				RestoreConfig::FileSetT::RangeResultType page = co_await restore.logFileSet().getRange(
+				    tr, Optional<RestoreConfig::RestoreFile>{}, backwardEnd, pageSize, Snapshot::False, Reverse::True);
+				moreBackward = page.more && !page.results.empty();
+				for (const auto& f : page.results) {
+					if (f.endVersion > beginVersion) {
+						if (!closedTags.contains(f.tagId)) {
+							logs.push_back(f);
+						}
+					} else {
+						closedTags.insert(f.tagId);
+					}
+					if (f.totalTags > 0 && closedTags.size() >= static_cast<size_t>(f.totalTags)) {
+						moreBackward = false;
+						break;
+					}
+				}
+				if (!page.results.empty()) {
+					backwardEnd = page.results.back();
 				}
 			}
+			std::reverse(logs.begin(), logs.end());
+
+			// Files starting inside the window.
+			Optional<RestoreConfig::RestoreFile> forwardBegin = pivot(beginVersion + 1);
+			Optional<RestoreConfig::RestoreFile> forwardEnd = pivot(endVersion + 1);
+			bool moreForward = true;
+			while (moreForward) {
+				RestoreConfig::FileSetT::RangeResultType page =
+				    co_await restore.logFileSet().getRange(tr, forwardBegin, forwardEnd, pageSize);
+				moreForward = page.more && !page.results.empty();
+				logs.insert(logs.end(), page.results.begin(), page.results.end());
+				if (!page.results.empty()) {
+					forwardBegin = page.results.back();
+					forwardBegin.get().fileName += '\x00';
+				}
+			}
+			int64_t maxTagID = 0;
+			for (const auto& f : logs) {
+				maxTagID = std::max(maxTagID, f.tagId);
+			}
+			logFilesSelected = logs.size();
 			addTaskFutures.push_back(
 			    RestoreLogDataPartitionedTaskFunc::addTask(tr,
 			                                               taskBucket,
@@ -6508,6 +6572,7 @@ struct RestoreDispatchPartitionedTaskFunc : RestoreTaskFuncBase {
 		    .detail("ApplyLag", applyLag)
 		    .detail("Decision", ranges.empty() ? "dispatch_batch_complete" : "dispatch_range_chunk")
 		    .detail("BlocksDispatched", blocksDispatched)
+		    .detail("LogFiles", logFilesSelected)
 		    .detail("TaskLimit", taskBatchSize)
 		    .detail("TransactionBytes", tr->getApproximateSize());
 
@@ -7274,8 +7339,80 @@ Future<ERestoreState> abortRestore(Reference<ReadYourWritesTransaction> tr, Key 
 	co_return ERestoreState::ABORTED;
 }
 
+// Aborting cancels the restore's tasks, so nothing is left to finish or clean up the bulkload job the restore
+// submitted: the job and its exclusive range lock on the restore range would outlive the restore. Must run after the
+// abort commits, which releases the database lock; cancelBulkLoadJob is not lock-aware.
+Future<Void> cancelBulkLoadOfRestore(Database cx, UID restoreUid) {
+	RestoreConfig restore(restoreUid);
+	auto tr = makeReference<ReadYourWritesTransaction>(cx);
+	bool useRangeFileRestore = true;
+	bool submitted = false;
+	std::string bulkDumpJobId;
+	int originalBulkLoadMode = 0;
+	while (true) {
+		Error err;
+		try {
+			tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+			tr->setOption(FDBTransactionOptions::LOCK_AWARE);
+			useRangeFileRestore = co_await restore.useRangeFileRestore().getD(tr, Snapshot::False, true);
+			bulkDumpJobId = co_await restore.bulkDumpJobId().getD(tr, Snapshot::False, "");
+			originalBulkLoadMode = co_await restore.originalBulkLoadMode().getD(tr, Snapshot::False, 0);
+			submitted = co_await restore.bulkLoadJobSubmitted().getD(tr, Snapshot::False, false);
+			break;
+		} catch (Error& e) {
+			err = e;
+		}
+		co_await tr->onError(err);
+	}
+	if (useRangeFileRestore || bulkDumpJobId.empty() || !submitted) {
+		co_return;
+	}
+
+	Optional<BulkLoadJobState> aliveJob;
+	{
+		Transaction jobTr(cx);
+		while (true) {
+			Error err;
+			try {
+				jobTr.setOption(FDBTransactionOptions::LOCK_AWARE);
+				aliveJob = co_await getSubmittedBulkLoadJob(&jobTr);
+				break;
+			} catch (Error& e) {
+				err = e;
+			}
+			co_await jobTr.onError(err);
+		}
+	}
+
+	// The cluster-wide mode is only ours to reset if we cancelled our own job.
+	if (aliveJob.present() && aliveJob.get().getJobId() == UID::fromString(bulkDumpJobId)) {
+		Error cancelError;
+		try {
+			co_await cancelBulkLoadJob(cx, aliveJob.get().getJobId());
+		} catch (Error& e) {
+			cancelError = e;
+		}
+		// A different job took over between the read and the cancel; it is not ours.
+		if (cancelError.isValid() && cancelError.code() != error_code_bulkload_task_outdated) {
+			throw cancelError;
+		}
+		if (!cancelError.isValid() && originalBulkLoadMode != 1) {
+			co_await setBulkLoadMode(cx, originalBulkLoadMode);
+		}
+	}
+
+	// Without this, re-running abort on this tag would cancel a later restore's job that has the same id.
+	co_await runRYWTransaction(cx, [&](Reference<ReadYourWritesTransaction> markerTr) -> Future<Void> {
+		markerTr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+		markerTr->setOption(FDBTransactionOptions::LOCK_AWARE);
+		restore.bulkLoadJobSubmitted().clear(markerTr);
+		return Void();
+	});
+}
+
 Future<ERestoreState> abortRestore(Database cx, Key tagName) {
 	auto tr = makeReference<ReadYourWritesTransaction>(cx);
+	UID restoreUid;
 
 	while (true) {
 		Error err;
@@ -7284,6 +7421,8 @@ Future<ERestoreState> abortRestore(Database cx, Key tagName) {
 			if (estate != ERestoreState::ABORTED) {
 				co_return estate;
 			}
+			Optional<UidAndAbortedFlagT> current = co_await makeRestoreTag(tagName.toString()).get(tr);
+			restoreUid = current.get().first;
 			co_await tr->commit();
 			break;
 		} catch (Error& e) {
@@ -7291,6 +7430,8 @@ Future<ERestoreState> abortRestore(Database cx, Key tagName) {
 		}
 		co_await tr->onError(err);
 	}
+
+	co_await cancelBulkLoadOfRestore(cx, restoreUid);
 
 	tr = makeReference<ReadYourWritesTransaction>(cx);
 

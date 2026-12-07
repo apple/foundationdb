@@ -51,6 +51,10 @@
  *    - Enables testing with blobstore:// URLs
  *    - Original hardcodes file:// URLs
  *
+ * 6. Optional Overwrite Rejection:
+ *    - Accepts rejectOverwrites parameter (defaults to false)
+ *    - Makes the mock S3 reject a write that would replace an existing object with different content
+ *
  * WHY A SEPARATE WORKLOAD?
  *
  * S3/blobstore backups have fundamentally different timing and consistency
@@ -175,6 +179,10 @@ struct BackupS3BlobCorrectnessWorkload : TestWorkload {
 	bool enableChaos;
 	double errorRate, throttleRate, delayRate, corruptionRate, maxDelay;
 
+	// rejectOverwrites: the mock S3 rejects a write that would replace an existing object with different content, as
+	// a proxy in front of S3 might. Only the metadata under properties/ is expected to be rewritten.
+	bool rejectOverwrites;
+
 	// This workload is not compatible with RandomRangeLock workload because they will race in locked range
 	void disableFailureInjectionWorkloads(std::set<std::string>& out) const override {
 		out.insert({ "RandomRangeLock" });
@@ -265,6 +273,7 @@ struct BackupS3BlobCorrectnessWorkload : TestWorkload {
 		delayRate = getOption(options, "delayRate"_sr, 0.0);
 		corruptionRate = getOption(options, "corruptionRate"_sr, 0.0);
 		maxDelay = getOption(options, "maxDelay"_sr, 0.0);
+		rejectOverwrites = getOption(options, "rejectOverwrites"_sr, false);
 
 		std::vector<std::string> restorePrefixesToInclude =
 		    getOption(options, "restorePrefixesToInclude"_sr, std::vector<std::string>());
@@ -358,6 +367,7 @@ struct BackupS3BlobCorrectnessWorkload : TestWorkload {
 				    .detail("Address", "127.0.0.1:8080")
 				    .detail("ClientId", self->clientId);
 			}
+			setMockS3RejectOverwrites(self->rejectOverwrites);
 		}
 
 		// Keys planted outside the backup ranges, each holding SENTINEL_BEFORE_BACKUP. Once the backup has
@@ -403,7 +413,13 @@ struct BackupS3BlobCorrectnessWorkload : TestWorkload {
 		return _start(cx);
 	}
 
-	Future<bool> check(Database const& cx) override { return true; }
+	Future<bool> check(Database const& cx) override {
+		// The mock outlives this test, so do not leave it rejecting overwrites for the next one.
+		if (clientId == 0 && multiBackupIndex <= 0) {
+			setMockS3RejectOverwrites(false);
+		}
+		return true;
+	}
 
 	void getMetrics(std::vector<PerfMetric>& m) override {}
 
@@ -1171,6 +1187,19 @@ struct BackupS3BlobCorrectnessWorkload : TestWorkload {
 						FileBackupAgent::ERestoreState finalState =
 						    co_await backupAgent.waitRestore(cx, restoreTag, Verbose::False);
 						ASSERT(finalState == FileBackupAgent::ERestoreState::ABORTED);
+
+						// The tag's aborted flag is what drops the restore's queued tasks. Without it the task
+						// bucket keeps re-running the failed bulkload task, resubmitting the job.
+						Optional<UidAndAbortedFlagT> tagState = co_await runRYWTransaction(
+						    cx, [=](Reference<ReadYourWritesTransaction> tr) -> Future<Optional<UidAndAbortedFlagT>> {
+							    tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+							    tr->setOption(FDBTransactionOptions::LOCK_AWARE);
+							    return makeRestoreTag(restoreTag.toString()).get(tr);
+						    });
+						TraceEvent("BS3BCW_TagStateAfterFailedRestore")
+						    .detail("TagPresent", tagState.present())
+						    .detail("Aborted", tagState.present() ? tagState.get().second : false);
+						ASSERT(tagState.present() && tagState.get().second);
 
 						// The failure must leave the database usable. ABORTED puts the restore outside
 						// isRunnable(), so abortRestore() returns before its own unlockDatabase() and the abort
