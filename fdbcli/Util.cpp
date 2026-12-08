@@ -195,6 +195,9 @@ Future<bool> getWorkers(Reference<IDatabase> db, std::vector<ProcessData>* worke
 
 			co_return true;
 		} catch (Error& e) {
+			if (e.code() == error_code_actor_cancelled) {
+				throw;
+			}
 			err = e;
 		}
 		TraceEvent(SevWarn, "GetWorkersError").error(err);
@@ -224,6 +227,9 @@ Future<Void> getStorageServerInterfaces(Reference<IDatabase> db,
 			}
 			co_return;
 		} catch (Error& e) {
+			if (e.code() == error_code_actor_cancelled) {
+				throw;
+			}
 			err = e;
 		}
 		TraceEvent(SevWarn, "GetStorageServerInterfacesError").error(err);
