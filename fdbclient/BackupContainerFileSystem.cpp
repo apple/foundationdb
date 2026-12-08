@@ -941,7 +941,8 @@ public:
 
 		// Verify the job and use its actual bounds before computing restorability. Older
 		// descriptors recorded the job start as a point snapshot. Even a correctly bounded
-		// descriptor cannot protect an earlier snapshot from expiration if its job is missing.
+		// descriptor cannot protect an earlier snapshot from expiration if its job is missing. Snapshots that are
+		// skipped here keep the default snapshot type, so one ending before unreliableEndVersion shows as a range file.
 		for (auto& s : desc.snapshots) {
 			if (s.totalSize != 0 || s.endVersion < desc.unreliableEndVersion.orDefault(0)) {
 				continue;
@@ -951,6 +952,8 @@ public:
 				if (job.empty()) {
 					continue;
 				}
+				// A plain bulkdump snapshot's file name carries no type, so only its manifest says what it is.
+				s.snapshotType = "bulkdump";
 				auto batches = co_await BackupContainerFileSystem::readBulkDumpRanges(bc, job);
 				auto bounds = std::minmax_element(
 				    batches.begin(), batches.end(), [](const auto& a, const auto& b) { return a.version < b.version; });
