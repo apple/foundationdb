@@ -590,7 +590,7 @@ public:
 		}
 	}
 
-	// Called on every db commit.
+	// Invalidate snapshots after writes become visible.
 	void update() {
 		if (SERVER_KNOBS->ROCKSDB_READ_RANGE_REUSE_ITERATORS ||
 		    SERVER_KNOBS->ROCKSDB_READ_RANGE_REUSE_BOUNDED_ITERATORS) {
@@ -1364,6 +1364,8 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 				return;
 			}
 
+			// Pooled iterators hold snapshots taken before the external files became visible.
+			readIterPool->update();
 			a.done.send(Void());
 		}
 
@@ -3097,11 +3099,21 @@ TEST_CASE("noSim/fdbserver/KeyValueStoreRocksDB/IngestSSTFileVisibility") {
 
 	fileSetMap->emplace_back(allKeys, fileSet); // Use emplace_back for std::vector
 
+	const KeyRange range = singleKeyRange("test_key"_sr);
+	RangeResult before = co_await kvStore->readRange(range, 10, 1000, {});
+	ASSERT(before.empty());
+
 	Future<Void> ingest = kvStore->ingestSSTFiles(fileSetMap);
 	// Model a cancelled bulk load clearing a range before the network thread observes ingest completion.
 	kvStore->clear(KeyRangeRef("discard"_sr, "discard~"_sr), nullptr);
 	ASSERT(kvStore->writeBatch->HasDeleteRange());
 	co_await ingest;
+
+	// Check iterator visibility before the commit can refresh the cached iterator.
+	RangeResult after = co_await kvStore->readRange(range, 10, 1000, {});
+	ASSERT_EQ(after.size(), 1);
+	ASSERT(after[0].key == "test_key"_sr && after[0].value == "test_value"_sr);
+
 	co_await kvStore->commit(false);
 	ASSERT(!(co_await kvStore->readValue("discard_key"_sr, Optional<ReadOptions>())).present());
 	Optional<Value> value = co_await kvStore->readValue("test_key"_sr, Optional<ReadOptions>());
