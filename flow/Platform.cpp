@@ -2856,7 +2856,9 @@ void findFilesRecursively(std::string const& path, std::vector<std::string>& out
 	}
 }
 
-AsyncResult<Void> findFilesRecursivelyAsync(std::string path, std::vector<std::string>* out) {
+AsyncResult<Void> findFilesRecursivelyAsync(std::string path,
+                                            std::vector<std::string>* out,
+                                            std::function<bool(std::string const&)> directoryFilter) {
 	// Add files to output, prefixing path
 	std::vector<std::string> files = co_await findFiles(path, "", false /* directoryOnly */, true);
 	for (auto const& f : files)
@@ -2865,8 +2867,11 @@ AsyncResult<Void> findFilesRecursivelyAsync(std::string path, std::vector<std::s
 	// Recurse for directories
 	std::vector<std::string> directories = co_await findFiles(path, "", true /* directoryOnly */, true);
 	for (auto const& dir : directories) {
-		if (dir != "." && dir != "..")
-			co_await findFilesRecursivelyAsync(joinPath(path, dir), out);
+		if (dir == "." || dir == "..")
+			continue;
+		auto child = joinPath(path, dir);
+		if (!directoryFilter || directoryFilter(child))
+			co_await findFilesRecursivelyAsync(std::move(child), out, directoryFilter);
 	}
 }
 
