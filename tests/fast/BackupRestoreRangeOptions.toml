@@ -7,9 +7,13 @@
 # each ring is an independent cycle, so every ring is checked with the Cycle invariant.
 #
 # Before either restore, ValidateBackup checks backup B against the live data (a prefixed restore plus a ValidateRestore
-# audit, no in-place restore). The previous test's writers have stopped when it starts; it reads its quiescent version
+# audit, no in-place restore). The writers have stopped before it starts; it reads its quiescent version
 # validateAfter seconds into its test, well after the Cycle end time (Cycle can still land commits shortly after it).
 # The validation copy is cleared after the audit; the workload fails if any of it remains.
+#
+# Before that, CompareBackups restores both backups to the same version inside both restorable windows, each under its own
+# prefix, and has the storage servers compare the two copies with a ValidateRestore audit (the first copy under the
+# validation prefix followed by the second's prefix).
 #
 # Backup A is also restored from its container (useExistingBackup) once no backup is logging: 'cy2/' to the latest
 # restorable version, with a RangeDigest before the clear and after the restore (verifyDigest), and 'cy2/' to the middle of
@@ -62,6 +66,22 @@ runConsistencyCheck = false
     stopWhenDone = false
     encrypted = false
     backupRangePrefix = 'cy/'
+
+[[test]]
+testTitle = 'CompareBackupsAAndB'
+clearAfterTest = false
+simBackupAgents = 'BackupToFile'
+runConsistencyCheck = false
+
+    # Both backups cover 'cy/' and are still running: they are restored to a version inside both windows and the copies must
+    # be identical.
+    [[test.workload]]
+    testName = 'CompareBackups'
+    backupDirA = 'file://simfdb/backups/rangesA/'
+    backupDirB = 'file://simfdb/backups/prefixB/'
+    rangePrefix = 'cy/'
+    # A snapshot can take a long time under the clogging of the simulation.
+    waitRestorableSeconds = 3000.0
 
 [[test]]
 testTitle = 'ValidateBackupB'
