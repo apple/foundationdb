@@ -2127,11 +2127,14 @@ public:
 	          std::string filename,
 	          int64_t pageCacheSizeBytes,
 	          int64_t remapCleanupWindowBytes,
+	          Optional<int64_t> remapCleanupMinProgressBytes,
+	          Optional<int64_t> remapQueueMaxQueueBytes,
 	          int concurrentExtentReads,
 	          bool memoryOnly)
 	  : ioLock(makeReference<PriorityMultiLock>(FLOW_KNOBS->MAX_OUTSTANDING, SERVER_KNOBS->REDWOOD_IO_PRIORITIES)),
 	    pageCacheBytes(pageCacheSizeBytes), desiredPageSize(desiredPageSize), desiredExtentSize(desiredExtentSize),
 	    filename(filename), memoryOnly(memoryOnly), remapCleanupWindowBytes(remapCleanupWindowBytes),
+	    remapCleanupMinProgressBytes(remapCleanupMinProgressBytes), remapQueueMaxQueueBytes(remapQueueMaxQueueBytes),
 	    concurrentExtentReads(new FlowLock(concurrentExtentReads)) {
 
 		// This sets the page cache size for all PageCacheT instances using the same evictor
@@ -3531,7 +3534,7 @@ public:
 		// Cutoff is the version we can pop to
 		RemappedPage cutoff(oldestRetainedVersion);
 
-		// Maximum number of remaining remap entries to keep before obeying stop command.
+		// Maximum number of remaining remap entries we want to keep in the remap queue.
 		double toleranceRatio = buggify() ? deterministicRandom()->randomInt(0, 10) / 100.0
 		                                  : SERVER_KNOBS->REDWOOD_REMAP_CLEANUP_TOLERANCE_RATIO;
 		// For simplicity, we assume each entry in the remap queue corresponds to one remapped page.
@@ -3540,15 +3543,34 @@ public:
 		uint64_t minRemapEntries = static_cast<uint64_t>(remapCleanupWindowEntries * (1.0 - toleranceRatio));
 		uint64_t maxRemapEntries = static_cast<uint64_t>(remapCleanupWindowEntries * (1.0 + toleranceRatio));
 
+		// Physical size of remap queue (in number of queue pages) we want to reach by the end of cleanup
+		uint64_t maxRemapQueuePages = std::numeric_limits<uint64_t>::max();
+		if (self->remapQueueMaxQueueBytes.present()) {
+			maxRemapQueuePages = self->remapQueueMaxQueueBytes.get() / self->header.pageSize;
+		}
+
+		// Maximum number of remaining remap entries at which point we are willing to obey the stop command.
+		uint64_t minEntryCountToTerminate = maxRemapEntries;
+		if (self->remapCleanupMinProgressBytes.present()) {
+			// When the remap queue is far larger than the target size, remap cleanup can be configured to exit early
+			// after making a (configurable) amount of net progress so as to avoid stalling the next pager commit.
+			int64_t minProgressEntries = self->remapCleanupMinProgressBytes.get() / self->header.pageSize +
+			                             (self->remapCleanupMinProgressBytes.get() % self->header.pageSize > 0 ? 1 : 0);
+
+			minEntryCountToTerminate = std::max<int64_t>(self->remapQueue.numEntries - minProgressEntries, 0);
+		}
+
 		debug_printf("DWALPager(%s) remapCleanup oldestRetainedVersion=%" PRId64 " remapCleanupWindowBytes=%" PRId64
-		             " pageSize=%" PRIu32 " minRemapEntries=%" PRId64 " maxRemapEntries=%" PRId64 " items=%" PRId64
-		             "\n",
+		             " pageSize=%" PRIu32 " minRemapEntries=%" PRId64 " maxRemapEntries=%" PRId64
+		             " minEntryCountToTerminate=%" PRId64 " maxRemapQueuePages=%" PRId64 " items=%" PRId64 "\n",
 		             self->filename.c_str(),
 		             oldestRetainedVersion,
 		             self->remapCleanupWindowBytes,
 		             self->header.pageSize,
 		             minRemapEntries,
 		             maxRemapEntries,
+		             minEntryCountToTerminate,
+		             maxRemapQueuePages,
 		             self->remapQueue.numEntries);
 
 		if (g_network->isSimulated()) {
@@ -3557,17 +3579,22 @@ public:
 
 		int sinceYield = 0;
 		while (true) {
-			// Stop if we have cleanup enough remap entries, or if the stop flag is set and the remaining remap
-			// entries are less than that allowed by the lag.
+			// Stop if we have cleared enough remap entries and remap queue pages per the configured limits, or if the
+			// stop flag is set and we have made enough cleanup progress to terminate. Note that, for operator
+			// simplicity, 'enough progress to terminate' is only measured in remap entries, not remap queue pages.
 			int64_t remainingEntries = self->remapQueue.numEntries;
-			if (remainingEntries <= minRemapEntries ||
-			    (self->remapCleanupStop && remainingEntries <= maxRemapEntries)) {
+			if ((self->remapCleanupStop && remainingEntries <= minEntryCountToTerminate) ||
+			    (remainingEntries <= minRemapEntries && self->remapQueue.numPages <= maxRemapQueuePages)) {
 				debug_printf("DWALPager(%s) remapCleanup finished remainingEntries=%" PRId64 " minRemapEntries=%" PRId64
-				             " maxRemapEntries=%" PRId64,
+				             " maxRemapEntries=%" PRId64 " minEntryCountToTerminate=%" PRId64 " numPages=%" PRId64
+				             " maxRemapQueuePages=%" PRId64,
 				             self->filename.c_str(),
 				             remainingEntries,
 				             minRemapEntries,
-				             maxRemapEntries);
+				             maxRemapEntries,
+				             minEntryCountToTerminate,
+				             self->remapQueue.numPages,
+				             maxRemapQueuePages);
 				break;
 			}
 			Optional<RemappedPage> p = co_await self->remapQueue.pop(cutoff);
@@ -3939,12 +3966,16 @@ private:
 		// Wait for outstanding commit.
 		co_await self->commitFuture;
 
-		// Set remap cleanup window to 0 to allow the remap queue to drain.
+		// Reconfigure remap cleanup so the entire queue can be drained in one commit cycle
 		int64_t remapCleanupWindowBytes = self->remapCleanupWindowBytes;
 		self->remapCleanupWindowBytes = 0;
+		Optional<int64_t> remapCleanupMinProgressBytes = self->remapCleanupMinProgressBytes;
+		self->remapCleanupMinProgressBytes.reset();
+		Optional<int64_t> remapQueueMaxQueueBytes = self->remapQueueMaxQueueBytes;
+		self->remapQueueMaxQueueBytes.reset();
 
 		// Try twice to commit and advance version. The first commit should trigger a remap cleanup actor, which picks
-		// up the new remap cleanup window being 0. The second commit waits for the remap cleanup actor to finish.
+		// up the new remap cleanup configs set above. The second commit waits for the remap cleanup actor to finish.
 		int attempt = 0;
 		for (attempt = 0; attempt < 2; attempt++) {
 			self->setOldestReadableVersion(self->getLastCommittedVersion());
@@ -3952,9 +3983,11 @@ private:
 		}
 		ASSERT(self->remapQueue.numEntries == 0);
 
-		// Restore remap cleanup window.
+		// Restore remap cleanup configs
 		if (remapCleanupWindowBytes != 0)
 			self->remapCleanupWindowBytes = remapCleanupWindowBytes;
+		self->remapCleanupMinProgressBytes = remapCleanupMinProgressBytes;
+		self->remapQueueMaxQueueBytes = remapQueueMaxQueueBytes;
 
 		TraceEvent e("RedwoodClearRemapQueue");
 		self->toTraceEvent(e);
@@ -4032,6 +4065,8 @@ private:
 	LogicalPageQueueT extentFreeList;
 	ExtentUsedListQueueT extentUsedList;
 	uint64_t remapCleanupWindowBytes;
+	Optional<int64_t> remapCleanupMinProgressBytes;
+	Optional<int64_t> remapQueueMaxQueueBytes;
 	Reference<FlowLock> concurrentExtentReads;
 	std::unordered_set<PhysicalPageID> remapDestinationsSimOnly;
 
@@ -7973,12 +8008,22 @@ public:
 		                            : deterministicRandom()->randomInt64(0, 100LL * 1024 * 1024)) // large window
 		                     : 100LL * 1024 * 1024) // 100M
 		        : SERVER_KNOBS->REDWOOD_REMAP_CLEANUP_WINDOW_BYTES;
+		Optional<int64_t> remapCleanupMinProgressBytes;
+		if (SERVER_KNOBS->REDWOOD_REMAP_CLEANUP_MIN_PROGRESS_BYTES >= 0) {
+			remapCleanupMinProgressBytes = SERVER_KNOBS->REDWOOD_REMAP_CLEANUP_MIN_PROGRESS_BYTES;
+		}
+		Optional<int64_t> remapQueueMaxQueueBytes;
+		if (SERVER_KNOBS->REDWOOD_REMAP_QUEUE_MAX_QUEUE_BYTES >= 0) {
+			remapQueueMaxQueueBytes = SERVER_KNOBS->REDWOOD_REMAP_QUEUE_MAX_QUEUE_BYTES;
+		}
 
 		IPager2* pager = new DWALPager(pageSize,
 		                               extentSize,
 		                               filename,
 		                               pageCacheBytes,
 		                               remapCleanupWindowBytes,
+		                               remapCleanupMinProgressBytes,
+		                               remapQueueMaxQueueBytes,
 		                               SERVER_KNOBS->REDWOOD_EXTENT_CONCURRENT_READS,
 		                               false);
 		m_tree = new VersionedBTree(pager, filename, logID, db);
@@ -10222,6 +10267,8 @@ TEST_CASE("/redwood/correctness/btreeCloseWithQueuedCommits") {
 	                                               file,
 	                                               FLOW_KNOBS->PAGE_CACHE_4K,
 	                                               0,
+	                                               {},
+	                                               {},
 	                                               SERVER_KNOBS->REDWOOD_EXTENT_CONCURRENT_READS,
 	                                               false),
 	                                 file,
@@ -10255,6 +10302,8 @@ TEST_CASE("/redwood/correctness/btreeCloseWithQueuedCommits") {
 	                                         file,
 	                                         FLOW_KNOBS->PAGE_CACHE_4K,
 	                                         0,
+	                                         {},
+	                                         {},
 	                                         SERVER_KNOBS->REDWOOD_EXTENT_CONCURRENT_READS,
 	                                         false),
 	                           file,
@@ -10341,6 +10390,8 @@ TEST_CASE("Lredwood/correctness/seekExactKey") {
 	                                               file,
 	                                               FLOW_KNOBS->PAGE_CACHE_4K,
 	                                               0,
+	                                               {},
+	                                               {},
 	                                               SERVER_KNOBS->REDWOOD_EXTENT_CONCURRENT_READS,
 	                                               false),
 	                                 file,
@@ -10503,6 +10554,18 @@ TEST_CASE("Lredwood/correctness/btree") {
 	int64_t remapCleanupWindowBytes =
 	    params.getInt("remapCleanupWindowBytes")
 	        .orDefault(buggify() ? 0 : deterministicRandom()->randomInt64(1, 100) * 1024 * 1024);
+	int64_t remapCleanupMinProgressBytesRaw =
+	    params.getInt("remapCleanupMinProgressBytes").orDefault(SERVER_KNOBS->REDWOOD_REMAP_CLEANUP_MIN_PROGRESS_BYTES);
+	Optional<int64_t> remapCleanupMinProgressBytes;
+	if (remapCleanupMinProgressBytesRaw >= 0) {
+		remapCleanupMinProgressBytes = remapCleanupMinProgressBytesRaw;
+	}
+	int64_t remapQueueMaxQueueBytesRaw =
+	    params.getInt("remapQueueMaxQueueBytes").orDefault(SERVER_KNOBS->REDWOOD_REMAP_QUEUE_MAX_QUEUE_BYTES);
+	Optional<int64_t> remapQueueMaxQueueBytes;
+	if (remapQueueMaxQueueBytesRaw >= 0) {
+		remapQueueMaxQueueBytes = remapQueueMaxQueueBytesRaw;
+	}
 	int concurrentExtentReads =
 	    params.getInt("concurrentExtentReads").orDefault(SERVER_KNOBS->REDWOOD_EXTENT_CONCURRENT_READS);
 
@@ -10566,14 +10629,23 @@ TEST_CASE("Lredwood/correctness/btree") {
 	printf("pageCacheBytes: %s\n", pageCacheBytes == 0 ? "default" : format("%" PRId64, pageCacheBytes).c_str());
 	printf("versionIncrement: %" PRId64 "\n", versionIncrement);
 	printf("remapCleanupWindowBytes: %" PRId64 "\n", remapCleanupWindowBytes);
+	printf("remapCleanupMinProgressBytes: %" PRId64 "\n", remapCleanupMinProgressBytesRaw);
+	printf("remapQueueMaxQueueBytes: %" PRId64 "\n", remapQueueMaxQueueBytesRaw);
 	printf("\n");
 
 	printf("Deleting existing test data...\n");
 	deleteFile(file);
 
 	printf("Initializing...\n");
-	pager = new DWALPager(
-	    pageSize, extentSize, file, pageCacheBytes, remapCleanupWindowBytes, concurrentExtentReads, pagerMemoryOnly);
+	pager = new DWALPager(pageSize,
+	                      extentSize,
+	                      file,
+	                      pageCacheBytes,
+	                      remapCleanupWindowBytes,
+	                      remapCleanupMinProgressBytes,
+	                      remapQueueMaxQueueBytes,
+	                      concurrentExtentReads,
+	                      pagerMemoryOnly);
 
 	auto* btree = new VersionedBTree(pager, file, UID(), /*db=*/{});
 	co_await btree->init();
@@ -10809,8 +10881,15 @@ TEST_CASE("Lredwood/correctness/btree") {
 				co_await closedFuture;
 
 				printf("Reopening btree from disk.\n");
-				IPager2* pager = new DWALPager(
-				    pageSize, extentSize, file, pageCacheBytes, remapCleanupWindowBytes, concurrentExtentReads, false);
+				IPager2* pager = new DWALPager(pageSize,
+				                               extentSize,
+				                               file,
+				                               pageCacheBytes,
+				                               remapCleanupWindowBytes,
+				                               remapCleanupMinProgressBytes,
+				                               remapQueueMaxQueueBytes,
+				                               concurrentExtentReads,
+				                               false);
 
 				btree = new VersionedBTree(pager, file, UID(), /*db=*/{});
 
@@ -10858,6 +10937,8 @@ TEST_CASE("Lredwood/correctness/btree") {
 		                                         file,
 		                                         pageCacheBytes,
 		                                         (buggify() ? 0 : remapCleanupWindowBytes),
+		                                         remapCleanupMinProgressBytes,
+		                                         remapQueueMaxQueueBytes,
 		                                         concurrentExtentReads,
 		                                         pagerMemoryOnly),
 		                           file,
@@ -10987,6 +11068,8 @@ TEST_CASE(":/redwood/performance/extentQueue") {
 	// Choose a large remapCleanupWindowBytes to avoid popping the queue
 	int64_t remapCleanupWindowBytes = params.getInt("remapCleanupWindowBytes").orDefault(1e16);
 	int numEntries = params.getInt("numEntries").orDefault(10e6);
+	Optional<int64_t> const remapCleanupMinProgressBytes = {}; // unlimited
+	Optional<int64_t> const remapQueueMaxQueueBytes = {}; // unlimited
 	int concurrentExtentReads =
 	    params.getInt("concurrentExtentReads").orDefault(SERVER_KNOBS->REDWOOD_EXTENT_CONCURRENT_READS);
 	int targetCommitSize = deterministicRandom()->randomInt(2e6, 30e6);
@@ -11000,8 +11083,15 @@ TEST_CASE(":/redwood/performance/extentQueue") {
 
 	// Do random pushes into the queue and commit periodically
 	if (reload) {
-		pager = new DWALPager(
-		    pageSize, extentSize, fileName, cacheSizeBytes, remapCleanupWindowBytes, concurrentExtentReads, false);
+		pager = new DWALPager(pageSize,
+		                      extentSize,
+		                      fileName,
+		                      cacheSizeBytes,
+		                      remapCleanupWindowBytes,
+		                      remapCleanupMinProgressBytes,
+		                      remapQueueMaxQueueBytes,
+		                      concurrentExtentReads,
+		                      false);
 		co_await pager->init();
 
 		LogicalPageID extID = pager->newLastExtentID();
@@ -11050,8 +11140,15 @@ TEST_CASE(":/redwood/performance/extentQueue") {
 	}
 
 	printf("Reopening pager file from disk.\n");
-	pager = new DWALPager(
-	    pageSize, extentSize, fileName, cacheSizeBytes, remapCleanupWindowBytes, concurrentExtentReads, false);
+	pager = new DWALPager(pageSize,
+	                      extentSize,
+	                      fileName,
+	                      cacheSizeBytes,
+	                      remapCleanupWindowBytes,
+	                      remapCleanupMinProgressBytes,
+	                      remapQueueMaxQueueBytes,
+	                      concurrentExtentReads,
+	                      false);
 	co_await pager->init();
 
 	printf("Starting ExtentQueue FastPath Recovery from Disk.\n");
@@ -11140,6 +11237,18 @@ TEST_CASE(":/redwood/performance/set") {
 	char firstKeyChar = params.get("firstKeyChar").orDefault("a")[0];
 	char lastKeyChar = params.get("lastKeyChar").orDefault("m")[0];
 	int64_t remapCleanupWindowBytes = params.getInt("remapCleanupWindowBytes").orDefault(100LL * 1024 * 1024);
+	int64_t remapCleanupMinProgressBytesRaw =
+	    params.getInt("remapCleanupMinProgressBytes").orDefault(SERVER_KNOBS->REDWOOD_REMAP_CLEANUP_MIN_PROGRESS_BYTES);
+	Optional<int64_t> remapCleanupMinProgressBytes;
+	if (remapCleanupMinProgressBytesRaw >= 0) {
+		remapCleanupMinProgressBytes = remapCleanupMinProgressBytesRaw;
+	}
+	int64_t remapQueueMaxQueueBytesRaw =
+	    params.getInt("remapQueueMaxQueueBytes").orDefault(SERVER_KNOBS->REDWOOD_REMAP_QUEUE_MAX_QUEUE_BYTES);
+	Optional<int64_t> remapQueueMaxQueueBytes;
+	if (remapQueueMaxQueueBytesRaw >= 0) {
+		remapQueueMaxQueueBytes = remapQueueMaxQueueBytesRaw;
+	}
 	int concurrentExtentReads =
 	    params.getInt("concurrentExtentReads").orDefault(SERVER_KNOBS->REDWOOD_EXTENT_CONCURRENT_READS);
 	bool openExisting = params.getInt("openExisting").orDefault(0);
@@ -11174,6 +11283,7 @@ TEST_CASE(":/redwood/performance/set") {
 	printf("kvBytesTarget: %" PRId64 "\n", kvBytesTarget);
 	printf("KeyLexicon '%c' to '%c'\n", firstKeyChar, lastKeyChar);
 	printf("remapCleanupWindowBytes: %" PRId64 "\n", remapCleanupWindowBytes);
+	printf("remapCleanupMinProgressBytes: %" PRId64 "\n", remapCleanupMinProgressBytesRaw);
 	printf("concurrentScans: %d\n", concurrentScans);
 	printf("concurrentSeeks: %d\n", concurrentSeeks);
 	printf("seeks: %d\n", seeks);
@@ -11192,8 +11302,15 @@ TEST_CASE(":/redwood/performance/set") {
 		deleteFile(file);
 	}
 
-	DWALPager* pager = new DWALPager(
-	    pageSize, extentSize, file, pageCacheBytes, remapCleanupWindowBytes, concurrentExtentReads, pagerMemoryOnly);
+	DWALPager* pager = new DWALPager(pageSize,
+	                                 extentSize,
+	                                 file,
+	                                 pageCacheBytes,
+	                                 remapCleanupWindowBytes,
+	                                 remapCleanupMinProgressBytes,
+	                                 remapQueueMaxQueueBytes,
+	                                 concurrentExtentReads,
+	                                 pagerMemoryOnly);
 	auto* btree = new VersionedBTree(pager, file, UID(), {});
 	co_await btree->init();
 	printf("Initialized.  StorageBytes=%s\n", btree->getStorageBytes().toString().c_str());
