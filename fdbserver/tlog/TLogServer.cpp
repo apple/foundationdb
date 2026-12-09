@@ -243,6 +243,9 @@ static const KeyRangeRef persistRecoveryCountKeys = KeyRangeRef("DbRecoveryCount
 // Updated on updatePersistentData()
 static const KeyRangeRef persistCurrentVersionKeys = KeyRangeRef("version/"_sr, "version0"_sr);
 static const KeyRangeRef persistKnownCommittedVersionKeys = KeyRangeRef("knownCommitted/"_sr, "knownCommitted0"_sr);
+// Persisted so peeks after a TLog reboot don't advertise a minKnownCommittedVersion of 0, which stalls SS durability
+static const KeyRangeRef persistMinKnownCommittedVersionKeys =
+    KeyRangeRef("minKnownCommitted/"_sr, "minKnownCommitted0"_sr);
 static const KeyRef persistRecoveryLocationKey = KeyRef("recoveryLocation"_sr);
 static const KeyRangeRef persistLocalityKeys = KeyRangeRef("Locality/"_sr, "Locality0"_sr);
 static const KeyRangeRef persistLogRouterTagsKeys = KeyRangeRef("LogRouterTags/"_sr, "LogRouterTags0"_sr);
@@ -810,6 +813,8 @@ struct LogData : NonCopyable, public ReferenceCounted<LogData> {
 			tLogData->persistentData->clear(singleKeyRange(logIdKey.withPrefix(persistCurrentVersionKeys.begin)));
 			tLogData->persistentData->clear(
 			    singleKeyRange(logIdKey.withPrefix(persistKnownCommittedVersionKeys.begin)));
+			tLogData->persistentData->clear(
+			    singleKeyRange(logIdKey.withPrefix(persistMinKnownCommittedVersionKeys.begin)));
 			tLogData->persistentData->clear(singleKeyRange(logIdKey.withPrefix(persistLocalityKeys.begin)));
 			tLogData->persistentData->clear(singleKeyRange(logIdKey.withPrefix(persistLogRouterTagsKeys.begin)));
 			tLogData->persistentData->clear(singleKeyRange(logIdKey.withPrefix(persistTxsTagsKeys.begin)));
@@ -1233,6 +1238,9 @@ Future<Void> updatePersistentData(TLogData* self, Reference<LogData> logData, Ve
 	self->persistentData->set(KeyValueRef(
 	    BinaryWriter::toValue(logData->logId, Unversioned()).withPrefix(persistKnownCommittedVersionKeys.begin),
 	    BinaryWriter::toValue(logData->knownCommittedVersion, Unversioned())));
+	self->persistentData->set(KeyValueRef(
+	    BinaryWriter::toValue(logData->logId, Unversioned()).withPrefix(persistMinKnownCommittedVersionKeys.begin),
+	    BinaryWriter::toValue(logData->minKnownCommittedVersion.get(), Unversioned())));
 	logData->persistentDataVersion = newPersistentDataVersion;
 
 	// In some rare simulation tests, particularly with log_spill:=1 configured, the TLOG_MAX_CREATE_DURATION limit is
@@ -3036,6 +3044,9 @@ Future<Void> initPersistentState(TLogData* self, Reference<LogData> logData) {
 	storage->set(KeyValueRef(
 	    BinaryWriter::toValue(logData->logId, Unversioned()).withPrefix(persistKnownCommittedVersionKeys.begin),
 	    BinaryWriter::toValue(logData->knownCommittedVersion, Unversioned())));
+	storage->set(KeyValueRef(
+	    BinaryWriter::toValue(logData->logId, Unversioned()).withPrefix(persistMinKnownCommittedVersionKeys.begin),
+	    BinaryWriter::toValue(logData->minKnownCommittedVersion.get(), Unversioned())));
 	storage->set(KeyValueRef(BinaryWriter::toValue(logData->logId, Unversioned()).withPrefix(persistLocalityKeys.begin),
 	                         BinaryWriter::toValue(logData->locality, Unversioned())));
 	storage->set(
@@ -3863,6 +3874,7 @@ Future<Void> restorePersistentState(TLogData* self,
 	Future<Optional<Value>> fRecoveryLocation = storage->readValue(persistRecoveryLocationKey);
 	Future<RangeResult> fVers = storage->readRange(persistCurrentVersionKeys);
 	Future<RangeResult> fKnownCommitted = storage->readRange(persistKnownCommittedVersionKeys);
+	Future<RangeResult> fMinKnownCommitted = storage->readRange(persistMinKnownCommittedVersionKeys);
 	Future<RangeResult> fLocality = storage->readRange(persistLocalityKeys);
 	Future<RangeResult> fLogRouterTags = storage->readRange(persistLogRouterTagsKeys);
 	Future<RangeResult> fTxsTags = storage->readRange(persistTxsTagsKeys);
@@ -3874,8 +3886,9 @@ Future<Void> restorePersistentState(TLogData* self,
 
 	std::vector<Future<Optional<Value>>> pointFutures = { fFormat, fRecoveryLocation };
 	co_await waitForAll(pointFutures);
-	std::vector<Future<RangeResult>> rangeFutures = { fVers,    fKnownCommitted, fLocality,         fLogRouterTags,
-		                                              fTxsTags, fRecoverCounts,  fProtocolVersions, fTLogSpillTypes };
+	std::vector<Future<RangeResult>> rangeFutures = { fVers,          fKnownCommitted,   fMinKnownCommitted,
+		                                              fLocality,      fLogRouterTags,    fTxsTags,
+		                                              fRecoverCounts, fProtocolVersions, fTLogSpillTypes };
 	co_await waitForAll(rangeFutures);
 
 	if (fFormat.get().present() && !persistFormatReadableRange.contains(fFormat.get().get())) {
@@ -3936,6 +3949,13 @@ Future<Void> restorePersistentState(TLogData* self,
 		    BinaryReader::fromStringRef<Version>(it.value, Unversioned());
 	}
 
+	std::map<UID, Version> id_minKnownCommitted;
+	for (auto it : fMinKnownCommitted.get()) {
+		id_minKnownCommitted[BinaryReader::fromStringRef<UID>(
+		    it.key.removePrefix(persistMinKnownCommittedVersionKeys.begin), Unversioned())] =
+		    BinaryReader::fromStringRef<Version>(it.value, Unversioned());
+	}
+
 	IDiskQueue::location minimumRecoveryLocation = 0;
 	if (fRecoveryLocation.get().present()) {
 		minimumRecoveryLocation =
@@ -3992,6 +4012,12 @@ Future<Void> restorePersistentState(TLogData* self,
 		id_interf[id1] = recruited;
 
 		logData->knownCommittedVersion = id_knownCommitted[id1];
+		if (auto it = id_minKnownCommitted.find(id1); it != id_minKnownCommitted.end()) {
+			logData->minKnownCommittedVersion.advance(it->second);
+		} else {
+			// written by a version that didn't persist it, so it stays 0
+			CODE_PROBE(true, "TLog restore minKnownCommittedVersion missing", probe::decoration::rare);
+		}
 		Version ver = BinaryReader::fromStringRef<Version>(fVers.get()[idx].value, Unversioned());
 		logData->persistentDataVersion = ver;
 		logData->persistentDataDurableVersion = ver;
@@ -4013,6 +4039,8 @@ Future<Void> restorePersistentState(TLogData* self,
 		TraceEvent("TLogPersistentStateRestore", self->dbgid)
 		    .detail("LogId", logData->logId)
 		    .detail("Ver", ver)
+		    .detail("KnownCommitted", logData->knownCommittedVersion)
+		    .detail("MinKnownCommitted", logData->minKnownCommittedVersion.get())
 		    .detail("RecoveryCount", logData->recoveryCount);
 		// Restore popped keys.  Pop operations that took place after the last (committed) updatePersistentDataVersion
 		// might be lost, but that is fine because we will get the corresponding data back, too.
@@ -4292,6 +4320,8 @@ Future<Void> tLogStart(TLogData* self, InitializeTLogRequest req, LocalityData l
 			Version recoverAt = req.recoverAt;
 			logData->recoveredAt = recoverAt;
 			logData->knownCommittedVersion = req.startVersion - 1;
+			// the recovery's known committed version is already durable in the prior generation
+			logData->minKnownCommittedVersion.advance(req.knownCommittedVersion);
 			logData->persistentDataVersion = logData->unrecoveredBefore - 1;
 			logData->persistentDataDurableVersion = logData->unrecoveredBefore - 1;
 			logData->queueCommittedVersion.set(logData->unrecoveredBefore - 1);
@@ -4380,6 +4410,7 @@ Future<Void> tLogStart(TLogData* self, InitializeTLogRequest req, LocalityData l
 			logData->addActor.send(respondToTrackRecovery(recruited, logData));
 		} else {
 			// Brand new tlog, initialization has already been done by caller
+			logData->minKnownCommittedVersion.advance(req.knownCommittedVersion);
 			co_await ioTimeoutError(initPersistentState(self, logData) || logData->removed,
 			                        SERVER_KNOBS->TLOG_MAX_CREATE_DURATION,
 			                        "TLogInit");

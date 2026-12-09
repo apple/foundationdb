@@ -11025,6 +11025,23 @@ Future<Void> update(StorageServer* data, bool* pReceivedUpdate) {
 				// from which to serve reads.
 				Version proposedOldestVersion = data->version.get() - maxVersionsInMemory;
 
+				// A minKnownCommittedVersion of 0 holds the oldest version back below, so it should only happen for an
+				// empty cursor, a new database, or tlogs restored from a version that didn't persist it
+				if (cursor->getMinKnownCommittedVersion() == 0 && cursor->hasMessage() &&
+				    data->oldestVersion.get() > 0) {
+					bool const expected = !g_network->isSimulated() || fdbSimulationPolicyState().restarted;
+					TraceEvent(expected ? SevWarnAlways : SevError, "ZeroMinKnownCommittedVersion", data->thisServerID)
+					    .suppressFor(10.0)
+					    .detail("KnownCommittedVersion", data->knownCommittedVersion.get())
+					    .detail("DurableVersion", data->durableVersion.get())
+					    .detail("Version", data->version.get())
+					    .detail("TLogVersion", data->lastTLogVersion)
+					    .detail("SourceTLogID",
+					            cursor->getCurrentPeekLocation().present()
+					                ? cursor->getCurrentPeekLocation().get().toString()
+					                : "unknown");
+				}
+
 				// As an optimization, if the storage server is running behind the tlogs, we'd like to shorten the
 				// in-memory window so that we still only serve reads within the last 5 seconds of the latest commit.
 				proposedOldestVersion =
