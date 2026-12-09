@@ -68,6 +68,10 @@ std::string AzureBlobStoreEndpoint::objectPath(const std::string& bucket, const 
 }
 
 std::string AzureBlobStoreEndpoint::getResourceURL(std::string resource, std::string params) const {
+	// A listed index entry is remote data. Never allow it to inject URL parameters or credentials.
+	if (resource.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-/") !=
+	    std::string::npos)
+		throw backup_invalid_url();
 	if (!params.empty())
 		params += "&";
 	return IBlobStoreEndpoint::getResourceURL(resource, params + "provider=azure");
@@ -236,9 +240,9 @@ AsyncResult<std::string> AzureBlobStoreEndpoint::readEntireFile(const std::strin
 
 TEST_CASE("/backup/azure/urlAndCredentials") {
 	std::string name;
-	IBlobStoreEndpoint::ParametersT params;
+	IBlobStoreEndpoint::ParametersT options;
 	auto endpoint = IBlobStoreEndpoint::fromString(
-	    "blobstore://example.test/team/db?p=azure&bucket=test-1&prefix=prod", {}, &name, nullptr, &params);
+	    "blobstore://example.test/team/db?p=azure&bucket=test-1&prefix=prod", {}, &name, nullptr, &options);
 	ASSERT(name == "team/db");
 	ASSERT(endpoint->credentialFileKey() == "azure@example.test");
 	ASSERT(!endpoint->useSHA256());
@@ -254,10 +258,10 @@ TEST_CASE("/backup/azure/urlAndCredentials") {
 	ASSERT(headers.contains("x-ms-version"));
 	auto url = endpoint->getResourceURL(name, "bucket=test-1&prefix=prod");
 	ASSERT(url.find("test-token") == std::string::npos);
-	params.clear();
-	auto reopened = IBlobStoreEndpoint::fromString(url, {}, &name, nullptr, &params);
+	options.clear();
+	auto reopened = IBlobStoreEndpoint::fromString(url, {}, &name, nullptr, &options);
 	ASSERT(reopened->credentialFileKey() == "azure@example.test");
-	ASSERT(params["bucket"] == "test-1" && params["prefix"] == "prod");
+	ASSERT(options["bucket"] == "test-1" && options["prefix"] == "prod");
 	ASSERT(AzureBlobStoreEndpoint::objectPath("test-1", "a/b?+#") == "/test-1/a/b%3F%2B%23");
 	return Void();
 }
@@ -272,9 +276,9 @@ TEST_CASE("/backup/azure/invalidURL") {
 	                  "blobstore://example.test/db?provider=azure&bucket=test&header=x:test",
 	                  "blobstore://example.test/../db?provider=azure&bucket=test",
 	                  "blobstore://inline@example.test/db?provider=azure&bucket=test" }) {
-		IBlobStoreEndpoint::ParametersT params;
+		IBlobStoreEndpoint::ParametersT options;
 		try {
-			IBlobStoreEndpoint::fromString(url, {}, nullptr, nullptr, &params);
+			IBlobStoreEndpoint::fromString(url, {}, nullptr, nullptr, &options);
 			ASSERT(false);
 		} catch (Error& e) {
 			ASSERT(e.code() == error_code_backup_invalid_url);
