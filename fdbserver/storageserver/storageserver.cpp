@@ -10995,16 +10995,49 @@ Future<Void> update(StorageServer* data, bool* pReceivedUpdate) {
 				}
 
 				// Trigger updateStorage if necessary
-				Version proposedOldestVersion =
-				    std::max(data->version.get(), cursor->getMinKnownCommittedVersion()) - maxVersionsInMemory;
+				//
+				// First, we establish our desired oldest version cutoff, aiming to keep 5 seconds of history in
+				// memory. Then we apply some correctness constraints which bound the allowed values from above and
+				// below.
+				//
+				// In the typical case, we want to keep at most 5 seconds of history in memory (maxVersionsInMemory)
+				// from which to serve reads.
+				Version proposedOldestVersion = data->version.get() - maxVersionsInMemory;
+
+				// As an optimization, if the storage server is running behind the tlogs, we'd like to shorten the
+				// in-memory window so that we still only serve reads within the last 5 seconds of the latest commit.
+				proposedOldestVersion =
+				    std::max(proposedOldestVersion, cursor->getMinKnownCommittedVersion() - maxVersionsInMemory);
+
+				// If the storage server is more than 5 seconds behind, we still need to keep at least one version in
+				// memory.
+				Version upperBound = data->version.get() - 1;
+
+				// Conversely, if the storage server is ahead of the known committed version, we must not make
+				// uncommitted versions durable in case we need to roll them back. This may cause us to keep more
+				// versions in memory than we wanted.
+				upperBound = std::min(upperBound, cursor->getMinKnownCommittedVersion() - 1);
+
+				// Apply the same optimization for remote tlogs.
 				if (data->primaryLocality == tagLocalitySpecial || data->tag.locality == data->primaryLocality) {
 					proposedOldestVersion =
 					    std::max(proposedOldestVersion, data->lastTLogVersion - maxVersionsInMemory);
 				}
-				proposedOldestVersion = std::min(proposedOldestVersion, data->version.get() - 1);
-				proposedOldestVersion = std::max(proposedOldestVersion, data->oldestVersion.get());
-				proposedOldestVersion = std::max(proposedOldestVersion, data->desiredOldestVersion.get());
-				proposedOldestVersion = std::max(proposedOldestVersion, data->initialClusterVersion);
+
+				// Ensure we don't move backwards.
+				Version lowerBound = std::max(data->oldestVersion.get(), data->desiredOldestVersion.get());
+
+				// A new cluster uses the current timestamp as its version, so until the MVCC window is filled we could
+				// write more to disk than we should. This makes sure we first fill the storage queue with the MVCC
+				// window before we start writing to disk.
+				lowerBound = std::max(lowerBound, data->initialClusterVersion);
+
+				// Finally, clamp the proposed value so it meets the constraints. The bounds can overlap, especially
+				// early on when there are no versions to keep or we don't know of any committed versions, so the
+				// lower bounds, which prevent the oldest version from going backwards, take precedence and are
+				// applied last.
+				proposedOldestVersion = std::min(proposedOldestVersion, upperBound);
+				proposedOldestVersion = std::max(proposedOldestVersion, lowerBound);
 
 				DisabledTraceEvent("StorageServerUpdated", data->thisServerID)
 				    .detail("Ver", ver)
@@ -11013,6 +11046,7 @@ Future<Void> update(StorageServer* data, bool* pReceivedUpdate) {
 				    .detail("NewOldest", data->oldestVersion.get())
 				    .detail("DesiredOldest", data->desiredOldestVersion.get())
 				    .detail("MinKCV", cursor->getMinKnownCommittedVersion())
+				    .detail("InitialClusterVersion", data->initialClusterVersion)
 				    .detail("MaxVersionInMemory", maxVersionsInMemory)
 				    .detail("Proposed", proposedOldestVersion)
 				    .detail("PrimaryLocality", data->primaryLocality)
