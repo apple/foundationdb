@@ -2347,6 +2347,7 @@ public:
 						             remaps.size(),
 						             self->remapQueue.numEntries);
 						for (auto& r : remaps) {
+							ASSERT_LE(r.version, self->header.committedVersion);
 							self->remappedPages[r.originalPageID][r.version] = r.newPageID;
 						}
 					} else if (res.index() == 1) {
