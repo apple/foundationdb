@@ -396,6 +396,8 @@ public:
 	// Containers with the same location read and write the same files.
 	virtual std::string getLocation() const { return URL; }
 
+	virtual bool supportsBulkOperations() const { return true; }
+
 	virtual Future<Void> writeEncryptionMetadata(int encryptionBlockSize) = 0;
 
 	static std::string lastOpenError;

@@ -2380,6 +2380,7 @@ Future<Void> runRestore(Database db,
 		// describeBackup call after this.
 		Reference<IBackupContainer> bc = openBackupContainer(
 		    exeRestore.toString().c_str(), container, proxy, encryptionKeyFile, /*encryptionBlockSize=*/0);
+		FileBackupAgent::checkRestoreMode(*bc, restoreMode);
 		// If targetVersion is unset then use the maximum restorable version from the backup description
 		if (restoreMode == RestoreMode::RANGEFILE && targetVersion == invalidVersion) {
 			if (verbose)
@@ -2983,6 +2984,10 @@ Future<Void> modifyBackup(Database db, std::string tagName, BackupModifyOptions 
 				                         options.proxy,
 				                         options.encryptionKeyFile,
 				                         prevContainer->getEncryptionBlockSize());
+				if (!bc->supportsBulkOperations()) {
+					int mode = co_await config.snapshotMode().getD(tr, Snapshot::False, 0);
+					FileBackupAgent::checkSnapshotMode(*bc, static_cast<SnapshotMode>(mode));
+				}
 				co_await checkBackupLocationNotInUse(tr, bc, tagName);
 				try {
 					co_await timeoutError(bc->create(), 30);
@@ -4300,7 +4305,9 @@ int main(int argc, char* argv[]) {
 					return FDB_EXIT_ERROR;
 				// Test out the backup url to make sure it parses.  Doesn't test to make sure it's actually
 				// writeable.
-				openBackupContainer(newArgV[0], destinationContainer, proxy, encryptionKeyFile, encryptionBlockSize);
+				auto bc = openBackupContainer(
+				    newArgV[0], destinationContainer, proxy, encryptionKeyFile, encryptionBlockSize);
+				FileBackupAgent::checkSnapshotMode(*bc, snapshotMode);
 				f = stopAfter(submitBackup(db,
 				                           destinationContainer,
 				                           proxy,

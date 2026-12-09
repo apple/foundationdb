@@ -286,6 +286,22 @@ Future<bool> FileBackupAgent::isBackupUnderBulkLoadJob(Reference<ReadYourWritesT
 	co_return false;
 }
 
+void FileBackupAgent::checkSnapshotMode(const IBackupContainer& container, SnapshotMode mode) {
+	if (mode != SnapshotMode::RANGEFILE && !container.supportsBulkOperations()) {
+		fprintf(stderr,
+		        "ERROR: This backup destination does not support --mode bulkdump or --mode both. "
+		        "Use --mode rangefile.\n");
+		throw backup_error();
+	}
+}
+
+void FileBackupAgent::checkRestoreMode(const IBackupContainer& container, RestoreMode mode) {
+	if (mode == RestoreMode::BULKLOAD && !container.supportsBulkOperations()) {
+		fprintf(stderr, "ERROR: This backup source does not support --mode bulkload. Use --mode rangefile.\n");
+		throw restore_error();
+	}
+}
+
 Optional<std::string> FileBackupAgent::bulkLoadRestoreRefusal(Key tagName,
                                                               Standalone<VectorRef<KeyRangeRef>> ranges,
                                                               Key addPrefix,
@@ -8178,6 +8194,7 @@ public:
 
 		Reference<IBackupContainer> bc =
 		    IBackupContainer::openContainer(backupContainer, proxy, encryptionKeyFileName, encryptionBlockSize);
+		FileBackupAgent::checkSnapshotMode(*bc, static_cast<SnapshotMode>(snapshotMode));
 
 		// Two backups writing the same files would corrupt each other. The tagName of the backup we are
 		// starting is skipped. It's okay to skip because if it were already running, backup_duplicate
@@ -9143,6 +9160,7 @@ public:
 		std::string urlStr = url.toString();
 		Reference<IBackupContainer> bc =
 		    IBackupContainer::openContainer(urlStr, proxy, /*encryptionKeyFileName=*/{}, /*encryptionBlockSize=*/0);
+		FileBackupAgent::checkRestoreMode(*bc, useRangeFileRestore ? RestoreMode::RANGEFILE : RestoreMode::BULKLOAD);
 
 		// For blobstore:// URLs, use invalidVersion to allow describeBackup to write missing version properties
 		// This is needed for S3 where metadata may not be immediately consistent
@@ -9675,6 +9693,34 @@ Future<EBackupState> FileBackupAgent::waitBackup(Database cx,
 
 Future<Void> FileBackupAgent::changePause(Database db, bool pause) {
 	return FileBackupAgentImpl::changePause(this, db, pause);
+}
+
+TEST_CASE("/backup/azure/bulkModes") {
+	auto azure = IBackupContainer::openContainer(
+	    "blobstore://account.blob.core.windows.net/test?provider=azure&bucket=backups", {}, {}, 0);
+	FileBackupAgent::checkSnapshotMode(*azure, SnapshotMode::RANGEFILE);
+	FileBackupAgent::checkRestoreMode(*azure, RestoreMode::RANGEFILE);
+
+	for (auto mode : { SnapshotMode::BULKDUMP, SnapshotMode::BOTH }) {
+		try {
+			FileBackupAgent::checkSnapshotMode(*azure, mode);
+			ASSERT(false);
+		} catch (Error& e) {
+			ASSERT(e.code() == error_code_backup_error);
+		}
+	}
+	try {
+		FileBackupAgent::checkRestoreMode(*azure, RestoreMode::BULKLOAD);
+		ASSERT(false);
+	} catch (Error& e) {
+		ASSERT(e.code() == error_code_restore_error);
+	}
+
+	auto s3 = IBackupContainer::openContainer("blobstore://s3.us-west-2.amazonaws.com/test?bucket=backups", {}, {}, 0);
+	FileBackupAgent::checkSnapshotMode(*s3, SnapshotMode::BULKDUMP);
+	FileBackupAgent::checkSnapshotMode(*s3, SnapshotMode::BOTH);
+	FileBackupAgent::checkRestoreMode(*s3, RestoreMode::BULKLOAD);
+	return Void();
 }
 
 TEST_CASE("/backup/restore/bulkLoadRestoreRefusal") {
