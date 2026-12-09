@@ -2007,7 +2007,7 @@ private:
 };
 
 // Owns a FlowMutex::Lock and releases it when destroyed, so an exception can't leave the mutex held. It doesn't take
-// the lock itself because a constructor can't be a coroutine, e.g. `FlowMutexLockHolder holder = co_await mutex.take();`
+// the lock itself since a constructor can't be a coroutine: `FlowMutexLockHolder holder = co_await mutex.take();`
 struct FlowMutexLockHolder {
 	FlowMutexLockHolder() = default;
 	FlowMutexLockHolder(FlowMutexLockHolder const&) = delete;
