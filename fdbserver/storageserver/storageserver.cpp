@@ -10388,6 +10388,14 @@ private:
 			BinaryReader br(m.param2, Unversioned());
 			br >> rollbackVersion;
 
+			if (auto invalidVersion = debug_checkValidRollback(
+			        data->thisServerID, { .fromVersion = currentVersion, .toVersion = rollbackVersion });
+			    invalidVersion.present()) {
+				TraceEvent(SevError, "RollbackWindowContainsDurableVersion", data->thisServerID)
+				    .detail("DurableVersion", invalidVersion.get())
+				    .detail("RollbackFromVersion", currentVersion)
+				    .detail("RollbackToVersion", rollbackVersion);
+			}
 			if (rollbackVersion < fromVersion && rollbackVersion > restoredVersion) {
 				CODE_PROBE(true, "ShardApplyPrivateData shard rollback");
 				TraceEvent(SevWarn, "Rollback", data->thisServerID)
@@ -10999,7 +11007,11 @@ Future<Void> update(StorageServer* data, bool* pReceivedUpdate) {
 				while (!data->recoveryVersionSkips.empty() &&
 				       data->version.get() - maxVersionsInMemory >
 				           data->recoveryVersionSkips.front().first - data->recoveryVersionSkips.front().second) {
-					maxVersionsInMemory -= data->recoveryVersionSkips.front().second;
+					auto const& [rollbackVersion, rollbackWindow] = data->recoveryVersionSkips.front();
+					maxVersionsInMemory -= rollbackWindow;
+					debug_processRollbackInDurableVersionUpdate(
+					    data->thisServerID,
+					    { .fromVersion = rollbackVersion + rollbackWindow, .toVersion = rollbackVersion });
 					data->recoveryVersionSkips.pop_front();
 				}
 
@@ -11061,6 +11073,16 @@ Future<Void> update(StorageServer* data, bool* pReceivedUpdate) {
 				    .detail("PrimaryLocality", data->primaryLocality)
 				    .detail("Tag", data->tag.toString());
 
+				if (data->desiredOldestVersion.get() < proposedOldestVersion) {
+					if (auto overlappingRollback =
+					        debug_checkValidDurableVersion(data->thisServerID, proposedOldestVersion);
+					    overlappingRollback.present()) {
+						TraceEvent(SevError, "ProposedOldestVersionInRollbackWindow", data->thisServerID)
+						    .detail("ProposedOldest", proposedOldestVersion)
+						    .detail("RollbackFromVersion", overlappingRollback.get().fromVersion)
+						    .detail("RollbackToVersion", overlappingRollback.get().toVersion);
+					}
+				}
 				data->desiredOldestVersion.set(proposedOldestVersion);
 			}
 

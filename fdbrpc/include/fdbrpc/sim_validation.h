@@ -23,6 +23,7 @@
 #pragma once
 
 #include "flow/IRandom.h"
+#include "flow/Optional.h"
 #include "flow/Trace.h"
 
 // These functions track a value which is expected to be durable within a certain range of versions.
@@ -50,5 +51,28 @@ void debug_setCheckRelocationDuration(bool check);
 
 void debug_advanceVersionTimestamp(int64_t version, double t);
 bool debug_checkVersionTime(int64_t version, double t, std::string context, Severity sev = SevError);
+
+// Rollbacks and storage server durable versions are tracked per simulated cluster, to check that no storage server
+// makes a version durable inside a rollback window it hasn't processed, and no rollback discards a durable version.
+struct RollbackVersions {
+	int64_t fromVersion;
+	int64_t toVersion;
+
+	bool operator==(RollbackVersions const& other) const = default;
+};
+
+template <>
+struct Traceable<RollbackVersions> : std::true_type {
+	static std::string toString(RollbackVersions const& rollback) {
+		return fmt::format("[{}->{}]", rollback.fromVersion, rollback.toVersion);
+	}
+};
+
+// Returns the rollback window this new durable version falls inside, if any
+Optional<RollbackVersions> debug_checkValidDurableVersion(UID id, int64_t durableVersion, bool force = false);
+// Returns a durable version inside this new rollback's window, if any
+Optional<int64_t> debug_checkValidRollback(UID id, RollbackVersions rollback, bool force = false);
+// Durable versions of this storage server may fall inside the rollback's window once it has processed the rollback
+void debug_processRollbackInDurableVersionUpdate(UID id, RollbackVersions rollback, bool force = false);
 
 #endif
