@@ -23,7 +23,7 @@
 #pragma once
 
 #include "flow/IRandom.h"
-#include "flow/Optional.h"
+#include "flow/Arena.h"
 #include "flow/Trace.h"
 
 // These functions track a value which is expected to be durable within a certain range of versions.
