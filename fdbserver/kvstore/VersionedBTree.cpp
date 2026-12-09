@@ -3832,6 +3832,10 @@ public:
 
 	Future<Void> onClosed() const override { return closedPromise.getFuture(); }
 
+	// For tests only / not exposed via the IPager2 interface
+	Future<Void> awaitRemapCleanupFinished() const { return remapCleanupFuture; }
+	void setRemapCleanupWindowBytes(int64_t bytes) { remapCleanupWindowBytes = bytes; }
+
 	StorageBytes getStorageBytes() const override {
 		int64_t free;
 		int64_t total;
@@ -10318,6 +10322,213 @@ TEST_CASE("/redwood/correctness/btreeCloseWithQueuedCommits") {
 	co_await closedFuture;
 	co_await delay(0);
 	ASSERT(DWALPager::PageCacheT::Evictor::getEvictor()->empty());
+}
+
+// Builds a new remap queue using a large remap window so no remap cleanup runs during setup. Returns the number of
+// remap entries written.
+static Future<int64_t> buildRemapQueue(int pageSize, int extentSize, std::string fileName) {
+	deleteFile(fileName);
+	auto* btree = new VersionedBTree(new DWALPager(pageSize,
+	                                               extentSize,
+	                                               fileName,
+	                                               0 /* pageCacheSizeBytes */,
+	                                               1LL * 1024 * 1024 * 1024 /* 1GB to suppress cleanup */,
+	                                               {} /* remapCleanupMinProgressBytes - unlimited */,
+	                                               {} /* remapQueueMaxQueueBytes - unlimited */,
+	                                               SERVER_KNOBS->REDWOOD_EXTENT_CONCURRENT_READS,
+	                                               false),
+	                                 fileName,
+	                                 UID(),
+	                                 {});
+	co_await btree->init();
+
+	// Round 0 initializes new pages in the tree. Rounds 1-4 overwrite these pages, producing remap entries.
+	constexpr int numKeys = 20;
+	std::string value(pageSize - 200, 'v');
+	Version v = btree->getLastCommittedVersion();
+	for (int round = 0; round < 5; ++round) {
+		for (int i = 0; i < numKeys; ++i) {
+			btree->set(KeyValueRef(StringRef(format("key%08d", i)), StringRef(value)));
+		}
+		btree->setOldestReadableVersion(v);
+		co_await btree->commit(++v);
+	}
+
+	int64_t entries = btree->getStorageBytes().temp / pageSize;
+	Future<Void> closed = btree->onClosed();
+	btree->close();
+	co_await closed;
+	co_return entries;
+}
+
+// Runs one round of remap cleanup by doing two commits; the first commit triggers remap cleanup upon completion, and
+// the second commit waits for remap cleanup to terminate before returning (the same pattern as clearRemapQueue).
+// Returns the size of the remap queue in entries after remap cleanup has completed.
+static Future<int64_t> doRemapCleanup(DWALPager* pager, int pageSize) {
+	// Recovery starts a cleanup with no stop requested, so the pager is opened with a large window to make that one a
+	// no-op, and the window is only dropped to 0 (drain the entire queue) once it has finished
+	co_await pager->awaitRemapCleanupFinished();
+	pager->setRemapCleanupWindowBytes(0);
+
+	Value const commitRecord = pager->getCommitRecord();
+	pager->setOldestReadableVersion(pager->getLastCommittedVersion());
+	co_await pager->commit(pager->getLastCommittedVersion() + 1, commitRecord);
+	pager->setOldestReadableVersion(pager->getLastCommittedVersion());
+	co_await pager->commit(pager->getLastCommittedVersion() + 1, commitRecord);
+	co_return pager->getStorageBytes().temp / pageSize;
+}
+
+TEST_CASE("/redwood/correctness/remapCleanupMinProgress") {
+	g_redwoodMetricsActor = Void();
+	g_redwoodMetrics.clear();
+
+	int const pageSize = 8192;
+	int const extentSize = pageSize * 4;
+	std::string const fileName = "unittest_remap-cleanup-min-progress.redwood-v1";
+
+	// With remapCleanupMinProgressBytes set, remap cleanup terminates early after processing the given number of
+	// entries instead of catching up to the target size.
+	{
+		int64_t startEntries = co_await buildRemapQueue(pageSize, extentSize, fileName);
+		ASSERT_GT(startEntries, 1);
+		printf("remapCleanupMinProgress/bounded: queue = %" PRId64 " entries\n", startEntries);
+
+		auto* pager = new DWALPager(pageSize,
+		                            extentSize,
+		                            fileName,
+		                            0 /* pageCacheSizeBytes */,
+		                            1LL * 1024 * 1024 * 1024 /* remapCleanupWindowBytes: see doRemapCleanup */,
+		                            Optional<int64_t>(pageSize) /* remapCleanupMinProgressBytes: 1 page per commit */,
+		                            {} /* remapQueueMaxQueueBytes: unlimited */,
+		                            SERVER_KNOBS->REDWOOD_EXTENT_CONCURRENT_READS,
+		                            false);
+		co_await pager->init();
+
+		int64_t remaining = co_await doRemapCleanup(pager, pageSize);
+		printf("remapCleanupMinProgress/bounded: remaining = %" PRId64 " entries\n", remaining);
+
+		// Some progress must have been made, but the queue must not be fully drained.
+		ASSERT_GT(remaining, 0);
+		ASSERT_LT(remaining, startEntries);
+
+		Future<Void> closed = pager->onClosed();
+		pager->close();
+		co_await closed;
+	}
+
+	// Without remapCleanupMinProgressBytes, remap cleanup stalls the commit until reaching the target size.
+	{
+		int64_t startEntries = co_await buildRemapQueue(pageSize, extentSize, fileName);
+		ASSERT_GT(startEntries, 1);
+		printf("remapCleanupMinProgress/unlimited: queue = %" PRId64 " entries\n", startEntries);
+
+		auto* pager = new DWALPager(pageSize,
+		                            extentSize,
+		                            fileName,
+		                            0 /* pageCacheSizeBytes */,
+		                            1LL * 1024 * 1024 * 1024 /* remapCleanupWindowBytes: see doRemapCleanup */,
+		                            {} /* remapCleanupMinProgressBytes: unlimited */,
+		                            {} /* remapQueueMaxQueueBytes: unlimited */,
+		                            SERVER_KNOBS->REDWOOD_EXTENT_CONCURRENT_READS,
+		                            false);
+		co_await pager->init();
+
+		int64_t remaining = co_await doRemapCleanup(pager, pageSize);
+		printf("remapCleanupMinProgress/unlimited: remaining = %" PRId64 " entries\n", remaining);
+
+		// Without a min progress limit the cleanup drains fully to the window target of 0.
+		ASSERT_EQ(remaining, 0);
+
+		Future<Void> closed = pager->onClosed();
+		pager->close();
+		co_await closed;
+	}
+
+	deleteFile(fileName);
+}
+
+TEST_CASE("/redwood/correctness/remapQueueMaxQueueSize") {
+	g_redwoodMetricsActor = Void();
+	g_redwoodMetrics.clear();
+
+	int const pageSize = 4096;
+	int const extentSize = pageSize * 4;
+	std::string const fileName = "unittest_remap-queue-max-queue-size.redwood-v1";
+
+	// Build a sparse remap queue by doing many commits which each write just one key. Each commit forces a new queue
+	// page to be flushed, resulting in a physically large remap queue with one remap entry per queue page. Use a large
+	// remap window so no remap cleanup occurs.
+	deleteFile(fileName);
+	{
+		auto* btree = new VersionedBTree(new DWALPager(pageSize,
+		                                               extentSize,
+		                                               fileName,
+		                                               0 /* pageCacheSizeBytes */,
+		                                               1LL * 1024 * 1024 * 1024 /* 1GB: no limit during setup */,
+		                                               {} /* remapCleanupMinProgressBytes: unlimited */,
+		                                               {} /* remapQueueMaxQueueBytes: no limit during setup */,
+		                                               SERVER_KNOBS->REDWOOD_EXTENT_CONCURRENT_READS,
+		                                               false),
+		                                 fileName,
+		                                 UID(),
+		                                 {});
+		co_await btree->init();
+
+		// The first commit initializes the page, subsequent commits overwrite it and each produce one remap entry.
+		std::string value(pageSize - 200, 'v');
+		Version v = btree->getLastCommittedVersion();
+		constexpr int numCommits = 100;
+		for (int i = 0; i < numCommits; ++i) {
+			btree->set(KeyValueRef("sparsekey"_sr, StringRef(value)));
+			btree->setOldestReadableVersion(v);
+			co_await btree->commit(++v);
+		}
+
+		// We'd expect (entry count) = (page count) = (commit count) - 1, but buggifies (such as random b-tree page
+		// splits) can add more.
+		int64_t entries = btree->getStorageBytes().temp / pageSize;
+		printf("remapQueueMaxQueueSize: queue built with %" PRId64 " entries\n", entries);
+		ASSERT_GE(entries, numCommits - 1);
+
+		Future<Void> closed = btree->onClosed();
+		btree->close();
+		co_await closed;
+	}
+
+	// Reopen with a smaller physical queue size limit (but the same, effectively unbounded remap window) and verify the
+	// first remap cleanup, if allowed to run to completion, brings the queue back down to the target physical size.
+	int const targetSizePages = 5;
+	{
+		auto* pager = new DWALPager(pageSize,
+		                            extentSize,
+		                            fileName,
+		                            0 /* pageCacheSizeBytes */,
+		                            1LL * 1024 * 1024 * 1024 /* 1GB: still no entry count cleanup */,
+		                            {} /* remapCleanupMinProgressBytes: unlimited */,
+		                            Optional<int64_t>(targetSizePages * pageSize),
+		                            SERVER_KNOBS->REDWOOD_EXTENT_CONCURRENT_READS,
+		                            false);
+		co_await pager->init();
+
+		// Do a commit to start remap cleanup, then wait for remap cleanup to exit on its own
+		Value const commitRecord = pager->getCommitRecord();
+		pager->setOldestReadableVersion(pager->getLastCommittedVersion());
+		co_await pager->commit(pager->getLastCommittedVersion() + 1, commitRecord);
+		co_await pager->awaitRemapCleanupFinished();
+
+		// Each entry has its own queue page, plus one preallocated page for the queue's tail which has no data yet
+		int64_t remainingEntries = pager->getStorageBytes().temp / pageSize;
+		int64_t remainingPages = remainingEntries + 1;
+
+		printf("remapQueueMaxQueueSize: remainingPages = %" PRId64 " after cleanup\n", remainingPages);
+		ASSERT_EQ(remainingPages, targetSizePages);
+
+		Future<Void> closed = pager->onClosed();
+		pager->close();
+		co_await closed;
+	}
+
+	deleteFile(fileName);
 }
 
 TEST_CASE("Lredwood/correctness/forwardErrorCancellationReleasesInput") {
