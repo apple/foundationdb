@@ -10990,8 +10990,17 @@ Future<Void> update(StorageServer* data, bool* pReceivedUpdate) {
 				                                  ? std::max(5 * SERVER_KNOBS->VERSIONS_PER_SECOND,
 				                                             SERVER_KNOBS->MAX_READ_TRANSACTION_LIFE_VERSIONS)
 				                                  : SERVER_KNOBS->MAX_READ_TRANSACTION_LIFE_VERSIONS;
+				// The durable version must not fall inside a rollback window, so hold the oldest version back by every
+				// rollback window this SS has seen, then, oldest first, stop holding back for (and forget) each
+				// rollback the oldest version would pass without it.
 				for (int i = 0; i < data->recoveryVersionSkips.size(); i++) {
 					maxVersionsInMemory += data->recoveryVersionSkips[i].second;
+				}
+				while (!data->recoveryVersionSkips.empty() &&
+				       data->version.get() - maxVersionsInMemory >
+				           data->recoveryVersionSkips.front().first - data->recoveryVersionSkips.front().second) {
+					maxVersionsInMemory -= data->recoveryVersionSkips.front().second;
+					data->recoveryVersionSkips.pop_front();
 				}
 
 				// Trigger updateStorage if necessary
@@ -11016,7 +11025,7 @@ Future<Void> update(StorageServer* data, bool* pReceivedUpdate) {
 				// Conversely, if the storage server is ahead of the known committed version, we must not make
 				// uncommitted versions durable in case we need to roll them back. This may cause us to keep more
 				// versions in memory than we wanted.
-				upperBound = std::min(upperBound, cursor->getMinKnownCommittedVersion() - 1);
+				upperBound = std::min(upperBound, cursor->getMinKnownCommittedVersion());
 
 				// Apply the same optimization for remote tlogs.
 				if (data->primaryLocality == tagLocalitySpecial || data->tag.locality == data->primaryLocality) {
@@ -11052,10 +11061,6 @@ Future<Void> update(StorageServer* data, bool* pReceivedUpdate) {
 				    .detail("PrimaryLocality", data->primaryLocality)
 				    .detail("Tag", data->tag.toString());
 
-				while (!data->recoveryVersionSkips.empty() &&
-				       proposedOldestVersion > data->recoveryVersionSkips.front().first) {
-					data->recoveryVersionSkips.pop_front();
-				}
 				data->desiredOldestVersion.set(proposedOldestVersion);
 			}
 
