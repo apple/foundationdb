@@ -99,7 +99,7 @@ struct BlobKnobs {
 			"blobstore rejects replacing it with an HTTP 412. Defaults to 0.",
 			"round_robin_connect (or rrc)          Set 1 to make new connections cycle through the resolved "
 			"addresses instead of picking one at random (Default: 0).",
-			"provider (or p)                       Blob store provider: s3 (default) or gcs."
+			"provider (or p)                       Blob store provider: s3 (default), gcs or azure."
 		};
 	}
 
@@ -356,6 +356,12 @@ public:
 	// parameters in addition to the passed params string
 	virtual std::string getResourceURL(std::string resource, std::string params) const;
 
+	// The bulk file transfer client requires an S3-compatible endpoint.
+	virtual bool supportsBulkOperations() const { return false; }
+
+	// Upload checksums are selected independently of download verification on some providers.
+	virtual bool useSHA256() const { return knobs.enable_object_integrity_check; }
+
 	// Check if an object exists in a bucket
 	virtual Future<bool> objectExists(std::string const& bucket, std::string const& object) = 0;
 
@@ -447,6 +453,11 @@ public:
 	virtual std::string credentialFileKey() const { return "@" + host; }
 
 	virtual bool lookupSecretOnEachRequest() { return true; }
+
+	// Called for each attempt, including pooled connections. Only opt in to one 401 retry
+	// when the provider can reload credentials before replaying the request.
+	virtual Future<Void> prepareRequest() { return Void(); }
+	virtual bool invalidateCredentials() { return false; }
 
 	virtual void setRequestHeaders(std::string const& verb, std::string const& resource, HTTP::Headers& headers) = 0;
 

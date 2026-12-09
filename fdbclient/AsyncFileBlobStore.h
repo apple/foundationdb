@@ -298,9 +298,8 @@ private:
 
 		// Make a new part to write to
 		if (startNew) {
-			m_parts.push_back(makeReference<Part>(m_parts.size() + 1,
-			                                      m_bstore->knobs.multipart_min_part_size,
-			                                      m_bstore->knobs.enable_object_integrity_check));
+			m_parts.push_back(makeReference<Part>(
+			    m_parts.size() + 1, m_bstore->knobs.multipart_min_part_size, m_bstore->useSHA256()));
 		}
 	}
 
@@ -319,8 +318,7 @@ public:
 	    m_cursor(0), m_concurrentUploads(bstore->knobs.concurrent_writes_per_file) {
 
 		// Add first part
-		m_parts.push_back(makeReference<Part>(
-		    1, m_bstore->knobs.multipart_min_part_size, m_bstore->knobs.enable_object_integrity_check));
+		m_parts.push_back(makeReference<Part>(1, m_bstore->knobs.multipart_min_part_size, m_bstore->useSHA256()));
 	}
 };
 

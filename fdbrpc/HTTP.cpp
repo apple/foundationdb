@@ -637,8 +637,11 @@ Future<Reference<HTTP::IncomingResponse>> doRequestActor(Reference<IConnection> 
 			           request->data.contentLen);
 		}
 		if (FLOW_KNOBS->HTTP_VERBOSE_LEVEL > 2) {
-			for (auto h : request->data.headers)
-				fmt::print("Request Header: {}: {}\n", h.first, h.second);
+			for (const auto& [name, value] : request->data.headers) {
+				fmt::print("Request Header: {}: {}\n",
+				           name,
+				           strcasecmp(name.c_str(), "Authorization") == 0 ? "<redacted>" : value);
+			}
 		}
 
 		Reference<HTTP::IncomingResponse> r(new HTTP::IncomingResponse());

@@ -63,6 +63,7 @@ public:
 		return Reference<S3BlobStoreEndpoint>::addRef(endpoint);
 	}
 
+	bool supportsBulkOperations() const override { return true; }
 	Future<Void> updateSecret() override;
 	bool extractCredentialFields(JSONDoc& account) override;
 	std::string credentialFileKey() const override;
