@@ -74,7 +74,7 @@ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/BuildFlags.h.in ${CMAKE_CURRENT_BINAR
 set(BUILD_AZURE_BACKUP OFF CACHE BOOL "Build Azure backup client")
 if(BUILD_AZURE_BACKUP)
   message(FATAL_ERROR
-    "BUILD_AZURE_BACKUP is unsupported: this source tree does not contain the Azure backup implementation.")
+    "BUILD_AZURE_BACKUP selected the retired azure:// backend. Use provider=azure without this flag.")
 endif()
 
 
@@ -204,6 +204,12 @@ endif()
 
 if (NOT WIN32 AND NOT OPEN_FOR_IDE)
   enable_testing()
+  if(Python3_EXECUTABLE AND NOT FOUNDATIONDB_CROSS_COMPILING)
+    add_test(NAME azure_backup_test
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/azure_backup_test.py
+              $<TARGET_FILE:fdbbackup> $<TARGET_FILE:fdbclient_test>)
+    set_tests_properties(azure_backup_test PROPERTIES ENVIRONMENT "${SANITIZER_OPTIONS}" TIMEOUT 300)
+  endif()
   add_test(NAME s3client_test COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/s3client_test.sh ${CMAKE_BINARY_DIR})
   add_test(NAME gcs_client_test COMMAND ${CMAKE_COMMAND} -E env USE_MOCK_GCS=true ${CMAKE_CURRENT_SOURCE_DIR}/tests/s3client_test.sh ${CMAKE_BINARY_DIR})
   add_test(NAME bulkload_test COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/bulkload_test.sh ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR})

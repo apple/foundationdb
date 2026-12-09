@@ -114,6 +114,44 @@ If S3 is the target blobstore, the URL would look like: ``blobstore://${AWS_ACCE
 The <secret> and <security_token> may be omitted from the URL and instead picked up from :ref:`blob credential sources<blob-credential-files>`: ``blobstore://${AWS_ACCESS_KEY_ID}@backup-12345-us-west-2.s3.amazonaws.com/dailies?bucket=backup-12345-us-west-2&region=us-west-2``
 To pickup the <api_key>, <secret>, and <security_token> from :ref:`blob credentials file<blob-credential-files>`, write the blob backup URL as: ``blobstore://@backup-12345-us-west-2.s3.amazonaws.com/dailies?bucket=backup-12345-us-west-2&region=us-west-2`` (Notice the '@' in front of the hostname).
 
+**Azure Blob Storage (experimental)**
+
+Use an existing Azure Blob container with the standard range-file backup and restore modes.
+The account's Blob service hostname goes in the URL, and ``bucket`` names the container.
+For example, to start and inspect a backup named ``daily`` under the ``prod`` prefix::
+
+    export FDB_BLOB_CREDENTIALS=/etc/foundationdb/azure-credentials.json
+    url='blobstore://myaccount.blob.core.windows.net/daily?provider=azure&bucket=fdb-backups&prefix=prod'
+    fdbbackup start -d "$url" --mode rangefile
+    fdbbackup list -b 'blobstore://myaccount.blob.core.windows.net/?provider=azure&bucket=fdb-backups&prefix=prod'
+    fdbbackup describe -d "$url"
+
+Supply a Microsoft Entra access token for Azure Storage in the blob credential file on each host
+running a tool, backup agent or server role that accesses the backup. Use the exact hostname from the URL::
+
+    {
+      "accounts": {
+        "azure@myaccount.blob.core.windows.net": {
+          "token": "<Azure Storage access token>"
+        }
+      }
+    }
+
+Restrict access to the file and have an external credential provider replace it atomically before the
+token expires. The endpoint caches a token for up to one minute and can reload it once on HTTP 401
+within the request retry budget. FoundationDB does not acquire or renew tokens itself.
+Use TLS with a trusted CA. Never put tokens, shared access signatures or authorization headers in
+backup URLs. URLs appear in cluster state, command output and traces, including on errors.
+
+The backup uses block blobs and the same index and data paths described above. Grant the backup identity
+permission to inspect the container and list, read and write blobs. Expiration and deletion also require
+blob deletion permission. Deleting a backup leaves the Azure container in place.
+Avoid overlapping backup paths. The ``bulkdump``, ``both`` and ``bulkload`` modes are unsupported.
+
+Upgrade all participating tools, agents and servers before using this provider. Older binaries may
+interpret unknown providers as S3. Keep an Azure-capable binary available for restore after a downgrade.
+This layout is independent of the legacy ``azure://`` format and requires no Azure SDK or build flag.
+
 Blob store Backup URLs can have optional parameters at the end which set various limits or options used when communicating with the store.  All values must be positive decimal integers unless otherwise specified.  The speed related default values are not very restrictive. A parameter is applied individually on each ``backup_agent``, meaning that a global restriction should be calculated based on the number of agent running. The most likely parameter a user would want to change is ``max_send_bytes_per_second`` (or ``sbps`` for short) which determines the upload speed to the blob service. 
 
 Here is a complete list of valid parameters:
