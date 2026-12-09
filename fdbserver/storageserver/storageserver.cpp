@@ -12813,6 +12813,11 @@ Future<Void> serveWatchValueRequestsImpl(StorageServer* self, FutureStream<Watch
 					    span.context, metadata->key, latest, metadata->tags, options, VersionVector());
 					Future<Void> getValue = getValueQ(self, getReq);
 					GetValueReply reply = co_await getReq.reply.getFuture();
+					// GetValue reports errors in the reply, and an error reply's empty value would look like a change
+					if (reply.error.present()) {
+						CODE_PROBE(true, "watch case 5 GetValue returned an error");
+						throw reply.error.get();
+					}
 					metadata = self->getWatchMetadata(req.key.contents());
 
 					if (metadata.isValid() && reply.value != metadata->value) { // valSS != valMap
