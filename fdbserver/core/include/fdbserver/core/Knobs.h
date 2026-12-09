@@ -841,6 +841,10 @@ public:
 	double CC_CLASS_DELAY;
 	double WAIT_FOR_GOOD_RECRUITMENT_DELAY;
 	double WAIT_FOR_GOOD_REMOTE_RECRUITMENT_DELAY;
+	// If true, a process waiting WAIT_FOR_GOOD_RECRUITMENT_DELAY or WAIT_FOR_GOOD_REMOTE_RECRUITMENT_DELAY before
+	// running for leader learns the current leader from the coordinators meanwhile, so it can register with it
+	// without waiting for the delay to expire.
+	bool MONITOR_LEADER_DURING_CANDIDACY_DELAY;
 	double ATTEMPT_RECRUITMENT_DELAY;
 	double WAIT_FOR_DISTRIBUTOR_JOIN_DELAY;
 	double WAIT_FOR_RATEKEEPER_JOIN_DELAY;
@@ -1337,6 +1341,8 @@ public:
 	                                  // queue is empty
 	int REDWOOD_LAZY_CLEAR_MAX_PAGES; // Maximum number of pages to free before ending a lazy clear cycle, unless the
 	                                  // queue is empty
+	int REDWOOD_LAZY_CLEAR_YIELD_INTERVAL; // Yield after this many processed lazy clear pages to break up slow tasks,
+	                                       // or never if 0
 	int64_t REDWOOD_REMAP_CLEANUP_WINDOW_BYTES; // Total size of remapped pages to keep before being removed by
 	                                            // remap cleanup
 	double REDWOOD_REMAP_CLEANUP_TOLERANCE_RATIO; // Maximum ratio of the remap cleanup window that remap cleanup is
@@ -1345,6 +1351,11 @@ public:
 	double REDWOOD_METRICS_INTERVAL;
 	double REDWOOD_HISTOGRAM_INTERVAL;
 	bool REDWOOD_EVICT_UPDATED_PAGES; // Whether to prioritize eviction of updated pages from cache.
+	// Yield after this many delta-size estimation steps in splitPages and weighted page builds.
+	int REDWOOD_COMMIT_SUBTREE_RECORD_OPS_PER_YIELD;
+	// Yield after this many heavy commit-path ops: page reads/writes, in-place updates, page splits and recursion
+	// launches. 0 disables page op counting.
+	int REDWOOD_COMMIT_SUBTREE_PAGE_OPS_PER_YIELD;
 	// Whether the page cache evicts with CLOCK (second chance) instead of LRU. Read when a pager is constructed, and
 	// the process-wide evictor takes the value of the last one.
 	bool REDWOOD_PAGE_CACHE_CLOCK;
