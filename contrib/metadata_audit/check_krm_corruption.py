@@ -2422,9 +2422,11 @@ def check_key_servers(tr, live_servers, key_prefix=None, limit=100000):
         prev_value = v
         prev_decoded = (src_servers, dest_servers)
 
-    # Check if keyServers is completely empty
     if count == 0:
-        issues['keyservers_empty'] = True
+        # A prefix can lie entirely inside one shard, with no boundary of its own.
+        issues['keyservers_empty'] = not key_prefix or not any(
+            tr.get_range(KEY_SERVERS_PREFIX, KEY_SERVERS_END, limit=1)
+        )
 
     return issues, count
 
@@ -4878,6 +4880,8 @@ def main():
         if args.check_blog:
             key_prefix = b'\xff\x02/blog/'
             print(f"    Focusing on blog range: {key_prefix!r}")
+        elif key_prefix:
+            print(f"    Scanning keyServers boundaries with prefix {key_prefix!r}")
         else:
             print(f"    Scanning ALL keyServers entries")
 
@@ -4979,6 +4983,8 @@ def main():
             print(f"\n  CRITICAL: keyServers is completely empty!")
             print(f"            (This triggers ASSERT_GT(keyServers.size(), 0) in DD)")
             total_issues += 1
+        elif ks_count == 0:
+            print(f"  No keyServers boundaries matched prefix {key_prefix!r}")
         else:
             print("  keyServers is not empty (ASSERT_GT(keyServers.size(), 0) OK)")
 

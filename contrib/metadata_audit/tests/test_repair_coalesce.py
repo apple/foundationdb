@@ -1,4 +1,4 @@
-"""Exercise the repair planner and transaction callbacks with in-memory metadata."""
+"""Exercise the audit and repair tools with in-memory metadata."""
 
 import contextlib
 import io
@@ -54,12 +54,14 @@ tools = Path(__file__).resolve().parents[1]
 bindings = next(tools.rglob("fdb/__init__.py"))
 stub = SimpleNamespace(
     __file__=str(bindings),
+    FDBError=RuntimeError,
     api_version=lambda _: None,
     transactional=lambda fn: lambda db: db.transact(fn),
 )
 with patch.object(sys, "path", [str(tools)] + sys.path), patch.dict(
     sys.modules, fdb=stub
 ), patch.dict(os.environ, FDB_PYTHON_PATH=str(bindings.parents[1])):
+    import check_krm_corruption as audit
     import fdb_metadata_utils as metadata
     import repair_coalesce as repair
 
@@ -76,6 +78,46 @@ def shard(identifier):
         + servers
         + struct.pack("<iQQ", 0, identifier, 0x11100)
     )
+
+
+class AuditTest(unittest.TestCase):
+    def check(self, db, *args):
+        argv = [
+            "check",
+            "--skip-check-serverlist",
+            "--skip-wrong-shard",
+            "--skip-analyze-orphans",
+            "--skip-discover-ss",
+            "--skip-probe-ss",
+            *args,
+        ]
+        out = io.StringIO()
+        with patch.object(stub, "open", return_value=db, create=True), patch.object(
+            audit, "get_cluster_status", return_value=None
+        ), patch.object(sys, "argv", argv):
+            with contextlib.redirect_stdout(out), self.assertRaises(
+                SystemExit
+            ) as status:
+                audit.main()
+        return status.exception.code, out.getvalue()
+
+    def test_no_matching_boundaries(self):
+        db = Database()
+        for suffix in (b"a", b"d"):
+            db.values[metadata.KEY_SERVERS_PREFIX + suffix] = shard(1)
+        for args in (("--key-prefix", "62"), ("--check-blog",)):
+            with self.subTest(args=args):
+                status, output = self.check(db, *args)
+                self.assertEqual(status, 0)
+                self.assertIn("No keyServers boundaries matched", output)
+                self.assertNotIn("keyServers is completely empty", output)
+
+    def test_empty_map_is_critical(self):
+        for args in ((), ("--key-prefix", "62"), ("--check-blog",)):
+            with self.subTest(args=args):
+                status, output = self.check(Database(), *args)
+                self.assertEqual(status, 1)
+                self.assertIn("CRITICAL: keyServers is completely empty", output)
 
 
 class RepairTest(unittest.TestCase):
