@@ -2349,10 +2349,12 @@ Future<Void> runRestore(Database db,
 				fmt::print("Restored to version {}\n", restoredVersion);
 			}
 		} else {
-			Optional<RestorableFileSet> rset =
-			    co_await bc->getRestoreSet(targetVersion, ranges, onlyApplyMutationLogs, beginVersion);
+			Optional<RestorableFileSet> rset = co_await FileBackupAgent::getRestoreSetForSubmission(
+			    bc, targetVersion, ranges, onlyApplyMutationLogs, beginVersion);
 
-			if (!rset.present()) {
+			if (rset.present()) {
+				targetVersion = rset.get().targetVersion;
+			} else {
 				fmt::print(stderr,
 				           "Insufficient data to restore to version {}.  Describe backup for more information.\n",
 				           targetVersion);

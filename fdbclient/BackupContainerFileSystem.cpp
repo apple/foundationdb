@@ -1238,7 +1238,7 @@ public:
 			TraceEvent("BackupContainerGetRestoreSet").detail("RangeFilter", printable(range));
 		}
 
-		if (logsOnly) {
+		if (logsOnly && targetVersion != latestVersion) {
 			if (beginVersion != invalidVersion && beginVersion > targetVersion) {
 				co_return Optional<RestorableFileSet>();
 			}
@@ -1294,6 +1294,9 @@ public:
 			}
 			// 'latestVersion' represents using the minimum restorable version in a snapshot.
 			restorable.targetVersion = targetVersion == latestVersion ? maxKeyRangeVersion : targetVersion;
+			if (logsOnly && beginVersion != invalidVersion && beginVersion > restorable.targetVersion) {
+				co_return Optional<RestorableFileSet>();
+			}
 			// Any version < maxKeyRangeVersion is not restorable.
 			if (restorable.targetVersion < maxKeyRangeVersion)
 				continue;
@@ -2734,6 +2737,61 @@ Future<Void> testBackupContainerWithMissingLogRanges(std::string url, Optional<s
 	ASSERT_EQ(empty.snapshots.size(), 0);
 
 	printf("BackupContainerTest URL=%s PASSED.\n", url.c_str());
+}
+
+TEST_CASE("/backup/containers/localdir/queuedSnapshotTarget") {
+	std::string url = format("file://%s/fdb_backups/%llx", params.getDataDir().c_str(), timer_int());
+	auto container = IBackupContainer::openContainer(url, {}, {}, 0);
+	co_await container->create();
+	auto first = co_await container->writeRangeFile(100, 0, 100, 1024);
+	auto second = co_await container->writeRangeFile(100, 1, 190, 1024);
+	co_await testWriteSnapshotFile(first, ""_sr, "m"_sr, 1024);
+	co_await testWriteSnapshotFile(second, "m"_sr, "z"_sr, 1024);
+	std::vector<std::string> rangeFiles{ first->getFileName(), second->getFileName() };
+	std::vector<std::pair<Key, Key>> bounds{ { ""_sr, "m"_sr }, { "m"_sr, "z"_sr } };
+	co_await container->writeKeyspaceSnapshotFile(rangeFiles, bounds, 2048, IncludeKeyRangeMap::True);
+	auto log = co_await container->writeLogFile(100, 200, 1024);
+	co_await log->finish();
+
+	auto plan = co_await FileBackupAgent::getRestoreSetForSubmission(
+	    container, latestVersion, {}, OnlyApplyMutationLogs::False, invalidVersion, MutationLogType::DEFAULT);
+	ASSERT(plan.present());
+	Version queuedVersion = plan.get().targetVersion;
+	ASSERT_EQ(queuedVersion, 190);
+	ASSERT_EQ(plan.get().logs.size(), 1);
+	// The 8.0 worker passes its persisted target into this same classic-log selector.
+	std::vector<LogFile> workerLogs;
+	Version end = plan.get().logs.front().beginVersion;
+	BackupContainerFileSystemImpl::computeRestoreEndVersion(plan.get().logs, &workerLogs, &end, queuedVersion);
+	ASSERT_EQ(workerLogs.size(), 1);
+	ASSERT_EQ(workerLogs.front().fileName, log->getFileName());
+	ASSERT_GT(end, queuedVersion);
+
+	auto incremental = co_await FileBackupAgent::getRestoreSetForSubmission(
+	    container, latestVersion, {}, OnlyApplyMutationLogs::True, 120, MutationLogType::DEFAULT);
+	ASSERT(incremental.present());
+	ASSERT_EQ(incremental.get().targetVersion, 190);
+	ASSERT_EQ(incremental.get().logs.size(), 1);
+	ASSERT_EQ(incremental.get().logs.front().fileName, log->getFileName());
+	ASSERT(!(co_await container->getRestoreSet(latestVersion, {}, true, 191)).present());
+
+	auto tagged = co_await container->writeTaggedLogFile(100, 200, 1024, 0, 1);
+	co_await tagged->finish();
+	auto partitioned = co_await container->getRestoreSet(latestVersion, {}, true, 120);
+	ASSERT(partitioned.present());
+	ASSERT_EQ(partitioned.get().targetVersion, 190);
+	ASSERT_EQ(partitioned.get().logs.size(), 1);
+	ASSERT_EQ(partitioned.get().logs.front().fileName, tagged->getFileName());
+
+	// The sentinel's snapshot path prefers tagged logs. Replanning the queued numeric logs-only target prefers
+	// classic logs, which the partitioned worker would misread. Both submission and dry run must reject it.
+	auto mixed = co_await FileBackupAgent::getRestoreSetForSubmission(
+	    container, latestVersion, {}, OnlyApplyMutationLogs::True, invalidVersion, MutationLogType::PARTITIONED_LOG);
+	ASSERT(!mixed.present());
+	auto dryRun = co_await FileBackupAgent::getRestoreSetForSubmission(
+	    container, latestVersion, {}, OnlyApplyMutationLogs::True, invalidVersion);
+	ASSERT(!dryRun.present());
+	co_await container->deleteContainer();
 }
 
 TEST_CASE("/backup/containers/localdir/incrementalBeginVersion") {
