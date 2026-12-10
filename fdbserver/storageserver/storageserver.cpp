@@ -5094,10 +5094,27 @@ Future<Void> auditRestoreQ(StorageServer* data, AuditStorageRequest req) {
 	req.reply.send(res);
 }
 
+static Version rangeDigestReadVersion(Version minimumVersion, Version localVersion) {
+	return std::max(minimumVersion, localVersion);
+}
+
+TEST_CASE("/fdbserver/storageserver/rangeDigestReadVersion") {
+	const Version minimum = 100;
+	// A lagging replica must wait, even when its own current version is readable.
+	const Version requested = rangeDigestReadVersion(minimum, 90);
+	ASSERT_EQ(requested, minimum);
+	ASSERT(!tryGetReadyReadVersion(90, 80, invalidVersion, requested).present());
+	ASSERT(tryGetReadyReadVersion(100, 90, invalidVersion, requested) == Optional<Version>(minimum));
+	// A later batch can advance after the original version leaves the MVCC window.
+	const Version later = rangeDigestReadVersion(minimum, 120);
+	ASSERT(tryGetReadyReadVersion(120, 115, invalidVersion, later) == Optional<Version>(120));
+	return Void();
+}
+
 // RangeDigest audit: fold every key-value the storage server locally owns in req.range into an
 // additive content digest (see RangeDigest.h). No data leaves the server; only the 32-byte digest
 // plus kv/byte counts are persisted per range. DD combines the per-range digests into a cluster
-// root. Assumes a quiescent cluster (each batch reads the server's current version).
+// root. The cluster must remain quiescent since batches can read at different versions.
 Future<Void> auditRangeDigestQ(StorageServer* data, AuditStorageRequest req) {
 	ASSERT(req.getType() == AuditType::RangeDigest);
 	co_await data->serveAuditStorageParallelismLock.take(TaskPriority::DefaultYield);
@@ -5122,6 +5139,7 @@ Future<Void> auditRangeDigestQ(StorageServer* data, AuditStorageRequest req) {
 	RangeDigest digest; // additive accumulator over the whole of req.range
 	int64_t kvCount = 0;
 	int64_t byteCount = 0;
+	Version minimumReadVersion = invalidVersion;
 	Version version{ 0 };
 	KeyRange rangeToRead = req.range;
 	Key rangeToReadBegin = req.range.begin;
@@ -5164,8 +5182,14 @@ Future<Void> auditRangeDigestQ(StorageServer* data, AuditStorageRequest req) {
 					rangeToRead = KeyRangeRef(rangeToReadBegin, req.range.end);
 					ASSERT(!rangeToRead.empty());
 
-					// Quiescent-cluster assumption: read this server's current version each batch.
-					version = data->version.get();
+					// Even after writes and shard movement stop, this replica may still be catching up.
+					// Obtain a floor once per task and let later batches advance with the local MVCC window.
+					if (minimumReadVersion == invalidVersion) {
+						Transaction tr(data->cx);
+						tr.setOption(FDBTransactionOptions::READ_LOCK_AWARE);
+						minimumReadVersion = co_await tr.getReadVersion();
+					}
+					version = rangeDigestReadVersion(minimumReadVersion, data->version.get());
 
 					GetKeyValuesRequest localReq;
 					localReq.begin = firstGreaterOrEqual(rangeToRead.begin);
@@ -5252,6 +5276,7 @@ Future<Void> auditRangeDigestQ(StorageServer* data, AuditStorageRequest req) {
 			TraceEvent(SevInfo, "SSAuditRangeDigestComplete", data->thisServerID)
 			    .detail("AuditID", req.id)
 			    .detail("AuditRange", req.range)
+			    .detail("MinimumReadVersion", minimumReadVersion)
 			    .detail("Complete", complete)
 			    .detail("KVCount", kvCount)
 			    .detail("Bytes", byteCount)
