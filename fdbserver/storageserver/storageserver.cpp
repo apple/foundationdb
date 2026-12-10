@@ -11029,9 +11029,14 @@ Future<Void> update(StorageServer* data, bool* pReceivedUpdate) {
 				// empty cursor, a new database, or tlogs restored from a version that didn't persist it
 				if (cursor->getMinKnownCommittedVersion() == 0 && cursor->hasMessage() &&
 				    data->oldestVersion.get() > 0) {
-					bool const expected = !g_network->isSimulated() || fdbSimulationPolicyState().restarted;
+					// A newly recruited remote tlog also reports 0 while it catches up from the log routers
+					bool const primary =
+					    data->primaryLocality == tagLocalitySpecial || data->tag.locality == data->primaryLocality;
+					bool const expected = !g_network->isSimulated() || fdbSimulationPolicyState().restarted || !primary;
+					CODE_PROBE(!primary, "Remote SS saw a zero minKnownCommittedVersion");
 					TraceEvent(expected ? SevWarnAlways : SevError, "ZeroMinKnownCommittedVersion", data->thisServerID)
 					    .suppressFor(10.0)
+					    .detail("Primary", primary)
 					    .detail("KnownCommittedVersion", data->knownCommittedVersion.get())
 					    .detail("DurableVersion", data->durableVersion.get())
 					    .detail("Version", data->version.get())
