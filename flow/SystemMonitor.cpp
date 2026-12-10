@@ -493,7 +493,6 @@ SystemStatistics customSystemMonitor(std::string const& eventName, StatisticsSta
 		}
 	}
 
-
 	return currentStats;
 }
 
