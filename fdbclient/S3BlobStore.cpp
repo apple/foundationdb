@@ -1946,9 +1946,52 @@ TEST_CASE("/backup/s3/sse/emptyValueRejected") {
 	return Void();
 }
 
+TEST_CASE("/backup/s3/overwriteViaDelete/offByDefault") {
+	ASSERT_EQ(openTestEndpoint("")->knobs.overwrite_via_delete, 0);
+	return Void();
+}
+
+TEST_CASE("/backup/s3/overwriteViaDelete/setByURL") {
+	ASSERT_EQ(openTestEndpoint("&overwrite_via_delete=1")->knobs.overwrite_via_delete, 1);
+	return Void();
+}
+
+TEST_CASE("/backup/s3/overwriteViaDelete/setByShortName") {
+	ASSERT_EQ(openTestEndpoint("&ovd=1")->knobs.overwrite_via_delete, 1);
+	return Void();
+}
+
+TEST_CASE("/backup/s3/overwriteViaDelete/keptInResourceURL") {
+	std::string url =
+	    openTestEndpoint("&overwrite_via_delete=1")->getResourceURL("resource_name", "bucket=bucket_name");
+	ASSERT(url.find("ovd=1") != std::string::npos);
+	return Void();
+}
+
 TEST_CASE("/backup/s3/proxy/defaultsToPassedProxy") {
 	Reference<S3BlobStoreEndpoint> s3 = openTestEndpoint("", std::string("agent-proxy.example.com:3128"));
 	ASSERT_EQ(s3->proxyHost.orDefault(""), std::string("agent-proxy.example.com"));
+	return Void();
+}
+
+TEST_CASE("/backup/s3/roundRobinConnect/defaultsOff") {
+	Reference<S3BlobStoreEndpoint> s3 = openTestEndpoint("");
+	ASSERT_EQ(s3->knobs.round_robin_connect, 0);
+	// A default value is not written back into the resource URL.
+	ASSERT(s3->knobs.getURLParameters().find("rrc") == std::string::npos);
+	return Void();
+}
+
+TEST_CASE("/backup/s3/roundRobinConnect/urlParameter") {
+	Reference<S3BlobStoreEndpoint> s3 = openTestEndpoint("&rrc=1");
+	ASSERT_EQ(s3->knobs.round_robin_connect, 1);
+	ASSERT(s3->knobs.getURLParameters().find("rrc=1") != std::string::npos);
+
+	// The long name is accepted too, and the setting survives a round trip through the resource URL.
+	s3 = openTestEndpoint("&round_robin_connect=1");
+	ASSERT_EQ(s3->knobs.round_robin_connect, 1);
+	std::string url = s3->getResourceURL("resource_name", "bucket=bucket_name");
+	ASSERT(url.find("rrc=1") != std::string::npos);
 	return Void();
 }
 
