@@ -78,7 +78,8 @@ testTitle = 'ShardEncodeConfigRollbackVerify'
     # rewrite with traffic, DD restarts, and TLog recovery.
     [[test.workload]]
     testName = 'Cycle'
-    transactionsPerSecond = 5000.0
+    # Bound simulation cost while keeping traffic through the full recovery window.
+    transactionsPerSecond = 1500.0
     nodeCount = 60000
     testDuration = 30.0
 
