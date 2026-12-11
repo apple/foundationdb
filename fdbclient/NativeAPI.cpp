@@ -7013,15 +7013,124 @@ void enableClientInfoLogging() {
 Future<Void> snapCreate(Database cx, Standalone<StringRef> snapCmd, UID snapUID) {
 	TraceEvent("SnapCreateEnter").detail("SnapCmd", snapCmd).detail("UID", snapUID);
 	try {
-		co_await commitProxyLoadBalance(cx,
-		                                makeReqBuilder<ProxySnapRequest>(snapCmd, snapUID, snapUID),
-		                                &CommitProxyInterface::proxySnapReq,
-		                                AtMostOnce::True);
+		auto proxiesChanged = cx->onProxiesChanged();
+		auto proxies = cx->getCommitProxies(UseProvisionalProxies::False);
+		while (!proxies || proxiesChanged.isReady()) {
+			co_await proxiesChanged;
+			proxiesChanged = cx->onProxiesChanged();
+			proxies = cx->getCommitProxies(UseProvisionalProxies::False);
+		}
+
+		// Once dispatched, cancelling the wait cannot prevent delivery. Resending the same UID could reuse
+		// snapshot files from an earlier attempt after the data distributor has released its log pop protection.
+		auto commitProxies = cx->clientInfo->get().commitProxies;
+		ProxySnapRequest request(snapCmd, snapUID, snapUID);
+		// A locally delivered request can outlive this wait without passing through serialization.
+		request.arena = snapCmd.arena();
+		auto reply =
+		    basicLoadBalance(proxies, &CommitProxyInterface::proxySnapReq, request, cx->taskID, AtMostOnce::True);
+		while ((co_await race(reply, proxiesChanged)).index() != 0) {
+			if (cx->clientInfo->get().commitProxies != commitProxies) {
+				reply.cancel();
+				throw request_maybe_delivered();
+			}
+			// A GRV-only change leaves the original request in flight.
+			proxiesChanged = cx->onProxiesChanged();
+		}
 		TraceEvent("SnapCreateExit").detail("SnapCmd", snapCmd).detail("UID", snapUID);
 	} catch (Error& e) {
 		TraceEvent("SnapCreateError").error(e).detail("SnapCmd", snapCmd.toString()).detail("UID", snapUID);
 		throw;
 	}
+}
+
+static CommitProxyInterface makeSnapshotTestProxy() {
+	CommitProxyInterface proxy;
+	proxy.provisional = false;
+	proxy.initEndpoints();
+	IFailureMonitor::failureMonitor().setStatus(proxy.address(), FailureStatus(false));
+	return proxy;
+}
+
+TEST_CASE("/fdbclient/NativeAPI/snapCreate/proxyChangeWhilePending") {
+	auto first = makeSnapshotTestProxy();
+	auto replacement = makeSnapshotTestProxy();
+	auto clientInfo = makeReference<AsyncVar<ClientDBInfo>>(ClientDBInfo());
+	Database db =
+	    DatabaseContext::create(clientInfo, Future<Void>(Never()), LocalityData(), EnableLocalityLoadBalance::False);
+
+	UID snapUID(1, 1);
+	Standalone<StringRef> command = "snapshot"_sr;
+	auto snapshot = errorOr(snapCreate(db, command, snapUID));
+	ASSERT(!snapshot.isReady());
+	ClientDBInfo info;
+	info.id = UID(2, 1);
+	info.commitProxies = { first };
+	clientInfo->set(info);
+	// Keep the first reply outstanding. Cancelling the client wait cannot undo this delivery.
+	auto original = co_await timeoutError(waitAndForward(first.proxySnapReq.getFuture()), 5.0);
+	ASSERT(original.snapUID == snapUID);
+	auto duplicate = waitAndForward(replacement.proxySnapReq.getFuture());
+	info.id = UID(2, 2);
+	info.commitProxies = { replacement };
+	clientInfo->set(info);
+
+	co_await timeoutError(race(snapshot, duplicate), 5.0);
+	if (duplicate.isReady()) {
+		ASSERT(duplicate.get().snapUID == snapUID);
+	}
+	ASSERT(!duplicate.isReady());
+	ASSERT(snapshot.get().isError());
+	ASSERT_EQ(snapshot.get().getError().code(), error_code_request_maybe_delivered);
+	ASSERT(original.arena.sameArena(command.arena()));
+	command = Standalone<StringRef>();
+	ASSERT(original.snapPayload == "snapshot"_sr);
+	co_return;
+}
+
+TEST_CASE("/fdbclient/NativeAPI/snapCreate/grvChangeWhilePending") {
+	auto proxy = makeSnapshotTestProxy();
+	ClientDBInfo info;
+	info.id = UID(2, 1);
+	info.commitProxies = { proxy };
+	auto clientInfo = makeReference<AsyncVar<ClientDBInfo>>(info);
+	Database db =
+	    DatabaseContext::create(clientInfo, Future<Void>(Never()), LocalityData(), EnableLocalityLoadBalance::False);
+	auto snapshot = snapCreate(db, "snapshot"_sr, UID(1, 1));
+	auto original = co_await timeoutError(waitAndForward(proxy.proxySnapReq.getFuture()), 5.0);
+	GrvProxyInterface grv;
+	grv.provisional = false;
+	grv.initEndpoints();
+	info.id = UID(2, 2);
+	info.grvProxies = { grv };
+	clientInfo->set(info);
+	original.reply.send(Void());
+	ASSERT(!proxy.proxySnapReq.getFuture().isReady());
+	co_await timeoutError(snapshot, 5.0);
+	co_return;
+}
+
+TEST_CASE("/fdbclient/NativeAPI/snapCreate/readyReplyWins") {
+	auto first = makeSnapshotTestProxy();
+	auto replacement = makeSnapshotTestProxy();
+	ClientDBInfo info;
+	info.id = UID(2, 1);
+	info.commitProxies = { first };
+	auto clientInfo = makeReference<AsyncVar<ClientDBInfo>>(info);
+	Database db =
+	    DatabaseContext::create(clientInfo, Future<Void>(Never()), LocalityData(), EnableLocalityLoadBalance::False);
+	info.id = UID(2, 2);
+	info.commitProxies = { replacement };
+	// Complete the request and rotate proxies during synchronous local delivery, before the client can race them.
+	auto serve = map(waitAndForward(first.proxySnapReq.getFuture()), [clientInfo, info](ProxySnapRequest request) {
+		request.reply.send(Void());
+		clientInfo->set(info);
+		return Void();
+	});
+	co_await timeoutError(snapCreate(db, "snapshot"_sr, UID(1, 1)), 5.0);
+	co_await serve;
+	ASSERT(!replacement.proxySnapReq.getFuture().isReady());
+	co_return;
 }
 
 template <class T>
