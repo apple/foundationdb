@@ -50,6 +50,7 @@
 #include "fmt/format.h"
 
 #include <boost/intrusive/list.hpp>
+#include <array>
 #include <cinttypes>
 #include <functional>
 #include <limits>
@@ -312,6 +313,8 @@ public:
 		bool usesExtents;
 		PhysicalPageID prevExtentEndPageID;
 		bool tailPageNewExtent; // Tail page points to the start of a new extent
+
+		bool operator==(QueueState const& rhs) const = default;
 
 		std::string toString() const {
 			return format("{queueID: %u head: %s:%d  tail: %s  numPages: %" PRId64 "  numEntries: %" PRId64
@@ -2172,19 +2175,14 @@ public:
 		header.extentSize = size;
 	}
 
-	void updateHeaderPage() {
-		Value serializedHeader = ObjectWriter::toValue(header, Unversioned());
-		ASSERT(serializedHeader.size() <= headerPage->dataSize());
-		serializedHeader.copyTo(headerPage->mutateData());
-
-		// Set remaining header bytes to \xff
-		memset(
-		    headerPage->mutateData() + serializedHeader.size(), 0xff, headerPage->dataSize() - serializedHeader.size());
-	}
-
-	void updateLastCommittedHeader() {
-		lastCommittedHeaderPage = headerPage->clone();
-		lastCommittedHeader = header;
+	// Errors that can be caused by a corrupted or torn write to a header page, so recovery can continue with the other
+	// header page. Notably, page_header_wrong_page_id is not included in this list because it means the header checksum
+	// passed but this page data is not meant to be at this location, which is a very serious error so recovery should
+	// not continue.
+	static bool isResumableHeaderError(Error const& e) {
+		return e.code() == error_code_page_header_version_not_supported ||
+		       e.code() == error_code_page_encoding_not_supported || e.code() == error_code_page_decoding_failed ||
+		       e.code() == error_code_page_header_checksum_failed;
 	}
 
 	static Future<Void> recover(DWALPager* self) {
@@ -2227,62 +2225,114 @@ public:
 				throw storage_engine_not_initialized();
 			}
 
-			bool recoveredBackupHeader = false;
+			// Read both header pages to decide which commit to recover, see commitHeaders()
+			Future<HeaderReadResult> primaryHeader = self->readHeaderPage(primaryHeaderPageID);
+			Future<HeaderReadResult> backupHeader = self->readHeaderPage(backupHeaderPageID);
+			co_await (ready(primaryHeader) && ready(backupHeader));
 
-			// Try to read primary header
-			try {
-				self->headerPage = co_await self->readHeaderPage(primaryHeaderPageID);
-			} catch (Error& e) {
-				debug_printf("DWALPager(%s) Primary header read failed with %s\n", self->filename.c_str(), e.what());
+			// In simulation, injected corruption at any particular file location is fairly rare so we force errors
+			// to be detected on the header pages.
+			if (g_network->isSimulated()) {
+				static std::array<Error, 2> const corruptions = { page_header_checksum_failed(),
+					                                              page_decoding_failed() };
 
-				// Errors that can be caused by a corrupted and unsync'd write to the header page can be ignored and the
-				// committed, sync'd backup header will be tried. Notably, page_header_wrong_page_id is not included in
-				// this list because it means the header checksum passed but this page data is not meant to be at this
-				// location, which is a very serious error so recovery should not continue.
-				bool tryBackupHeader =
-				    (e.code() == error_code_page_header_version_not_supported ||
-				     e.code() == error_code_page_encoding_not_supported ||
-				     e.code() == error_code_page_decoding_failed || e.code() == error_code_page_header_checksum_failed);
+				// Restarted tests cannot inject a primary header error. Older versions of Redwood may have left the
+				// primary in a bad state from injected bit rot, and recovering from the backup then could lose an
+				// acknowledged commit.
+				if (!primaryHeader.isError() && !fdbSimulationPolicyState().restarted && buggify()) {
+					Version const commitVersion = primaryHeader.get().header.committedVersion;
+					primaryHeader = deterministicRandom()->randomChoice(corruptions).asInjectedFault();
+					TraceEvent("RedwoodInjectedPrimaryHeaderError")
+					    .error(primaryHeader.getError())
+					    .detail("Filename", self->filename)
+					    .detail("PrimaryHeaderVersion", commitVersion);
+				}
 
+				// If both headers are valid now, force an error on the backup to test recovery of a partially committed
+				// state.
+				if (!primaryHeader.isError() && !backupHeader.isError() && buggify()) {
+					Version const commitVersion = backupHeader.get().header.committedVersion;
+					backupHeader = deterministicRandom()->randomChoice(corruptions).asInjectedFault();
+					TraceEvent("RedwoodInjectedBackupHeaderError")
+					    .error(backupHeader.getError())
+					    .detail("Filename", self->filename)
+					    .detail("BackupHeaderVersion", commitVersion);
+				}
+			}
+
+			bool const validPrimary = !primaryHeader.isError();
+			bool const validBackup = !backupHeader.isError();
+
+			if (!validPrimary) {
+				bool const resumable = isResumableHeaderError(primaryHeader.getError());
 				TraceEvent(SevWarn, "RedwoodRecoveryErrorPrimaryHeaderFailed")
-				    .errorUnsuppressed(e)
+				    .errorUnsuppressed(primaryHeader.getError())
 				    .detail("Filename", self->filename)
 				    .detail("PageID", primaryHeaderPageID)
-				    .detail("TryingBackupHeader", tryBackupHeader);
-
-				// Don't throw if trying backup header below
-				if (!tryBackupHeader) {
-					throw;
+				    .detail("Continuing", resumable);
+				if (!resumable) {
+					throw primaryHeader.getError();
 				}
 			}
 
-			// If primary header wasn't valid, try backup header
-			if (!self->headerPage.isValid()) {
-				// Try to read backup header
-				try {
-					self->headerPage = co_await self->readHeaderPage(backupHeaderPageID);
-					recoveredBackupHeader = true;
-				} catch (Error& e) {
-					debug_printf("DWALPager(%s) Backup header read failed with %s\n", self->filename.c_str(), e.what());
-					TraceEvent(SevWarn, "RedwoodRecoveryErrorBackupHeaderFailed")
-					    .error(e)
-					    .detail("Filename", self->filename)
-					    .detail("PageID", backupHeaderPageID);
+			if (!validBackup) {
+				Error e = backupHeader.getError();
+				bool const resumable = isResumableHeaderError(e);
+				TraceEvent(SevWarn, "RedwoodRecoveryErrorBackupHeaderFailed")
+				    .errorUnsuppressed(e)
+				    .detail("Filename", self->filename)
+				    .detail("PageID", backupHeaderPageID)
+				    .detail("Continuing", resumable);
 
-					// If this is a restarted sim test, assume this situation was created by the first phase being
-					// killed during initialization so the second phase found the file on disk but it is not
-					// recoverable.
-					if (g_network->isSimulated() && fdbSimulationPolicyState().restarted) {
-						throw e.asInjectedFault();
+				// If this is a restarted sim test, assume a failure here was created by the first phase being killed
+				// during initialization so the second phase found the file on disk but it is not recoverable.
+				if (g_network->isSimulated() && fdbSimulationPolicyState().restarted) {
+					e = e.asInjectedFault();
+				}
+				if (!resumable) {
+					throw e;
+				}
+			}
+
+			// Neither header is valid, so there is no header state to recover from even if both errors are resumable
+			if (!validPrimary && !validBackup) {
+				TraceEvent(SevWarn, "RedwoodRecoveryErrorNoValidHeader")
+				    .errorUnsuppressed(primaryHeader.getError())
+				    .detail("Filename", self->filename);
+				CODE_PROBE(true, "Redwood recovery found no usable headers");
+				throw primaryHeader.getError();
+			}
+
+			// Whether recovery has to write the header to the primary and/or backup page to complete a commit
+			bool updatePrimary = false;
+			bool updateBackup = false;
+
+			if (validPrimary) {
+				self->headerPage = primaryHeader.get().page;
+				self->header = primaryHeader.get().header;
+
+				// The commit was interrupted after the primary header sync, so finish it. Files from before the backup
+				// header held the latest commit too always take this path once.
+				updateBackup = !validBackup || backupHeader.get().header != self->header;
+				if (updateBackup) {
+					TraceEvent e(SevWarn, "RedwoodRecoveryFoundInterruptedCommit");
+					e.detail("Filename", self->filename);
+					e.detail("PrimaryHeaderVersion", self->header.committedVersion);
+					if (validBackup) {
+						e.detail("BackupHeaderVersion", backupHeader.get().header.committedVersion);
 					}
-
-					throw;
 				}
+				CODE_PROBE(updateBackup, "Redwood recovery completing an interrupted commit");
+			} else {
+				// The backup header is the last acknowledged commit, see commitHeaders()
+				self->headerPage = backupHeader.get().page;
+				self->header = backupHeader.get().header;
+				updatePrimary = true;
+				TraceEvent(SevWarn, "RedwoodRecoveryUsingBackupHeader")
+				    .detail("Filename", self->filename)
+				    .detail("BackupHeaderVersion", self->header.committedVersion);
+				CODE_PROBE(true, "Redwood recovery from backup header");
 			}
-
-			// Get header from the header page data
-			self->header =
-			    ObjectReader::fromStringRef<PagerCommitHeader>(self->headerPage->dataAsStringRef(), Unversioned());
 
 			if (self->header.formatVersion != PagerCommitHeader::FORMAT_VERSION) {
 				Error e = unsupported_format_version();
@@ -2370,23 +2420,9 @@ public:
 			debug_printf("DWALPager(%s) recovery complete. destroy extent cache\n", self->filename.c_str());
 			co_await self->extentCache.clear();
 
-			// If the header was recovered from the backup at Page 1 then write and sync it to Page 0 before continuing.
-			// If this fails, the backup header is still in tact for the next recovery attempt.
-			if (recoveredBackupHeader) {
-				// Write the header to page 0
-				co_await self->writeHeaderPage(primaryHeaderPageID, self->headerPage);
-
-				// Wait for all outstanding writes to complete
-				co_await waitForAll(self->operations);
-				self->operations.clear();
-				// Sync header
-				co_await self->pageFile->sync();
-				debug_printf("DWALPager(%s) Header recovery complete.\n", self->filename.c_str());
-			}
-
-			// Update the last committed header with the one that was recovered (which is the last known committed
-			// header)
-			self->updateLastCommittedHeader();
+			// Complete the recovered commit on disk before continuing, if this fails the header pages are unchanged
+			// for the next recovery attempt
+			co_await commitHeaders(self, updatePrimary, updateBackup);
 			self->addSnapshot(self->header.committedVersion, self->header.userCommitRecord);
 
 			// Reset the remapQueue head reader for normal reads
@@ -2438,12 +2474,9 @@ public:
 			self->header.extentUsedList = self->extentUsedList.getState();
 			self->header.remapQueue = self->remapQueue.getState();
 
-			// Serialize header to header page
-			self->updateHeaderPage();
-
-			// There is no previously committed header, but the current header state is sufficient to use as the backup
-			// header for the next commit, which if recovered would result in a valid empty pager at version 0.
-			self->updateLastCommittedHeader();
+			// There is no previously committed header, but the current header state is sufficient for the last
+			// committed header's uses until the first commit.
+			self->lastCommittedHeader = self->header;
 			self->addSnapshot(initialVersion, KeyRef());
 
 			self->remapCleanupFuture = Void();
@@ -3024,11 +3057,6 @@ public:
 		}
 
 		co_return page;
-	}
-
-	Future<Reference<ArenaPage>> readHeaderPage(PhysicalPageID pageID) {
-		debug_printf("DWALPager(%s) readHeaderPage %s\n", filename.c_str(), toString(pageID).c_str());
-		return readPhysicalPage(this, pageID, ioMaxPriority, true, PagerEventReasons::MetaData);
 	}
 
 	// Reads the most recent version of pageID, either previously committed or written using updatePage()
@@ -3648,10 +3676,6 @@ public:
 	static Future<Void> commit_impl(DWALPager* self, Version v, Value commitRecord) {
 		debug_printf("DWALPager(%s) commit begin %s\n", self->filename.c_str(), ::toString(v).c_str());
 
-		// Write the old commit header to the backup header so we can recover to it if the new commit
-		// header is corrupted on update.
-		self->writeHeaderPage(backupHeaderPageID, self->lastCommittedHeaderPage);
-
 		// Trigger the remap eraser to stop and then wait for it.
 		self->remapCleanupStop = true;
 		co_await self->remapCleanupFuture;
@@ -3672,9 +3696,10 @@ public:
 		debug_printf("DWALPager(%s) Syncing\n", self->filename.c_str());
 
 		// The pageFile is created with OPEN_ATOMIC_WRITE_AND_CREATE so that the new file is only seen in directory
-		// listings after the first call to sync().  A normal commit involves two sync() calls:
-		//   Sync 1 flushes all updates to new pages and a backup copy of the old header page
+		// listings after the first call to sync().  A normal commit involves three sync() calls:
+		//   Sync 1 flushes all updates to new pages
 		//   Sync 2 flushes an update to the primary header page to reference the new data
+		//   Sync 3 flushes the same update to the backup header page
 		// For a newly created file, we do not want the file to be seen on the filesystem until after the first Sync 2,
 		// so skip Sync 1 for uninitialized files.
 		if (!self->memoryOnly && self->fileInitialized) {
@@ -3684,31 +3709,8 @@ public:
 			             self->header.committedVersion);
 		}
 
-		// Update new commit header to the primary header page
 		self->header.userCommitRecord = commitRecord;
-		self->updateHeaderPage();
-
-		// Update primary header page on disk
-		co_await self->writeHeaderPage(primaryHeaderPageID, self->headerPage);
-
-		// Update the primary header page and sync again to make the new commit durable.  If this fails on a new file
-		// the file will not exist, if it fails on an existing file the file will recover to the previous commit.
-		if (!self->memoryOnly) {
-			co_await self->pageFile->sync();
-			debug_printf("DWALPager(%s) commit version %" PRId64 " sync 2\n",
-			             self->filename.c_str(),
-			             self->header.committedVersion);
-
-			// File is now initialized if it wasn't already.  It will now be seen in directory listings and is
-			// recoverable to the first commit.
-			if (!self->fileInitialized) {
-				self->fileInitialized = true;
-				debug_printf("DWALPager(%s) Atomic file creation complete.\n", self->filename.c_str());
-			}
-		}
-
-		// Update the last committed header for use in the next commit.
-		self->updateLastCommittedHeader();
+		co_await commitHeaders(self, true, true);
 		self->addSnapshot(v, self->header.userCommitRecord);
 
 		// Try to expire snapshots up to the oldest version, in case some were being kept around due to being in use,
@@ -3920,6 +3922,8 @@ private:
 		FIFOQueue<DelayedFreePage>::QueueState delayedFreeList;
 		FIFOQueue<RemappedPage>::QueueState remapQueue;
 
+		bool operator==(PagerCommitHeader const& rhs) const = default;
+
 		template <class Ar>
 		void serialize(Ar& ar) {
 			serializer(ar,
@@ -3938,6 +3942,75 @@ private:
 			           remapQueue);
 		}
 	};
+
+	struct HeaderReadResult {
+		Reference<ArenaPage> page;
+		PagerCommitHeader header;
+	};
+
+	Future<HeaderReadResult> readHeaderPage(PhysicalPageID pageID) {
+		debug_printf("DWALPager(%s) readHeaderPage %s\n", filename.c_str(), toString(pageID).c_str());
+		Reference<ArenaPage> page =
+		    co_await readPhysicalPage(this, pageID, ioMaxPriority, true, PagerEventReasons::MetaData);
+		co_return HeaderReadResult{
+			page, ObjectReader::fromStringRef<PagerCommitHeader>(page->dataAsStringRef(), Unversioned())
+		};
+	}
+
+	// The committed state of the pager is the PagerCommitHeader, which is stored on both the primary (page 0) and the
+	// backup (page 1) header pages so that corruption of either one alone does not lose the pager. A commit syncs all
+	// new pages, then writes and syncs the new header to the primary page, then to the backup page, and is only
+	// acknowledged after both, so the backup never holds an older commit than the last acknowledged one.
+	//
+	// Recovery reads both pages:
+	//   - Both invalid: the pager can't be recovered.
+	//   - Primary valid: recover the primary, and if the backup is invalid or differs then the commit was interrupted
+	//     after the primary sync, so finish it by writing the backup. If the primary was not updated by a lost write
+	//     then the backup could be newer, but it can't be known to agree with the rest of the file so it is not used.
+	//   - Only the backup valid: recover the backup and write it to the primary. The primary was either torn by an
+	//     interrupted commit, which was never acknowledged, or corrupted after both syncs, so the backup is the same
+	//     commit.
+	static Future<Void> commitHeaders(DWALPager* self, bool updatePrimary, bool updateBackup) {
+		if (updatePrimary || updateBackup) {
+			Value serializedHeader = ObjectWriter::toValue(self->header, Unversioned());
+			ASSERT_LE(serializedHeader.size(), self->headerPage->dataSize());
+			serializedHeader.copyTo(self->headerPage->mutateData());
+			// Set remaining header bytes to \xff
+			memset(self->headerPage->mutateData() + serializedHeader.size(),
+			       0xff,
+			       self->headerPage->dataSize() - serializedHeader.size());
+		}
+
+		if (updatePrimary) {
+			co_await self->writeHeaderPage(primaryHeaderPageID, self->headerPage);
+			if (!self->memoryOnly) {
+				co_await self->pageFile->sync();
+				debug_printf("DWALPager(%s) commit version %" PRId64 " sync 2\n",
+				             self->filename.c_str(),
+				             self->header.committedVersion);
+
+				// File is now initialized if it wasn't already.  It will now be seen in directory listings and is
+				// recoverable to the first commit.
+				if (!self->fileInitialized) {
+					self->fileInitialized = true;
+					debug_printf("DWALPager(%s) Atomic file creation complete.\n", self->filename.c_str());
+				}
+			}
+		}
+
+		if (updateBackup) {
+			// Cloned because writing a page stamps its page ID into it
+			co_await self->writeHeaderPage(backupHeaderPageID, self->headerPage->clone());
+			if (!self->memoryOnly) {
+				co_await self->pageFile->sync();
+				debug_printf("DWALPager(%s) commit version %" PRId64 " sync 3\n",
+				             self->filename.c_str(),
+				             self->header.committedVersion);
+			}
+		}
+
+		self->lastCommittedHeader = self->header;
+	}
 
 	static Future<Void> clearRemapQueue_impl(DWALPager* self) {
 		// Wait for outstanding commit.
@@ -3986,8 +4059,6 @@ private:
 	// The header will be written to / read from disk as a smallestPhysicalBlock sized chunk.
 	Reference<ArenaPage> headerPage;
 	PagerCommitHeader header;
-
-	Reference<ArenaPage> lastCommittedHeaderPage;
 	PagerCommitHeader lastCommittedHeader;
 
 	// Pages - pages known to be in the file, truncations complete to that size
