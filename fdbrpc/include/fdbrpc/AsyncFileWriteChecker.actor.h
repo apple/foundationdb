@@ -76,9 +76,10 @@ public:
 	Future<Void> truncate(int64_t size) override {
 		auto self = Reference<AsyncFileWriteChecker>::addRef(this);
 		return map(m_f->truncate(size), [self, size](Void r) {
+			// pages start at 1, so maxFullPage is the last full page still in the file; remove only the pages after it
 			int maxFullPage = size / checksumHistoryPageSize;
 			int oldSize = self->lru.size();
-			self->lru.truncate(maxFullPage);
+			self->lru.truncate(maxFullPage + 1);
 			checksumHistoryBudget.get() += oldSize - self->lru.size();
 			return r;
 		});
@@ -135,11 +136,12 @@ public:
 
 		void truncate(uint32_t page) {
 			auto it = keyToStep.lower_bound(page);
-			// iterate through keyToStep, to find corresponding entries in stepToKey
+			// iterate through keyToStep, and remove each page from all three maps
 			while (it != keyToStep.end()) {
 				uint64_t step = it->second;
 				auto next = it;
 				next++;
+				pageContents.erase(it->first);
 				keyToStep.erase(it);
 				stepToKey.erase(step);
 				it = next;
@@ -193,9 +195,12 @@ public:
 		if (!checksumHistoryBudget.present()) {
 			checksumHistoryBudget = FLOW_KNOBS->PAGE_WRITE_CHECKSUM_HISTORY;
 		}
-		pageBuffer = (void*)new char[checksumHistoryPageSize];
+		// unbuffered files (kernel AIO) need the read buffer aligned to 4 KB
+		pageBuffer = allocateFast4kAligned(checksumHistoryPageSize);
 		totalCheckedSucceed = 0;
 		totalCheckedFail = 0;
+		// nothing has been synced yet, so no page can be checked until the first sync
+		syncedTime = 0;
 		lru = LRU(m_f->getFilename());
 		checksumWorker = AsyncFileWriteChecker::sweep(this);
 		checksumLogger = runChecksumLogger(this);
@@ -203,7 +208,17 @@ public:
 
 	~AsyncFileWriteChecker() override {
 		checksumHistoryBudget.get() += lru.size();
-		delete[] reinterpret_cast<char*>(pageBuffer);
+		freeFast4kAligned(checksumHistoryPageSize, pageBuffer);
+	}
+
+	// for tests
+	uint64_t getTotalCheckedFail() const { return totalCheckedFail; }
+	uint64_t getTotalCheckedSucceed() const { return totalCheckedSucceed; }
+	// for tests: unit tests run with PAGE_WRITE_CHECKSUM_HISTORY = 0, so make room to track some pages
+	static void ensureChecksumHistoryBudgetForTest(int pages) {
+		if (!checksumHistoryBudget.present() || checksumHistoryBudget.get() < pages) {
+			checksumHistoryBudget = pages;
+		}
 	}
 
 private:
@@ -225,15 +240,27 @@ private:
 		loop {
 			// for each page, read and do checksum
 			// scan from the least recently used, thus it is safe to quit if data has not been synced
+			// pick the page again on every loop, so pages written while we waited are found
 			state uint32_t page = self->lru.leastRecentlyUsedPage();
-			while (self->writing.find(page) != self->writing.end() || page == 0) {
-				// avoid concurrent ops
+			if (page == 0 || self->writing.find(page) != self->writing.end()) {
+				// no page to check, or the page is being written (avoid concurrent ops)
 				wait(delay(FLOW_KNOBS->ASYNC_FILE_WRITE_CHEKCER_CHECKING_DELAY));
 				continue;
 			}
-			int64_t offset = page * checksumHistoryPageSize;
+			// page numbers start at 1, so page p starts at byte (p - 1) * page size
+			int64_t offset = (int64_t)(page - 1) * checksumHistoryPageSize;
 			// perform a read to verify checksum, it will remove the entry upon success
-			wait(success(self->read(self->pageBuffer, checksumHistoryPageSize, offset)));
+			int bytesRead = wait(self->read(self->pageBuffer, checksumHistoryPageSize, offset));
+			if (bytesRead < checksumHistoryPageSize) {
+				// the page is not fully in the file, so it can't be checked; stop tracking it
+				if (self->lru.exist(page)) {
+					self->lru.remove(page);
+					checksumHistoryBudget.get() += 1;
+				}
+			} else if (self->lru.leastRecentlyUsedPage() == page) {
+				// the page was not removed because it has not been synced yet; wait before checking again
+				wait(delay(FLOW_KNOBS->ASYNC_FILE_WRITE_CHEKCER_CHECKING_DELAY));
+			}
 		}
 	}
 
@@ -252,11 +279,17 @@ private:
 	}
 
 	// return true if there are still remaining valid synced pages to check, otherwise false
-	// this method removes the page entry from checksum history upon a successful check
+	// this method removes the page entry from checksum history once the page is checked
 	bool verifyChecksum(uint32_t page, uint32_t checksum, uint8_t* start) {
 		if (!lru.exist(page)) {
 			// it has already been verified succesfully and removed by checksumWorker
 			return true;
+		}
+		// A write to this page is still in flight, so the data just read may be older than the saved checksum
+		// (for example, the sweep's read started just before the write). Don't compare now; the page is checked
+		// later, after the write finishes.
+		if (writing.find(page) != writing.end()) {
+			return false;
 		}
 		WriteInfo history = lru.find(page);
 		// only verify checksum for pages have been synced
@@ -274,13 +307,23 @@ private:
 				    .detail("LastWriteTime", history.timestamp / millisecondsPerSecond);
 				totalCheckedFail += 1;
 			} else {
-				checksumHistoryBudget.get() += 1;
-				lru.remove(page);
 				totalCheckedSucceed += 1;
 			}
+			// the page has been checked, so stop tracking it, even when the check failed;
+			// otherwise a failed page stays the oldest one forever and the sweep can't move past it
+			checksumHistoryBudget.get() += 1;
+			lru.remove(page);
 			return true;
 		} else {
 			return false;
+		}
+	}
+
+	// stop tracking a page and give its budget unit back
+	void forgetPage(uint32_t page) {
+		if (lru.exist(page)) {
+			lru.remove(page);
+			checksumHistoryBudget.get() += 1;
 		}
 	}
 
@@ -299,7 +342,22 @@ private:
 			start += (checksumHistoryPageSize - slack);
 		}
 		uint32_t startPage = page;
-		uint32_t pageEnd = (offset + len) / checksumHistoryPageSize; // Last page plus 1
+		uint32_t pageEnd = (offset + len) / checksumHistoryPageSize + 1; // Last page plus 1 (pages start at 1)
+		if (updateChecksum && len > 0) {
+			// If a write changes only part of a page, the checksum saved for that page still describes the old
+			// content. It can't be updated here, because the write doesn't have the rest of the page (that part is
+			// only on disk). Checking the old checksum later would report a lost write that never happened, so stop
+			// tracking the first page when the write starts in the middle of it, and the last page when the write
+			// ends in the middle of it. The page is tracked again the next time a write covers all of it.
+			// For example, SQLite's WAL file has a 32-byte header and 4120-byte frames, which don't line up with
+			// 4 KB pages.
+			if (slack != 0) {
+				forgetPage(offset / checksumHistoryPageSize + 1);
+			}
+			if ((offset + len) % checksumHistoryPageSize != 0) {
+				forgetPage((offset + len - 1) / checksumHistoryPageSize + 1);
+			}
+		}
 		while (page < pageEnd) {
 			uint32_t checksum = crc32c_append(0xab12fd93, start, checksumHistoryPageSize);
 #if VALGRIND
