@@ -1810,8 +1810,10 @@ Future<Void> recurringAsync(
 	}
 }
 
+// Wraps many RPC replies whose callers stop waiting, so cancellation destroys the frame instead of throwing. That also
+// drops `in`.
 template <class T>
-Future<T> brokenPromiseToNever(Future<T> in, ExplicitVoid = {}) {
+Future<T> brokenPromiseToNever(Future<T> in, ExplicitVoid = {}, NoThrowOnCancel = {}) {
 	Error err;
 	try {
 		T t = co_await in;
