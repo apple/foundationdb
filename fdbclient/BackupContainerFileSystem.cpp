@@ -19,6 +19,7 @@
  */
 
 #include "fdbclient/BackupAgent.h"
+#include "fdbclient/BackupTLSConfig.h"
 #include "fdbclient/BackupFileFormat.h"
 #include "fdbclient/BackupContainer.h"
 #include "fdbclient/BulkLoading.h"
@@ -2702,6 +2703,7 @@ TEST_CASE("/backup/containers/localdir/encryptedDescribeWithoutBlockSize") {
 
 TEST_CASE("/backup/containers/url") {
 	if (!g_network->isSimulated()) {
+		BackupTLSConfig{}.setupBlobCredentials();
 		const char* url = getenv("FDB_TEST_BACKUP_URL");
 		ASSERT(url != nullptr);
 		co_await testBackupContainer(url, Optional<std::string>(), Optional<std::string>());
@@ -2710,6 +2712,7 @@ TEST_CASE("/backup/containers/url") {
 
 TEST_CASE("/backup/containers_list") {
 	if (!g_network->isSimulated()) {
+		BackupTLSConfig{}.setupBlobCredentials();
 		const char* url = getenv("FDB_TEST_BACKUP_URL");
 		ASSERT(url != nullptr);
 		printf("Listing %s\n", url);

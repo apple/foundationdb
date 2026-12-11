@@ -140,6 +140,7 @@ public:
 	std::string getPrefix() const;
 
 	std::string getLocation() const final;
+	bool supportsBulkOperations() const final { return m_bstore->supportsBulkOperations(); }
 };
 
 #endif

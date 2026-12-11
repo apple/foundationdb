@@ -164,6 +164,10 @@ public:
 		return taskBucket->run(cx, futureBucket, pollDelay, maxConcurrentTasks);
 	}
 
+	// Check provider support before accessing the backup, including during CLI dry runs.
+	static void checkSnapshotMode(const IBackupContainer& container, SnapshotMode mode);
+	static void checkRestoreMode(const IBackupContainer& container, RestoreMode mode);
+
 	/** RESTORE **/
 
 	enum ERestoreState { UNINITIALIZED = 0, QUEUED = 1, STARTING = 2, RUNNING = 3, COMPLETED = 4, ABORTED = 5 };

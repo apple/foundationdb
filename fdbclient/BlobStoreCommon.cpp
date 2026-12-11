@@ -20,6 +20,7 @@
 
 #include "fdbclient/IBlobStore.h"
 #include "fdbclient/S3BlobStore.h"
+#include "AzureBlobStore.h"
 #include "GCSBlobStore.h"
 #include "fdbclient/Knobs.h"
 #include "flow/Hostname.h"
@@ -356,6 +357,7 @@ Reference<IBlobStoreEndpoint> IBlobStoreEndpoint::fromString(const std::string& 
 		std::string region;
 		std::string gcsProjectId;
 		std::string provider = "s3";
+		bool providerSpecified = false;
 
 		std::string query = t.toString();
 		auto parsedQuery = boost::urls::parse_query(query);
@@ -404,6 +406,9 @@ Reference<IBlobStoreEndpoint> IBlobStoreEndpoint::fromString(const std::string& 
 			}
 
 			if (name == "provider"_sr || name == "p"_sr) {
+				if (providerSpecified)
+					throw std::string("Specify only one blob store provider");
+				providerSpecified = true;
 				provider = value.toString();
 				continue;
 			}
@@ -466,7 +471,17 @@ Reference<IBlobStoreEndpoint> IBlobStoreEndpoint::fromString(const std::string& 
 
 		if (provider == "gcs")
 			return makeReference<GCSBlobStoreEndpoint>(params, cred, gcsProjectId);
-		return makeReference<S3BlobStoreEndpoint>(params, region, cred);
+		if (provider == "azure") {
+			if ((cred.present() && !cred.get().empty()) || !region.empty() || !gcsProjectId.empty())
+				throw std::string("Azure requires file credentials and no region or project");
+			if (!ignored_parameters || !ignored_parameters->contains("bucket"))
+				throw std::string("Azure requires bucket=<container>");
+			AzureBlobStoreEndpoint::validate(params, ignored_parameters->at("bucket"), resource.toString());
+			return makeReference<AzureBlobStoreEndpoint>(params);
+		}
+		if (provider == "s3")
+			return makeReference<S3BlobStoreEndpoint>(params, region, cred);
+		throw std::string("Unknown blob store provider");
 
 	} catch (std::string& err) {
 		if (error != nullptr)
@@ -678,10 +693,9 @@ Future<Void> writeEntireFile_impl(Reference<IBlobStoreEndpoint> bstore,
 	// with a yield() every 20k or so.
 	co_await yield();
 
-	// If enable_object_integrity_check is true, calculate the sha256 sum of the content.
-	// Otherwise, do md5. The hash type must match what the provider's writeEntireFileFromBuffer expects.
+	// Match the checksum used by AsyncFileBlobStoreWrite for streaming uploads.
 	std::string contentHash;
-	if (bstore->knobs.enable_object_integrity_check) {
+	if (bstore->useSHA256()) {
 		unsigned char hash[SHA256_DIGEST_LENGTH];
 		SHA256_CTX sha256;
 		SHA256_Init(&sha256);
@@ -965,6 +979,7 @@ Future<Reference<HTTP::IncomingResponse>> doRequest_impl(Reference<IBlobStoreEnd
 	int thisTry = 1;
 	double nextRetryDelay = 2.0;
 	bool retryExtended = false;
+	bool retriedAuth = false;
 
 	while (true) {
 		Optional<Error> err;
@@ -993,6 +1008,7 @@ Future<Reference<HTTP::IncomingResponse>> doRequest_impl(Reference<IBlobStoreEnd
 		}
 
 		try {
+			co_await bstore->prepareRequest();
 			Future<IBlobStoreEndpoint::ReusableConnection> frconn = bstore->connect(&reusingConn);
 
 			// Make a shallow copy of the queue
@@ -1093,6 +1109,10 @@ Future<Reference<HTTP::IncomingResponse>> doRequest_impl(Reference<IBlobStoreEnd
 		// All errors in err are potentially retryable as well as certain HTTP response codes...
 		// But only if our previous attempt was not the last allowable try.
 		bool retryable = err.present() || r->code == 500 || r->code == 502 || r->code == 503 || r->code == 429;
+		if (!err.present() && r->code == 401 && !retriedAuth && bstore->invalidateCredentials()) {
+			retriedAuth = true;
+			retryable = true;
+		}
 		retryable = retryable && (thisTry < maxTries);
 
 		if (!retryable || !err.present()) {
