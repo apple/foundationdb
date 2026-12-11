@@ -450,6 +450,14 @@ TEST_CASE("/fdbserver/ratekeeper/storageVersionLag") {
 	add(9, remote, "d"_sr, invalidVersion, false);
 	ASSERT_EQ(lag().maxRemoteSSVersion, 108);
 	ASSERT_EQ(lag(3, 0).maxRemoteSSVersion, invalidVersion);
+
+	// A fourth serving zone must catch up too, since zone c already consumes the allowance.
+	add(9, remote, "d"_sr, invalidVersion);
+	ASSERT_EQ(lag().maxRemoteSSVersion, invalidVersion);
+	add(9, remote, "d"_sr, 25);
+	ASSERT_EQ(lag().maxRemoteSSVersion, 25);
+	add(9, remote, "d"_sr, 110);
+	ASSERT_EQ(lag().maxRemoteSSVersion, 108);
 	ASSERT_EQ(lag(-1).maxRemoteSSVersion, invalidVersion);
 	ASSERT_EQ(getSSVersionLag(servers, {}, 3, 1).maxRemoteSSVersion, invalidVersion);
 	servers.find(UID(3, 1))->value.locality = LocalityData({}, {}, {}, remote);
@@ -465,6 +473,8 @@ TEST_CASE("/fdbserver/ratekeeper/storageVersionLag") {
 Future<Void> Ratekeeper::handleGetSSVersionLagReqs(RatekeeperInterface rkInterf) {
 	while (true) {
 		GetSSVersionLagRequest req = co_await rkInterf.getSSVersionLag.getFuture();
+		// A stalled list fetch can itself trigger zero-TPS failover. Keep using the last complete
+		// membership in that case, but never report a partially applied update.
 		if (!storageServerListReady) {
 			req.reply.send(GetSSVersionLagReply{ invalidVersion, invalidVersion });
 		} else {
