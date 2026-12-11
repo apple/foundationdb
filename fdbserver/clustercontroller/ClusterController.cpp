@@ -2750,7 +2750,7 @@ Future<Void> updateDatacenterVersionDifference(ClusterControllerData* self) {
 				    .detail("PrimaryLogVersion", primaryMetrics.get().v)
 				    .detail("RemoteLogVersion", remoteMetrics.get().v)
 				    .detail("PrimaryStorageVersion", ssVersionLagReply.get().maxPrimarySSVersion)
-				    .detail("RemoteStorageVersion", ssVersionLagReply.get().limitingRemoteSSVersion);
+				    .detail("RemoteStorageVersion", ssVersionLagReply.get().maxRemoteSSVersion);
 			}
 
 			co_await (delay(SERVER_KNOBS->VERSION_LAG_METRIC_INTERVAL) || onChange);

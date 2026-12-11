@@ -354,10 +354,10 @@ static GetSSVersionLagReply getSSVersionLag(const Map<UID, StorageQueueInfo>& se
                                             int storageTeamSize,
                                             int maxMachinesFallingBehind) {
 	if (!remoteDC.present() || storageTeamSize <= 0) {
-		return {};
+		return { invalidVersion, invalidVersion };
 	}
 
-	GetSSVersionLagReply reply;
+	Version maxPrimary = invalidVersion;
 	std::map<Key, Version> remoteVersions;
 	for (const auto& [id, ss] : servers) {
 		if (!ss.acceptingRequests) {
@@ -365,11 +365,11 @@ static GetSSVersionLagReply getSSVersionLag(const Map<UID, StorageQueueInfo>& se
 		}
 		const auto dc = ss.locality.dcId();
 		if (!dc.present()) {
-			return {};
+			return { invalidVersion, invalidVersion };
 		}
 		if (dc != remoteDC) {
 			if (ss.valid) {
-				reply.maxPrimarySSVersion = std::max(reply.maxPrimarySSVersion, ss.getLatestVersion());
+				maxPrimary = std::max(maxPrimary, ss.getLatestVersion());
 			}
 			continue;
 		}
@@ -378,7 +378,7 @@ static GetSSVersionLagReply getSSVersionLag(const Map<UID, StorageQueueInfo>& se
 		// A missing sample consumes the same allowance as a lagging server.
 		auto zone = ss.locality.zoneId();
 		if (!zone.present()) {
-			return {};
+			return { invalidVersion, invalidVersion };
 		}
 		Version version = ss.valid ? ss.getLatestVersion() : invalidVersion;
 		auto [it, inserted] = remoteVersions.try_emplace(zone.get(), version);
@@ -391,7 +391,7 @@ static GetSSVersionLagReply getSSVersionLag(const Map<UID, StorageQueueInfo>& se
 	const size_t allowed = std::clamp(maxMachinesFallingBehind, 0, storageTeamSize - 1);
 	const size_t required = storageTeamSize - allowed;
 	if (remoteVersions.size() < required) {
-		return reply;
+		return { maxPrimary, invalidVersion };
 	}
 	std::vector<Version> versions;
 	versions.reserve(remoteVersions.size());
@@ -401,8 +401,8 @@ static GetSSVersionLagReply getSSVersionLag(const Map<UID, StorageQueueInfo>& se
 	// If there are fewer zones than a full team, the missing zones already use part of the allowance.
 	auto limiting = versions.begin() + std::min(allowed, versions.size() - required);
 	std::nth_element(versions.begin(), limiting, versions.end());
-	reply.limitingRemoteSSVersion = *limiting;
-	return reply;
+	// The existing maxRemoteSSVersion field carries the highest version reached by enough remote zones.
+	return { maxPrimary, *limiting };
 }
 
 TEST_CASE("/fdbserver/ratekeeper/storageVersionLag") {
@@ -420,45 +420,45 @@ TEST_CASE("/fdbserver/ratekeeper/storageVersionLag") {
 
 	add(1, "primary"_sr, "p1"_sr, 100);
 	add(2, "primary"_sr, "p2"_sr, 110);
-	ASSERT(!lag().valid());
+	ASSERT_EQ(lag().maxRemoteSSVersion, invalidVersion);
 	add(3, remote, "a"_sr, 110);
-	ASSERT(!lag().valid());
+	ASSERT_EQ(lag().maxRemoteSSVersion, invalidVersion);
 	add(4, remote, "b"_sr, 40);
-	ASSERT_EQ(lag().limitingRemoteSSVersion, 40);
-	ASSERT(!lag(3, 0).valid());
+	ASSERT_EQ(lag().maxRemoteSSVersion, 40);
+	ASSERT_EQ(lag(3, 0).maxRemoteSSVersion, invalidVersion);
 	add(5, remote, "c"_sr, 30);
 	ASSERT_EQ(lag().maxPrimarySSVersion, 110);
-	ASSERT_EQ(lag().limitingRemoteSSVersion, 40);
-	ASSERT_EQ(lag(3, 0).limitingRemoteSSVersion, 30);
-	ASSERT_EQ(lag(1, 1).limitingRemoteSSVersion, 30);
-	ASSERT_EQ(lag(2, 10).limitingRemoteSSVersion, 40);
+	ASSERT_EQ(lag().maxRemoteSSVersion, 40);
+	ASSERT_EQ(lag(3, 0).maxRemoteSSVersion, 30);
+	ASSERT_EQ(lag(1, 1).maxRemoteSSVersion, 30);
+	ASSERT_EQ(lag(2, 10).maxRemoteSSVersion, 40);
 
 	// Two lagging processes in one zone consume one allowance. A fast peer in that zone cannot mask them.
 	add(4, remote, "b"_sr, 108);
 	add(6, remote, "c"_sr, 20);
 	add(7, remote, "c"_sr, 110);
-	ASSERT_EQ(lag().limitingRemoteSSVersion, 108);
-	ASSERT_EQ(lag(3, 0).limitingRemoteSSVersion, 20);
+	ASSERT_EQ(lag().maxRemoteSSVersion, 108);
+	ASSERT_EQ(lag(3, 0).maxRemoteSSVersion, 20);
 	add(8, remote, "b"_sr, 15);
-	ASSERT_EQ(lag().limitingRemoteSSVersion, 20);
+	ASSERT_EQ(lag().maxRemoteSSVersion, 20);
 
 	// Missing metrics from serving servers must not shrink the population being checked.
 	add(6, remote, "c"_sr, invalidVersion);
 	add(8, remote, "b"_sr, invalidVersion);
-	ASSERT(!lag().valid());
+	ASSERT_EQ(lag().maxRemoteSSVersion, invalidVersion);
 	add(8, remote, "b"_sr, 109);
 	add(9, remote, "d"_sr, invalidVersion, false);
-	ASSERT_EQ(lag().limitingRemoteSSVersion, 108);
-	ASSERT(!lag(3, 0).valid());
-	ASSERT(!lag(-1).valid());
-	ASSERT(!getSSVersionLag(servers, {}, 3, 1).valid());
+	ASSERT_EQ(lag().maxRemoteSSVersion, 108);
+	ASSERT_EQ(lag(3, 0).maxRemoteSSVersion, invalidVersion);
+	ASSERT_EQ(lag(-1).maxRemoteSSVersion, invalidVersion);
+	ASSERT_EQ(getSSVersionLag(servers, {}, 3, 1).maxRemoteSSVersion, invalidVersion);
 	servers.find(UID(3, 1))->value.locality = LocalityData({}, {}, {}, remote);
-	ASSERT(!lag().valid());
+	ASSERT_EQ(lag().maxRemoteSSVersion, invalidVersion);
 	add(3, remote, "a"_sr, 110);
-	ASSERT(lag().valid());
+	ASSERT_EQ(lag().maxRemoteSSVersion, 108);
 	servers.erase(UID(1, 1));
 	servers.erase(UID(2, 1));
-	ASSERT(!lag().valid());
+	ASSERT_EQ(lag().maxPrimarySSVersion, invalidVersion);
 	return Void();
 }
 
@@ -466,7 +466,7 @@ Future<Void> Ratekeeper::handleGetSSVersionLagReqs(RatekeeperInterface rkInterf)
 	while (true) {
 		GetSSVersionLagRequest req = co_await rkInterf.getSSVersionLag.getFuture();
 		if (!storageServerListReady) {
-			req.reply.send(GetSSVersionLagReply{});
+			req.reply.send(GetSSVersionLagReply{ invalidVersion, invalidVersion });
 		} else {
 			req.reply.send(getSSVersionLag(
 			    storageQueueInfo, remoteDC, configuration.storageTeamSize, SERVER_KNOBS->MAX_MACHINES_FALLING_BEHIND));

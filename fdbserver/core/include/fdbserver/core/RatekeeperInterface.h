@@ -155,15 +155,12 @@ struct ReportCommitCostEstimationRequest {
 
 struct GetSSVersionLagReply {
 	constexpr static FileIdentifier file_identifier = 4022000;
-	Version maxPrimarySSVersion = invalidVersion;
-	// Lowest remote zone version after allowing for lagging machines.
-	Version limitingRemoteSSVersion = invalidVersion;
-
-	bool valid() const { return maxPrimarySSVersion > 0 && limitingRemoteSSVersion > 0; }
+	Version maxPrimarySSVersion;
+	Version maxRemoteSSVersion;
 
 	template <class Ar>
 	void serialize(Ar& ar) {
-		serializer(ar, maxPrimarySSVersion, limitingRemoteSSVersion);
+		serializer(ar, maxPrimarySSVersion, maxRemoteSSVersion);
 	}
 };
 

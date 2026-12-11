@@ -3413,10 +3413,11 @@ public:
 	}
 
 	void recordDatacenterLag(Version primaryLog, Version remoteLog, const GetSSVersionLagReply& storage) {
-		versionDifferenceUpdated = primaryLog > 0 && remoteLog > 0 && storage.valid();
+		versionDifferenceUpdated =
+		    primaryLog > 0 && remoteLog > 0 && storage.maxPrimarySSVersion > 0 && storage.maxRemoteSSVersion > 0;
 		if (versionDifferenceUpdated) {
 			dcLogServerVersionDifference = primaryLog - remoteLog;
-			dcStorageServerVersionDifference = storage.maxPrimarySSVersion - storage.limitingRemoteSSVersion;
+			dcStorageServerVersionDifference = storage.maxPrimarySSVersion - storage.maxRemoteSSVersion;
 			datacenterVersionDifference = std::max(dcLogServerVersionDifference, dcStorageServerVersionDifference);
 		}
 	}
