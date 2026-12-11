@@ -1400,6 +1400,8 @@ void ServerKnobs::initialize(Randomize randomize, ClientKnobs* clientKnobs, IsSi
 	init( REDWOOD_LAZY_CLEAR_YIELD_INTERVAL,                       0 ); if( randomize && buggify() ) REDWOOD_LAZY_CLEAR_YIELD_INTERVAL = deterministicRandom()->randomInt(0, 32);
 	init( REDWOOD_REMAP_CLEANUP_WINDOW_BYTES, 4LL * 1024 * 1024 * 1024 );
 	init( REDWOOD_REMAP_CLEANUP_TOLERANCE_RATIO,                0.05 );
+	init( REDWOOD_REMAP_CLEANUP_MIN_PROGRESS_BYTES,              -1 /* unlimited */ ); if( randomize && buggify() ) REDWOOD_REMAP_CLEANUP_MIN_PROGRESS_BYTES = deterministicRandom()->coinflip() ? 0 : deterministicRandom()->randomInt64(16e3, 16e6);
+	init( REDWOOD_REMAP_QUEUE_MAX_QUEUE_BYTES,                   -1 /* unlimited */ ); if( randomize && buggify() ) REDWOOD_REMAP_QUEUE_MAX_QUEUE_BYTES = deterministicRandom()->randomInt64(16e3, 16e6);
 	init( REDWOOD_PAGEFILE_GROWTH_SIZE_PAGES,                  20000 ); if( randomize && buggify() ) { REDWOOD_PAGEFILE_GROWTH_SIZE_PAGES = deterministicRandom()->randomInt(200, 1000); }
 	init( REDWOOD_METRICS_INTERVAL,                              5.0 );
 	init( REDWOOD_HISTOGRAM_INTERVAL,                           30.0 );

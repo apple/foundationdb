@@ -1347,6 +1347,22 @@ public:
 	                                            // remap cleanup
 	double REDWOOD_REMAP_CLEANUP_TOLERANCE_RATIO; // Maximum ratio of the remap cleanup window that remap cleanup is
 	                                              // allowed to be ahead or behind
+	// Per-commit min progress for remap cleanup: if Redwood needs to commit and remap cleanup has not yet reached the
+	// target size given by the window and tolerance ratio above, remap cleanup will stop early once the remap queue
+	// has been made this many user b-tree page bytes' worth smaller than it was at the start of the commit, to avoid
+	// stalling the commit.
+	//
+	// This knob generally only needs to be set when reducing the target size of the remap queue, to avoid causing a
+	// large stall on the next b-tree commit once the knob change is applied. Larger values increase the rate at which
+	// the remap queue is shrunk toward its new, smaller target size, but cause longer commit stalls while doing so.
+	// Setting this to zero causes the remap queue to shrink only when there are spare CPU/disk cycles during which to
+	// perform extra remap cleanup work. Negative values mean no early stop.
+	int64_t REDWOOD_REMAP_CLEANUP_MIN_PROGRESS_BYTES;
+	// Maximum physical size of the remap queue itself in bytes, considering only the queue pages which make up the
+	// remap queue and not the remapped user page contents pointed to by the remap queue. A queue can be sparse (many
+	// queue pages with few entries each, e.g. from many small commits), so bounding the entry count alone doesn't
+	// bound its size on disk. Negative values mean no queue size limit.
+	int64_t REDWOOD_REMAP_QUEUE_MAX_QUEUE_BYTES;
 	int REDWOOD_PAGEFILE_GROWTH_SIZE_PAGES; // Number of pages to grow page file by
 	double REDWOOD_METRICS_INTERVAL;
 	double REDWOOD_HISTOGRAM_INTERVAL;
