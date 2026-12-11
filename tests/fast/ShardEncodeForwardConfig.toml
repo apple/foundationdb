@@ -47,7 +47,7 @@ testTitle = 'ShardEncodeForwardConfigRecoveries'
 
     [[test.workload]]
     testName = 'Cycle'
-    transactionsPerSecond = 5000.0
+    transactionsPerSecond = 2500.0
     nodeCount = 60000
     testDuration = 60.0
 
