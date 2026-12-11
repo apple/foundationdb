@@ -338,7 +338,6 @@ struct MoveInShard {
 	struct StorageServer* server;
 	std::shared_ptr<MoveInUpdates> updates;
 	bool isRestored;
-	Version transferredVersion;
 	ConductBulkLoad conductBulkLoad = ConductBulkLoad::False;
 
 	Future<Void> fetchClient; // holds FetchShard() actor
@@ -400,7 +399,6 @@ struct AddingShard : NonCopyable {
 	std::deque<Standalone<VerUpdateRef>> updates;
 
 	struct StorageServer* server;
-	Version transferredVersion;
 	Version fetchVersion;
 
 	// To learn more details of the phase transitions, see function fetchKeys(). The phases below are sorted in
@@ -429,9 +427,8 @@ struct AddingShard : NonCopyable {
 
 	// When fetchKeys "partially completes" (splits an adding shard in two), this is used to construct the left half
 	AddingShard(AddingShard* prev, KeyRange const& keys)
-	  : keys(keys), fetchClient(prev->fetchClient), server(prev->server), transferredVersion(prev->transferredVersion),
-	    fetchVersion(prev->fetchVersion), phase(prev->phase), reason(prev->reason),
-	    ssBulkLoadMetadata(prev->ssBulkLoadMetadata) {}
+	  : keys(keys), fetchClient(prev->fetchClient), server(prev->server), fetchVersion(prev->fetchVersion),
+	    phase(prev->phase), reason(prev->reason), ssBulkLoadMetadata(prev->ssBulkLoadMetadata) {}
 	~AddingShard() {
 		if (!fetchComplete.isSet())
 			fetchComplete.send(Void());
@@ -8401,13 +8398,10 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 		//   * The transferredVersion is <= the version of any of the updates in batch, and if there is an equal
 		//   version
 		//     its mutations haven't been processed yet
-		shard->transferredVersion = data->version.get() + 1;
-		// shard->transferredVersion = batch->changes[0].version;  //< FIXME: This obeys the documented properties,
-		// and seems "safer" because it never introduces extra versions into the data structure, but violates some
-		// ASSERTs currently
-		data->mutableData().createNewVersion(shard->transferredVersion);
-		ASSERT(shard->transferredVersion > data->storageVersion());
-		ASSERT(shard->transferredVersion == data->data().getLatestVersion());
+		const Version transferredVersion = data->version.get() + 1;
+		data->mutableData().createNewVersion(transferredVersion);
+		ASSERT(transferredVersion > data->storageVersion());
+		ASSERT(transferredVersion == data->data().getLatestVersion());
 
 		validate(data);
 
@@ -8420,7 +8414,7 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 		// their version is acceptable because this shard will never be read at versions < transferredVersion
 
 		for (auto i = shard->updates.begin(); i != shard->updates.end(); ++i) {
-			i->version = shard->transferredVersion;
+			i->version = transferredVersion;
 			batch->arena.dependsOn(i->arena());
 		}
 
@@ -8430,7 +8424,7 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 
 		// FIXME: pass the deque back rather than copy the data
 		std::copy(shard->updates.begin(), shard->updates.end(), batch->changes.begin() + startSize);
-		Version checkv = shard->transferredVersion;
+		Version checkv = transferredVersion;
 
 		for (auto b = batch->changes.begin() + startSize; b != batch->changes.end(); ++b) {
 			ASSERT(b->version >= checkv);
@@ -8446,12 +8440,9 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 
 		shard->phase = AddingShard::Waiting;
 
-		// Similar to transferred version, but wait for all feed data and
-		Version feedTransferredVersion = data->version.get() + 1;
-
 		TraceEvent(SevDebug, "FetchKeysHaveFeedData", data->thisServerID)
 		    .detail("FKID", interval.pairID)
-		    .detail("Version", feedTransferredVersion)
+		    .detail("Version", transferredVersion)
 		    .detail("StorageVersion", data->storageVersion());
 
 		StorageServerShard newShard;
@@ -8470,7 +8461,7 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 		// this point.
 
 		// Wait for the transferred version (and therefore the shard data) to be committed and durable.
-		co_await data->durableVersion.whenAtLeast(feedTransferredVersion);
+		co_await data->durableVersion.whenAtLeast(transferredVersion);
 
 		ASSERT(data->shards[shard->keys.begin]->assigned() &&
 		       data->shards[shard->keys.begin]->range() ==
@@ -8540,8 +8531,8 @@ AddingShard::AddingShard(StorageServer* server,
                          KeyRangeRef const& keys,
                          DataMovementReason reason,
                          const SSBulkLoadMetadata& ssBulkLoadMetadata)
-  : keys(keys), server(server), transferredVersion(invalidVersion), fetchVersion(invalidVersion), phase(WaitPrevious),
-    reason(reason), ssBulkLoadMetadata(ssBulkLoadMetadata) {
+  : keys(keys), server(server), fetchVersion(invalidVersion), phase(WaitPrevious), reason(reason),
+    ssBulkLoadMetadata(ssBulkLoadMetadata) {
 	fetchClient = fetchKeys(server, this);
 }
 
