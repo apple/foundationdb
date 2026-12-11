@@ -1515,13 +1515,32 @@ public:
 		return Optional<RestorableFileSet>();
 	}
 
+	static Future<Optional<RestorableFileSet>> getIncrementalRestoreSet(Reference<BackupContainerFileSystem> bc,
+	                                                                    Version beginVersion,
+	                                                                    Version targetVersion) {
+		if (beginVersion > targetVersion) {
+			co_return Optional<RestorableFileSet>();
+		}
+		RestorableFileSet restorable;
+		restorable.targetVersion = targetVersion;
+		auto logs = co_await bc->listLogFiles(beginVersion, targetVersion, MutationLogType::DEFAULT);
+		std::sort(logs.begin(), logs.end());
+		if (!logs.empty() && logs.front().beginVersion <= beginVersion) {
+			auto result = getRestoreSetFromLogs(logs, targetVersion, restorable);
+			if (result.present()) {
+				co_return result;
+			}
+		}
+		auto partitioned = co_await bc->listLogFiles(beginVersion, targetVersion, MutationLogType::PARTITIONED_LOG);
+		co_return getRestoreSetFromPartitionedLogs(std::move(partitioned), beginVersion, std::move(restorable));
+	}
+
 	// Get a set of files that can restore the given "keyRangesFilter" to the "targetVersion".
 	// If "keyRangesFilter" is empty, the file set will cover all key ranges present in the backup.
 	// It's generally a good idea to specify "keyRangesFilter" to reduce the number of files for
 	// restore times.
-	// If "logsOnly" is true, then only log files are returned and "keyRangesFilter" is ignored,
-	// because the log can contain mutations of the whole key space, unlike range files that each
-	// is limited to a smaller key range.
+	// For an incremental restore, the key filter determines the snapshot-relative target. The logs
+	// themselves cover the whole key space.
 	static Future<Optional<RestorableFileSet>> getRestoreSet(Reference<BackupContainerFileSystem> bc,
 	                                                         Version targetVersion,
 	                                                         VectorRef<KeyRangeRef> keyRangesFilter,
@@ -1534,25 +1553,17 @@ public:
 			TraceEvent("BackupContainerGetRestoreSet").detail("RangeFilter", printable(range));
 		}
 
-		if (logsOnly) {
-			if (beginVersion != invalidVersion && beginVersion > targetVersion) {
-				co_return Optional<RestorableFileSet>();
-			}
-			RestorableFileSet restorableSet;
-			restorableSet.targetVersion = targetVersion;
-			Version begin = beginVersion == invalidVersion ? 0 : beginVersion;
-			auto logFiles = co_await bc->listLogFiles(begin, targetVersion, MutationLogType::DEFAULT);
-			std::sort(logFiles.begin(), logFiles.end());
-			if (!logFiles.empty() &&
-			    (beginVersion == invalidVersion || logFiles.front().beginVersion <= beginVersion)) {
-				auto result = getRestoreSetFromLogs(logFiles, targetVersion, restorableSet);
-				if (result.present() || beginVersion == invalidVersion) {
-					co_return result;
-				}
-			}
-			if (beginVersion != invalidVersion) {
-				auto partitioned = co_await bc->listLogFiles(begin, targetVersion, MutationLogType::PARTITIONED_LOG);
-				co_return getRestoreSetFromPartitionedLogs(std::move(partitioned), begin, std::move(restorableSet));
+		const bool explicitStart = logsOnly && beginVersion != invalidVersion;
+		if (explicitStart && targetVersion != latestVersion) {
+			co_return co_await getIncrementalRestoreSet(bc, beginVersion, targetVersion);
+		}
+		if (logsOnly && beginVersion == invalidVersion) {
+			auto logs = co_await bc->listLogFiles(0, targetVersion, MutationLogType::DEFAULT);
+			if (!logs.empty()) {
+				std::sort(logs.begin(), logs.end());
+				RestorableFileSet restorable;
+				restorable.targetVersion = targetVersion;
+				co_return getRestoreSetFromLogs(logs, targetVersion, std::move(restorable));
 			}
 		}
 
@@ -1671,6 +1682,11 @@ public:
 			// Any version < maxKeyRangeVersion is not restorable.
 			if (restorable.targetVersion < maxKeyRangeVersion)
 				continue;
+
+			if (explicitStart) {
+				// The snapshot supplies the target only. Logs before the requested start are unnecessary.
+				co_return co_await getIncrementalRestoreSet(bc, beginVersion, restorable.targetVersion);
+			}
 
 			// restorable.snapshot.beginVersion is set to the smallest(oldest) snapshot's beginVersion
 			restorable.snapshot = snapshots[i];
@@ -3232,6 +3248,32 @@ TEST_CASE("/backup/containers/localdir/incrementalBeginVersion") {
 	ASSERT(ordinarySet.present());
 	ASSERT_EQ(ordinarySet.get().logs.size(), 1);
 	ASSERT_EQ(ordinarySet.get().logs.front().fileName, log->getFileName());
+
+	auto first = co_await container->writeRangeFile(100, 0, 100, 1024);
+	auto second = co_await container->writeRangeFile(100, 1, 190, 1024);
+	co_await testWriteSnapshotFile(first, ""_sr, "m"_sr, 1024);
+	co_await testWriteSnapshotFile(second, "m"_sr, "z"_sr, 1024);
+	std::vector<std::string> rangeFiles{ first->getFileName(), second->getFileName() };
+	std::vector<std::pair<Key, Key>> bounds{ { ""_sr, "m"_sr }, { "m"_sr, "z"_sr } };
+	co_await container->writeKeyspaceSnapshotFile(rangeFiles, bounds, 2048, IncludeKeyRangeMap::True);
+
+	auto snapshotLogs = [&](Version begin) { return container->getRestoreSet(latestVersion, {}, true, begin); };
+	ASSERT(!(co_await snapshotLogs(119)).present());
+	ASSERT(!(co_await snapshotLogs(191)).present());
+	auto resolved = co_await snapshotLogs(120);
+	ASSERT(resolved.present());
+	ASSERT_EQ(resolved.get().targetVersion, 190);
+	ASSERT(resolved.get().ranges.empty());
+	ASSERT_EQ(resolved.get().logs.size(), 1);
+	ASSERT_EQ(resolved.get().logs.front().fileName, tagged->getFileName());
+	auto classic = co_await snapshotLogs(150);
+	ASSERT(classic.present());
+	ASSERT_EQ(classic.get().logs.size(), 1);
+	ASSERT_EQ(classic.get().logs.front().fileName, log->getFileName());
+
+	Standalone<VectorRef<KeyRangeRef>> filter;
+	filter.push_back_deep(filter.arena(), KeyRangeRef(""_sr, "m"_sr));
+	ASSERT(!(co_await container->getRestoreSet(latestVersion, filter, true, 120)).present());
 	co_await container->deleteContainer();
 }
 
