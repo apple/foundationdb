@@ -3458,25 +3458,19 @@ Future<Optional<BulkDumpOwnerInfo>> getBulkLoadOwner(Database cx, UID jobId) {
 	co_return result;
 }
 
-Future<BulkDumpTaskCounts> getBulkDumpTaskCounts(Database cx, KeyRange rangeToRead) {
-	Transaction tr(cx);
-	Key readBegin = rangeToRead.begin;
-	Key readEnd = rangeToRead.end;
-	RangeResult rangeResult;
-	BulkDumpTaskCounts counts;
-	while (readBegin < readEnd) {
+// Visit each non-empty task once. The last boundary of a KRM page starts the next page.
+template <class Visitor>
+static Future<Void> forEachBulkTask(Transaction& tr, Key prefix, KeyRange range, Visitor visit) {
+	Key begin = range.begin;
+	while (begin < range.end) {
+		RangeResult page;
 		int retryCount = 0;
 		while (true) {
 			Error err;
 			try {
-				rangeResult.clear();
 				tr.setOption(FDBTransactionOptions::READ_SYSTEM_KEYS);
 				tr.setOption(FDBTransactionOptions::LOCK_AWARE);
-				rangeResult = co_await krmGetRanges(&tr,
-				                                    bulkDumpPrefix,
-				                                    KeyRangeRef(readBegin, readEnd),
-				                                    CLIENT_KNOBS->KRM_GET_RANGE_LIMIT,
-				                                    CLIENT_KNOBS->KRM_GET_RANGE_LIMIT_BYTES);
+				page = co_await krmGetRanges(&tr, prefix, KeyRangeRef(begin, range.end));
 				break;
 			} catch (Error& e) {
 				err = e;
@@ -3485,25 +3479,31 @@ Future<BulkDumpTaskCounts> getBulkDumpTaskCounts(Database cx, KeyRange rangeToRe
 				throw timed_out();
 			}
 			co_await tr.onError(err);
-			retryCount++;
+			++retryCount;
 		}
-		// Guard against empty results (can happen during cluster instability)
-		if (rangeResult.empty()) {
+		if (page.empty()) {
 			break;
 		}
-		for (int i = 0; i < static_cast<int>(rangeResult.size()) - 1; ++i) {
-			if (rangeResult[i].value.empty()) {
-				continue;
-			}
-			BulkDumpState bulkDumpState = decodeBulkDumpState(rangeResult[i].value);
-			if (bulkDumpState.getPhase() == BulkDumpPhase::Complete) {
-				counts.complete++;
-			} else if (bulkDumpState.getPhase() == BulkDumpPhase::Error) {
-				counts.error++;
+		for (int i = 0; i + 1 < page.size(); ++i) {
+			if (!page[i].value.empty()) {
+				visit(page[i].value);
 			}
 		}
-		readBegin = rangeResult.back().key;
+		begin = page.back().key;
 	}
+}
+
+Future<BulkDumpTaskCounts> getBulkDumpTaskCounts(Database cx, KeyRange rangeToRead) {
+	Transaction tr(cx);
+	BulkDumpTaskCounts counts;
+	co_await forEachBulkTask(tr, bulkDumpPrefix, rangeToRead, [&counts](ValueRef value) {
+		BulkDumpState bulkDumpState = decodeBulkDumpState(value);
+		if (bulkDumpState.getPhase() == BulkDumpPhase::Complete) {
+			counts.complete++;
+		} else if (bulkDumpState.getPhase() == BulkDumpPhase::Error) {
+			counts.error++;
+		}
+	});
 	co_return counts;
 }
 
@@ -3541,56 +3541,19 @@ Future<Optional<BulkDumpProgress>> getBulkDumpProgress(Database cx) {
 		progress.startTime = currentTime;
 	}
 
-	Key readBegin = progress.jobRange.begin;
-	Key readEnd = progress.jobRange.end;
-	RangeResult rangeResult;
+	co_await forEachBulkTask(tr, bulkDumpPrefix, progress.jobRange, [&progress](ValueRef value) {
+		BulkDumpState taskState = decodeBulkDumpState(value);
+		progress.totalTasks++;
 
-	while (readBegin < readEnd) {
-		int retryCount = 0;
-		while (true) {
-			Error err;
-			try {
-				rangeResult.clear();
-				tr.setOption(FDBTransactionOptions::READ_SYSTEM_KEYS);
-				tr.setOption(FDBTransactionOptions::LOCK_AWARE);
-				rangeResult = co_await krmGetRanges(&tr,
-				                                    bulkDumpPrefix,
-				                                    KeyRangeRef(readBegin, readEnd),
-				                                    CLIENT_KNOBS->KRM_GET_RANGE_LIMIT,
-				                                    CLIENT_KNOBS->KRM_GET_RANGE_LIMIT_BYTES);
-				break;
-			} catch (Error& e) {
-				err = e;
-			}
-			if (retryCount > 30) {
-				throw timed_out();
-			}
-			co_await tr.onError(err);
-			retryCount++;
+		if (taskState.getPhase() == BulkDumpPhase::Complete) {
+			progress.completeTasks++;
+			progress.completedBytes += taskState.getManifest().getTotalBytes();
+		} else if (taskState.getPhase() == BulkDumpPhase::Submitted) {
+			progress.runningTasks++;
+		} else if (taskState.getPhase() == BulkDumpPhase::Error) {
+			progress.errorTasks++;
 		}
-
-		// Guard against empty results (can happen during cluster instability)
-		if (rangeResult.empty()) {
-			break;
-		}
-		for (int i = 0; i < static_cast<int>(rangeResult.size()) - 1; ++i) {
-			if (rangeResult[i].value.empty()) {
-				continue;
-			}
-			BulkDumpState taskState = decodeBulkDumpState(rangeResult[i].value);
-			progress.totalTasks++;
-
-			if (taskState.getPhase() == BulkDumpPhase::Complete) {
-				progress.completeTasks++;
-				progress.completedBytes += taskState.getManifest().getTotalBytes();
-			} else if (taskState.getPhase() == BulkDumpPhase::Submitted) {
-				progress.runningTasks++;
-			} else if (taskState.getPhase() == BulkDumpPhase::Error) {
-				progress.errorTasks++;
-			}
-		}
-		readBegin = rangeResult.back().key;
-	}
+	});
 
 	progress.elapsedSeconds = currentTime - progress.startTime;
 
@@ -3624,80 +3587,42 @@ Future<Optional<BulkLoadProgress>> getBulkLoadProgress(Database cx) {
 		co_await tr.onError(err);
 	}
 
-	Key readBegin = progress.jobRange.begin;
-	Key readEnd = progress.jobRange.end;
-	RangeResult rangeResult;
+	co_await forEachBulkTask(tr, bulkLoadTaskPrefix, progress.jobRange, [&progress, currentTime](ValueRef value) {
+		BulkLoadTaskState taskState = decodeBulkLoadTaskState(value);
 
-	while (readBegin < readEnd) {
-		int retryCount = 0;
-		while (true) {
-			Error err;
-			try {
-				rangeResult.clear();
-				tr.setOption(FDBTransactionOptions::READ_SYSTEM_KEYS);
-				tr.setOption(FDBTransactionOptions::LOCK_AWARE);
-				rangeResult = co_await krmGetRanges(&tr,
-				                                    bulkLoadTaskPrefix,
-				                                    KeyRangeRef(readBegin, readEnd),
-				                                    CLIENT_KNOBS->KRM_GET_RANGE_LIMIT,
-				                                    CLIENT_KNOBS->KRM_GET_RANGE_LIMIT_BYTES);
-				break;
-			} catch (Error& e) {
-				err = e;
+		switch (taskState.phase) {
+		case BulkLoadPhase::Submitted:
+			progress.submittedTasks++;
+			break;
+		case BulkLoadPhase::Triggered:
+			progress.triggeredTasks++;
+			break;
+		case BulkLoadPhase::Running:
+			progress.runningTasks++;
+			if (taskState.startTime > 0 && (currentTime - taskState.startTime) > BULK_TASK_STALL_THRESHOLD_SECONDS) {
+				BulkLoadStalledTask stalledTask;
+				stalledTask.taskId = taskState.getTaskId();
+				stalledTask.range = taskState.getRange();
+				stalledTask.stalledSeconds = currentTime - taskState.startTime;
+				stalledTask.restartCount = taskState.restartCount;
+				// TODO: Get storage server ID and last error when available
+				progress.stalledTasks.push_back(stalledTask);
 			}
-			if (retryCount > 30) {
-				throw timed_out();
-			}
-			co_await tr.onError(err);
-			retryCount++;
-		}
-
-		// Guard against empty results (can happen during cluster instability)
-		if (rangeResult.empty()) {
+			break;
+		case BulkLoadPhase::Complete:
+		case BulkLoadPhase::Acknowledged:
+			progress.completeTasks++;
+			progress.completedBytes += taskState.getTotalBytes();
+			break;
+		case BulkLoadPhase::Error:
+			progress.errorTasks++;
+			break;
+		default:
 			break;
 		}
-		for (int i = 0; i < static_cast<int>(rangeResult.size()) - 1; ++i) {
-			if (rangeResult[i].value.empty()) {
-				continue;
-			}
-			BulkLoadTaskState taskState = decodeBulkLoadTaskState(rangeResult[i].value);
 
-			switch (taskState.phase) {
-			case BulkLoadPhase::Submitted:
-				progress.submittedTasks++;
-				break;
-			case BulkLoadPhase::Triggered:
-				progress.triggeredTasks++;
-				break;
-			case BulkLoadPhase::Running:
-				progress.runningTasks++;
-				if (taskState.startTime > 0 &&
-				    (currentTime - taskState.startTime) > BULK_TASK_STALL_THRESHOLD_SECONDS) {
-					BulkLoadStalledTask stalledTask;
-					stalledTask.taskId = taskState.getTaskId();
-					stalledTask.range = taskState.getRange();
-					stalledTask.stalledSeconds = currentTime - taskState.startTime;
-					stalledTask.restartCount = taskState.restartCount;
-					// TODO: Get storage server ID and last error when available
-					progress.stalledTasks.push_back(stalledTask);
-				}
-				break;
-			case BulkLoadPhase::Complete:
-			case BulkLoadPhase::Acknowledged:
-				progress.completeTasks++;
-				progress.completedBytes += taskState.getTotalBytes();
-				break;
-			case BulkLoadPhase::Error:
-				progress.errorTasks++;
-				break;
-			default:
-				break;
-			}
-
-			progress.totalBytes += taskState.getTotalBytes();
-		}
-		readBegin = rangeResult.back().key;
-	}
+		progress.totalBytes += taskState.getTotalBytes();
+	});
 
 	co_return progress;
 }
