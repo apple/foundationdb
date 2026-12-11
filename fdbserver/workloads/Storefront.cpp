@@ -116,10 +116,15 @@ struct StorefrontWorkload : TestWorkload {
 	}
 
 	Future<Void> orderingClient(Database cx, StorefrontWorkload* self, double delay) {
-		double lastTime = now();
+		double orderTime = now();
+		const double endTime = orderTime + self->testDuration;
 		try {
 			while (true) {
-				co_await poisson(&lastTime, delay);
+				co_await poisson(&orderTime, delay);
+				// Allow orders scheduled within the workload duration to catch up after recovery.
+				if (orderTime > endTime) {
+					co_return;
+				}
 
 				double tstart = now();
 				int itemsToOrder = deterministicRandom()->randomInt(1, self->maxOrderSize);
