@@ -427,6 +427,12 @@ var _ = Describe("Testing FDB Kubernetes monitor", func() {
 				},
 			}
 			Expect(currentVersion.IsProtocolCompatible(unreadyVersion)).To(BeFalse())
+			// Registered last so it runs first: a retry may still be updating the annotations, which reads
+			// sharedBinaryDir, after the spec observed the accepted configuration.
+			DeferCleanup(func() {
+				cancel()
+				mon.binaryRetries.Wait()
+			})
 		})
 
 		When("the binary appears later", func() {
