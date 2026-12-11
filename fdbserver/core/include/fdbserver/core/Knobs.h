@@ -1356,6 +1356,12 @@ public:
 	// Yield after this many heavy commit-path ops: page reads/writes, in-place updates, page splits and recursion
 	// launches. 0 disables page op counting.
 	int REDWOOD_COMMIT_SUBTREE_PAGE_OPS_PER_YIELD;
+	// Whether the page cache evicts with CLOCK (second chance) instead of LRU. Read when a pager is constructed, and
+	// the process-wide evictor takes the value of the last one.
+	bool REDWOOD_PAGE_CACHE_CLOCK;
+	// The most second chances one page cache trim grants under CLOCK before it evicts the front of the eviction order
+	// whatever its counter says
+	int REDWOOD_PAGE_CACHE_CLOCK_MAX_SECOND_CHANCES;
 	int REDWOOD_DECODECACHE_REUSE_MIN_HEIGHT; // Minimum height for which to keep and reuse page decode caches
 	int REDWOOD_NODE_MAX_UNBALANCE; // Maximum imbalance in a node before it should be rebuilt instead of updated
 

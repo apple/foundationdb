@@ -1406,6 +1406,8 @@ void ServerKnobs::initialize(Randomize randomize, ClientKnobs* clientKnobs, IsSi
 	init( REDWOOD_EVICT_UPDATED_PAGES,                          true ); if( randomize && buggify() ) { REDWOOD_EVICT_UPDATED_PAGES = false; }
 	init( REDWOOD_COMMIT_SUBTREE_RECORD_OPS_PER_YIELD,          1000 ); if( randomize && buggify() ) { REDWOOD_COMMIT_SUBTREE_RECORD_OPS_PER_YIELD = deterministicRandom()->randomSkewedUInt32(1, 10000); }
 	init( REDWOOD_COMMIT_SUBTREE_PAGE_OPS_PER_YIELD,              10 ); if( randomize && buggify() ) { REDWOOD_COMMIT_SUBTREE_PAGE_OPS_PER_YIELD = deterministicRandom()->coinflip() ? 1 : 0; }
+	init( REDWOOD_PAGE_CACHE_CLOCK,                            false ); if( randomize && buggify() ) { REDWOOD_PAGE_CACHE_CLOCK = deterministicRandom()->coinflip(); }
+	init( REDWOOD_PAGE_CACHE_CLOCK_MAX_SECOND_CHANCES,           128 ); if( randomize && buggify() ) { REDWOOD_PAGE_CACHE_CLOCK_MAX_SECOND_CHANCES = deterministicRandom()->randomInt(0, 8); }
 	init( REDWOOD_DECODECACHE_REUSE_MIN_HEIGHT,                    2 ); if( randomize && buggify() ) { REDWOOD_DECODECACHE_REUSE_MIN_HEIGHT = deterministicRandom()->randomInt(1, 7); }
 	init( REDWOOD_NODE_MAX_UNBALANCE,                              2 );
 	init( REDWOOD_IO_PRIORITIES,                       "32,32,32,32" );
