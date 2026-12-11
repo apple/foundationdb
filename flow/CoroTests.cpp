@@ -2273,6 +2273,22 @@ Future<Void> noThrowOnCancelReentrantCancelTest(Future<Void>* result,
 	co_await signal;
 }
 
+// Drops the last Future to itself while running, as a caller can when work the coroutine does (a trigger, a send)
+// synchronously completes that caller.
+Future<Void> noThrowOnCancelDropSelfWhileRunningTest(Future<Void>* self,
+                                                     Future<Void> signal,
+                                                     bool* frameDestroyed,
+                                                     bool* ranAfterFrameDestroyed,
+                                                     NoThrowOnCancel = {}) {
+	ScopeExit onDestroy([frameDestroyed]() { *frameDestroyed = true; });
+	co_await signal;
+	*self = Future<Void>();
+	if (*frameDestroyed) {
+		*ranAfterFrameDestroyed = true;
+	}
+	co_await Future<Void>(Never());
+}
+
 Future<int> noThrowOnCancelValueTest(NoThrowOnCancelRecorder& recorder, Future<Void> signal, NoThrowOnCancel = {}) {
 	recorder.record(NoThrowOnCancelEvent::Start);
 
@@ -2977,6 +2993,21 @@ TEST_CASE("/flow/coro/noThrowOnCancel/reentrantCancelDuringCleanup") {
 
 	result.cancel();
 	ASSERT_EQ(cleanupCount, 1);
+	return Void();
+}
+
+TEST_CASE("/flow/coro/noThrowOnCancel/dropLastFutureWhileRunning") {
+	Promise<Void> signal;
+	Future<Void> result;
+	bool frameDestroyed = false;
+	bool ranAfterFrameDestroyed = false;
+	result =
+	    noThrowOnCancelDropSelfWhileRunningTest(&result, signal.getFuture(), &frameDestroyed, &ranAfterFrameDestroyed);
+
+	signal.send(Void());
+	// The frame may only go away once the coroutine is suspended again, never under the code that dropped it.
+	ASSERT(!ranAfterFrameDestroyed);
+	ASSERT(frameDestroyed);
 	return Void();
 }
 
