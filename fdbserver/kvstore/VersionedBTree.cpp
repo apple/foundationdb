@@ -2347,6 +2347,7 @@ public:
 						             remaps.size(),
 						             self->remapQueue.numEntries);
 						for (auto& r : remaps) {
+							ASSERT_LE(r.version, self->header.committedVersion);
 							self->remappedPages[r.originalPageID][r.version] = r.newPageID;
 						}
 					} else if (res.index() == 1) {
@@ -3742,7 +3743,9 @@ public:
 
 		// The next section explicitly cancels all pending operations held in the pager
 		debug_printf("DWALPager(%s) shutdown kill ioLock\n", self->filename.c_str());
-		self->ioLock->halt();
+		// kill() rather than halt() so operations still queued for the lock fail instead of waiting forever, since
+		// shutdown waits for every operation below
+		self->ioLock->kill();
 
 		debug_printf("DWALPager(%s) shutdown cancel recovery\n", self->filename.c_str());
 		self->recoverFuture.cancel();
@@ -3759,10 +3762,11 @@ public:
 		self->fileExtension.cancel();
 		self->fileExtension = Future<Void>();
 
-		debug_printf("DWALPager(%s) shutdown cancel operations\n", self->filename.c_str());
-		for (auto& f : self->operations) {
-			f.cancel();
-		}
+		// Page writes are uncancellable, so cancelling them doesn't stop their I/O. If the file is reopened in this
+		// process, a write still in flight could land after the new instance's recovery writes and corrupt the file, so
+		// wait for every operation to finish (errors are fine) instead.
+		debug_printf("DWALPager(%s) shutdown wait for operations\n", self->filename.c_str());
+		co_await waitForAllReady(self->operations);
 		self->operations.clear();
 
 		debug_printf("DWALPager(%s) shutdown cancel queues\n", self->filename.c_str());
