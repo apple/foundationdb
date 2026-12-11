@@ -2660,6 +2660,52 @@ Future<Void> updatedChangedDatacenters(ClusterControllerData* self) {
 	}
 }
 
+static Future<Void> collectDatacenterLag(ClusterControllerData* self,
+                                         Future<TLogQueuingMetricsReply> primaryMetrics,
+                                         Future<TLogQueuingMetricsReply> remoteMetrics,
+                                         Future<GetSSVersionLagReply> storageMetrics) {
+	const bool wasEligible = self->datacenterLagWithinLimit();
+	Optional<Version> primaryLog, remoteLog;
+	bool haveStorage = false;
+	bool valid = true;
+	while (true) {
+		auto reply = co_await race(primaryMetrics, remoteMetrics, storageMetrics);
+		if (reply.index() == 2) {
+			const auto& storage = std::get<2>(reply);
+			if (storage.maxPrimarySSVersion > 0 && storage.maxRemoteSSVersion > 0) {
+				self->dcStorageServerVersionDifference = storage.maxPrimarySSVersion - storage.maxRemoteSSVersion;
+			} else {
+				valid = false;
+			}
+			haveStorage = true;
+			storageMetrics = Never();
+		} else {
+			if (reply.index() == 0) {
+				primaryLog = std::get<0>(reply).v;
+				primaryMetrics = Never();
+			} else {
+				remoteLog = std::get<1>(reply).v;
+				remoteMetrics = Never();
+			}
+			if ((primaryLog.present() && primaryLog.get() <= 0) || (remoteLog.present() && remoteLog.get() <= 0)) {
+				valid = false;
+			} else if (primaryLog.present() && remoteLog.present()) {
+				self->dcLogServerVersionDifference = primaryLog.get() - remoteLog.get();
+			}
+		}
+
+		// Status keeps the latest measurable lag for each component. A partial sample can veto
+		// a switch, but only a complete sample can make a previously blocked region eligible.
+		self->datacenterVersionDifference =
+		    std::max(self->dcLogServerVersionDifference, self->dcStorageServerVersionDifference);
+		const bool complete = primaryLog.present() && remoteLog.present() && haveStorage;
+		self->versionDifferenceUpdated = valid && (wasEligible || complete);
+		if (complete) {
+			co_return;
+		}
+	}
+}
+
 Future<Void> updateDatacenterVersionDifference(ClusterControllerData* self) {
 	double lastLogTime = 0;
 	while (true) {
@@ -2717,7 +2763,8 @@ Future<Void> updateDatacenterVersionDifference(ClusterControllerData* self) {
 			// A lost metrics reply must not leave a previously healthy sample eligible indefinitely.
 			const double lagWindow = double(SERVER_KNOBS->MAX_VERSION_DIFFERENCE) / SERVER_KNOBS->VERSIONS_PER_SECOND;
 			Future<Void> expired = delay(std::max(SERVER_KNOBS->VERSION_LAG_METRIC_INTERVAL, lagWindow));
-			co_await ((success(primaryMetrics) && success(remoteMetrics) && success(ssVersionLagReply)) || onChange ||
+			const bool oldDifferenceTooLarge = !self->datacenterLagWithinLimit();
+			co_await (collectDatacenterLag(self, primaryMetrics, remoteMetrics, ssVersionLagReply) || onChange ||
 			          expired);
 			if (onChange.isReady()) {
 				break;
@@ -2728,8 +2775,6 @@ Future<Void> updateDatacenterVersionDifference(ClusterControllerData* self) {
 				continue;
 			}
 
-			const bool oldDifferenceTooLarge = !self->datacenterLagWithinLimit();
-			self->recordDatacenterLag(primaryMetrics.get().v, remoteMetrics.get().v, ssVersionLagReply.get());
 			if (self->versionDifferenceUpdated) {
 				TraceEvent("VersionDifferenceOldLarge").detail("OldDifference", oldDifferenceTooLarge);
 
@@ -5013,21 +5058,66 @@ TEST_CASE("/fdbserver/clustercontroller/datacenterLagWithinLimit") {
 	                               new ClusterConnectionMemoryRecord(ClusterConnectionString()))),
 	                           makeReference<AsyncVar<Optional<UID>>>());
 	const Version primary = SERVER_KNOBS->MAX_VERSION_DIFFERENCE + 100;
+	auto log = [](Version v) {
+		TLogQueuingMetricsReply reply{};
+		reply.v = v;
+		return reply;
+	};
+	auto sample = [&](Version primaryLog, Version remoteLog, GetSSVersionLagReply storage) {
+		collectDatacenterLag(&data, log(primaryLog), log(remoteLog), storage).get();
+	};
 	ASSERT(!data.datacenterLagWithinLimit());
-	data.recordDatacenterLag(primary, primary, { primary, 100 });
+	sample(primary, primary, { primary, 100 });
 	ASSERT(!data.datacenterLagWithinLimit());
-	data.recordDatacenterLag(primary, primary, { primary, 101 });
+	sample(primary, primary, { primary, 101 });
 	ASSERT(data.datacenterLagWithinLimit());
-	data.recordDatacenterLag(primary, primary, { primary, invalidVersion });
+	sample(primary, primary, { primary, invalidVersion });
 	ASSERT(!data.datacenterLagWithinLimit());
-	data.recordDatacenterLag(primary, primary, { invalidVersion, primary });
+	sample(primary, primary, { invalidVersion, primary });
 	ASSERT(!data.datacenterLagWithinLimit());
-	data.recordDatacenterLag(primary, 100, { primary, primary });
+	sample(primary, 100, { primary, primary });
 	ASSERT(!data.datacenterLagWithinLimit());
-	data.recordDatacenterLag(primary, primary, { primary, primary });
+	sample(primary, primary, { primary, primary });
 	ASSERT(data.datacenterLagWithinLimit());
-	data.recordDatacenterLag(primary, invalidVersion, { primary, primary });
+	sample(primary, invalidVersion, { primary, primary });
 	ASSERT(!data.datacenterLagWithinLimit());
+
+	// A bad storage observation must veto failover before a delayed log reply arrives.
+	for (Version remote : { Version(100), Version(invalidVersion) }) {
+		sample(primary, primary, { primary, primary });
+		Promise<TLogQueuingMetricsReply> delayedLog;
+		Promise<GetSSVersionLagReply> storage;
+		auto poll = collectDatacenterLag(&data, log(primary), delayedLog.getFuture(), storage.getFuture());
+		ASSERT(data.datacenterLagWithinLimit());
+		storage.send(GetSSVersionLagReply{ primary, remote });
+		ASSERT(!poll.isReady() && !data.datacenterLagWithinLimit());
+		delayedLog.send(log(100));
+		poll.get();
+		ASSERT_EQ(data.dcLogServerVersionDifference, SERVER_KNOBS->MAX_VERSION_DIFFERENCE);
+		ASSERT_EQ(data.datacenterVersionDifference, SERVER_KNOBS->MAX_VERSION_DIFFERENCE);
+		ASSERT(!data.datacenterLagWithinLimit());
+	}
+
+	// Improving one component must not reopen the gate before the other is known.
+	sample(primary, 100, { primary, primary });
+	Promise<GetSSVersionLagReply> delayedStorage;
+	auto catchUp = collectDatacenterLag(&data, log(primary), log(primary), delayedStorage.getFuture());
+	ASSERT(!catchUp.isReady() && !data.datacenterLagWithinLimit());
+	delayedStorage.send(GetSSVersionLagReply{ primary, primary });
+	catchUp.get();
+	ASSERT(data.datacenterLagWithinLimit());
+
+	// A canceled round must not act on late replies after a new round succeeds.
+	Promise<GetSSVersionLagReply> staleStorage;
+	Promise<Void> changed;
+	auto interrupted =
+	    collectDatacenterLag(&data, log(primary), log(100), staleStorage.getFuture()) || changed.getFuture();
+	ASSERT(!interrupted.isReady() && !data.datacenterLagWithinLimit());
+	changed.send(Void());
+	interrupted.get();
+	sample(primary, primary, { primary, primary });
+	staleStorage.send(GetSSVersionLagReply{ primary, invalidVersion });
+	ASSERT(data.datacenterLagWithinLimit());
 	return Void();
 }
 
