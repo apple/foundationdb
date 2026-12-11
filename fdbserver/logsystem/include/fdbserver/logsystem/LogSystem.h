@@ -393,6 +393,7 @@ struct LogSystem : ReferenceCounted<LogSystem> {
 
 	static Future<TLogCommitReply> recordPushMetrics(Reference<ConnectionResetInfo> self,
 	                                                 Reference<Histogram> dist,
+	                                                 UID logId,
 	                                                 NetworkAddress addr,
 	                                                 Future<TLogCommitReply> in);
 
