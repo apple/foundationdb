@@ -9665,6 +9665,12 @@ void FileBackupAgent::setLastRestorable(Reference<ReadYourWritesTransaction> tr,
 	tr->set(lastRestorable.pack(tagName), BinaryWriter::toValue<Version>(version, Unversioned()));
 }
 
+void FileBackupAgent::clearLastRestorable(Reference<ReadYourWritesTransaction> tr, Key tagName) {
+	tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+	tr->setOption(FDBTransactionOptions::LOCK_AWARE);
+	tr->clear(lastRestorable.pack(tagName));
+}
+
 Future<EBackupState> FileBackupAgent::waitBackup(Database cx,
                                                  std::string tagName,
                                                  StopWhenDone stopWhenDone,
