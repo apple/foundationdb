@@ -1,6 +1,7 @@
 # A backup and restore of a Cycle ring with the version option of the backup workloads set to 'v2': partitioned mutation
 # logs written by backup workers, with range file snapshots and restore. The backup runs while Cycle writes; RestoreBackup
-# then stops it, restores in place to its latest restorable version, and Cycle checks the ring.
+# then stops it, restores in place to its latest restorable version, deletes the backup container (checking that it is
+# gone), and Cycle checks the ring.
 
 testClass = "Backup"
 
@@ -36,6 +37,7 @@ runConsistencyCheck = false
     version = 'v2'
     tag = 'v2'
     delayFor = 0
+    deleteContainerWhenDone = true
 
 [[test]]
 testTitle = 'VerifyCycle'

@@ -79,6 +79,10 @@ struct RestoreBackupWorkload : TestWorkload {
 	// false only traces) while any backup or DR logs part of the restored ranges: its log would copy the restore's
 	// writes.
 	bool useExistingBackup;
+	// Delete the backup container once the restore (and the digest check) has succeeded, then check that it is gone.
+	// A failed run leaves the container in place for inspection. Only for a backup this workload stopped itself: an
+	// existing backup may still be writing to its container.
+	bool deleteContainerWhenDone;
 	// The version to restore to: the latest restorable one when invalid, else a version inside the restorable window
 	// of the backup, given directly or as the fraction of that window (0 is its start, 1 its end).
 	Version targetVersion;
@@ -106,10 +110,15 @@ struct RestoreBackupWorkload : TestWorkload {
 		verifyDigest = getOption(options, "verifyDigest"_sr, false);
 		digestTimeoutSeconds = getOption(options, "digestTimeoutSeconds"_sr, 1800.0);
 		useExistingBackup = getOption(options, "useExistingBackup"_sr, false);
+		deleteContainerWhenDone = getOption(options, "deleteContainerWhenDone"_sr, false);
 		targetVersion = getOption(options, "targetVersion"_sr, static_cast<int64_t>(::invalidVersion));
 		double fraction = getOption(options, "targetVersionFraction"_sr, std::numeric_limits<double>::quiet_NaN());
 		if (!std::isnan(fraction)) {
 			targetVersionFraction = fraction;
+		}
+		if (deleteContainerWhenDone && useExistingBackup) {
+			TraceEvent(SevWarnAlways, "RestoreBackupDeleteExistingBackupInvalidOptions").detail("Tag", tag);
+			throw test_specification_invalid();
 		}
 		if (restoreRandomBytes < 0 || (restoreRandomBytes > 0 && !useExistingBackup)) {
 			TraceEvent(SevWarnAlways, "RestoreBackupRandomRangeInvalidOptions")
@@ -436,6 +445,29 @@ struct RestoreBackupWorkload : TestWorkload {
 			// The digests are taken over settled data distribution, so a difference is a failure.
 			verifyDigestsEqual(ranges, digestsBefore, digestsAfter);
 		}
+		if (deleteContainerWhenDone) {
+			co_await deleteBackupContainer();
+		}
+	}
+
+	Future<Void> deleteBackupContainer() {
+		int numDeleted = 0;
+		std::string url = backupContainer->getURL();
+		co_await backupContainer->deleteContainer(&numDeleted);
+		// The restore has just read the container, so deleting nothing means the delete did not do its job.
+		bool stillExists = co_await backupContainer->exists();
+		if (stillExists || numDeleted <= 0) {
+			TraceEvent(SevError, "RestoreBackupContainerDeleteFailed")
+			    .detail("Tag", tag)
+			    .detail("Url", url)
+			    .detail("NumDeleted", numDeleted)
+			    .detail("StillExists", stillExists);
+			throw operation_failed();
+		}
+		TraceEvent("RestoreBackupContainerDeleted")
+		    .detail("Tag", tag)
+		    .detail("Url", url)
+		    .detail("NumDeleted", numDeleted);
 	}
 
 	Future<Void> setup(Database const& cx) override { return Void(); }
