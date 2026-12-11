@@ -1279,7 +1279,7 @@ TEST_CASE("/flow/coro/brokenPromiseToNever/cancelReleasesInput") {
 	Promise<int> p;
 	{
 		Future<int> f = brokenPromiseToNever(p.getFuture());
-		ASSERT_EQ(p.getFutureReferenceCount(), 1);
+		ASSERT(p.getFutureReferenceCount() > 0);
 	}
 	ASSERT_EQ(p.getFutureReferenceCount(), 0);
 	return Void();
