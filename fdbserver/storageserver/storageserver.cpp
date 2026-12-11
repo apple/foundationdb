@@ -12479,7 +12479,12 @@ void StorageServer::byteSampleApplyClear(KeyRangeRef range, Version ver) {
 	}
 
 	if (any) {
-		byteSample.eraseAsync(range.begin, range.end);
+		// A large clear can free millions of sample nodes, which at the update loop's priority would starve reads
+		byteSample.eraseAsync(range.begin,
+		                      range.end,
+		                      TaskPriority::UpdateStorage,
+		                      SERVER_KNOBS->BYTE_SAMPLE_CLEAR_FREE_NODES_PER_YIELD,
+		                      SERVER_KNOBS->BYTE_SAMPLE_CLEAR_FREE_YIELD_DELAY);
 		auto diskRange = range.withPrefix(persistByteSampleKeys.begin);
 		addMutationToMutationLogOrStorage(ver, MutationRef(MutationRef::ClearRange, diskRange.begin, diskRange.end));
 		++counters.kvSystemClearRanges;

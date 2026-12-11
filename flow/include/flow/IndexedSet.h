@@ -27,6 +27,7 @@
 #include "flow/FastAlloc.h"
 #include "flow/Trace.h"
 #include "flow/Error.h"
+#include "flow/TaskPriority.h"
 
 #include <deque>
 #include <type_traits>
@@ -215,15 +216,27 @@ public:
 
 	// Erase data items with a deferred (async) free process. The data structure has the items removed
 	//  synchronously with the invocation of this method so any subsequent call will see this new state.
+	// The free runs at freePriority, or at the caller's priority if that is DefaultYield, yielding every nodesPerYield
+	// nodes. A positive yieldDelay sleeps that long instead of just yielding, so the run loop polls for network and IO
+	// completions between chunks.
 	template <class Key>
-	Future<Void> eraseAsync(const Key& begin, const Key& end);
+	Future<Void> eraseAsync(const Key& begin,
+	                        const Key& end,
+	                        TaskPriority freePriority = TaskPriority::DefaultYield,
+	                        int nodesPerYield = 1000,
+	                        double yieldDelay = 0);
 
 	// Erase the items in the indicated range.
 	void erase(iterator begin, iterator end);
 
 	// Erase data items with a deferred (async) free process. The data structure has the items removed
 	//  synchronously with the invocation of this method so any subsequent call will see this new state.
-	Future<Void> eraseAsync(iterator begin, iterator end);
+	// The free runs as in the overload above.
+	Future<Void> eraseAsync(iterator begin,
+	                        iterator end,
+	                        TaskPriority freePriority = TaskPriority::DefaultYield,
+	                        int nodesPerYield = 1000,
+	                        double yieldDelay = 0);
 
 	// Returns the number of items equal to key (either 0 or 1)
 	template <class Key>
@@ -1428,16 +1441,24 @@ void ISFreeNodesSync(std::vector<Node*> toFree) {
 }
 
 template <class Node>
-Future<Void> ISFreeNodes(std::vector<Node*> toFree) {
+Future<Void> ISFreeNodes(std::vector<Node*> toFree, TaskPriority priority, int nodesPerYield, double yieldDelay) {
 	// Frees the forest of nodes in the 'toFree' vector, yielding periodically.
 
+	// Otherwise the first nodes are freed at the caller's priority before the first yield
+	if (priority != TaskPriority::DefaultYield) {
+		co_await delay(0, priority);
+	}
 	int eraseCount = 0;
 	Deque<Node*> prefetchQueue;
 	while (ISFreeNodeImpl(toFree, prefetchQueue)) {
 		++eraseCount;
 
-		if (eraseCount % 1000 == 0) {
-			co_await yield();
+		if (eraseCount % nodesPerYield == 0) {
+			if (yieldDelay > 0) {
+				co_await delay(yieldDelay, priority);
+			} else {
+				co_await yield(priority);
+			}
 		}
 	}
 }
@@ -1453,17 +1474,25 @@ void IndexedSet<T, Metric>::erase(typename IndexedSet<T, Metric>::iterator begin
 
 template <class T, class Metric>
 template <class Key>
-Future<Void> IndexedSet<T, Metric>::eraseAsync(const Key& begin, const Key& end) {
-	return eraseAsync(lower_bound(begin), lower_bound(end));
+Future<Void> IndexedSet<T, Metric>::eraseAsync(const Key& begin,
+                                               const Key& end,
+                                               TaskPriority freePriority,
+                                               int nodesPerYield,
+                                               double yieldDelay) {
+	return eraseAsync(lower_bound(begin), lower_bound(end), freePriority, nodesPerYield, yieldDelay);
 }
 
 template <class T, class Metric>
 Future<Void> IndexedSet<T, Metric>::eraseAsync(typename IndexedSet<T, Metric>::iterator begin,
-                                               typename IndexedSet<T, Metric>::iterator end) {
+                                               typename IndexedSet<T, Metric>::iterator end,
+                                               TaskPriority freePriority,
+                                               int nodesPerYield,
+                                               double yieldDelay) {
+	ASSERT(nodesPerYield > 0 && yieldDelay >= 0);
 	std::vector<IndexedSet<T, Metric>::Node*> toFree;
 	erase(begin, end, toFree);
 
-	return uncancellable(ISFreeNodes(toFree));
+	return uncancellable(ISFreeNodes(toFree, freePriority, nodesPerYield, yieldDelay));
 }
 
 template <class Key, class Value, class Pair, class Metric>

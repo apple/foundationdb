@@ -1271,6 +1271,8 @@ void ServerKnobs::initialize(Randomize randomize, ClientKnobs* clientKnobs, IsSi
 
 	init( MAX_STORAGE_SERVER_WATCH_BYTES,                      100e6 ); if( randomize && buggify() ) MAX_STORAGE_SERVER_WATCH_BYTES = 10e3;
 	init( MAX_BYTE_SAMPLE_CLEAR_MAP_SIZE,                        1e9 ); if( randomize && buggify() ) MAX_BYTE_SAMPLE_CLEAR_MAP_SIZE = 1e3;
+	init( BYTE_SAMPLE_CLEAR_FREE_NODES_PER_YIELD,                100 ); if( randomize && buggify() ) BYTE_SAMPLE_CLEAR_FREE_NODES_PER_YIELD = deterministicRandom()->randomInt(1, 1000);
+	init( BYTE_SAMPLE_CLEAR_FREE_YIELD_DELAY,                   1e-6 ); if( randomize && buggify() ) BYTE_SAMPLE_CLEAR_FREE_YIELD_DELAY = deterministicRandom()->coinflip() ? 0 : 1e-5;
 	init( LONG_BYTE_SAMPLE_RECOVERY_DELAY,                      60.0 );
 	init( BYTE_SAMPLE_LOAD_PARALLELISM,                            8 ); if( randomize && buggify() ) BYTE_SAMPLE_LOAD_PARALLELISM = 1;
 	init( BYTE_SAMPLE_LOAD_DELAY,                                0.0 ); if( randomize && buggify() ) BYTE_SAMPLE_LOAD_DELAY = 0.1;
