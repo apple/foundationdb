@@ -56,7 +56,7 @@ struct FailoverWithSSLagWorkload : TestWorkload {
 
 	Future<Void> start(Database const& cx) override {
 		if (enabled) {
-			return timeout(reportErrors(clogClient(this, cx), "FailoverWithSSLagError"), testDuration, Void());
+			return timeoutError(reportErrors(clogClient(this, cx), "FailoverWithSSLagError"), testDuration);
 		}
 		return Void();
 	}
