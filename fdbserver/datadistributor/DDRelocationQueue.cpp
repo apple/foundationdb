@@ -2350,7 +2350,6 @@ Future<Void> dataDistributionRelocator(DDQueue* self,
 									rd.bulkLoadTask.get().completeAck.send(
 									    BulkLoadAck(BulkLoadAck::Outcome::Retryable, rd.priority));
 								}
-								retryAfterDestinationTeamFailure = shouldRetryDestinationTeamFailure(doBulkLoading, rd);
 								throw data_move_dest_team_not_found();
 							}
 						}
@@ -2369,6 +2368,9 @@ Future<Void> dataDistributionRelocator(DDQueue* self,
 					}
 				}
 			} catch (Error& e) {
+				if (e.code() == error_code_data_move_dest_team_not_found) {
+					retryAfterDestinationTeamFailure = shouldRetryDestinationTeamFailure(doBulkLoading, rd);
+				}
 				error = e;
 			}
 

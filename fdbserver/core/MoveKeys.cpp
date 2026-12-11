@@ -2068,6 +2068,7 @@ static Future<Void> startMoveShards(Database occ,
                                     UID dataMoveId,
                                     std::vector<KeyRange> ranges,
                                     std::vector<UID> servers,
+                                    std::vector<UID> fallbackSources,
                                     MoveKeysLock lock,
                                     FlowLock* startMoveKeysLock,
                                     UID relocationIntervalId,
@@ -2207,6 +2208,20 @@ static Future<Void> startMoveShards(Database occ,
 						UID srcId;
 						UID destId;
 						decodeKeyServersValue(UIDtoTagMap, old[oldIndex].value, src, dest, srcId, destId);
+						// DD may reuse the source team in a region with no healthy destination. Another
+						// relocation can finish after source discovery, so check ownership in the same
+						// transaction that assigns the destinations. Otherwise a failed fallback server
+						// could be asked to fetch a shard while excluded from destination health checks.
+						for (const auto& server : fallbackSources) {
+							if (std::find(src.begin(), src.end(), server) == src.end()) {
+								TraceEvent("StartMoveShardsStaleFallback", relocationIntervalId)
+								    .detail("DataMoveID", dataMoveId)
+								    .detail("Range", rangeIntersectKeys)
+								    .detail("ServerID", server)
+								    .detail("Sources", describe(src));
+								throw data_move_dest_team_not_found();
+							}
+						}
 						TraceEvent(sevDm, "StartMoveShardsProcessingShard", relocationIntervalId)
 						    .detail("DataMoveID", dataMoveId)
 						    .detail("Range", rangeIntersectKeys)
@@ -4060,10 +4075,20 @@ Future<Void> rawStartMovement(Database occ,
 			throw dd_config_changed();
 		}
 		ASSERT(params.ranges.present());
+		std::vector<UID> fallbackSources;
+		const auto& healthy = params.healthyDestinations;
+		if (healthy.size() < params.destinationTeam.size() && !params.bulkLoadTaskState.present()) {
+			for (const auto& server : params.destinationTeam) {
+				if (std::find(healthy.begin(), healthy.end(), server) == healthy.end()) {
+					fallbackSources.push_back(server);
+				}
+			}
+		}
 		return startMoveShards(std::move(occ),
 		                       params.dataMoveId,
 		                       params.ranges.get(),
 		                       params.destinationTeam,
+		                       std::move(fallbackSources),
 		                       params.lock,
 		                       params.startMoveKeysParallelismLock,
 		                       params.relocationIntervalId,
