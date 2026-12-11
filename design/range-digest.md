@@ -128,10 +128,11 @@ number of storage servers and their disks.
 The digest must be taken over a **quiescent** cluster: writes stopped and data
 distribution settled (`moving_data → 0`). Two independent invariants require this:
 
-1. **Single version.** Each server folds its owned key-values at *its own* current
-   read version; there is no single cluster-wide pinned version. Concurrent writes
-   would let servers hash at inconsistent versions, so the root would not
-   correspond to any one snapshot.
+1. **Single version.** Each range task obtains a cluster read version before its
+   first local read. A lagging replica must reach that version. Later batches
+   can advance with the replica, so there is no cluster-wide pinned version.
+   Concurrent writes would let servers hash at inconsistent versions, so the
+   root would not correspond to any one snapshot.
 2. **Exactly-once.** The additive combine assumes every key-value is folded exactly
    once cluster-wide. During in-flight shard movement a key can be counted by both
    the losing and the gaining server (double-counted) or by neither at the instant
