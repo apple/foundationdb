@@ -6828,9 +6828,6 @@ struct StartFullRestoreTaskFunc : RestoreTaskFuncBase {
 		}
 
 		Version firstConsistentVersion = invalidVersion;
-		if (beginVersion == invalidVersion) {
-			beginVersion = 0;
-		}
 		Standalone<VectorRef<KeyRangeRef>> keyRangesFilter;
 		for (auto const& r : ranges) {
 			keyRangesFilter.push_back_deep(keyRangesFilter.arena(), KeyRangeRef(r));
@@ -6871,7 +6868,9 @@ struct StartFullRestoreTaskFunc : RestoreTaskFuncBase {
 				}
 			}
 		} else {
-			// In logs-only (incremental) mode, the firstConsistentVersion should just be restore.beginVersion().
+			if (beginVersion == invalidVersion) {
+				beginVersion = 0;
+			}
 			firstConsistentVersion = beginVersion;
 		}
 		if (!inconsistentSnapshotOnly) {
@@ -8349,10 +8348,11 @@ public:
 		if (!beginVersions.empty()) {
 			beginVersion = *std::min_element(beginVersions.begin(), beginVersions.end());
 		}
-		Optional<RestorableFileSet> restoreSet =
-		    co_await bc->getRestoreSet(targetVersion, ranges, onlyApplyMutationLogs, beginVersion);
-
-		if (!restoreSet.present()) {
+		Optional<RestorableFileSet> restoreSet = co_await FileBackupAgent::getRestoreSetForSubmission(
+		    bc, targetVersion, ranges, onlyApplyMutationLogs, beginVersion, desc.mutationLogType);
+		if (restoreSet.present()) {
+			targetVersion = restoreSet.get().targetVersion;
+		} else {
 			TraceEvent(SevWarn, "FileBackupAgentRestoreNotPossible")
 			    .detail("BackupContainer", bc->getURL())
 			    .detail("BeginVersion", beginVersion)
@@ -8593,6 +8593,39 @@ public:
 };
 
 const int FileBackupAgent::dataFooterSize = 20;
+
+Future<Optional<RestorableFileSet>> FileBackupAgent::getRestoreSetForSubmission(
+    Reference<IBackupContainer> container,
+    Version targetVersion,
+    Standalone<VectorRef<KeyRangeRef>> ranges,
+    OnlyApplyMutationLogs logsOnly,
+    Version beginVersion,
+    Optional<MutationLogType> logType) {
+	auto files = co_await container->getRestoreSet(targetVersion, ranges, logsOnly, beginVersion);
+	if (targetVersion == latestVersion && files.present()) {
+		// Workers replan using the queued version. A concrete target can select a different log layout.
+		Version resolved = files.get().targetVersion;
+		files.reset();
+		files = co_await container->getRestoreSet(resolved, ranges, logsOnly, beginVersion);
+	}
+	if (!files.present() || files.get().targetVersion < 0) {
+		co_return Optional<RestorableFileSet>();
+	}
+	if ((logsOnly || targetVersion == latestVersion) && !files.get().logs.empty()) {
+		if (!logType.present()) {
+			BackupDescription desc =
+			    co_await container->describeBackup(true, isBlobstoreUrl(container->getURL()) ? invalidVersion : 0);
+			logType = desc.mutationLogType;
+		}
+		if (files.get().logs.front().isPartitionedLog() != (logType.get() == MutationLogType::PARTITIONED_LOG)) {
+			TraceEvent(SevWarn, "FileBackupAgentRestoreLogLayoutMismatch")
+			    .detail("BackupContainer", container->getURL())
+			    .detail("TargetVersion", files.get().targetVersion);
+			co_return Optional<RestorableFileSet>();
+		}
+	}
+	co_return files;
+}
 
 Future<Version> FileBackupAgent::restore(Database cx,
                                          Optional<Database> cxOrig,
