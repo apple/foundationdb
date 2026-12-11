@@ -22,6 +22,7 @@
 #include "fdbclient/S3BlobStore.h"
 #include "GCSBlobStore.h"
 #include "fdbclient/Knobs.h"
+#include "fdbrpc/simulator.h"
 #include "flow/Hostname.h"
 #include "flow/IAsyncFile.h"
 #include "flow/IConnection.h"
@@ -1092,7 +1093,7 @@ Future<Reference<HTTP::IncomingResponse>> doRequest_impl(Reference<IBlobStoreEnd
 
 		// All errors in err are potentially retryable as well as certain HTTP response codes...
 		// But only if our previous attempt was not the last allowable try.
-		bool retryable = err.present() || r->code == 500 || r->code == 502 || r->code == 503 || r->code == 429;
+		bool retryable = err.present() || IBlobStoreEndpoint::isRetryableHttpCode(r->code);
 		retryable = retryable && (thisTry < maxTries);
 
 		if (!retryable || !err.present()) {
@@ -1218,4 +1219,128 @@ Future<Reference<HTTP::IncomingResponse>> IBlobStoreEndpoint::doRequest(std::str
                                                                         std::set<unsigned int> successCodes) {
 	return doRequest_impl(
 	    Reference<IBlobStoreEndpoint>::addRef(this), verb, resource, headers, pContent, contentLen, successCodes);
+}
+
+namespace {
+
+struct ScriptedStatusRequestHandler final : HTTP::IRequestHandler, ReferenceCounted<ScriptedStatusRequestHandler> {
+	std::shared_ptr<std::vector<int>> statusCodes;
+	std::shared_ptr<int> requestCount;
+
+	ScriptedStatusRequestHandler(std::vector<int> codes, std::shared_ptr<int> count)
+	  : statusCodes(std::make_shared<std::vector<int>>(std::move(codes))), requestCount(std::move(count)) {}
+
+	ScriptedStatusRequestHandler(std::shared_ptr<std::vector<int>> codes, std::shared_ptr<int> count)
+	  : statusCodes(std::move(codes)), requestCount(std::move(count)) {}
+
+	Future<Void> handleRequest(Reference<HTTP::IncomingRequest>, Reference<HTTP::OutgoingResponse> response) override {
+		int idx = (*requestCount)++;
+		response->code = (*statusCodes)[std::min<size_t>(idx, statusCodes->size() - 1)];
+		response->data.contentLen = 0;
+		response->data.headers["Content-Length"] = "0";
+		co_return;
+	}
+
+	Reference<HTTP::IRequestHandler> clone() override {
+		return makeReference<ScriptedStatusRequestHandler>(statusCodes, requestCount);
+	}
+	void addref() override { ReferenceCounted<ScriptedStatusRequestHandler>::addref(); }
+	void delref() override { ReferenceCounted<ScriptedStatusRequestHandler>::delref(); }
+};
+
+class RetryTestBlobStoreEndpoint final : public S3BlobStoreEndpoint {
+public:
+	explicit RetryTestBlobStoreEndpoint(BlobStoreEndpointParams const& params)
+	  : S3BlobStoreEndpoint(params, "us-east-1", "key:secret"_sr) {}
+
+	void simulateRequestFailure(std::string const&, std::string const&, Reference<HTTP::IncomingResponse>&) override {}
+	void processRequestFailure(Reference<HTTP::IncomingResponse> const&, TraceEvent&, bool&) override {}
+};
+
+Reference<IBlobStoreEndpoint> makeRetryTestEndpoint(std::string const& hostname, int maxTries) {
+	BlobKnobs knobs;
+	knobs.secure_connection = 0;
+	knobs.request_tries = maxTries;
+	knobs.connect_tries = maxTries;
+	knobs.max_delay_retryable_error = 1;
+
+	BlobStoreEndpointParams params;
+	params.host = hostname;
+	params.service = "80";
+	params.knobs = knobs;
+	return makeReference<RetryTestBlobStoreEndpoint>(params);
+}
+
+} // namespace
+
+TEST_CASE("/backup/blobstore/retryableHttpCodes") {
+	for (int code : { 408, 429, 500, 502, 503, 504 }) {
+		ASSERT(IBlobStoreEndpoint::isRetryableHttpCode(code));
+	}
+	for (int code : { 200, 204, 400, 401, 403, 404, 406, 409, 412, 501 }) {
+		ASSERT(!IBlobStoreEndpoint::isRetryableHttpCode(code));
+	}
+	return Void();
+}
+
+TEST_CASE("/backup/blobstore/doRequest/retries408And504") {
+	if (!g_network->isSimulated()) {
+		co_return;
+	}
+
+	for (int transientCode : { 408, 504 }) {
+		std::string hostname =
+		    "retry-" + std::to_string(transientCode) + "-" + deterministicRandom()->randomUniqueID().toString();
+		auto requestCount = std::make_shared<int>(0);
+		co_await g_simulator->registerSimHTTPServer(
+		    hostname,
+		    "80",
+		    makeReference<ScriptedStatusRequestHandler>(std::vector<int>{ transientCode, 200 }, requestCount));
+
+		Reference<IBlobStoreEndpoint> endpoint = makeRetryTestEndpoint(hostname, 3);
+		Reference<HTTP::IncomingResponse> response =
+		    co_await endpoint->doRequest("DELETE", "/bucket/object", HTTP::Headers{}, nullptr, 0, { 200, 204 });
+		ASSERT_EQ(response->code, 200);
+		ASSERT_EQ(*requestCount, 2);
+	}
+
+	// Exhausting maxTries on repeated 408/504 responses throws http_request_failed rather than looping indefinitely.
+	{
+		std::string hostname = "retry-exhaust-" + deterministicRandom()->randomUniqueID().toString();
+		auto requestCount = std::make_shared<int>(0);
+		co_await g_simulator->registerSimHTTPServer(
+		    hostname,
+		    "80",
+		    makeReference<ScriptedStatusRequestHandler>(std::vector<int>{ 408, 504, 408 }, requestCount));
+
+		Reference<IBlobStoreEndpoint> endpoint = makeRetryTestEndpoint(hostname, 3);
+		bool threw = false;
+		try {
+			co_await endpoint->doRequest("DELETE", "/bucket/object", HTTP::Headers{}, nullptr, 0, { 200, 204 });
+		} catch (Error& e) {
+			ASSERT_EQ(e.code(), error_code_http_request_failed);
+			threw = true;
+		}
+		ASSERT(threw);
+		ASSERT_EQ(*requestCount, 3);
+	}
+
+	// Non-retryable 4xx responses still fail on the first attempt without retrying.
+	{
+		std::string hostname = "no-retry-400-" + deterministicRandom()->randomUniqueID().toString();
+		auto requestCount = std::make_shared<int>(0);
+		co_await g_simulator->registerSimHTTPServer(
+		    hostname, "80", makeReference<ScriptedStatusRequestHandler>(std::vector<int>{ 400, 200 }, requestCount));
+
+		Reference<IBlobStoreEndpoint> endpoint = makeRetryTestEndpoint(hostname, 3);
+		bool threw = false;
+		try {
+			co_await endpoint->doRequest("DELETE", "/bucket/object", HTTP::Headers{}, nullptr, 0, { 200, 204 });
+		} catch (Error& e) {
+			ASSERT_EQ(e.code(), error_code_http_request_failed);
+			threw = true;
+		}
+		ASSERT(threw);
+		ASSERT_EQ(*requestCount, 1);
+	}
 }

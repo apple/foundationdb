@@ -475,6 +475,11 @@ public:
 		co_return true;
 	}
 
+	// Transient HTTP status codes retried by doRequest across cloud blob store providers.
+	static bool isRetryableHttpCode(int code) {
+		return code == 408 || code == 429 || code == 500 || code == 502 || code == 503 || code == 504;
+	}
+
 	// Do an HTTP request to the blob store, read the response. Handles connection, retry, and authentication.
 	Future<Reference<HTTP::IncomingResponse>> doRequest(std::string const& verb,
 	                                                    std::string const& resource,
