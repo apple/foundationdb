@@ -638,7 +638,10 @@ void ServerKnobs::initialize(Randomize randomize, ClientKnobs* clientKnobs, IsSi
 	init( ROCKSDB_SET_READ_TIMEOUT,         		    !isSimulated );
 	init( ROCKSDB_LEVEL_COMPACTION_DYNAMIC_LEVEL_BYTES,         true ); if( randomize && buggify() )  ROCKSDB_LEVEL_COMPACTION_DYNAMIC_LEVEL_BYTES = false;
 	init( ROCKSDB_SUGGEST_COMPACT_CLEAR_RANGE,                 false );
-	init( ROCKSDB_READ_RANGE_ROW_LIMIT,                        65535 ); if( randomize && buggify() )  ROCKSDB_READ_RANGE_ROW_LIMIT = deterministicRandom()->randomInt(2, 10);
+	init( ROCKSDB_DELETE_FILES_ON_SHARD_REMOVAL,                true );
+	init( ROCKSDB_INGEST_SST_PARTITIONER,                       true );
+	init( ROCKSDB_INGEST_LAST_LEVEL_RETRY_SECONDS,              30.0 ); if( isSimulated ) ROCKSDB_INGEST_LAST_LEVEL_RETRY_SECONDS = deterministicRandom()->random01() * 2.0; // Every ingest waits all of it in simulation
+	init( ROCKSDB_READ_RANGE_ROW_LIMIT,                       65535 ); if( randomize && buggify() )  ROCKSDB_READ_RANGE_ROW_LIMIT = deterministicRandom()->randomInt(2, 10);
 	init( ROCKSDB_READER_THREAD_PRIORITY,                          0 );
 	init( ROCKSDB_WRITER_THREAD_PRIORITY,                          0 );
 	init( ROCKSDB_COMPACTION_THREAD_PRIORITY,                      0 );
@@ -1189,6 +1192,8 @@ void ServerKnobs::initialize(Randomize randomize, ClientKnobs* clientKnobs, IsSi
 	init( FETCH_BLOCK_BYTES,                                     2e6 );
 	init( FETCH_KEYS_PARALLELISM_BYTES,                          4e6 ); if( randomize && buggify() ) FETCH_KEYS_PARALLELISM_BYTES = 3e6;
 	init( FETCH_KEYS_PARALLELISM,                                  2 );
+	init( FETCH_KEYS_USE_SST_INGESTION,                         true ); // TODO akanksha: Change value after testing
+	init( FETCH_KEYS_SST_INGESTION_FILE_BYTES,             512LL<<20 ); if( randomize && buggify() ) FETCH_KEYS_SST_INGESTION_FILE_BYTES = deterministicRandom()->randomInt(1, 4000000); // TODO akanksha: Change value after testing
 	init( FETCH_KEYS_LOWER_PRIORITY,                               0 );
 	init( SERVE_FETCH_CHECKPOINT_PARALLELISM,                      4 );
 	init( SERVE_AUDIT_STORAGE_PARALLELISM,                         4 ); if ( isSimulated ) SERVE_AUDIT_STORAGE_PARALLELISM = deterministicRandom()->randomInt(1, SERVE_AUDIT_STORAGE_PARALLELISM+1);

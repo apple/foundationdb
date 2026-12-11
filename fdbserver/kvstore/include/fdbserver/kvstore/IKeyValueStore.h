@@ -87,7 +87,10 @@ public:
 		if (rangeRef.empty()) {
 			co_return;
 		}
+		// Akanksha: Remove the existing key range before replacing it with new data.
+		// Akanksha: Calls RocksDBKeyValueStore::clear.
 		clear(rangeRef);
+		// Akanksha: Go through block pairs (data) and now insert them one by one into the store.
 		for (KeyValueRef const* kvItr = data.begin(); kvItr != data.end(); kvItr++) {
 			set(*kvItr);
 			if (++sinceYield > 1000) {
@@ -139,6 +142,39 @@ public:
 
 	// Compact a range of keys in the store
 	virtual Future<Void> compactRange(KeyRangeRef range) { throw not_implemented(); }
+
+	// Best effort: drops whole SST files lying entirely inside [range.begin, range.end), without rewriting data. May
+	// drop nothing (engines without SST files, level-0 files, files partly outside the range), so callers that need the
+	// range empty must also clear it. The caller must ensure no reader still needs data in the range and no data to
+	// keep is being written into it. Runs after previously committed writes.
+	virtual Future<Void> deleteFilesInRange(KeyRangeRef range) { return Void(); }
+
+	// Pending SST file APIs: SST files are written outside the store, then added to the store in one step.
+	// `pathPrefix` names one set of pending files: the store writes them at "<pathPrefix>.0", "<pathPrefix>.1", and so
+	// on. Returns true if the store implements the pending SST file calls below.
+	virtual bool supportsPendingSSTIngestion() const { return false; }
+
+	// Writes key-values into the pending SST files under `pathPrefix`, creating them as needed. Keys must be strictly
+	// increasing, within one call and across calls for the same `pathPrefix`. Reads from the store don't return these
+	// key-values until ingestPendingSSTFiles() adds them.
+	virtual Future<Void> addToPendingSSTFiles(std::string pathPrefix, Standalone<VectorRef<KeyValueRef>> kvs) {
+		throw not_implemented();
+	}
+
+	// Adds all the data in the pending SST files under `pathPrefix` to the store in one step, and removes those files.
+	// Commit any earlier writes to the same keys first, such as a clear: writes that aren't committed yet are applied
+	// after this, so they would hide the ingested data.
+	virtual Future<Void> ingestPendingSSTFiles(std::string pathPrefix) { throw not_implemented(); }
+
+	// Deletes the pending SST files under `pathPrefix`, if any. If an addToPendingSSTFiles() call for `pathPrefix` is
+	// still running, the data it writes is deleted too.
+	virtual Future<Void> abortPendingSSTFiles(std::string pathPrefix) { throw not_implemented(); }
+
+	// Clears `range` like clear(). Returns whether it wrote a clear.
+	virtual bool clearIfNotEmpty(KeyRangeRef range) {
+		clear(range);
+		return true;
+	}
 
 	/*
 	Concurrency contract
