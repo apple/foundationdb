@@ -11326,6 +11326,13 @@ Future<Void> updateStorage(StorageServer* data) {
 
 		Promise<Void> durableInProgress;
 		data->durableInProgress = durableInProgress.getFuture();
+		// Any other exit (e.g. a commit error) would otherwise destroy the promise unset, and update()'s please_reboot
+		// handler would get broken_promise from durableInProgress and kill the worker instead of rebooting the SS
+		ScopeExit sendDurableInProgressOnExit([&durableInProgress]() {
+			if (durableInProgress.canBeSet()) {
+				durableInProgress.send(Void());
+			}
+		});
 
 		Version startOldestVersion = data->storageVersion();
 		Version newOldestVersion = data->storageVersion();
