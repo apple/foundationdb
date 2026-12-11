@@ -7569,9 +7569,13 @@ public:
 		RelocateShard request;
 	};
 
-	static Future<std::vector<TimedRelocation>> observePeriodicRelocations(
-	    FutureStream<RelocateShard> relocations,
-	    Reference<AsyncVar<bool>> processingUnhealthy) {
+	static Future<double> checkPeriodicRelocations(FutureStream<RelocateShard> relocations,
+	                                               Reference<AsyncVar<bool>> pauseRetries,
+	                                               KeyRange range,
+	                                               int priority,
+	                                               double interval) {
+		// A delayed event loop can run a test timer before the overdue team trackers. Observe
+		// their sends directly and check that two trackers cannot send three requests per interval.
 		std::vector<TimedRelocation> observed;
 		observed.reserve(4);
 		for (int i = 0; i < 4; ++i) {
@@ -7581,9 +7585,28 @@ public:
 
 		// Close the observation window, then unwind the synchronous output.send() callback before
 		// the caller can destroy the collection.
-		processingUnhealthy->set(true);
+		pauseRetries->set(true);
 		co_await delay(0);
-		co_return observed;
+		for (const auto& retry : observed) {
+			ASSERT_EQ(retry.request.keys, range);
+			ASSERT_EQ(retry.request.priority, priority);
+		}
+		for (size_t i = 2; i < observed.size(); ++i) {
+			ASSERT_GE(observed[i].receivedAt + INetwork::TIME_EPS, observed[i - 2].receivedAt + interval);
+		}
+		ASSERT(!relocations.isReady());
+		co_return observed.front().receivedAt;
+	}
+
+	static Future<Void> checkFailedTeamRelocations(FutureStream<RelocateShard> relocations, KeyRange range) {
+		RelocateShard first = co_await relocations;
+		RelocateShard second = co_await relocations;
+		co_await delay(0);
+		ASSERT_EQ(first.keys, range);
+		ASSERT_EQ(second.keys, range);
+		ASSERT_EQ(first.priority, SERVER_KNOBS->PRIORITY_TEAM_FAILED);
+		ASSERT_EQ(second.priority, SERVER_KNOBS->PRIORITY_TEAM_FAILED);
+		ASSERT(!relocations.isReady());
 	}
 
 	static Future<Void> StorageServerFailureTracker_ReadyRecoverySkipsRemovalCheck() {
@@ -7753,32 +7776,19 @@ public:
 		shards->finishMove(rightRange);
 		ASSERT_EQ(shards->getNumberOfShards(undesired), 2);
 
-		co_await delay(checkTeamDelay + 0.01);
-		ASSERT(relocations.isReady());
-		RelocateShard retryLeft = relocations.pop();
-		ASSERT(relocations.isReady());
-		RelocateShard retryRight = relocations.pop();
-		ASSERT(!relocations.isReady());
-		ASSERT(retryLeft.keys == mergedRange);
-		ASSERT(retryRight.keys == mergedRange);
-		ASSERT_EQ(retryLeft.priority, SERVER_KNOBS->PRIORITY_TEAM_CONTAINS_UNDESIRED_SERVER);
-		ASSERT_EQ(retryRight.priority, SERVER_KNOBS->PRIORITY_TEAM_CONTAINS_UNDESIRED_SERVER);
-
-		// Undesired relocations never make processingUnhealthy true, so unchanged stranded ranges
-		// must still be retried at the next polling interval.
-		co_await delay(checkTeamDelay + 0.01);
-		ASSERT(relocations.isReady());
-		ASSERT_EQ(relocations.pop().keys, mergedRange);
-		ASSERT(relocations.isReady());
-		ASSERT_EQ(relocations.pop().keys, mergedRange);
-		ASSERT(!relocations.isReady());
+		auto checkRetries = [&](Reference<AsyncVar<bool>> pauseRetries, int priority) {
+			return timeoutError(
+			    checkPeriodicRelocations(relocations, pauseRetries, mergedRange, priority, checkTeamDelay), 5.0);
+		};
+		const int undesiredPriority = SERVER_KNOBS->PRIORITY_TEAM_CONTAINS_UNDESIRED_SERVER;
+		co_await checkRetries(collection->pipelineFull, undesiredPriority);
 		ASSERT(!collection->processingUnhealthy->get());
 
 		// A full pipeline must retain submitted ranges even when undesired relocations are not
 		// reflected in processingUnhealthy; otherwise every retry interval grows its input backlog.
-		collection->pipelineFull->set(true);
 		co_await delay(2 * checkTeamDelay + 0.01);
 		ASSERT(!relocations.isReady());
+		const double reopenedAt = now();
 		collection->pipelineFull->set(false);
 		co_await delay(0.01);
 		ASSERT(relocations.isReady());
@@ -7796,14 +7806,8 @@ public:
 			co_await delay(0.002);
 			ASSERT(!relocations.isReady());
 		}
-		co_await delay(checkTeamDelay + 0.01);
-		ASSERT(relocations.isReady());
-		ASSERT_EQ(relocations.pop().keys, mergedRange);
-		ASSERT(relocations.isReady());
-		ASSERT_EQ(relocations.pop().keys, mergedRange);
-		ASSERT(!relocations.isReady());
-
-		collection->processingUnhealthy->set(true);
+		const double firstRetryAfterFlaps = co_await checkRetries(collection->processingUnhealthy, undesiredPriority);
+		ASSERT_GE(firstRetryAfterFlaps + INetwork::TIME_EPS, reopenedAt + checkTeamDelay);
 		co_await delay(checkTeamDelay + 0.01);
 		ASSERT(!relocations.isReady());
 		ASSERT_EQ(latestEventCache.get(collection->teamCollectionInfoEventHolder->trackingKey).getValue("Time"),
@@ -7838,16 +7842,9 @@ public:
 		NetworkAddress failedAddress = collection->server_info[undesired]->getLastKnownInterface().address();
 		collection->excludedServers.set(AddressExclusion(failedAddress.ip, failedAddress.port),
 		                                DDTeamCollection::Status::FAILED);
-		co_await delay(checkTeamDelay + 0.01);
-		ASSERT(relocations.isReady());
-		RelocateShard failedLeft = relocations.pop();
-		ASSERT(relocations.isReady());
-		RelocateShard failedRight = relocations.pop();
-		ASSERT(!relocations.isReady());
-		ASSERT(failedLeft.keys == mergedRange);
-		ASSERT(failedRight.keys == mergedRange);
-		ASSERT_EQ(failedLeft.priority, SERVER_KNOBS->PRIORITY_TEAM_FAILED);
-		ASSERT_EQ(failedRight.priority, SERVER_KNOBS->PRIORITY_TEAM_FAILED);
+		// Keep the queue busy until both trackers have polled the exclusion. Draining it
+		// triggers a separate pair of requests that could hide a missed transition.
+		co_await timeoutError(checkFailedTeamRelocations(relocations, mergedRange), 5.0);
 
 		// Explicitly failed-team relocations are also absent from processingUnhealthy and must remain
 		// retryable after the tracked unhealthy queue is idle.
@@ -7859,20 +7856,7 @@ public:
 		ASSERT_EQ(relocations.pop().priority, SERVER_KNOBS->PRIORITY_TEAM_FAILED);
 		ASSERT(!relocations.isReady());
 
-		// A buggified observation delay can span multiple valid retry intervals. Observe the next
-		// four retries continuously and check that two trackers cannot send three requests within
-		// one polling interval.
-		const auto periodicRetries =
-		    co_await timeoutError(observePeriodicRelocations(relocations, collection->processingUnhealthy), 5.0);
-		for (const auto& retry : periodicRetries) {
-			ASSERT_EQ(retry.request.keys, mergedRange);
-			ASSERT_EQ(retry.request.priority, SERVER_KNOBS->PRIORITY_TEAM_FAILED);
-		}
-		for (size_t i = 2; i < periodicRetries.size(); ++i) {
-			ASSERT_GE(periodicRetries[i].receivedAt + INetwork::TIME_EPS,
-			          periodicRetries[i - 2].receivedAt + checkTeamDelay);
-		}
-		ASSERT(!relocations.isReady());
+		co_await checkRetries(collection->processingUnhealthy, SERVER_KNOBS->PRIORITY_TEAM_FAILED);
 		ASSERT_NE(latestEventCache.get(collection->teamCollectionInfoEventHolder->trackingKey).getValue("Time"),
 		          initialTeamCollectionInfoTime);
 	}
