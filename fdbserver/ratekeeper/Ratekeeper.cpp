@@ -29,6 +29,7 @@
 #include "Ratekeeper.h"
 #include "TagThrottler.h"
 #include "flow/OwningResource.h"
+#include "flow/UnitTest.h"
 
 #include "flow/CoroUtils.h"
 
@@ -122,7 +123,8 @@ Future<Void> Ratekeeper::monitorServerListChange(
 }
 
 Future<Void> Ratekeeper::trackStorageServerQueueInfo(StorageServerInterface ssi) {
-	storageQueueInfo.insert(mapPair(ssi.id(), StorageQueueInfo(id, ssi.id(), ssi.locality)));
+	auto entry = storageQueueInfo.insert(mapPair(ssi.id(), StorageQueueInfo(id, ssi.id(), ssi.locality)));
+	entry->value.acceptingRequests = ssi.isAcceptingRequests();
 	healthMetrics.storageStats[ssi.id()] = HealthMetrics::StorageStats();
 	TraceEvent("RkTrackStorageStart", id).detail("StorageServer", ssi.id()).detail("Locality", ssi.locality.toString());
 
@@ -134,7 +136,6 @@ Future<Void> Ratekeeper::trackStorageServerQueueInfo(StorageServerInterface ssi)
 			ASSERT(myQueueInfo != storageQueueInfo.end());
 			if (reply.present()) {
 				myQueueInfo->value.update(reply.get(), smoothTotalDurableBytes);
-				myQueueInfo->value.acceptingRequests = ssi.isAcceptingRequests();
 
 				// Update health stats.
 				auto ssMetrics = healthMetrics.storageStats.find(ssi.id());
@@ -265,6 +266,7 @@ Future<Void> Ratekeeper::trackEachStorageServer(
 		ASSERT_EQ(res.index(), 0);
 		std::pair<UID, Optional<StorageServerInterface>> change = std::get<0>(std::move(res));
 
+		storageServerListReady = false;
 		co_await delay(0); // prevent storageServerTracker from getting cancelled while on the call stack
 
 		const UID& id = change.first;
@@ -281,6 +283,8 @@ Future<Void> Ratekeeper::trackEachStorageServer(
 			storageServerTrackers.erase(id);
 			storageServerInterfaces.erase(id);
 		}
+		// A prefix of a server-list update can make the remote region look caught up.
+		storageServerListReady = !serverChanges.isReady();
 	}
 }
 
@@ -345,12 +349,128 @@ Future<Void> Ratekeeper::handleReportCommitCostEstimationReqs(RatekeeperInterfac
 	}
 }
 
+static GetSSVersionLagReply getSSVersionLag(const Map<UID, StorageQueueInfo>& servers,
+                                            const Optional<Key>& remoteDC,
+                                            int storageTeamSize,
+                                            int maxMachinesFallingBehind) {
+	if (!remoteDC.present() || storageTeamSize <= 0) {
+		return {};
+	}
+
+	GetSSVersionLagReply reply;
+	std::map<Key, Version> remoteVersions;
+	for (const auto& [id, ss] : servers) {
+		if (!ss.acceptingRequests) {
+			continue;
+		}
+		const auto dc = ss.locality.dcId();
+		if (!dc.present()) {
+			return {};
+		}
+		if (dc != remoteDC) {
+			if (ss.valid) {
+				reply.maxPrimarySSVersion = std::max(reply.maxPrimarySSVersion, ss.getLatestVersion());
+			}
+			continue;
+		}
+
+		// Every serving process in a zone must be current for that zone to count.
+		// A missing sample consumes the same allowance as a lagging server.
+		auto zone = ss.locality.zoneId();
+		if (!zone.present()) {
+			return {};
+		}
+		Version version = ss.valid ? ss.getLatestVersion() : invalidVersion;
+		auto [it, inserted] = remoteVersions.try_emplace(zone.get(), version);
+		if (!inserted) {
+			it->second = std::min(it->second, version);
+		}
+	}
+
+	// Use the same failure-domain allowance as storage queue and durability limiting.
+	const size_t allowed = std::clamp(maxMachinesFallingBehind, 0, storageTeamSize - 1);
+	const size_t required = storageTeamSize - allowed;
+	if (remoteVersions.size() < required) {
+		return reply;
+	}
+	std::vector<Version> versions;
+	versions.reserve(remoteVersions.size());
+	for (const auto& [zone, version] : remoteVersions) {
+		versions.push_back(version);
+	}
+	// If there are fewer zones than a full team, the missing zones already use part of the allowance.
+	auto limiting = versions.begin() + std::min(allowed, versions.size() - required);
+	std::nth_element(versions.begin(), limiting, versions.end());
+	reply.limitingRemoteSSVersion = *limiting;
+	return reply;
+}
+
+TEST_CASE("/fdbserver/ratekeeper/storageVersionLag") {
+	Map<UID, StorageQueueInfo> servers;
+	const Key remote = "remote"_sr;
+	auto add = [&](int index, Key dc, Key zone, Version version, bool accepting = true) {
+		UID id(index, 1);
+		StorageQueueInfo ss(id, LocalityData({}, zone, {}, dc));
+		ss.acceptingRequests = accepting;
+		ss.valid = version != invalidVersion;
+		ss.lastReply.version = version;
+		servers.insert(mapPair(id, std::move(ss)));
+	};
+	auto lag = [&](int teamSize = 3, int allowed = 1) { return getSSVersionLag(servers, remote, teamSize, allowed); };
+
+	add(1, "primary"_sr, "p1"_sr, 100);
+	add(2, "primary"_sr, "p2"_sr, 110);
+	ASSERT(!lag().valid());
+	add(3, remote, "a"_sr, 110);
+	ASSERT(!lag().valid());
+	add(4, remote, "b"_sr, 40);
+	ASSERT_EQ(lag().limitingRemoteSSVersion, 40);
+	ASSERT(!lag(3, 0).valid());
+	add(5, remote, "c"_sr, 30);
+	ASSERT_EQ(lag().maxPrimarySSVersion, 110);
+	ASSERT_EQ(lag().limitingRemoteSSVersion, 40);
+	ASSERT_EQ(lag(3, 0).limitingRemoteSSVersion, 30);
+	ASSERT_EQ(lag(1, 1).limitingRemoteSSVersion, 30);
+	ASSERT_EQ(lag(2, 10).limitingRemoteSSVersion, 40);
+
+	// Two lagging processes in one zone consume one allowance. A fast peer in that zone cannot mask them.
+	add(4, remote, "b"_sr, 108);
+	add(6, remote, "c"_sr, 20);
+	add(7, remote, "c"_sr, 110);
+	ASSERT_EQ(lag().limitingRemoteSSVersion, 108);
+	ASSERT_EQ(lag(3, 0).limitingRemoteSSVersion, 20);
+	add(8, remote, "b"_sr, 15);
+	ASSERT_EQ(lag().limitingRemoteSSVersion, 20);
+
+	// Missing metrics from serving servers must not shrink the population being checked.
+	add(6, remote, "c"_sr, invalidVersion);
+	add(8, remote, "b"_sr, invalidVersion);
+	ASSERT(!lag().valid());
+	add(8, remote, "b"_sr, 109);
+	add(9, remote, "d"_sr, invalidVersion, false);
+	ASSERT_EQ(lag().limitingRemoteSSVersion, 108);
+	ASSERT(!lag(3, 0).valid());
+	ASSERT(!lag(-1).valid());
+	ASSERT(!getSSVersionLag(servers, {}, 3, 1).valid());
+	servers.find(UID(3, 1))->value.locality = LocalityData({}, {}, {}, remote);
+	ASSERT(!lag().valid());
+	add(3, remote, "a"_sr, 110);
+	ASSERT(lag().valid());
+	servers.erase(UID(1, 1));
+	servers.erase(UID(2, 1));
+	ASSERT(!lag().valid());
+	return Void();
+}
+
 Future<Void> Ratekeeper::handleGetSSVersionLagReqs(RatekeeperInterface rkInterf) {
 	while (true) {
 		GetSSVersionLagRequest req = co_await rkInterf.getSSVersionLag.getFuture();
-		GetSSVersionLagReply reply;
-		getSSVersionLag(reply.maxPrimarySSVersion, reply.maxRemoteSSVersion);
-		req.reply.send(reply);
+		if (!storageServerListReady) {
+			req.reply.send(GetSSVersionLagReply{});
+		} else {
+			req.reply.send(getSSVersionLag(
+			    storageQueueInfo, remoteDC, configuration.storageTeamSize, SERVER_KNOBS->MAX_MACHINES_FALLING_BEHIND));
+		}
 	}
 }
 
@@ -1103,22 +1223,6 @@ void Ratekeeper::updateRate(RatekeeperLimits* limits) {
 	ssHighWriteQueue.reset();
 	if (limitReason == limitReason_t::storage_server_write_queue_size) {
 		ssHighWriteQueue = reasonID;
-	}
-}
-
-void Ratekeeper::getSSVersionLag(Version& maxSSPrimaryVersion, Version& maxSSRemoteVersion) {
-	maxSSPrimaryVersion = maxSSRemoteVersion = invalidVersion;
-	for (auto i = storageQueueInfo.begin(); i != storageQueueInfo.end(); ++i) {
-		auto const& ss = i->value;
-		if (!ss.valid || !ss.acceptingRequests) {
-			continue;
-		}
-
-		if (remoteDC.present() && ss.locality.dcId() == remoteDC) {
-			maxSSRemoteVersion = std::max(ss.getLatestVersion(), maxSSRemoteVersion);
-		} else {
-			maxSSPrimaryVersion = std::max(ss.getLatestVersion(), maxSSPrimaryVersion);
-		}
 	}
 }
 

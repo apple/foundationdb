@@ -2666,16 +2666,12 @@ Future<Void> updateDatacenterVersionDifference(ClusterControllerData* self) {
 		self->versionDifferenceUpdated = false;
 		if (self->db.serverInfo->get().recoveryState >= RecoveryState::ACCEPTING_COMMITS &&
 		    self->db.config.usableRegions == 1) {
-			bool oldDifferenceTooLarge = !self->versionDifferenceUpdated ||
-			                             self->datacenterVersionDifference >= SERVER_KNOBS->MAX_VERSION_DIFFERENCE;
 			self->versionDifferenceUpdated = true;
 			self->datacenterVersionDifference = 0;
 			self->dcLogServerVersionDifference = 0;
 			self->dcStorageServerVersionDifference = 0;
 
-			if (oldDifferenceTooLarge) {
-				checkOutstandingRequests(self);
-			}
+			checkOutstandingRequests(self);
 
 			co_await self->db.serverInfo->onChange();
 			continue;
@@ -2718,26 +2714,26 @@ Future<Void> updateDatacenterVersionDifference(ClusterControllerData* self) {
 			Future<GetSSVersionLagReply> ssVersionLagReply = brokenPromiseToNever(
 			    self->db.serverInfo->get().ratekeeper.get().getSSVersionLag.getReply(GetSSVersionLagRequest()));
 
-			co_await ((success(primaryMetrics) && success(remoteMetrics) && success(ssVersionLagReply)) || onChange);
+			// A lost metrics reply must not leave a previously healthy sample eligible indefinitely.
+			const double lagWindow = double(SERVER_KNOBS->MAX_VERSION_DIFFERENCE) / SERVER_KNOBS->VERSIONS_PER_SECOND;
+			Future<Void> expired = delay(std::max(SERVER_KNOBS->VERSION_LAG_METRIC_INTERVAL, lagWindow));
+			co_await ((success(primaryMetrics) && success(remoteMetrics) && success(ssVersionLagReply)) || onChange ||
+			          expired);
 			if (onChange.isReady()) {
 				break;
 			}
+			if (expired.isReady()) {
+				self->versionDifferenceUpdated = false;
+				TraceEvent("DatacenterVersionDifferenceTimeout", self->id).suppressFor(5.0);
+				continue;
+			}
 
-			if (primaryMetrics.get().v > 0 && remoteMetrics.get().v > 0) {
-				bool oldDifferenceTooLarge = !self->versionDifferenceUpdated ||
-				                             self->datacenterVersionDifference >= SERVER_KNOBS->MAX_VERSION_DIFFERENCE;
-				self->versionDifferenceUpdated = true;
-				self->dcLogServerVersionDifference = primaryMetrics.get().v - remoteMetrics.get().v;
-				self->dcStorageServerVersionDifference =
-				    (ssVersionLagReply.get().maxPrimarySSVersion > 0 && ssVersionLagReply.get().maxRemoteSSVersion > 0)
-				        ? (ssVersionLagReply.get().maxPrimarySSVersion - ssVersionLagReply.get().maxRemoteSSVersion)
-				        : 0;
-				self->datacenterVersionDifference =
-				    std::max(self->dcLogServerVersionDifference, self->dcStorageServerVersionDifference);
-
+			const bool oldDifferenceTooLarge = !self->datacenterLagWithinLimit();
+			self->recordDatacenterLag(primaryMetrics.get().v, remoteMetrics.get().v, ssVersionLagReply.get());
+			if (self->versionDifferenceUpdated) {
 				TraceEvent("VersionDifferenceOldLarge").detail("OldDifference", oldDifferenceTooLarge);
 
-				if (oldDifferenceTooLarge && self->datacenterVersionDifference < SERVER_KNOBS->MAX_VERSION_DIFFERENCE) {
+				if (oldDifferenceTooLarge && self->datacenterLagWithinLimit()) {
 					checkOutstandingRequests(self);
 				}
 
@@ -2748,6 +2744,13 @@ Future<Void> updateDatacenterVersionDifference(ClusterControllerData* self) {
 					    .detail("LogServerVersionDifference", self->dcLogServerVersionDifference)
 					    .detail("StorageServerVersionDifference", self->dcStorageServerVersionDifference);
 				}
+			} else {
+				TraceEvent("DatacenterVersionDifferenceUnavailable", self->id)
+				    .suppressFor(5.0)
+				    .detail("PrimaryLogVersion", primaryMetrics.get().v)
+				    .detail("RemoteLogVersion", remoteMetrics.get().v)
+				    .detail("PrimaryStorageVersion", ssVersionLagReply.get().maxPrimarySSVersion)
+				    .detail("RemoteStorageVersion", ssVersionLagReply.get().limitingRemoteSSVersion);
 			}
 
 			co_await (delay(SERVER_KNOBS->VERSION_LAG_METRIC_INTERVAL) || onChange);
@@ -5000,6 +5003,31 @@ TEST_CASE("/fdbserver/clustercontroller/shouldTriggerRecoveryDueToDegradedServer
 	ASSERT(data.shouldTriggerRecoveryDueToDegradedServers());
 	data.degradationInfo.disconnectedServers.clear();
 
+	return Void();
+}
+
+TEST_CASE("/fdbserver/clustercontroller/datacenterLagWithinLimit") {
+	ClusterControllerData data(ClusterControllerFullInterface(),
+	                           LocalityData(),
+	                           ServerCoordinators(Reference<IClusterConnectionRecord>(
+	                               new ClusterConnectionMemoryRecord(ClusterConnectionString()))),
+	                           makeReference<AsyncVar<Optional<UID>>>());
+	const Version primary = SERVER_KNOBS->MAX_VERSION_DIFFERENCE + 100;
+	ASSERT(!data.datacenterLagWithinLimit());
+	data.recordDatacenterLag(primary, primary, { primary, 100 });
+	ASSERT(!data.datacenterLagWithinLimit());
+	data.recordDatacenterLag(primary, primary, { primary, 101 });
+	ASSERT(data.datacenterLagWithinLimit());
+	data.recordDatacenterLag(primary, primary, { primary, invalidVersion });
+	ASSERT(!data.datacenterLagWithinLimit());
+	data.recordDatacenterLag(primary, primary, { invalidVersion, primary });
+	ASSERT(!data.datacenterLagWithinLimit());
+	data.recordDatacenterLag(primary, 100, { primary, primary });
+	ASSERT(!data.datacenterLagWithinLimit());
+	data.recordDatacenterLag(primary, primary, { primary, primary });
+	ASSERT(data.datacenterLagWithinLimit());
+	data.recordDatacenterLag(primary, invalidVersion, { primary, primary });
+	ASSERT(!data.datacenterLagWithinLimit());
 	return Void();
 }
 
