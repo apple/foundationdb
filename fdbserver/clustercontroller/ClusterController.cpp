@@ -474,6 +474,15 @@ Future<std::vector<int>> monitorLogRouters(Reference<LogSystem> logSystem, int l
 	co_return failedTagIds;
 }
 
+static Future<Void> waitForNextRecovery(Reference<AsyncVar<ServerDBInfo>> serverInfo) {
+	// Unrelated publications during this recovery must not restart the routers' failure windows.
+	const auto recoveryCount = serverInfo->get().recoveryCount;
+	while (serverInfo->get().recoveryState == RecoveryState::FULLY_RECOVERED &&
+	       serverInfo->get().recoveryCount == recoveryCount) {
+		co_await serverInfo->onChange();
+	}
+}
+
 // When in fully_recovered state, the cluster controller will monitor log routers
 // and backup workers, and re-recruit any failed log routers or backup workers.
 // This actor will be restarted in each recovery and will exit when a new recovery is detected.
@@ -486,17 +495,12 @@ Future<Void> monitorAndRecruitWorkerSet(ClusterControllerData* self,
 
 	double failedRecruitDelay = 1.0;
 	Future<Void> recruitment = Never();
-	Future<Void> newRecovery = self->db.serverInfo->onChange();
+	Future<Void> newRecovery = waitForNextRecovery(self->db.serverInfo);
 	while (true) {
 		try {
 			auto res = co_await race(
 			    newRecovery, newRecovery.isReady() ? Future<std::vector<int>>(Never()) : monitor(), recruitment);
 			if (res.index() == 0) {
-				if (self->db.recoveryData.isValid() &&
-				    self->db.recoveryData->cstate.myDBState.recoveryCount == recoveryCount) {
-					newRecovery = self->db.serverInfo->onChange();
-					continue; // no recovery change, keep monitoring
-				}
 				TraceEvent((std::string(workerName) + "MonitoringEnded").c_str(), self->id)
 				    .detail("Reason", "RecoveryChanged")
 				    .detail("RecoveryCount", recoveryCount);
@@ -553,11 +557,7 @@ Future<Void> monitorAndRecruitLogRouters(ClusterControllerData* self) {
 		if (logSetIndex == -1) {
 			TraceEvent("NoLogRoutersToMonitor", self->id).detail("RecoveryCount", recoveryCount).log();
 			// Wait for recovery to change before trying again
-			while (self->db.serverInfo->get().recoveryState == RecoveryState::FULLY_RECOVERED &&
-			       self->db.recoveryData.isValid() &&
-			       self->db.recoveryData->cstate.myDBState.recoveryCount == recoveryCount) {
-				co_await self->db.serverInfo->onChange();
-			}
+			co_await waitForNextRecovery(self->db.serverInfo);
 			continue;
 		}
 
@@ -729,6 +729,24 @@ Future<Void> monitorAndRecruitCDCProxies(ClusterControllerData* self) {
 	}
 }
 
+static Future<Void> waitForMasterFailure(ClusterControllerData::DBInfo* db,
+                                         RequestStream<ReplyPromise<Void>> waitFailure,
+                                         double recoveryStart) {
+	// Before the first registration, give longer recoveries more time to finish.
+	if (db->masterRegistrationCount == 0) {
+		const double slope = SERVER_KNOBS->MASTER_FAILURE_SLOPE_DURING_RECOVERY;
+		auto failure = waitFailureClient(waitFailure, (now() - recoveryStart) * slope, slope);
+		while (db->masterRegistrationCount == 0) {
+			if ((co_await race(failure, db->serverInfo->onChange())).index() == 0) {
+				co_return;
+			}
+		}
+	}
+	const double reactionTime = SERVER_KNOBS->MASTER_FAILURE_REACTION_TIME;
+	co_await waitFailureClient(
+	    waitFailure, reactionTime, -reactionTime / SERVER_KNOBS->SECONDS_BEFORE_NO_FAILURE_DELAY);
+}
+
 Future<Void> clusterWatchDatabase(ClusterControllerData* cluster,
                                   ClusterControllerData::DBInfo* db,
                                   ServerCoordinators coordinators) {
@@ -804,36 +822,26 @@ Future<Void> clusterWatchDatabase(ClusterControllerData* cluster,
 			recoveryCore = clusterRecoveryCore(db->recoveryData);
 			cluster->recentHealthTriggeredRecoveryTime.push(now());
 
-			// Master failure detection is pretty sensitive, but if we are in the middle of a very long recovery we
-			// really don't want to have to start over
+			auto masterFailure =
+			    traceAfter(waitForMasterFailure(db, iMaster.waitFailure, recoveryStart), "CCWDBMasterFailed") ||
+			    traceAfter(db->forceMasterFailure.onTrigger(), "CCWDBForceMasterFailureTriggered");
 			while (true) {
-				auto res = co_await race(
-				    recoveryCore,
-				    traceAfter(waitFailureClient(
-				                   iMaster.waitFailure,
-				                   db->masterRegistrationCount
-				                       ? SERVER_KNOBS->MASTER_FAILURE_REACTION_TIME
-				                       : (now() - recoveryStart) * SERVER_KNOBS->MASTER_FAILURE_SLOPE_DURING_RECOVERY,
-				                   db->masterRegistrationCount ? -SERVER_KNOBS->MASTER_FAILURE_REACTION_TIME /
-				                                                     SERVER_KNOBS->SECONDS_BEFORE_NO_FAILURE_DELAY
-				                                               : SERVER_KNOBS->MASTER_FAILURE_SLOPE_DURING_RECOVERY),
-				               "CCWDBMasterFailed") ||
-				        traceAfter(db->forceMasterFailure.onTrigger(), "CCWDBForceMasterFailureTriggered"),
-				    db->serverInfo->onChange(),
-				    db->serverInfo->get().clusterInterface.notifyBackupWorkerDone.getFuture(),
-				    collection);
+				auto res = co_await race(recoveryCore,
+				                         masterFailure,
+				                         db->serverInfo->get().clusterInterface.notifyBackupWorkerDone.getFuture(),
+				                         collection);
 				if (res.index() == 1) {
 					break;
 				}
-				if (res.index() == 3) {
-					BackupWorkerDoneRequest req = std::get<3>(std::move(res));
+				if (res.index() == 2) {
+					BackupWorkerDoneRequest req = std::get<2>(std::move(res));
 					if (db->recoveryData->logSystem.isValid() && db->recoveryData->logSystem->removeBackupWorker(req)) {
 						db->recoveryData->registrationTrigger.trigger();
 					}
 					++db->recoveryData->backupWorkerDoneRequests;
 					req.reply.send(Void());
 					TraceEvent(SevDebug, "BackupWorkerDoneRequest", cluster->id).log();
-				} else if (res.index() == 4) {
+				} else if (res.index() == 3) {
 					throw internal_error();
 				}
 			}
@@ -3122,6 +3130,9 @@ Future<Void> startRatekeeper(ClusterControllerData* self, double waitTime) {
 
 Future<Void> monitorRatekeeper(ClusterControllerData* self) {
 	SingletonRecruitThrottler recruitThrottler;
+	auto ratekeeperID = IAsyncListener<Optional<UID>>::create(self->db.serverInfo, [](const ServerDBInfo& info) {
+		return info.ratekeeper.present() ? Optional<UID>(info.ratekeeper.get().id()) : Optional<UID>();
+	});
 	while (self->db.serverInfo->get().recoveryState < RecoveryState::ACCEPTING_COMMITS) {
 		co_await self->db.serverInfo->onChange();
 	}
@@ -3132,7 +3143,7 @@ Future<Void> monitorRatekeeper(ClusterControllerData* self) {
 			auto res = co_await race(waitFailureClient(self->db.serverInfo->get().ratekeeper.get().waitFailure,
 			                                           SERVER_KNOBS->RATEKEEPER_FAILURE_TIME),
 			                         self->recruitRatekeeper.onChange(),
-			                         self->db.serverInfo->onChange());
+			                         ratekeeperID->onChange());
 			if (res.index() == 0) {
 				const auto& ratekeeper = self->db.serverInfo->get().ratekeeper;
 				if (!ratekeeper.present() || ratekeeper.get().id() != monitoredRatekeeperID) {
@@ -3753,6 +3764,29 @@ void addProcessesToSameDC(ClusterControllerData& self, const std::vector<Network
 	}
 }
 
+TEST_CASE("/fdbserver/clustercontroller/masterFailureAcrossServerInfoChanges") {
+	ClusterControllerData::DBInfo db;
+	RequestStream<ReplyPromise<Void>> waitFailure;
+	auto requests = waitFailure.getFuture();
+	Future<Void> failed = waitForMasterFailure(&db, waitFailure, now());
+	ReplyPromise<Void> beforeRegistration = co_await requests;
+	db.serverInfo->trigger();
+	ASSERT(!requests.isReady());
+
+	db.masterRegistrationCount = 1;
+	db.serverInfo->trigger();
+	auto registered = co_await race(requests, delay(2.0));
+	ASSERT_EQ(registered.index(), 0);
+	beforeRegistration.sendError(connection_failed());
+	ASSERT(!failed.isReady());
+
+	db.masterRegistrationCount = 2;
+	db.serverInfo->trigger();
+	ASSERT(!requests.isReady());
+	std::get<0>(registered).sendError(connection_failed());
+	ASSERT((co_await timeout(failed, 2.0)).present());
+}
+
 TEST_CASE("/fdbserver/clustercontroller/stopWorkerMonitoringAfterRecoveryChange") {
 	ClusterControllerData data(ClusterControllerFullInterface(),
 	                           LocalityData(),
@@ -3760,27 +3794,35 @@ TEST_CASE("/fdbserver/clustercontroller/stopWorkerMonitoringAfterRecoveryChange"
 	                               new ClusterConnectionMemoryRecord(ClusterConnectionString()))),
 	                           makeReference<AsyncVar<Optional<UID>>>());
 
+	ServerDBInfo serverInfo = data.db.serverInfo->get();
+	serverInfo.recoveryState = RecoveryState::FULLY_RECOVERED;
+	serverInfo.recoveryCount = 1;
+	data.db.serverInfo->setUnconditional(serverInfo);
+
+	Promise<std::vector<int>> firstFailure;
 	int monitorCalls = 0;
-	std::function<Future<std::vector<int>>()> monitor = [&monitorCalls]() -> Future<std::vector<int>> {
+	auto monitor = [&]() -> Future<std::vector<int>> {
 		++monitorCalls;
 		if (monitorCalls == 1) {
-			return std::vector<int>{ 0 };
+			return firstFailure.getFuture();
 		}
 		return Never();
 	};
-	std::function<Future<Void>(std::vector<int>)> recruit = [](std::vector<int> failedWorkers) {
-		ASSERT_EQ(failedWorkers.size(), 1);
+	bool recruited = false;
+	auto recruit = [&recruited](std::vector<int> failedWorkers) {
+		ASSERT(failedWorkers == std::vector<int>{ 0 });
+		recruited = true;
 		return Future<Void>(Void());
 	};
 
 	Future<Void> monitoring = monitorAndRecruitWorkerSet(&data, 1, "LogRouter", monitor, recruit);
-	ASSERT_EQ(monitorCalls, 1);
+	data.db.serverInfo->trigger();
+	firstFailure.send(std::vector<int>{ 0 });
+	ASSERT(recruited);
 	ASSERT(!monitoring.isReady());
 
-	ServerDBInfo changedInfo = data.db.serverInfo->get();
-	ASSERT(changedInfo.id != UID(1, 1));
-	changedInfo.id = UID(1, 1);
-	data.db.serverInfo->set(changedInfo);
+	serverInfo.recoveryState = RecoveryState::UNINITIALIZED;
+	data.db.serverInfo->setUnconditional(serverInfo);
 
 	co_await monitoring;
 	ASSERT_EQ(monitorCalls, 1);
@@ -3947,6 +3989,9 @@ TEST_CASE("/fdbserver/clustercontroller/replacedRatekeeperSurvivesPreviousFailur
 	auto oldWaitOrTimeout = co_await race(oldFailures, delay(2.0));
 	ASSERT_EQ(oldWaitOrTimeout.index(), 0);
 	ReplyPromise<Void> oldFailure = std::get<0>(std::move(oldWaitOrTimeout));
+
+	data.db.serverInfo->trigger();
+	ASSERT(!oldFailures.isReady());
 
 	processRegisteredSingletons(&data, newWorker, {}, newRatekeeper, {});
 	ASSERT(data.db.serverInfo->get().ratekeeper.get().id() == newRatekeeper.id());
