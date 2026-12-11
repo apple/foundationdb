@@ -2010,8 +2010,7 @@ public:
 				std::swap(regions[0], regions[1]);
 			}
 
-			if (regions[1].dcId == clusterControllerDcId.get() &&
-			    (!versionDifferenceUpdated || datacenterVersionDifference >= SERVER_KNOBS->MAX_VERSION_DIFFERENCE)) {
+			if (regions[1].dcId == clusterControllerDcId.get() && !datacenterLagWithinLimit()) {
 				if (regions[1].priority >= 0) {
 					TraceEvent("CCSwitchPrimaryDcVersionDifference", id)
 					    .detail("CCDcId", clusterControllerDcId.get())
@@ -2550,8 +2549,8 @@ public:
 		}
 
 		if (db.config.regions.size() > 1 && db.config.regions[0].priority > db.config.regions[1].priority &&
-		    db.config.regions[0].dcId != clusterControllerDcId.get() && versionDifferenceUpdated &&
-		    datacenterVersionDifference < SERVER_KNOBS->MAX_VERSION_DIFFERENCE && remoteDCIsHealthy()) {
+		    db.config.regions[0].dcId != clusterControllerDcId.get() && datacenterLagWithinLimit() &&
+		    remoteDCIsHealthy()) {
 			checkRegions(db.config.regions);
 		}
 
@@ -3401,6 +3400,10 @@ public:
 		return !remoteTransactionSystemContainsDegradedServers();
 	}
 
+	bool datacenterLagWithinLimit() const {
+		return versionDifferenceUpdated && datacenterVersionDifference < SERVER_KNOBS->MAX_VERSION_DIFFERENCE;
+	}
+
 	// Returns true if the cluster controller can safely trigger a failover to the other region.
 	bool canSafelyTriggerFailoverToRemoteDc() {
 		if (db.config.usableRegions <= 1 || db.config.regions.size() < 2 || !clusterControllerDcId.present()) {
@@ -3431,8 +3434,7 @@ public:
 			return false;
 		}
 
-		return versionDifferenceUpdated && datacenterVersionDifference < SERVER_KNOBS->MAX_VERSION_DIFFERENCE &&
-		       remoteDCIsHealthy();
+		return datacenterLagWithinLimit() && remoteDCIsHealthy();
 	}
 
 	bool triggerFailoverToRemoteDc(const char* reason, Optional<double> tpsLimit = Optional<double>()) {

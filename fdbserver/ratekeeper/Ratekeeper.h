@@ -181,6 +181,7 @@ class Ratekeeper {
 
 	double lastWarning;
 	double lastSSListFetchedTimestamp;
+	bool storageServerListReady = false;
 
 	std::unique_ptr<class ITagThrottler> tagThrottler;
 
@@ -237,8 +238,6 @@ class Ratekeeper {
 	                                 std::vector<Future<Void>>* tlogTrackers,
 	                                 Promise<Void>* err);
 	Future<Void> rateUpdater(bool* lastLimited);
-
-	void getSSVersionLag(Version& maxSSPrimaryVersion, Version& maxSSRemoteVersion);
 
 public:
 	static Future<Void> run(RatekeeperInterface rkInterf, Reference<AsyncVar<ServerDBInfo> const> dbInfo);
