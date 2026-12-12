@@ -377,7 +377,7 @@ def main():
         if not args.dry_run:
             print("\nRe-enabling DD and releasing MoveKeysLock...")
             try:
-                release_movekeys_lock(db, prev_dd_mode)
+                release_movekeys_lock(db, prev_dd_mode, our_uid)
                 print("  Lock released, DD re-enabled")
             except Exception as e:
                 print(f"  WARNING: Error releasing lock: {e}")
