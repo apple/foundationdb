@@ -282,6 +282,24 @@ KeyBackedTag::KeyBackedTag(std::string tagName, StringRef tagMapPrefix)
   : KeyBackedProperty<UidAndAbortedFlagT>(TagUidMap(tagMapPrefix).getProperty(tagName)), tagName(tagName),
     tagMapPrefix(tagMapPrefix) {}
 
+Future<MutationLogType> BackupConfig::getMutationLogType(Reference<ReadYourWritesTransaction> tr, Snapshot snapshot) {
+	// The caller may discard the config while the read is outstanding.
+	Subspace space = configSpace;
+	auto type = co_await mutationLogType().get(tr, snapshot);
+	if (type.present()) {
+		co_return type.get();
+	}
+
+	// 7.4 recorded the request at submission and the worker flag when it registered this UID.
+	// A queued request alone does not mean workers are saving this backup's logs.
+	KeyBackedProperty<bool> requested = space.pack("partitionedLogEnabled"_sr);
+	KeyBackedProperty<bool> registered = space.pack("backupWorkerEnabled"_sr);
+	auto wantsWorkers = requested.getD(tr, snapshot);
+	auto hasWorkers = registered.getD(tr, snapshot);
+	co_await (success(wantsWorkers) && success(hasWorkers));
+	co_return wantsWorkers.get() && hasWorkers.get() ? MutationLogType::PARTITIONED_LOG : MutationLogType::DEFAULT;
+}
+
 // Lists all backups and find if any partitioned backup is running.
 Future<bool> anyPartitionedBackupRunning(Reference<ReadYourWritesTransaction> tr) {
 	tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
@@ -298,14 +316,13 @@ Future<bool> anyPartitionedBackupRunning(Reference<ReadYourWritesTransaction> tr
 	int i = 0;
 	for (i = 0; i < futures.size(); i++) {
 		if (futures[i].get().present()) {
-			Optional<MutationLogType> mutationLogType;
+			MutationLogType mutationLogType;
 			EBackupState eState;
 			BackupConfig config(futures[i].get().get().first);
 
 			co_await (store(eState, config.stateEnum().getD(tr, Snapshot::False, EBackupState::STATE_NEVERRAN)) &&
-			          store(mutationLogType, config.mutationLogType().get(tr)));
-			if (FileBackupAgent::isRunnable(eState) &&
-			    mutationLogType.orDefault(MutationLogType::DEFAULT) == MutationLogType::PARTITIONED_LOG) {
+			          store(mutationLogType, config.getMutationLogType(tr)));
+			if (FileBackupAgent::isRunnable(eState) && mutationLogType == MutationLogType::PARTITIONED_LOG) {
 				co_return true;
 			}
 		}
@@ -329,14 +346,13 @@ Future<bool> anyRangePartitionedBackupRunning(Reference<ReadYourWritesTransactio
 	int i = 0;
 	for (i = 0; i < futures.size(); i++) {
 		if (futures[i].get().present()) {
-			Optional<MutationLogType> mutationLogType;
+			MutationLogType mutationLogType;
 			EBackupState eState;
 			BackupConfig config(futures[i].get().get().first);
 
 			co_await (store(eState, config.stateEnum().getD(tr, Snapshot::False, EBackupState::STATE_NEVERRAN)) &&
-			          store(mutationLogType, config.mutationLogType().get(tr)));
-			if (FileBackupAgent::isRunnable(eState) &&
-			    mutationLogType.orDefault(MutationLogType::DEFAULT) == MutationLogType::RANGE_PARTITIONED_LOG) {
+			          store(mutationLogType, config.getMutationLogType(tr)));
+			if (FileBackupAgent::isRunnable(eState) && mutationLogType == MutationLogType::RANGE_PARTITIONED_LOG) {
 				co_return true;
 			}
 		}
@@ -3281,13 +3297,13 @@ struct BackupLogsDispatchTask : BackupTaskFuncBase {
 		EBackupState backupState;
 		Optional<std::string> tag;
 		Optional<Version> latestSnapshotEndVersion;
-		Optional<MutationLogType> mutationLogType;
+		MutationLogType mutationLogType;
 
 		co_await (store(stopWhenDone, config.stopWhenDone().getOrThrow(tr)) &&
 		          store(restorableVersion, config.getLatestRestorableVersion(tr)) &&
 		          store(backupState, config.stateEnum().getOrThrow(tr)) && store(tag, config.tag().get(tr)) &&
 		          store(latestSnapshotEndVersion, config.latestSnapshotEndVersion().get(tr)) &&
-		          store(mutationLogType, config.mutationLogType().get(tr)));
+		          store(mutationLogType, config.getMutationLogType(tr)));
 
 		// If restorable, update the last restorable version for this tag
 		if (restorableVersion.present() && tag.present()) {
@@ -3328,7 +3344,7 @@ struct BackupLogsDispatchTask : BackupTaskFuncBase {
 		// Priority 2 also puts them ahead of other backups' initial snapshot range tasks (priority 1).
 		int priority = latestSnapshotEndVersion.present() ? 2 : 0;
 
-		if (!mutationLogType.present() || mutationLogType.get() == MutationLogType::DEFAULT) {
+		if (mutationLogType == MutationLogType::DEFAULT) {
 			// Add the initial log range task to read/copy the mutations and the next logs dispatch task which will
 			// run after this batch is done
 			// read blog/ prefix and write those (param1, param2) into files
@@ -4034,13 +4050,13 @@ struct StartFullBackupTaskFunc : BackupTaskFuncBase {
 
 		auto tr = makeReference<ReadYourWritesTransaction>(cx);
 		BackupConfig config(task);
-		Future<Optional<MutationLogType>> mutationLogType;
+		Future<MutationLogType> mutationLogType;
 		while (true) {
 			Error err;
 			try {
 				tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
 				tr->setOption(FDBTransactionOptions::LOCK_AWARE);
-				mutationLogType = config.mutationLogType().get(tr);
+				mutationLogType = config.getMutationLogType(tr);
 				co_await mutationLogType;
 				break;
 			} catch (Error& e) {
@@ -4050,12 +4066,10 @@ struct StartFullBackupTaskFunc : BackupTaskFuncBase {
 		}
 
 		// Enable the appropriate backup worker type if not already enabled.
-		if (mutationLogType.get().present()) {
-			if (mutationLogType.get().get() == MutationLogType::PARTITIONED_LOG) {
-				co_await enableBackupWorker(cx);
-			} else if (mutationLogType.get().get() == MutationLogType::RANGE_PARTITIONED_LOG) {
-				co_await enableRangePartitionedBackupWorker(cx);
-			}
+		if (mutationLogType.get() == MutationLogType::PARTITIONED_LOG) {
+			co_await enableBackupWorker(cx);
+		} else if (mutationLogType.get() == MutationLogType::RANGE_PARTITIONED_LOG) {
+			co_await enableRangePartitionedBackupWorker(cx);
 		}
 
 		// Get start version after backup worker are enabled
@@ -4088,10 +4102,10 @@ struct StartFullBackupTaskFunc : BackupTaskFuncBase {
 
 				Future<Optional<Value>> started = tr->get(backupStartedKey);
 				Future<Optional<Value>> taskStarted = tr->get(config.allWorkerStarted().key);
-				mutationLogType = config.mutationLogType().get(tr);
+				mutationLogType = config.getMutationLogType(tr);
 				co_await (success(started) && success(taskStarted) && success(mutationLogType));
 
-				if (!mutationLogType.get().present() || mutationLogType.get().get() == MutationLogType::DEFAULT) {
+				if (mutationLogType.get() == MutationLogType::DEFAULT) {
 					co_return; // Skip if not using partitioned or range partitioned logs
 				}
 
@@ -4101,7 +4115,7 @@ struct StartFullBackupTaskFunc : BackupTaskFuncBase {
 				}
 
 				// First range-partitioned backup on this cluster: ask DD to compute the partition list.
-				if (ids.empty() && mutationLogType.get().get() == MutationLogType::RANGE_PARTITIONED_LOG) {
+				if (ids.empty() && mutationLogType.get() == MutationLogType::RANGE_PARTITIONED_LOG) {
 					tr->set(backupPartitionRequiredKey, backupPartitionRequiredValue(1));
 				}
 
@@ -4118,7 +4132,7 @@ struct StartFullBackupTaskFunc : BackupTaskFuncBase {
 
 				// Only PartitionedLog workers set BackupConfig.allWorkerStarted, so watch it for that mutation log
 				// type.
-				const bool isPartitionedLog = mutationLogType.get().get() == MutationLogType::PARTITIONED_LOG;
+				const bool isPartitionedLog = mutationLogType.get() == MutationLogType::PARTITIONED_LOG;
 
 				// The task may be restarted. Set the watch if started key has NOT been set.
 				if (isPartitionedLog && !taskStarted.get().present()) {
@@ -4147,7 +4161,7 @@ struct StartFullBackupTaskFunc : BackupTaskFuncBase {
 
 		Future<std::vector<KeyRange>> backupRangesFuture = config.backupRanges().getOrThrow(tr);
 		Future<Key> destUidValueFuture = config.destUidValue().getOrThrow(tr);
-		Future<Optional<MutationLogType>> mutationLogType = config.mutationLogType().get(tr);
+		Future<MutationLogType> mutationLogType = config.getMutationLogType(tr);
 		Future<Optional<bool>> incrementalBackupOnly = config.incrementalBackupOnly().get(tr);
 		co_await (success(backupRangesFuture) && success(destUidValueFuture) && success(mutationLogType) &&
 		          success(incrementalBackupOnly));
@@ -4155,7 +4169,7 @@ struct StartFullBackupTaskFunc : BackupTaskFuncBase {
 		Key destUidValue = destUidValueFuture.get();
 
 		// Start logging the mutations for the specified ranges of the tag if needed
-		if (!mutationLogType.get().present() || mutationLogType.get().get() == MutationLogType::DEFAULT) {
+		if (mutationLogType.get() == MutationLogType::DEFAULT) {
 			for (auto& backupRange : backupRanges) {
 				config.startMutationLogs(tr, backupRange, destUidValue);
 			}
