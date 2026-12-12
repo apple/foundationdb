@@ -31,6 +31,9 @@ struct RYWDisableWorkload : TestWorkload {
 	double testDuration;
 	std::vector<Future<Void>> clients;
 
+	// RandomRangeLock writes conflict with the broad getKey read in the regression test below.
+	void disableFailureInjectionWorkloads(std::set<std::string>& out) const override { out.insert("RandomRangeLock"); }
+
 	explicit RYWDisableWorkload(WorkloadContext const& wcx) : TestWorkload(wcx) {
 		testDuration = getOption(options, "testDuration"_sr, 600.0);
 		nodes = getOption(options, "nodes"_sr, 100);
@@ -52,6 +55,7 @@ struct RYWDisableWorkload : TestWorkload {
 		// attempt inconclusive. Restart the whole scenario with fresh transactions instead; this also covers the
 		// reader failing with transaction_too_old or commit_unknown_result.
 		while (true) {
+			Error retryError;
 			try {
 				{
 					ReadYourWritesTransaction clearTr(cx);
@@ -159,7 +163,13 @@ struct RYWDisableWorkload : TestWorkload {
 				if (e.code() == error_code_not_committed || e.code() == error_code_actor_cancelled ||
 				    e.code() == error_code_broken_promise)
 					throw;
+
+				// Let the transaction API decide whether this error is retryable. Unexpected errors, including failed
+				// assertions, propagate instead of being retried indefinitely.
+				retryError = e;
 			}
+			ReadYourWritesTransaction retry(cx);
+			co_await retry.onError(retryError);
 		}
 	}
 
