@@ -292,6 +292,7 @@ struct BulkLoadStalledTask {
 	UID taskId;
 	KeyRange range;
 	UID storageServerId;
+	BulkLoadPhase phase = BulkLoadPhase::Invalid;
 	double stalledSeconds;
 	int restartCount;
 	std::string lastError;

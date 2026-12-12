@@ -295,6 +295,19 @@ std::string formatBytesProgress(int64_t completedBytes, Optional<int64_t> totalB
 	return result;
 }
 
+static const char* bulkLoadPhaseName(BulkLoadPhase phase) {
+	switch (phase) {
+	case BulkLoadPhase::Submitted:
+		return "submitted";
+	case BulkLoadPhase::Triggered:
+		return "triggered";
+	case BulkLoadPhase::Running:
+		return "running";
+	default:
+		return "unknown phase";
+	}
+}
+
 void printStalledTasks(const std::vector<BulkLoadStalledTask>& stalledTasks) {
 	if (!stalledTasks.empty()) {
 		fmt::println("");
@@ -302,9 +315,10 @@ void printStalledTasks(const std::vector<BulkLoadStalledTask>& stalledTasks) {
 		             stalledTasks.size(),
 		             BULK_TASK_STALL_THRESHOLD_SECONDS);
 		for (const auto& stalled : stalledTasks) {
-			fmt::println(" Task {}: {}, stalled {:.0f}s, {} restarts",
+			fmt::println(" Task {}: {}, {} for {:.0f}s, {} restarts",
 			             stalled.taskId.shortString(),
 			             stalled.range.toString(),
+			             bulkLoadPhaseName(stalled.phase),
 			             stalled.stalledSeconds,
 			             stalled.restartCount);
 			if (!stalled.lastError.empty()) {
