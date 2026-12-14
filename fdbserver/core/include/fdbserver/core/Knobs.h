@@ -1341,6 +1341,8 @@ public:
 	                                  // queue is empty
 	int REDWOOD_LAZY_CLEAR_MAX_PAGES; // Maximum number of pages to free before ending a lazy clear cycle, unless the
 	                                  // queue is empty
+	int REDWOOD_LAZY_CLEAR_YIELD_INTERVAL; // Yield after this many processed lazy clear pages to break up slow tasks,
+	                                       // or never if 0
 	int64_t REDWOOD_REMAP_CLEANUP_WINDOW_BYTES; // Total size of remapped pages to keep before being removed by
 	                                            // remap cleanup
 	double REDWOOD_REMAP_CLEANUP_TOLERANCE_RATIO; // Maximum ratio of the remap cleanup window that remap cleanup is
@@ -1349,6 +1351,11 @@ public:
 	double REDWOOD_METRICS_INTERVAL;
 	double REDWOOD_HISTOGRAM_INTERVAL;
 	bool REDWOOD_EVICT_UPDATED_PAGES; // Whether to prioritize eviction of updated pages from cache.
+	// Yield after this many delta-size estimation steps in splitPages and weighted page builds.
+	int REDWOOD_COMMIT_SUBTREE_RECORD_OPS_PER_YIELD;
+	// Yield after this many heavy commit-path ops: page reads/writes, in-place updates, page splits and recursion
+	// launches. 0 disables page op counting.
+	int REDWOOD_COMMIT_SUBTREE_PAGE_OPS_PER_YIELD;
 	int REDWOOD_DECODECACHE_REUSE_MIN_HEIGHT; // Minimum height for which to keep and reuse page decode caches
 	int REDWOOD_NODE_MAX_UNBALANCE; // Maximum imbalance in a node before it should be rebuilt instead of updated
 
