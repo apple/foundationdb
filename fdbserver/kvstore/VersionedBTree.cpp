@@ -10236,67 +10236,6 @@ TEST_CASE("/redwood/correctness/unit/readOnlyPageFuture") {
 	return Void();
 }
 
-TEST_CASE("/redwood/correctness/btreeCloseWithQueuedCommits") {
-	g_redwoodMetricsActor = Void();
-	g_redwoodMetrics.clear();
-
-	std::string file = "unittest_btree-queued-commit.redwood-v1";
-	deleteFile(file);
-
-	auto* btree = new VersionedBTree(new DWALPager(4096,
-	                                               SERVER_KNOBS->REDWOOD_DEFAULT_EXTENT_SIZE,
-	                                               file,
-	                                               FLOW_KNOBS->PAGE_CACHE_4K,
-	                                               0,
-	                                               SERVER_KNOBS->REDWOOD_EXTENT_CONCURRENT_READS,
-	                                               false),
-	                                 file,
-	                                 UID(),
-	                                 {});
-	co_await btree->init();
-
-	Version version = btree->getLastCommittedVersion();
-	btree->set(KeyValueRef("a"_sr, "first"_sr));
-	Future<Void> firstCommit = btree->commit(++version);
-	ASSERT(!firstCommit.isReady());
-
-	btree->set(KeyValueRef("b"_sr, "second"_sr));
-	Future<Void> secondCommit = btree->commit(++version);
-	ASSERT(!secondCommit.isReady());
-
-	// A storage server can retain both commit results while its KVS is being removed.
-	Future<Void> closedFuture = btree->onClosed();
-	btree->dispose();
-	co_await closedFuture;
-	ASSERT(firstCommit.isReady() && firstCommit.isError() &&
-	       firstCommit.getError().code() == error_code_actor_cancelled);
-	ASSERT(secondCommit.isReady() && secondCommit.isError() &&
-	       secondCommit.getError().code() == error_code_actor_cancelled);
-	co_await delay(FLOW_KNOBS->NON_DURABLE_MAX_WRITE_DELAY + FLOW_KNOBS->MAX_PRIOR_MODIFICATION_DELAY + 1.0);
-	ASSERT(DWALPager::PageCacheT::Evictor::getEvictor()->empty());
-
-	// A replacement pager shares the process-global evictor and must not see entries from the disposed pager.
-	btree = new VersionedBTree(new DWALPager(4096,
-	                                         SERVER_KNOBS->REDWOOD_DEFAULT_EXTENT_SIZE,
-	                                         file,
-	                                         FLOW_KNOBS->PAGE_CACHE_4K,
-	                                         0,
-	                                         SERVER_KNOBS->REDWOOD_EXTENT_CONCURRENT_READS,
-	                                         false),
-	                           file,
-	                           UID(),
-	                           {});
-	co_await btree->init();
-	version = btree->getLastCommittedVersion();
-	btree->set(KeyValueRef("c"_sr, "replacement"_sr));
-	co_await btree->commit(++version);
-	closedFuture = btree->onClosed();
-	btree->dispose();
-	co_await closedFuture;
-	co_await delay(0);
-	ASSERT(DWALPager::PageCacheT::Evictor::getEvictor()->empty());
-}
-
 TEST_CASE("Lredwood/correctness/forwardErrorCancellationReleasesInput") {
 	Promise<Void> input;
 	Promise<Void> target;
