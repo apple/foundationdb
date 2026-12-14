@@ -20,6 +20,7 @@
 
 #include "flow/ThreadHelper.h"
 #include "flow/Platform.h"
+#include "flow/genericactors.h"
 #include "fdbclient/ThreadSafeTransaction.h"
 #include "foundationdb/CppWorkload.h"
 #include "fdbserver/tester/workloads.h"
@@ -44,13 +45,6 @@ struct FDBPromiseImpl : FDBPromise {
 	}
 };
 
-template <class F, class T>
-Future<Void> keepAlive(F until, T db) {
-	try {
-		co_await until;
-	} catch (...) {
-	}
-}
 
 struct FDBLoggerImpl : FDBLogger {
 	static FDBLogger* instance() {
@@ -377,10 +371,9 @@ struct ExternalWorkload : TestWorkload, FDBWorkloadContext {
 		Reference<IDatabase> database(new ThreadSafeDatabase(db));
 		Promise<bool> promise;
 		auto f = promise.getFuture();
-		keepAlive(f, database);
 		workloadImpl->setup(reinterpret_cast<FDBDatabase*>(database.getPtr()),
 		                    GenericPromise<bool>(new FDBPromiseImpl(promise)));
-		return assertTrue("setup"_sr, f);
+		return holdWhile(database, assertTrue("setup"_sr, f));
 	}
 
 	Future<Void> start(Database const& cx) override {
@@ -392,10 +385,9 @@ struct ExternalWorkload : TestWorkload, FDBWorkloadContext {
 		Reference<IDatabase> database(new ThreadSafeDatabase(db));
 		Promise<bool> promise;
 		auto f = promise.getFuture();
-		keepAlive(f, database);
 		workloadImpl->start(reinterpret_cast<FDBDatabase*>(database.getPtr()),
 		                    GenericPromise<bool>(new FDBPromiseImpl(promise)));
-		return assertTrue("start"_sr, f);
+		return holdWhile(database, assertTrue("start"_sr, f));
 	}
 	Future<bool> check(Database const& cx) override {
 		if (!success) {
@@ -406,10 +398,9 @@ struct ExternalWorkload : TestWorkload, FDBWorkloadContext {
 		Reference<IDatabase> database(new ThreadSafeDatabase(db));
 		Promise<bool> promise;
 		auto f = promise.getFuture();
-		keepAlive(f, database);
 		workloadImpl->check(reinterpret_cast<FDBDatabase*>(database.getPtr()),
 		                    GenericPromise<bool>(new FDBPromiseImpl(promise)));
-		return f;
+		return holdWhile(database, f);
 	}
 	void getMetrics(std::vector<PerfMetric>& out) override {
 		if (!success) {
