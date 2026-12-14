@@ -2815,9 +2815,14 @@ Future<Void> doQueueCommit(TLogData* self,
 		logData->logSystemConsumer->get()->pop(ver, logData->remoteTag, knownCommittedVersion, logData->locality);
 	}
 
+	// Either notification can wake commitQueue and destroy self through an inline disk error.
+	// A stopped log's final version can hand the queue to a replacement with a large batch already buffered.
 	logData->queueCommittedVersion.set(ver);
+	if (logData->terminated.isReady()) {
+		throw actor_cancelled();
+	}
+
 	self->queueCommitEnd.set(commitNumber);
-	// Waking commitQueue can start a new commit that fails inline and destroys self before set() returns.
 	if (logData->terminated.isReady()) {
 		throw actor_cancelled();
 	}
@@ -3389,16 +3394,24 @@ class ServeTLogInterface {
 		}
 	}
 
-	Future<Void> serveCommits() {
+	// Dispatch can tear down the interface inline. Own the stream so the next await can observe cancellation safely.
+	static Future<Void> serveCommits(TLogData* self,
+	                                 FutureStream<TLogCommitRequest> requests,
+	                                 Reference<LogData> logData,
+	                                 PromiseStream<Void> warningCollectorInput) {
 		while (true) {
-			TLogCommitRequest req = co_await tli.commit.getFuture();
+			TLogCommitRequest req = co_await requests;
 			//TraceEvent("TLogCommitReq", logData->logId).detail("Ver", req.version).detail("PrevVer", req.prevVersion).detail("LogVer", logData->version.get());
 			ASSERT(logData->isPrimary);
 			CODE_PROBE(logData->stopped(), "TLogCommitRequest while stopped");
 			if (logData->stopped()) {
 				req.reply.sendError(tlog_stopped());
 			} else {
-				logData->addActor.send(tLogCommit(self, req, logData, warningCollectorInput));
+				Future<Void> commit = tLogCommit(self, req, logData, warningCollectorInput);
+				if (logData->terminated.isReady()) {
+					throw actor_cancelled();
+				}
+				logData->addActor.send(std::move(commit));
 			}
 		}
 	}
@@ -3472,7 +3485,7 @@ public:
 		              servePeekStreams(),
 		              servePeeks(),
 		              servePops(),
-		              serveCommits(),
+		              serveCommits(self, tli.commit.getFuture(), logData, warningCollectorInput),
 		              serveLocks(),
 		              serveQueuingMetrics(),
 		              serveConfirmRunning(),
