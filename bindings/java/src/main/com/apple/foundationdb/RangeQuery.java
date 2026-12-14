@@ -86,8 +86,9 @@ class RangeQuery implements AsyncIterable<KeyValue> {
 
 			FutureResults range = tr.getRange_internal(this.begin, this.end, this.rowLimit, 0,
 			                                           StreamingMode.EXACT.code(), 1, this.snapshot, this.reverse);
-			return range.whenComplete((result, e) -> range.close())
-					.thenApply(result -> result.get().values);
+			CompletableFuture<List<KeyValue>> future = range.thenApply(result -> result.get().values);
+			future.whenComplete((result, e) -> range.close());
+			return future;
 		}
 
 		// If the streaming mode is not EXACT, simply collect the results of an
