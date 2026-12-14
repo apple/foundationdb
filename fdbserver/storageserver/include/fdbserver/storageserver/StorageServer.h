@@ -30,6 +30,9 @@ class IKeyValueStore;
 struct InitializeStorageReply;
 struct ServerDBInfo;
 
+// Best-effort removal of abandoned staging files. Requires that no storage engine is using workerFolder.
+void clearWorkerBulkLoadFolder(const std::string& workerFolder, UID workerID);
+
 Future<Void> storageServer(IKeyValueStore* persistentData,
                            StorageServerInterface ssi,
                            Tag seedTag,
