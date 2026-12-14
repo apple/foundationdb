@@ -45,7 +45,6 @@ struct FDBPromiseImpl : FDBPromise {
 	}
 };
 
-
 struct FDBLoggerImpl : FDBLogger {
 	static FDBLogger* instance() {
 		static FDBLoggerImpl impl;
