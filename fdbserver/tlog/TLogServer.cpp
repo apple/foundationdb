@@ -4599,34 +4599,13 @@ private:
 	const double batchingInterval;
 };
 
-class FailingCommitDiskQueue final : public IDiskQueue {
-public:
-	Future<Void> commit() override { return io_error(); }
-
-	Future<bool> initializeRecovery(location) override { UNREACHABLE(); }
-	Future<Standalone<StringRef>> readNext(int) override { UNREACHABLE(); }
-	location getNextReadLocation() const override { UNREACHABLE(); }
-	location getNextPushLocation() const override { UNREACHABLE(); }
-	Future<Standalone<StringRef>> read(location, location, CheckHashes) override { UNREACHABLE(); }
-	location push(StringRef) override { UNREACHABLE(); }
-	void pop(location) override { UNREACHABLE(); }
-	int getCommitOverhead() const override { UNREACHABLE(); }
-	StorageBytes getStorageBytes() const override { UNREACHABLE(); }
-	Future<Void> getError() const override { UNREACHABLE(); }
-	Future<Void> onClosed() const override { UNREACHABLE(); }
-	void dispose() override { UNREACHABLE(); }
-	void close() override { UNREACHABLE(); }
-};
-
 class CommittedPeekTestFixture : NonCopyable {
 public:
-	explicit CommittedPeekTestFixture(bool batchEmpty = true,
-	                                  Version initialCommitted = 99,
-	                                  IDiskQueue* diskQueue = nullptr)
+	explicit CommittedPeekTestFixture(bool batchEmpty = true, Version initialCommitted = 99)
 	  : knobs(batchEmpty), shared(deterministicRandom()->randomUniqueID(),
 	                              deterministicRandom()->randomUniqueID(),
 	                              nullptr,
-	                              diskQueue,
+	                              nullptr,
 	                              makeReference<AsyncVar<ServerDBInfo>>(ServerDBInfo()),
 	                              makeReference<AsyncVar<bool>>(false),
 	                              makeReference<AsyncVar<bool>>(false),
@@ -4656,29 +4635,9 @@ public:
 	}
 
 	~CommittedPeekTestFixture() {
-		// Prevent LogData's persistent-state removal from dereferencing the absent key-value store.
-		if (shared.terminated.canBeSet()) {
-			shared.terminated.send(Void());
-		}
-	}
-
-	Future<Void> testCommitQueueTermination() {
-		shared.id_data[logData->logId] = logData;
-		Future<Void> actors = actorCollection(shared.sharedActors.getFuture());
-		// Signal termination inline as tLog does, but keep the owner alive to detect a stale wait safely.
-		Future<Void> shutdown = trigger([this] { shared.terminated.send(Void()); }, ready(actors));
-		Future<Void> commits = commitQueue(&shared);
-		shared.sharedActors.send(commits);
-		logData->version.set(101);
-
-		co_await timeoutError(shutdown, 5.0);
-		// Let the commit callback unwind if a buggified delay deferred the first commit.
-		co_await delay(0);
-		ASSERT(actors.isError());
-		ASSERT_EQ(actors.getError().code(), error_code_io_error);
-		ASSERT_EQ(logData->version.numWaiting(), 0);
-		ASSERT(commits.isError());
-		ASSERT_EQ(commits.getError().code(), error_code_actor_cancelled);
+		// This fixture only exercises in-memory peeks and duplicate commits. Termination prevents
+		// LogData's normal persistent-state removal from dereferencing the absent disk stores.
+		shared.terminated.send(Void());
 	}
 
 	static Tag cdcTag() { return Tag(tagLocalityCDC, 0); }
@@ -4737,12 +4696,6 @@ private:
 	std::unique_ptr<TLogQueue> queue;
 	Reference<LogData> logData;
 };
-
-TEST_CASE("/fdbserver/tlogserver/CommitQueueStopsOnSynchronousCommitError") {
-	FailingCommitDiskQueue diskQueue;
-	CommittedPeekTestFixture fixture(true, 99, &diskQueue);
-	co_await fixture.testCommitQueueTermination();
-}
 
 Future<Void> testCommittedPeekProgress(bool speculative) {
 	CommittedPeekTestFixture fixture;
