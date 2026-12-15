@@ -147,8 +147,10 @@ if(WITH_PYTHON)
 
   if(NOT USE_UBSAN) # TODO re-enable in UBSAN after https://github.com/apple/foundationdb/issues/2410 is resolved
     add_fdb_test(TEST_FILES SimpleExternalTest.txt)
+    add_fdb_test(TEST_FILES ExternalWorkloadDatabaseLifetime.txt)
   else()
     add_fdb_test(TEST_FILES SimpleExternalTest.txt IGNORE)
+    add_fdb_test(TEST_FILES ExternalWorkloadDatabaseLifetime.txt IGNORE)
   endif()
 
   add_fdb_test(TEST_FILES noSim/SlowTask.txt IGNORE)
