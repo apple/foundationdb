@@ -515,7 +515,6 @@ public:
 		}
 
 		if (save) {
-			std::string dir = file.fileName;
 			std::size_t found = file.fileName.find_last_of('/');
 			if (found != std::string::npos) {
 				std::string path = file.fileName.substr(0, found);
@@ -631,7 +630,6 @@ public:
 		}
 
 		if (save) {
-			std::string dir = file.fileName;
 			std::size_t found = file.fileName.find_last_of('/');
 			if (found != std::string::npos) {
 				std::string path = file.fileName.substr(0, found);
