@@ -169,65 +169,53 @@ function run_backup {
     err "Start fdbbackup failed"
     return 1
   fi
-  
-  # Poll for backup to become restorable (STATE_RUNNING_DIFFERENTIAL)
-  # BulkDump mode may take longer than traditional backups as it needs to:
-  # 1. Submit a BulkDump job to the DD system
-  # 2. Wait for the job to complete (which writes SST files)
-  # 3. Write snapshot metadata
-  local timeout=600  # 10 minutes for BulkDump jobs
+
+  # A one-shot backup can finish between reporting a restorable version and
+  # receiving a discontinue request. Let the agent finish it on its own.
+  local timeout=600  # Allow time for BulkDump jobs
   local poll_interval=5
   local elapsed=0
-  
-  log "Waiting for backup to become restorable (${timeout}s timeout, polling every ${poll_interval}s)..."
-  
-  while [[ $elapsed -lt $timeout ]]; do
-    sleep $poll_interval
+  local status_output state
+
+  log "Waiting for backup to complete (${timeout}s timeout, polling every ${poll_interval}s)..."
+  while true; do
+    sleep "${poll_interval}"
     elapsed=$((elapsed + poll_interval))
-    
-    # Check backup status using fdbbackup status command
-    set +e
-    status_output=$("${local_build_dir}"/bin/fdbbackup status -t "${local_tag}" -C "${local_scratch_dir}/loopback_cluster/fdb.cluster" --log --logdir="${local_scratch_dir}" 2>&1)
-    status_exit_code=$?
-    set -e
-    
-    # Check if backup is restorable (differential state) or completed
-    if output_contains "${status_output}" "is restorable"; then
-      log "Backup is now restorable after ${elapsed}s"
-      break
+
+    if ! status_output=$("${local_build_dir}"/bin/fdbbackup status --json -t "${local_tag}" \
+        -C "${cluster_file}" --log --logdir="${local_scratch_dir}"); then
+      err "Failed to get backup status for tag ${local_tag}"
+      return 1
     fi
-    
-    if output_contains "${status_output}" "completed"; then
-      log "Backup completed after ${elapsed}s"
-      break
+    if ! state=$(jq -er '.Status.Name' <<< "${status_output}"); then
+      err "Invalid backup status for tag ${local_tag}: ${status_output}"
+      return 1
     fi
-    
-    # Log progress every 30 seconds
-    if [[ $((elapsed % 30)) -eq 0 ]]; then
-      log "Still waiting for backup to become restorable (${elapsed}s elapsed)..."
-      # Show current state for debugging
-      if output_contains "${status_output}" "is restorable"; then
-        log "  Status: backup is restorable (should have exited loop)"
-      elif output_contains "${status_output}" "in progress to"; then
-        log "  Status: backup running, waiting for snapshot to complete"
-      elif output_contains "${status_output}" "just started"; then
-        log "  Status: backup submitted, tasks starting up"
-      fi
-      # Check snapshot mode for debugging
-      if output_contains "${status_output}" "Snapshot Mode: bulkdump"; then
-        log "  Snapshot Mode: bulkdump (using BulkDump for snapshots)"
-      elif output_contains "${status_output}" "Snapshot Mode: both"; then
-        log "  Snapshot Mode: both (generating both formats)"
-      fi
-    fi
+
+    case "${state}" in
+      Completed)
+        if ! jq -e '.Restorable == true' <<< "${status_output}" > /dev/null; then
+          err "Backup completed without a restorable version: ${status_output}"
+          return 1
+        fi
+        log "Backup completed after ${elapsed}s"
+        break
+        ;;
+      Submitted|Running|RunningDifferentially)
+        if (( elapsed >= timeout )); then
+          err "Timeout waiting for backup to complete after ${elapsed}s: ${status_output}"
+          return 1
+        fi
+        if (( elapsed % 30 == 0 )); then
+          log "Still waiting for backup to complete (${elapsed}s elapsed, state: ${state}, mode: ${backup_mode:-rangefile})"
+        fi
+        ;;
+      *)
+        err "Unexpected backup state for tag ${local_tag}: ${status_output}"
+        return 1
+        ;;
+    esac
   done
-  
-  if [[ $elapsed -ge $timeout ]]; then
-    err "Timeout waiting for backup to become restorable after ${timeout}s"
-    log "Final status output:"
-    echo "${status_output}"
-    return 1
-  fi
 
   # For 'both' or 'bulkdump' mode, wait for BulkDump snapshot to be written
   # BulkDump writes the snapshot file AFTER DD job completes, which is async from rangefile snapshot
@@ -264,33 +252,6 @@ function run_backup {
     fi
   fi
 
-  # Check if backup already completed (no need to discontinue)
-  if output_contains "${status_output}" "completed"; then
-    log "Backup already completed - no need to discontinue"
-    return 0
-  fi
-
-  # Stop the backup to finalize it (only if still running)
-  log "Stopping backup to finalize restorable state"
-  set +e
-  stop_output=$("${local_build_dir}"/bin/fdbbackup discontinue -t "${local_tag}" -C "${local_scratch_dir}/loopback_cluster/fdb.cluster" --log --logdir="${local_scratch_dir}" 2>&1)
-  stop_exit_code=$?
-  set -e
-  
-  if [[ $stop_exit_code -ne 0 ]]; then
-    if output_matches "${stop_output}" "already discontinued\|not running\|unneeded"; then
-      log "Backup already completed and finalized - this is success!"
-    else
-      err "Failed to stop backup: ${stop_output}"
-      return 1
-    fi
-  else
-    log "Backup stopped successfully"
-  fi
-  
-  # Brief wait for backup to finish and create final metadata
-  sleep 5
-  log "Backup finalized and should be restorable"
   return 0
 }
 
