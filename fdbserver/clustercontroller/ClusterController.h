@@ -237,18 +237,7 @@ public:
 	};
 
 	struct UpdateWorkerList {
-		Future<Void> init(Database const& db) { return update(this, db); }
-
-		void set(Optional<Standalone<StringRef>> processID, Optional<ProcessData> data) {
-			delta[processID] = data;
-			anyDelta.set(true);
-		}
-
-	private:
-		std::map<Optional<Standalone<StringRef>>, Optional<ProcessData>> delta;
-		AsyncVar<bool> anyDelta;
-
-		static Future<Void> update(UpdateWorkerList* self, Database db) {
+		Future<Void> init(Database db) {
 			// The Database we are using is based on worker registrations to this cluster controller, which come only
 			// from master servers that we started, so it shouldn't be possible for multiple cluster controllers to
 			// fight.
@@ -269,13 +258,13 @@ public:
 				tr.reset();
 
 				// Wait for some changes
-				while (!self->anyDelta.get()) {
-					co_await self->anyDelta.onChange();
+				while (!anyDelta.get()) {
+					co_await anyDelta.onChange();
 				}
-				self->anyDelta.set(false);
+				anyDelta.set(false);
 
 				std::map<Optional<Standalone<StringRef>>, Optional<ProcessData>> delta;
-				delta.swap(self->delta);
+				delta.swap(this->delta);
 
 				TraceEvent("UpdateWorkerList").detail("DeltaCount", delta.size());
 
@@ -299,6 +288,15 @@ public:
 				}
 			}
 		}
+
+		void set(Optional<Standalone<StringRef>> processID, Optional<ProcessData> data) {
+			delta[processID] = data;
+			anyDelta.set(true);
+		}
+
+	private:
+		std::map<Optional<Standalone<StringRef>>, Optional<ProcessData>> delta;
+		AsyncVar<bool> anyDelta;
 	};
 
 	bool workerAvailable(WorkerInfo const& worker, bool checkStable) const {

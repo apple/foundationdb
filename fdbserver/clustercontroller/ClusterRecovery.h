@@ -78,10 +78,23 @@ public:
 	  : finalWriteStarted(false), previousWrite(Void()), cstate(coordinators), coordinators(coordinators),
 	    addActor(addActor), dbgid(dbgid) {}
 
-	Future<Void> read() { return _read(this); }
+	Future<Void> read() {
+		Value prevDBStateRaw = co_await cstate.read();
+		Future<Void> onConflict =
+		    recoveryTerminateOnConflict(dbgid, fullyRecovered, cstate.onConflict(), switchedState.getFuture());
+		if (onConflict.isReady() && onConflict.isError()) {
+			throw onConflict.getError();
+		}
+		addActor.send(onConflict);
+
+		if (!prevDBStateRaw.empty()) {
+			prevDBState = BinaryReader::fromStringRef<DBCoreState>(prevDBStateRaw, IncludeVersion());
+			myDBState = prevDBState;
+		}
+	}
 
 	Future<Void> write(DBCoreState newState, bool finalWrite = false) {
-		previousWrite = _write(this, newState, finalWrite);
+		previousWrite = _write(newState, finalWrite);
 		return previousWrite;
 	}
 
@@ -96,28 +109,13 @@ private:
 	Promise<Void> switchedState;
 	UID dbgid;
 
-	Future<Void> _read(ReusableCoordinatedState* self) {
-		Value prevDBStateRaw = co_await self->cstate.read();
-		Future<Void> onConflict = recoveryTerminateOnConflict(
-		    self->dbgid, self->fullyRecovered, self->cstate.onConflict(), self->switchedState.getFuture());
-		if (onConflict.isReady() && onConflict.isError()) {
-			throw onConflict.getError();
-		}
-		self->addActor.send(onConflict);
-
-		if (!prevDBStateRaw.empty()) {
-			self->prevDBState = BinaryReader::fromStringRef<DBCoreState>(prevDBStateRaw, IncludeVersion());
-			self->myDBState = self->prevDBState;
-		}
-	}
-
-	Future<Void> _write(ReusableCoordinatedState* self, DBCoreState newState, bool finalWrite) {
-		if (self->finalWriteStarted) {
+	Future<Void> _write(DBCoreState newState, bool finalWrite) {
+		if (finalWriteStarted) {
 			co_await Future<Void>(Never());
 		}
 
 		if (finalWrite) {
-			self->finalWriteStarted = true;
+			finalWriteStarted = true;
 		}
 
 		try {
@@ -127,10 +125,10 @@ private:
 			// TODO(gglass): figure out what the above means post-encryption-at-rest deletion.
 			// It's not clear the protocol versioning scheme contemplates the possibility of features being removed.
 			if (SERVER_KNOBS->RECORD_RECOVER_AT_IN_CSTATE) {
-				co_await self->cstate.setExclusive(
+				co_await cstate.setExclusive(
 				    BinaryWriter::toValue(newState, IncludeVersion(ProtocolVersion::withGcTxnGenerations())));
 			} else {
-				co_await self->cstate.setExclusive(
+				co_await cstate.setExclusive(
 				    BinaryWriter::toValue(newState, IncludeVersion(ProtocolVersion::withEncryptionAtRest())));
 			}
 		} catch (Error& e) {
@@ -138,26 +136,26 @@ private:
 			throw;
 		}
 
-		self->myDBState = newState;
+		myDBState = newState;
 
 		if (!finalWrite) {
-			self->switchedState.send(Void());
-			self->cstate = MovableCoordinatedState(self->coordinators);
-			Value rereadDBStateRaw = co_await self->cstate.read();
+			switchedState.send(Void());
+			cstate = MovableCoordinatedState(coordinators);
+			Value rereadDBStateRaw = co_await cstate.read();
 			DBCoreState readState;
 			if (!rereadDBStateRaw.empty())
 				readState = BinaryReader::fromStringRef<DBCoreState>(rereadDBStateRaw, IncludeVersion());
 
 			if (readState != newState) {
-				TraceEvent("RecoveryTerminated", self->dbgid).detail("Reason", "CStateChanged");
+				TraceEvent("RecoveryTerminated", dbgid).detail("Reason", "CStateChanged");
 				CODE_PROBE(true, "Coordinated state changed between writing and reading, recovery restarting");
 				throw worker_removed();
 			}
-			self->switchedState = Promise<Void>();
-			self->addActor.send(recoveryTerminateOnConflict(
-			    self->dbgid, self->fullyRecovered, self->cstate.onConflict(), self->switchedState.getFuture()));
+			switchedState = Promise<Void>();
+			addActor.send(
+			    recoveryTerminateOnConflict(dbgid, fullyRecovered, cstate.onConflict(), switchedState.getFuture()));
 		} else {
-			self->fullyRecovered.send(Void());
+			fullyRecovered.send(Void());
 		}
 	}
 };
