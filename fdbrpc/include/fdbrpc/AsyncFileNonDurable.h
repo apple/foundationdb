@@ -211,7 +211,7 @@ public:
 
 	// Passes along reads straight to the underlying file, waiting for any outstanding changes that could affect the
 	// results
-	Future<int> read(void* data, int length, int64_t offset) override { return read(this, data, length, offset); }
+	Future<int> read(void* data, int length, int64_t offset) override;
 
 	// Writes data to the file.  Writes are delayed a random amount of time before being
 	// passed to the underlying file
@@ -252,7 +252,7 @@ public:
 	}
 
 	// Passes along size requests to the underlying file, augmenting with any writes past the end of the file
-	Future<int64_t> size() const override { return size(this); }
+	Future<int64_t> size() const override;
 
 	int64_t debugFD() const override { return file->debugFD(); }
 
@@ -314,25 +314,23 @@ private:
 
 	// Passes along reads straight to the underlying file, waiting for any outstanding changes that could affect the
 	// results
-	Future<int> onRead(AsyncFileNonDurable* self, void* data, int length, int64_t offset) {
-		co_await checkKilled(self, "Read");
-		std::vector<Future<Void>> priorModifications = self->getModificationsAndInsert(offset, length);
+	Future<int> onRead(void* data, int length, int64_t offset) {
+		co_await checkKilled(this, "Read");
+		std::vector<Future<Void>> priorModifications = getModificationsAndInsert(offset, length);
 		co_await waitForAll(priorModifications);
-		Future<int> readFuture = self->file->read(data, length, offset);
-		co_await (success(readFuture) || self->killed.getFuture());
+		Future<int> readFuture = file->read(data, length, offset);
+		co_await (success(readFuture) || killed.getFuture());
 
 		// throws if we were killed
-		co_await checkKilled(self, "ReadEnd");
+		co_await checkKilled(this, "ReadEnd");
 
-		debugFileCheck("AsyncFileNonDurableRead", self->filename, data, offset, length);
+		debugFileCheck("AsyncFileNonDurableRead", filename, data, offset, length);
 
 		// if(g_simulator->getCurrentProcess()->rebooting)
-		//TraceEvent("AsyncFileNonDurable_ReadEnd", self->id).detail("Filename", self->filename);
+		//TraceEvent("AsyncFileNonDurable_ReadEnd", id).detail("Filename", filename);
 
 		co_return readFuture.get();
 	}
-
-	Future<int> read(AsyncFileNonDurable* self, void* data, int length, int64_t offset);
 
 	// Delays writes a random amount of time before passing them through to the underlying file.
 	// If a kill interrupts the delay, then the output could be the correct write, part of the write,
@@ -688,25 +686,6 @@ private:
 		    std::max<int64_t>(sizeFuture.get(), self->minSizeAfterPendingModifications);
 		self->minSizeAfterPendingModificationsIsExact = true;
 		co_return self->approximateSize;
-	}
-
-	static Future<int64_t> size(AsyncFileNonDurable const* self) {
-		ISimulator::ProcessInfo* currentProcess = g_simulator->getCurrentProcess();
-		TaskPriority currentTaskID = g_network->getCurrentTask();
-
-		co_await g_simulator->onMachine(currentProcess);
-
-		Error err;
-		try {
-			int64_t rep = co_await onSize(self);
-			co_await g_simulator->onProcess(currentProcess, currentTaskID);
-			co_return rep;
-		} catch (Error& e) {
-			err = e;
-		}
-
-		co_await g_simulator->onProcess(currentProcess, currentTaskID);
-		throw err;
 	}
 
 	// Finishes all outstanding actors on an AsyncFileNonDurable and then deletes it

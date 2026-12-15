@@ -44,46 +44,6 @@ static io_context ios;
 
 class SimExternalConnectionImpl {
 public:
-	static void readAvailable(SimExternalConnection* self) {
-		const bool wasNonBlocking = self->socket.non_blocking();
-		boost::system::error_code err;
-		if (!wasNonBlocking) {
-			// The output error_code is checked below; the deprecated return value duplicates it.
-			// NOLINTNEXTLINE(bugprone-unused-return-value)
-			self->socket.non_blocking(true, err);
-			if (err) {
-				throw connection_failed();
-			}
-		}
-
-		std::array<uint8_t, 4096> tempReadBuffer;
-		auto bytesRead = self->socket.read_some(buffer(tempReadBuffer), err);
-
-		boost::system::error_code restoreErr;
-		if (!wasNonBlocking) {
-			// The output error_code is checked below; the deprecated return value duplicates it.
-			// NOLINTNEXTLINE(bugprone-unused-return-value)
-			self->socket.non_blocking(false, restoreErr);
-		}
-		if (restoreErr || (err && err != boost::asio::error::would_block && err != boost::asio::error::try_again)) {
-			throw connection_failed();
-		}
-		if (!err) {
-			ASSERT(bytesRead > 0);
-			self->readBuffer.insert(self->readBuffer.end(), tempReadBuffer.begin(), tempReadBuffer.begin() + bytesRead);
-		}
-	}
-
-	static Future<Void> onReadable(SimExternalConnection* self) {
-		while (self->readBuffer.empty()) {
-			readAvailable(self);
-			if (self->readBuffer.empty()) {
-				threadSleep(0.01);
-				co_await delayJittered(0.1);
-			}
-		}
-	}
-
 	static Future<Reference<IConnection>> connect(NetworkAddress toAddr) {
 		co_await delayJittered(0.1);
 		ip::tcp::socket socket(ios);
@@ -122,13 +82,49 @@ Future<Void> SimExternalConnection::onWritable() {
 	return Void();
 }
 
+void SimExternalConnection::readAvailable() {
+	const bool wasNonBlocking = socket.non_blocking();
+	boost::system::error_code err;
+	if (!wasNonBlocking) {
+		// The output error_code is checked below; the deprecated return value duplicates it.
+		// NOLINTNEXTLINE(bugprone-unused-return-value)
+		socket.non_blocking(true, err);
+		if (err) {
+			throw connection_failed();
+		}
+	}
+
+	std::array<uint8_t, 4096> tempReadBuffer;
+	auto bytesRead = socket.read_some(buffer(tempReadBuffer), err);
+
+	boost::system::error_code restoreErr;
+	if (!wasNonBlocking) {
+		// The output error_code is checked below; the deprecated return value duplicates it.
+		// NOLINTNEXTLINE(bugprone-unused-return-value)
+		socket.non_blocking(false, restoreErr);
+	}
+	if (restoreErr || (err && err != boost::asio::error::would_block && err != boost::asio::error::try_again)) {
+		throw connection_failed();
+	}
+	if (!err) {
+		ASSERT(bytesRead > 0);
+		readBuffer.insert(readBuffer.end(), tempReadBuffer.begin(), tempReadBuffer.begin() + bytesRead);
+	}
+}
+
 Future<Void> SimExternalConnection::onReadable() {
-	return SimExternalConnectionImpl::onReadable(this);
+	while (readBuffer.empty()) {
+		readAvailable();
+		if (readBuffer.empty()) {
+			threadSleep(0.01);
+			co_await delayJittered(0.1);
+		}
+	}
 }
 
 int SimExternalConnection::read(uint8_t* begin, uint8_t* end) {
 	if (readBuffer.empty()) {
-		SimExternalConnectionImpl::readAvailable(this);
+		readAvailable();
 	}
 	auto toRead = std::min<int>(end - begin, readBuffer.size());
 	std::copy(readBuffer.begin(), readBuffer.begin() + toRead, begin);
