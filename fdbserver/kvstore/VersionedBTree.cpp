@@ -2749,6 +2749,8 @@ public:
 			// Wait for the outstanding read to finish, then start the write
 			cacheEntry.writeFuture =
 			    writePhysicalPageAfter(this, success(cacheEntry.readFuture), reason, level, pageIDs, data);
+			// Track the delayed write now, or a commit could write a header before it is issued
+			operations.push_back(cacheEntry.writeFuture);
 		}
 
 		// If the page is being written, wait for this write before issuing the new write to ensure the
@@ -2757,6 +2759,7 @@ public:
 			// This is very unlikely, maybe impossible in the current pager use cases
 			// Wait for the previous write to finish, then start new write
 			cacheEntry.writeFuture = writePhysicalPageAfter(this, cacheEntry.writeFuture, reason, level, pageIDs, data);
+			operations.push_back(cacheEntry.writeFuture);
 		} else {
 			cacheEntry.writeFuture = detach(writePhysicalPage(reason, level, pageIDs, data));
 		}
