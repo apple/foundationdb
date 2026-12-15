@@ -20,6 +20,7 @@
 
 #include "fdbclient/IBlobStore.h"
 #include "fdbclient/S3BlobStore.h"
+#include "AzureBlobStore.h"
 #include "GCSBlobStore.h"
 #include "fdbclient/Knobs.h"
 #include "flow/Hostname.h"
@@ -105,6 +106,7 @@ BlobKnobs::BlobKnobs() {
 	max_delay_connection_failed = CLIENT_KNOBS->BLOBSTORE_MAX_DELAY_CONNECTION_FAILED;
 	multipart_retry_delay_ms = CLIENT_KNOBS->BLOBSTORE_MULTIPART_RETRY_DELAY_MS;
 	sdk_auth = false;
+	ms_sk_auth = false;
 	enable_object_integrity_check = CLIENT_KNOBS->BLOBSTORE_ENABLE_OBJECT_INTEGRITY_CHECK;
 	global_connection_pool = CLIENT_KNOBS->BLOBSTORE_GLOBAL_CONNECTION_POOL;
 	aws_v4_header = CLIENT_KNOBS->HTTP_REQUEST_AWS_V4_HEADER;
@@ -151,6 +153,7 @@ bool BlobKnobs::set(StringRef name, int value) {
 	TRY_PARAM(max_delay_retryable_error, dre);
 	TRY_PARAM(max_delay_connection_failed, dcf);
 	TRY_PARAM(sdk_auth, sa);
+	TRY_PARAM(ms_sk_auth, mska);
 	TRY_PARAM(enable_object_integrity_check, eoic);
 	TRY_PARAM(global_connection_pool, gcp);
 	TRY_PARAM(aws_v4_header, v4);
@@ -193,6 +196,7 @@ std::string BlobKnobs::getURLParameters() const {
 	_CHECK_PARAM(max_send_bytes_per_second, sbps);
 	_CHECK_PARAM(max_recv_bytes_per_second, rbps);
 	_CHECK_PARAM(sdk_auth, sa);
+	_CHECK_PARAM(ms_sk_auth, ms_sk_auth);
 	_CHECK_PARAM(enable_object_integrity_check, eoic);
 	_CHECK_PARAM(global_connection_pool, gcp);
 	_CHECK_PARAM(max_delay_retryable_error, dre);
@@ -314,6 +318,10 @@ static void parseProxy(const std::string& proxy, Optional<std::string>& proxyHos
 	proxyPort = p.eat().toString();
 }
 
+std::string IBlobStoreEndpoint::defaultProvider(std::string const& host) {
+	return boost::iends_with(host, ".blob.core.windows.net") ? "azure" : "s3";
+}
+
 Reference<IBlobStoreEndpoint> IBlobStoreEndpoint::fromString(const std::string& url,
                                                              const Optional<std::string>& proxy,
                                                              std::string* resourceFromURL,
@@ -355,7 +363,8 @@ Reference<IBlobStoreEndpoint> IBlobStoreEndpoint::fromString(const std::string& 
 
 		std::string region;
 		std::string gcsProjectId;
-		std::string provider = "s3";
+		std::string provider = defaultProvider(params.host);
+		bool integrityCheckSpecified = false;
 
 		std::string query = t.toString();
 		auto parsedQuery = boost::urls::parse_query(query);
@@ -459,6 +468,9 @@ Reference<IBlobStoreEndpoint> IBlobStoreEndpoint::fromString(const std::string& 
 
 			// It should not be possible for this set to fail now since the dummy set above had to have worked.
 			ASSERT(params.knobs.set(name, ivalue));
+			if (name == "enable_object_integrity_check"_sr || name == "eoic"_sr) {
+				integrityCheckSpecified = true;
+			}
 		}
 
 		if (resourceFromURL != nullptr)
@@ -466,6 +478,17 @@ Reference<IBlobStoreEndpoint> IBlobStoreEndpoint::fromString(const std::string& 
 
 		if (provider == "gcs")
 			return makeReference<GCSBlobStoreEndpoint>(params, cred, gcsProjectId);
+
+		if (provider == "azure") {
+			if (!params.knobs.isTLS() && !CLIENT_KNOBS->BLOBSTORE_MS_CPK_KEY.empty()) {
+				throw std::string("Azure customer-provided encryption keys require TLS");
+			}
+			if (!integrityCheckSpecified) {
+				params.knobs.enable_object_integrity_check = false;
+			}
+			return makeReference<AzureBlobStoreEndpoint>(params, cred);
+		}
+
 		return makeReference<S3BlobStoreEndpoint>(params, region, cred);
 
 	} catch (std::string& err) {

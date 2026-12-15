@@ -130,6 +130,9 @@ void S3BlobStoreEndpoint::forgetMultipartUploadToken(std::string const& uploadID
 }
 
 std::string S3BlobStoreEndpoint::getResourceURL(std::string resource, std::string params) const {
+	if (defaultProvider(host) != "s3") {
+		params.append(params.empty() ? "p=s3" : "&p=s3");
+	}
 	// The base class produces blobstore://@host/resource?params.
 	// For S3, we replace the empty credential slot with explicit credentials when they weren't
 	// looked up from credential files (i.e., they were passed in the URL).
