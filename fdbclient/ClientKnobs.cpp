@@ -163,7 +163,7 @@ void ClientKnobs::initialize(Randomize randomize, IsSimulated isSimulated) {
 	init( DBCONTEXT_EAGER_PROXY_UPDATE,          true ); if( randomize && isSimulated ) DBCONTEXT_EAGER_PROXY_UPDATE = deterministicRandom()->coinflip();
 	init( STATUS_IDLE_TIMEOUT,                   120.0 );
 	init( STATUS_TIMEOUT,                         30.0 );
-	init( GRPC_CTL_SERVICE_DEFAULT_TIMEOUT,        5.0 );
+	init( GRPC_SERVICE_DEFAULT_TIMEOUT,            5.0 );
 	init( SEND_ENTIRE_VERSION_VECTOR,            false );
 
 	// wrong_shard_server sometimes comes from the only nonfailed server, so we need to avoid a fast spin
@@ -218,6 +218,7 @@ void ClientKnobs::initialize(Randomize randomize, IsSimulated isSimulated) {
 	init( GET_RANGE_SHARD_LIMIT,                     2 );
 	init( WARM_RANGE_SHARD_LIMIT,                  100 );
 	init( STORAGE_METRICS_SHARD_LIMIT,             100 ); if( randomize && buggify() ) STORAGE_METRICS_SHARD_LIMIT = 10;
+	init( STORAGE_METRICS_LARGE_RANGE_SHARD_LIMIT, 1000 ); if( randomize && buggify() ) STORAGE_METRICS_LARGE_RANGE_SHARD_LIMIT = deterministicRandom()->randomInt(1, 11);
 	init( SHARD_COUNT_LIMIT,                        80 ); if( randomize && buggify() ) SHARD_COUNT_LIMIT = 3;
 	init( STORAGE_METRICS_UNFAIR_SPLIT_LIMIT,  2.0/3.0 );
 	init( STORAGE_METRICS_TOO_MANY_SHARDS_DELAY,  15.0 );

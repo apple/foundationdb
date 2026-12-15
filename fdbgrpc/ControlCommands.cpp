@@ -18,14 +18,14 @@
  * limitations under the License.
  */
 #ifdef FLOW_GRPC_ENABLED
-#include "fdbctl/ControlCommands.h"
+#include "fdbgrpc/ControlCommands.h"
 #include "fdbclient/ManagementAPI.h"
 #include "fdbclient/Schemas.h"
 #include "fdbclient/StatusSchema.h"
 #include "fmt/format.h"
 #include <boost/algorithm/string.hpp>
 
-namespace fdbctl {
+namespace fdbgrpc {
 
 //-- Coordinators ----
 
@@ -299,7 +299,6 @@ Future<grpc::Status> getWorkers(Reference<IDatabase> db, const GetWorkersRequest
 
 Future<grpc::Status> include(Reference<IDatabase> db, const IncludeRequest* req, IncludeReply* rep) {
 	std::vector<AddressExclusion> addresses;
-	std::vector<std::string> localities;
 
 	for (const auto& addr_str : req->addresses()) {
 		auto a = AddressExclusion::parse(StringRef(addr_str));
@@ -339,7 +338,12 @@ Future<grpc::Status> include(Reference<IDatabase> db, const IncludeRequest* req,
 				}
 
 				// Include specific localities
-				for (const auto& l : localities) {
+				for (const auto& l : req->localities()) {
+					if (!StringRef(l).startsWith(LocalityData::ExcludeLocalityPrefix) ||
+					    l.find(':') == std::string::npos) {
+						co_return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+						                       fmt::format("'{}' is not a valid locality", l));
+					}
 					Key locality = req->failed() ? special_keys::failedLocalitySpecialKeyRange.begin.withSuffix(l)
 					                             : special_keys::excludedLocalitySpecialKeyRange.begin.withSuffix(l);
 					tr->clear(locality);
@@ -545,5 +549,5 @@ Future<bool> getWorkersProcessData(Reference<IDatabase> db, std::vector<ProcessD
 }
 
 } // namespace utils
-} // namespace fdbctl
+} // namespace fdbgrpc
 #endif // FLOW_GRPC_ENABLED
