@@ -8918,13 +8918,13 @@ public:
 								statusText += format(" Batches: %d complete, %d ranges pending\n",
 								                     bdProgress.completeTasks,
 								                     bdProgress.runningTasks);
-								statusText += format(
-								    " Bytes: %s\n",
-								    formatBytesProgress(bdProgress.completedBytes,
-								                        bdProgress.estimatedTotalBytes >= 0
-								                            ? Optional<int64_t>(bdProgress.estimatedTotalBytes)
-								                            : Optional<int64_t>())
-								        .c_str());
+								statusText +=
+								    format(" Bytes: %s\n",
+								           formatBytesProgress(bdProgress.completedBytes,
+								                               bdProgress.estimatedTotalBytes >= 0
+								                                   ? Optional<int64_t>(bdProgress.estimatedTotalBytes)
+								                                   : Optional<int64_t>())
+								               .c_str());
 
 								double throughput = bdProgress.avgBytesPerSecond();
 								if (throughput > 0) {
