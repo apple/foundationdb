@@ -225,7 +225,7 @@ private:
 				co_await delay(FLOW_KNOBS->ASYNC_FILE_WRITE_CHEKCER_CHECKING_DELAY);
 				continue;
 			}
-			int64_t offset = page * checksumHistoryPageSize;
+			int64_t offset = static_cast<int64_t>(page) * checksumHistoryPageSize;
 			// perform a read to verify checksum, it will remove the entry upon success
 			co_await read(pageBuffer, checksumHistoryPageSize, offset);
 		}
