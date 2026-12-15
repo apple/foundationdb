@@ -1236,6 +1236,9 @@ public:
 		// Count of all fetchKey clearRange operations to the storage engine.
 		Counter kvClearRangesInFetchKeys;
 
+		// Bulkload fetches: SST ingests, fetches that fell back to key-value writes, and bytes of SST data downloaded.
+		Counter bulkLoadSstIngests, bulkLoadKvFallbacks, bulkLoadBytesDownloaded;
+
 		Counter sampledBytesCleared;
 		Counter atomicMutations;
 		Counter updateBatches, updateVersions;
@@ -1310,7 +1313,9 @@ public:
 		    pTreeSets("PTreeSets", cc), pTreeClears("PTreeClears", cc), pTreeClearSplits("PTreeClearSplits", cc),
 		    changeServerKeysAssigned("ChangeServerKeysAssigned", cc),
 		    changeServerKeysUnassigned("ChangeServerKeysUnassigned", cc),
-		    kvClearRangesInFetchKeys("KvClearRangesInFetchKeys", cc), readLatencySamples(self->thisServerID),
+		    kvClearRangesInFetchKeys("KvClearRangesInFetchKeys", cc), bulkLoadSstIngests("BulkLoadSstIngests", cc),
+		    bulkLoadKvFallbacks("BulkLoadKvFallbacks", cc), bulkLoadBytesDownloaded("BulkLoadBytesDownloaded", cc),
+		    readLatencySamples(self->thisServerID),
 		    updateLatencySample(std::make_unique<LatencySample>("UpdateLatencyMetrics",
 		                                                        self->thisServerID,
 		                                                        SERVER_KNOBS->LATENCY_METRICS_LOGGING_INTERVAL,
@@ -7416,6 +7421,7 @@ Future<Void> bulkLoadFetchKeyValueFileToLoad(StorageServer* data,
 	// Do not need byte sampling locally in fetchKeys
 	const double duration = now() - fetchStartTime;
 	const int64_t totalBytes = bulkLoadTaskState.getTotalBytes();
+	data->counters.bulkLoadBytesDownloaded += totalBytes;
 
 	std::string localFileSetString;
 	int count = 0;
@@ -8109,6 +8115,7 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 					// Measure duration at this level so we capture the inter-thread handoff time.
 					double ingestStartTime = g_network->timer(); // Record start time
 					co_await data->storage.getKeyValueStore()->ingestSSTFiles(ownedBulkLoadFileSets);
+					++data->counters.bulkLoadSstIngests;
 					const double ingestDuration = g_network->timer() - ingestStartTime;
 					data->counters.ingestDurationLatencySample->addMeasurement(ingestDuration);
 
@@ -8140,6 +8147,7 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 						// Falling back to KV-based writes because either:
 						// - Task range is not aligned with manifests (bulkloadCanIngestSSTFile=false)
 						// - File ranges don't fit within shard (allFilesContained=false)
+						++data->counters.bulkLoadKvFallbacks;
 						TraceEvent(bulkLoadVerboseEventSev(), "SSBulkLoadTaskFetchKey", data->thisServerID)
 						    .detail("DataMoveId", dataMoveId.toString())
 						    .detail("Range", keys)
