@@ -820,13 +820,13 @@ TEST_CASE("/fdbserver/workloads/BulkDumping/boundedNarrowRange") {
 	TestWorkloadImpl<BulkDumping> workload(context);
 
 	KeyRange narrowRange = KeyRangeRef("aaaaaaaa\x01"_sr, "aaaaaaaa\x02"_sr);
-	KeyRange generatedRange = workload.getRandomRange(&workload, narrowRange);
+	KeyRange generatedRange = workload.getRandomRange(narrowRange);
 	ASSERT(narrowRange.contains(generatedRange));
 	ASSERT(!generatedRange.empty());
 	ASSERT(!generatedRange.singleKeyRange());
 
 	KeyRange singleSampleableKeyRange = KeyRangeRef("aaaaaaaaa"_sr, "aaaaaaaaa\x00\x00"_sr);
-	KeyRange fallbackRange = workload.getRandomRange(&workload, singleSampleableKeyRange);
+	KeyRange fallbackRange = workload.getRandomRange(singleSampleableKeyRange);
 	ASSERT(fallbackRange == singleSampleableKeyRange);
 	ASSERT(!fallbackRange.empty());
 	ASSERT(!fallbackRange.singleKeyRange());
