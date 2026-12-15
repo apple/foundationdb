@@ -2491,13 +2491,13 @@ public:
 	void extentCacheClear() override { extentCacheClear_impl(Uncancellable(), this); }
 
 	// get a list of used extents for a given extent based queue (for testing purpose)
-	static Future<Standalone<VectorRef<LogicalPageID>>> getUsedExtents_impl(DWALPager* self, QueueID queueID) {
+	Future<Standalone<VectorRef<LogicalPageID>>> getUsedExtents(QueueID queueID) override {
 		Standalone<VectorRef<LogicalPageID>> extentIDs;
 		extentIDs.reserve(extentIDs.arena(),
-		                  self->extentUsedList.numEntries); // TODO this is overreserving. is that a problem?
+		                  extentUsedList.numEntries); // TODO this is overreserving. is that a problem?
 
-		Standalone<VectorRef<ExtentUsedListEntry>> extents = co_await self->extentUsedList.peekAll();
-		debug_printf("DWALPager(%s) ExtentUsedList size: %d.\n", self->filename.c_str(), extents.size());
+		Standalone<VectorRef<ExtentUsedListEntry>> extents = co_await extentUsedList.peekAll();
+		debug_printf("DWALPager(%s) ExtentUsedList size: %d.\n", filename.c_str(), extents.size());
 		if (extents.size() > 1) {
 			for (int i = 1; i < extents.size() - 1; i++) {
 				if (extents[i].queueID == queueID) {
@@ -2508,10 +2508,6 @@ public:
 			}
 		}
 		co_return extentIDs;
-	}
-
-	Future<Standalone<VectorRef<LogicalPageID>>> getUsedExtents(QueueID queueID) override {
-		return getUsedExtents_impl(this, queueID);
 	}
 
 	void pushExtentUsedList(QueueID queueID, LogicalPageID extID) override {
@@ -2531,12 +2527,12 @@ public:
 
 	// Get a new, previously available page ID.  The page will be considered in-use after the next commit
 	// regardless of whether or not it was written to, until it is returned to the pager via freePage()
-	static Future<LogicalPageID> newPageID_impl(DWALPager* self) {
+	Future<LogicalPageID> newPageID() override {
 		// First try the free list
-		Optional<LogicalPageID> freePageID = co_await self->freeList.pop();
+		Optional<LogicalPageID> freePageID = co_await freeList.pop();
 		if (freePageID.present()) {
 			debug_printf("DWALPager(%s) newPageID() returning %s from free list\n",
-			             self->filename.c_str(),
+			             filename.c_str(),
 			             toString(freePageID.get()).c_str());
 			co_return freePageID.get();
 		}
@@ -2544,20 +2540,19 @@ public:
 		// Try to reuse pages up to the earlier of the oldest version set by the user or the oldest snapshot still in
 		// the snapshots list
 		Optional<DelayedFreePage> delayedFreePageID =
-		    co_await self->delayedFreeList.pop(DelayedFreePage{ self->effectiveOldestVersion(), 0 });
+		    co_await delayedFreeList.pop(DelayedFreePage{ effectiveOldestVersion(), 0 });
 		if (delayedFreePageID.present()) {
 			debug_printf("DWALPager(%s) newPageID() returning %s from delayed free list\n",
-			             self->filename.c_str(),
+			             filename.c_str(),
 			             toString(delayedFreePageID.get()).c_str());
 			co_return delayedFreePageID.get().pageID;
 		}
 
 		// Lastly, add a new page to the pager
-		LogicalPageID id = self->newLastPageID();
-		debug_printf(
-		    "DWALPager(%s) newPageID() returning %s at end of file\n", self->filename.c_str(), toString(id).c_str());
+		LogicalPageID id = newLastPageID();
+		debug_printf("DWALPager(%s) newPageID() returning %s at end of file\n", filename.c_str(), toString(id).c_str());
 		co_return id;
-	};
+	}
 
 	// Grow the pager file by one page and return it
 	LogicalPageID newLastPageID() {
@@ -2566,31 +2561,29 @@ public:
 		return id;
 	}
 
-	Future<LogicalPageID> newPageID() override { return newPageID_impl(this); }
-
 	void growPager(int64_t pages) { header.pageCount += pages; }
 
 	// Get a new, previously available extent and it's first page ID.  The page will be considered in-use after the next
 	// commit regardless of whether or not it was written to, until it is returned to the pager via freePage()
-	static Future<LogicalPageID> newExtentPageID_impl(DWALPager* self, QueueID queueID) {
+	Future<LogicalPageID> newExtentPageID(QueueID queueID) override {
 		// First try the free list
-		Optional<LogicalPageID> freeExtentID = co_await self->extentFreeList.pop();
+		Optional<LogicalPageID> freeExtentID = co_await extentFreeList.pop();
 		if (freeExtentID.present()) {
 			debug_printf("DWALPager(%s) remapQueue newExtentPageID() returning %s from free list\n",
-			             self->filename.c_str(),
+			             filename.c_str(),
 			             toString(freeExtentID.get()).c_str());
-			self->extentUsedList.pushBack({ queueID, freeExtentID.get() });
-			self->extentUsedList.getState();
+			extentUsedList.pushBack({ queueID, freeExtentID.get() });
+			extentUsedList.getState();
 			co_return freeExtentID.get();
 		}
 
 		// Lastly, add a new extent to the pager
-		LogicalPageID id = self->newLastExtentID();
+		LogicalPageID id = newLastExtentID();
 		debug_printf("DWALPager(%s) remapQueue newExtentPageID() returning %s at end of file\n",
-		             self->filename.c_str(),
+		             filename.c_str(),
 		             toString(id).c_str());
-		self->extentUsedList.pushBack({ queueID, id });
-		self->extentUsedList.getState();
+		extentUsedList.pushBack({ queueID, id });
+		extentUsedList.getState();
 		co_return id;
 	}
 
@@ -2602,8 +2595,6 @@ public:
 		growPager(pagesPerExtent);
 		return id;
 	}
-
-	Future<LogicalPageID> newExtentPageID(QueueID queueID) override { return newExtentPageID_impl(this, queueID); }
 
 	// Write one block of a page of a physical page in the page file.  Futures returned must be allowed to complete.
 	static Future<Void> writePhysicalBlock(DWALPager* self,
@@ -3939,33 +3930,31 @@ private:
 		}
 	};
 
-	static Future<Void> clearRemapQueue_impl(DWALPager* self) {
+	Future<Void> clearRemapQueue() override {
 		// Wait for outstanding commit.
-		co_await self->commitFuture;
+		co_await commitFuture;
 
 		// Set remap cleanup window to 0 to allow the remap queue to drain.
-		int64_t remapCleanupWindowBytes = self->remapCleanupWindowBytes;
-		self->remapCleanupWindowBytes = 0;
+		int64_t savedWindowBytes = remapCleanupWindowBytes;
+		remapCleanupWindowBytes = 0;
 
 		// Try twice to commit and advance version. The first commit should trigger a remap cleanup actor, which picks
 		// up the new remap cleanup window being 0. The second commit waits for the remap cleanup actor to finish.
 		int attempt = 0;
 		for (attempt = 0; attempt < 2; attempt++) {
-			self->setOldestReadableVersion(self->getLastCommittedVersion());
-			co_await self->commit(self->getLastCommittedVersion() + 1, self->getCommitRecord());
+			setOldestReadableVersion(getLastCommittedVersion());
+			co_await commit(getLastCommittedVersion() + 1, getCommitRecord());
 		}
-		ASSERT(self->remapQueue.numEntries == 0);
+		ASSERT(remapQueue.numEntries == 0);
 
 		// Restore remap cleanup window.
-		if (remapCleanupWindowBytes != 0)
-			self->remapCleanupWindowBytes = remapCleanupWindowBytes;
+		if (savedWindowBytes != 0)
+			remapCleanupWindowBytes = savedWindowBytes;
 
 		TraceEvent e("RedwoodClearRemapQueue");
-		self->toTraceEvent(e);
+		toTraceEvent(e);
 		e.log();
 	}
-
-	Future<Void> clearRemapQueue() override { return clearRemapQueue_impl(this); }
 
 private:
 	// Physical page sizes will always be a multiple of 4k because AsyncFileNonDurable requires
@@ -5308,49 +5297,47 @@ public:
 
 	// Clear all btree data, allow pager remap to fully process its queue, and verify final
 	// page counts in pager and queues.
-	static Future<Void> clearAllAndCheckSanity_impl(VersionedBTree* self) {
+	Future<Void> clearAllAndCheckSanity() {
 		// Clear and commit
 		debug_printf("Clearing tree.\n");
-		self->clear(KeyRangeRef(dbBegin.key, dbEnd.key));
-		co_await self->commit(self->getLastCommittedVersion() + 1);
+		clear(KeyRangeRef(dbBegin.key, dbEnd.key));
+		co_await commit(getLastCommittedVersion() + 1);
 
 		// Loop commits until the the lazy delete queue is completely processed.
 		while (true) {
-			co_await self->commit(self->getLastCommittedVersion() + 1);
+			co_await commit(getLastCommittedVersion() + 1);
 
 			// If the lazy delete queue is completely processed then the last time the lazy delete actor
 			// was started it, after the last commit, it would exist immediately and do no work, so its
 			// future would be ready and its value would be 0.
-			if (self->m_lazyClearActor.isReady() && self->m_lazyClearActor.get() == 0) {
+			if (m_lazyClearActor.isReady() && m_lazyClearActor.get() == 0) {
 				break;
 			}
 		}
 
 		// The lazy delete queue should now be empty and contain only the new page to start writing to
 		// on the next commit.
-		LazyClearQueueT::QueueState s = self->m_lazyClearQueue.getState();
+		LazyClearQueueT::QueueState s = m_lazyClearQueue.getState();
 		ASSERT(s.numEntries == 0);
 		ASSERT(s.numPages == 1);
 
 		// The btree should now be a single non-oversized root page.
-		ASSERT(self->m_header.height == 1);
-		ASSERT(self->m_header.root.size() == 1);
+		ASSERT(m_header.height == 1);
+		ASSERT(m_header.root.size() == 1);
 
 		// Let pager do more commits to finish all cleanup of old pages
-		co_await self->m_pager->clearRemapQueue();
+		co_await m_pager->clearRemapQueue();
 
 		TraceEvent e("RedwoodDestructiveSanityCheck");
-		self->toTraceEvent(e);
+		toTraceEvent(e);
 		e.log();
 
 		// From the pager's perspective the only pages that should be in use are the btree root and
 		// the previously mentioned lazy delete queue page.
-		int64_t userPageCount = co_await self->m_pager->getUserPageCount();
+		int64_t userPageCount = co_await m_pager->getUserPageCount();
 		debug_printf("clearAllAndCheckSanity: userPageCount: %" PRId64 "\n", userPageCount);
 		ASSERT(userPageCount == 2);
 	}
-
-	Future<Void> clearAllAndCheckSanity() { return clearAllAndCheckSanity_impl(this); }
 
 private:
 	// Represents a change to a single key - set, clear, or atomic op
@@ -7986,18 +7973,18 @@ public:
 		                               SERVER_KNOBS->REDWOOD_EXTENT_CONCURRENT_READS,
 		                               false);
 		m_tree = new VersionedBTree(pager, filename, logID, db);
-		m_init = catchError(init_impl(this));
+		m_init = catchError(init_impl());
 	}
 
 	Future<Void> init() override { return m_init; }
 
-	Future<Void> init_impl(KeyValueStoreRedwood* self) {
-		TraceEvent(SevInfo, "RedwoodInit").detail("FilePrefix", self->m_filename);
-		co_await self->m_tree->init();
+	Future<Void> init_impl() {
+		TraceEvent(SevInfo, "RedwoodInit").detail("FilePrefix", m_filename);
+		co_await m_tree->init();
 		TraceEvent(SevInfo, "RedwoodInitComplete")
-		    .detail("Filename", self->m_filename)
-		    .detail("Version", self->m_tree->getLastCommittedVersion());
-		self->m_nextCommitVersion = self->m_tree->getLastCommittedVersion() + 1;
+		    .detail("Filename", m_filename)
+		    .detail("Version", m_tree->getLastCommittedVersion());
+		m_nextCommitVersion = m_tree->getLastCommittedVersion() + 1;
 	}
 
 	Future<Void> shutdown(Uncancellable, KeyValueStoreRedwood* self, bool dispose) {

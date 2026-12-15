@@ -111,7 +111,7 @@ struct SyncQueue : ReferenceCounted<SyncQueue> {
 
 	Future<Void> onSync() { // Future is set when all writes completed before the call to onSync are complete
 		if (outstanding.size() <= outstandingLimit)
-			outstanding.push_back(waitAndSync(this));
+			outstanding.push_back(waitAndSync());
 		return outstanding.back();
 	}
 
@@ -120,10 +120,10 @@ private:
 	Deque<Future<Void>> outstanding;
 	Reference<IAsyncFile> file;
 
-	static Future<Void> waitAndSync(SyncQueue* self) {
-		co_await self->outstanding.front();
-		self->outstanding.pop_front();
-		co_await self->file->sync();
+	Future<Void> waitAndSync() {
+		co_await outstanding.front();
+		outstanding.pop_front();
+		co_await file->sync();
 	}
 };
 
@@ -215,16 +215,11 @@ public:
 		readingPage = page;
 	}
 
-	Future<Void> setPoppedPage(int file, int64_t page, int64_t debugSeq) {
-		return setPoppedPage(this, file, page, debugSeq);
-	}
-
 	// FIXME: let the caller pass in where to write the data.
 	Future<Standalone<StringRef>> read(int file, int page, int nPages) {
 		return read(Uncancellable(), this, file, page, nPages);
 	}
 	Future<Standalone<StringRef>> readNextPage() { return readNextPage(Uncancellable(), this); }
-	Future<Void> truncateBeforeLastReadPage() { return truncateBeforeLastReadPage(this); }
 
 	Future<Void> getError() { return onError; }
 	Future<Void> onClosed() { return onStopped; }
@@ -519,20 +514,20 @@ public:
 	}
 
 	// Set the starting point of the ring buffer, i.e., the first useful page to be read (and poped)
-	static Future<Void> setPoppedPage(RawDiskQueue_TwoFiles* self, int file, int64_t page, int64_t debugSeq) {
-		self->files[file].popped = page * sizeof(Page);
+	Future<Void> setPoppedPage(int file, int64_t page, int64_t debugSeq) {
+		files[file].popped = page * sizeof(Page);
 		if (file)
-			self->files[0].popped = self->files[0].size;
+			files[0].popped = files[0].size;
 		else
-			self->files[1].popped = 0;
-		self->dbg_file0BeginSeq = debugSeq - self->files[1].popped - self->files[0].popped;
+			files[1].popped = 0;
+		dbg_file0BeginSeq = debugSeq - files[1].popped - files[0].popped;
 
 		// If we are starting in file 1, we truncate file 0 in case it has been corrupted.
 		//  In particular, we are trying to avoid a dropped or corrupted write to the first page of file 0 causing it to
 		//  be sequenced before file 1, when in fact it contains many pages that follow file 1.  These ok pages may be
 		//  incorrectly read if the machine dies after overwritting the first page of file 0 and is then recovered
 		if (file == 1)
-			co_await truncateFile(Uncancellable(), self, 0, 0);
+			co_await truncateFile(Uncancellable(), this, 0, 0);
 	}
 
 	static Future<Void> openFiles(RawDiskQueue_TwoFiles* self) {
@@ -837,22 +832,22 @@ public:
 		// We intentionally don't return the f->zero future, so that TrackMe is destructed after f->zero finishes.
 	}
 
-	static Future<Void> truncateBeforeLastReadPage(RawDiskQueue_TwoFiles* self) {
+	Future<Void> truncateBeforeLastReadPage() {
 		try {
-			int file = self->readingFile;
-			int64_t pos = (self->readingPage - self->readingBuffer.size() / sizeof(Page) - 1) * sizeof(Page);
+			int file = readingFile;
+			int64_t pos = (readingPage - readingBuffer.size() / sizeof(Page) - 1) * sizeof(Page);
 			std::vector<Future<Void>> commits;
 			bool swap = file == 0;
 
 			CODE_PROBE(file == 0, "truncate before last read page on file 0");
-			CODE_PROBE(file == 1 && pos != self->files[1].size, "truncate before last read page on file 1");
+			CODE_PROBE(file == 1 && pos != files[1].size, "truncate before last read page on file 1");
 
-			self->readingFile = 2;
-			self->readingBuffer.clear();
-			self->writingPos = pos;
+			readingFile = 2;
+			readingBuffer.clear();
+			writingPos = pos;
 
 			while (file < 2) {
-				commits.push_back(truncateFile(Uncancellable(), self, file, pos));
+				commits.push_back(truncateFile(Uncancellable(), this, file, pos));
 				file++;
 				pos = 0;
 			}
@@ -860,17 +855,17 @@ public:
 			co_await waitForAll(commits);
 
 			if (swap) {
-				std::swap(self->files[0], self->files[1]);
-				std::swap(self->firstPages[0], self->firstPages[1]);
-				self->files[0].popped = self->files[0].size;
+				std::swap(files[0], files[1]);
+				std::swap(firstPages[0], firstPages[1]);
+				files[0].popped = files[0].size;
 			}
 
 		} catch (Error& e) {
-			TraceEvent(SevError, "RDQTruncateBeforeLastReadPageError", self->dbgid)
+			TraceEvent(SevError, "RDQTruncateBeforeLastReadPageError", dbgid)
 			    .error(e)
-			    .detail("File0Name", self->files[0].dbgFilename);
-			if (!self->error.isSet())
-				self->error.sendError(e);
+			    .detail("File0Name", files[0].dbgFilename);
+			if (!error.isSet())
+				error.sendError(e);
 			throw;
 		}
 	}
@@ -932,8 +927,74 @@ public:
 		}
 	}
 
-	Future<Standalone<StringRef>> read(location from, location to, CheckHashes ch) override {
-		return read(this, from, to, ch);
+	Future<Standalone<StringRef>> read(location start, location end, CheckHashes ch) override {
+		Standalone<StringRef> pagedData = co_await readPages(this, start, end);
+		ASSERT(start.lo % sizeof(Page) == 0 || start.lo % sizeof(Page) >= sizeof(PageHeader));
+		int startingOffset = start.lo % sizeof(Page);
+		if (startingOffset > 0)
+			startingOffset -= sizeof(PageHeader);
+		ASSERT(end.lo % sizeof(Page) == 0 || end.lo % sizeof(Page) > sizeof(PageHeader));
+		int endingOffset = end.lo % sizeof(Page);
+		if (endingOffset == 0)
+			endingOffset = sizeof(Page);
+		if (endingOffset > 0)
+			endingOffset -= sizeof(PageHeader);
+
+		if (pageFloor(end.lo - 1) == pageFloor(start.lo)) {
+			// start and end are on the same page
+			ASSERT(pagedData.size() == sizeof(Page));
+			const Page* data = reinterpret_cast<const Page*>(pagedData.begin());
+			if (ch && !data->checkHash())
+				throw io_error();
+			if (!ch && data->payloadSize > Page::maxPayload)
+				throw io_error();
+			pagedData.contents() = pagedData.substr(sizeof(PageHeader) + startingOffset, endingOffset - startingOffset);
+			co_return pagedData;
+		} else {
+			// Reusing pagedData wastes # of pages * sizeof(PageHeader) bytes, but means
+			// we don't have to double allocate in a hot, memory hungry call.
+			uint8_t* buf = mutateString(pagedData);
+			const Page* data = reinterpret_cast<const Page*>(pagedData.begin());
+			if (ch && !data->checkHash())
+				throw io_error();
+			if (!ch && data->payloadSize > Page::maxPayload)
+				throw io_error();
+
+			// Only start copying from `start` in the first page.
+			if (data->payloadSize > startingOffset) {
+				const int length = data->payloadSize - startingOffset;
+				memmove(buf, data->payload + startingOffset, length);
+				buf += length;
+			}
+			data++;
+			if (ch && !data->checkHash())
+				throw io_error();
+			if (!ch && data->payloadSize > Page::maxPayload)
+				throw io_error();
+
+			// Copy all the middle pages
+			while (data->seq != pageFloor(end.lo - 1)) {
+				// These pages can have varying amounts of data, as pages with partial
+				// data will be zero-filled when commit is called.
+				const int length = data->payloadSize;
+				memmove(buf, data->payload, length);
+				buf += length;
+				data++;
+				if (ch && !data->checkHash())
+					throw io_error();
+				if (!ch && data->payloadSize > Page::maxPayload)
+					throw io_error();
+			}
+
+			// Copy only until `end` in the last page.
+			const int length = data->payloadSize;
+			memmove(buf, data->payload, std::min(endingOffset, length));
+			buf += std::min(endingOffset, length);
+
+			memset(buf, 0, pagedData.size() - (buf - pagedData.begin()));
+			Standalone<StringRef> unpagedData = pagedData.substr(0, buf - pagedData.begin());
+			co_return unpagedData;
+		}
 	}
 
 	int getMaxPayload() const { return Page::maxPayload; }
@@ -993,8 +1054,146 @@ public:
 
 	void stall() { rawQueue->stall(); }
 
-	Future<bool> initializeRecovery(location recoverAt) override { return initializeRecovery(this, recoverAt); }
-	Future<Standalone<StringRef>> readNext(int bytes) override { return readNext(this, bytes); }
+	// recoverAt is the minimum position in the disk queue file that needs to be read to restore log's states.
+	// This allows log to read only a small portion of the most recent data from a large (e.g., 10GB) disk file.
+	// This is particularly useful for logSpilling feature.
+	Future<bool> initializeRecovery(location recoverAt) override {
+		if (initialized) {
+			co_return recovered;
+		}
+		Standalone<StringRef> lastPageData = co_await rawQueue->readFirstAndLastPages(&comparePages);
+		initialized = true;
+
+		if (lastPageData.empty()) {
+			// There are no valid pages, so apparently this is a completely empty queue
+			nextReadLocation = 0;
+			lastCommittedSeq = 0;
+			recovered = true;
+			co_return true;
+		}
+
+		Page* lastPage = (Page*)lastPageData.begin();
+		poppedSeq = lastPage->popped;
+		nextReadLocation = std::max(recoverAt.lo, poppedSeq);
+
+		/*
+		state std::auto_ptr<Page> testPage(new Page);
+		state int fileNum;
+		for( fileNum=0; fileNum<2; fileNum++) {
+		    state int sizeNum;
+		    for( sizeNum=0; sizeNum < rawQueue->files[fileNum].size; sizeNum += sizeof(Page) ) {
+		        wait(success( rawQueue->files[fileNum].f->read( testPage.get(), sizeof(Page), sizeNum ) ));
+		        TraceEvent("PageData").detail("File", rawQueue->files[fileNum].dbgFilename).detail("SizeNum", sizeNum).detail("Seq", testPage->seq).detail("Hash", testPage->checkHash()).detail("Popped", testPage->popped);
+		    }
+		}
+		*/
+
+		int file;
+		int64_t page;
+		findPhysicalLocation(nextReadLocation, &file, &page, "FirstReadLocation");
+		rawQueue->setStartPage(file, page);
+
+		readBufPos = nextReadLocation % sizeof(Page) - sizeof(PageHeader);
+		if (readBufPos < 0) {
+			nextReadLocation -= readBufPos;
+			readBufPos = 0;
+		}
+		TraceEvent("DQRecStart", dbgid)
+		    .detail("ReadBufPos", readBufPos)
+		    .detail("NextReadLoc", nextReadLocation)
+		    .detail("Popped", poppedSeq)
+		    .detail("MinRecoverAt", recoverAt)
+		    .detail("File0Name", rawQueue->files[0].dbgFilename);
+
+		co_return false;
+	}
+
+	Future<Standalone<StringRef>> readNext(int bytes) override {
+		StringBuffer result(dbgid);
+		ASSERT(bytes >= 0);
+		result.clearReserve(bytes);
+
+		ASSERT(!recovered);
+
+		if (!initialized) {
+			bool recoveryComplete = co_await initializeRecovery(0);
+
+			if (recoveryComplete) {
+				ASSERT(poppedSeq <= endLocation());
+
+				co_return Standalone<StringRef>();
+			}
+		}
+
+		while (true) {
+			if (readBufPage) {
+				readFromBuffer(&result, &bytes);
+				// if done, return
+				if (!bytes)
+					co_return result.str;
+				ASSERT(readBufPos == readBufPage->payloadSize);
+				readBufPage = 0;
+				nextReadLocation += sizeof(Page) - readBufPos;
+				readBufPos = 0;
+			}
+
+			Standalone<StringRef> page = co_await rawQueue->readNextPage();
+			if (page.empty()) {
+				TraceEvent("DQRecEOF", dbgid)
+				    .detail("NextReadLocation", nextReadLocation)
+				    .detail("File0Name", rawQueue->files[0].dbgFilename);
+				break;
+			}
+			ASSERT(page.size() == sizeof(Page));
+
+			readBufArena = page.arena();
+			readBufPage = (Page*)page.begin();
+			if (!readBufPage->checkHash() || readBufPage->seq < pageFloor(nextReadLocation)) {
+				TraceEvent("DQRecInvalidPage", dbgid)
+				    .detail("NextReadLocation", nextReadLocation)
+				    .detail("HashCheck", readBufPage->checkHash())
+				    .detail("Seq", readBufPage->seq)
+				    .detail("Expect", pageFloor(nextReadLocation))
+				    .detail("File0Name", rawQueue->files[0].dbgFilename);
+				co_await rawQueue->truncateBeforeLastReadPage();
+				break;
+			}
+			//TraceEvent("DQRecPage", dbgid).detail("NextReadLoc", nextReadLocation).detail("Seq", readBufPage->seq).detail("Pop", readBufPage->popped).detail("Payload", readBufPage->payloadSize).detail("File0Name", rawQueue->files[0].dbgFilename);
+			ASSERT(readBufPage->seq == pageFloor(nextReadLocation));
+			lastPoppedSeq = readBufPage->popped;
+		}
+
+		// Recovery complete.
+		// The fully durable popped point is lastPoppedSeq; tell the raw queue that.
+		int f;
+		int64_t p;
+		bool poppedNotDurable = lastPoppedSeq / sizeof(Page) != poppedSeq / sizeof(Page);
+		CODE_PROBE(poppedNotDurable, "DiskQueue: Recovery popped position not fully durable");
+		findPhysicalLocation(lastPoppedSeq, &f, &p, "lastPoppedSeq");
+		co_await rawQueue->setPoppedPage(f, p, pageFloor(lastPoppedSeq));
+
+		// Writes go at the end of our reads (but on the next page)
+		nextPageSeq = pageFloor(nextReadLocation);
+		if (nextReadLocation % sizeof(Page) > sizeof(PageHeader))
+			nextPageSeq += sizeof(Page);
+
+		TraceEvent("DQRecovered", dbgid)
+		    .detail("LastPoppedSeq", lastPoppedSeq)
+		    .detail("PoppedSeq", poppedSeq)
+		    .detail("NextPageSeq", nextPageSeq)
+		    .detail("File0Name", rawQueue->files[0].dbgFilename);
+		recovered = true;
+		ASSERT(poppedSeq <= endLocation());
+
+		CODE_PROBE(result.size() == 0, "End of queue at border between reads");
+		CODE_PROBE(result.size() != 0, "Partial read at end of queue");
+
+		// The next read location isn't necessarily the end of the last commit, but this is sufficient for helping us
+		// check an ASSERTion
+		lastCommittedSeq = nextReadLocation;
+
+		co_return result.str;
+	}
 
 	// FIXME: getNextReadLocation should ASSERT( initialized ), but the memory storage engine needs
 	// to be changed to understand the new intiailizeRecovery protocol.
@@ -1227,76 +1426,6 @@ private:
 		}
 	}
 
-	static Future<Standalone<StringRef>> read(DiskQueue* self, location start, location end, CheckHashes ch) {
-		Standalone<StringRef> pagedData = co_await readPages(self, start, end);
-		ASSERT(start.lo % sizeof(Page) == 0 || start.lo % sizeof(Page) >= sizeof(PageHeader));
-		int startingOffset = start.lo % sizeof(Page);
-		if (startingOffset > 0)
-			startingOffset -= sizeof(PageHeader);
-		ASSERT(end.lo % sizeof(Page) == 0 || end.lo % sizeof(Page) > sizeof(PageHeader));
-		int endingOffset = end.lo % sizeof(Page);
-		if (endingOffset == 0)
-			endingOffset = sizeof(Page);
-		if (endingOffset > 0)
-			endingOffset -= sizeof(PageHeader);
-
-		if (pageFloor(end.lo - 1) == pageFloor(start.lo)) {
-			// start and end are on the same page
-			ASSERT(pagedData.size() == sizeof(Page));
-			const Page* data = reinterpret_cast<const Page*>(pagedData.begin());
-			if (ch && !data->checkHash())
-				throw io_error();
-			if (!ch && data->payloadSize > Page::maxPayload)
-				throw io_error();
-			pagedData.contents() = pagedData.substr(sizeof(PageHeader) + startingOffset, endingOffset - startingOffset);
-			co_return pagedData;
-		} else {
-			// Reusing pagedData wastes # of pages * sizeof(PageHeader) bytes, but means
-			// we don't have to double allocate in a hot, memory hungry call.
-			uint8_t* buf = mutateString(pagedData);
-			const Page* data = reinterpret_cast<const Page*>(pagedData.begin());
-			if (ch && !data->checkHash())
-				throw io_error();
-			if (!ch && data->payloadSize > Page::maxPayload)
-				throw io_error();
-
-			// Only start copying from `start` in the first page.
-			if (data->payloadSize > startingOffset) {
-				const int length = data->payloadSize - startingOffset;
-				memmove(buf, data->payload + startingOffset, length);
-				buf += length;
-			}
-			data++;
-			if (ch && !data->checkHash())
-				throw io_error();
-			if (!ch && data->payloadSize > Page::maxPayload)
-				throw io_error();
-
-			// Copy all the middle pages
-			while (data->seq != pageFloor(end.lo - 1)) {
-				// These pages can have varying amounts of data, as pages with partial
-				// data will be zero-filled when commit is called.
-				const int length = data->payloadSize;
-				memmove(buf, data->payload, length);
-				buf += length;
-				data++;
-				if (ch && !data->checkHash())
-					throw io_error();
-				if (!ch && data->payloadSize > Page::maxPayload)
-					throw io_error();
-			}
-
-			// Copy only until `end` in the last page.
-			const int length = data->payloadSize;
-			memmove(buf, data->payload, std::min(endingOffset, length));
-			buf += std::min(endingOffset, length);
-
-			memset(buf, 0, pagedData.size() - (buf - pagedData.begin()));
-			Standalone<StringRef> unpagedData = pagedData.substr(0, buf - pagedData.begin());
-			co_return unpagedData;
-		}
-	}
-
 	void readFromBuffer(StringBuffer* result, int* bytes) {
 		// extract up to bytes from readBufPage into result
 		int len = std::min(readBufPage->payloadSize - readBufPos, *bytes);
@@ -1308,147 +1437,6 @@ private:
 		readBufPos += len;
 		*bytes -= len;
 		nextReadLocation += len;
-	}
-
-	static Future<Standalone<StringRef>> readNext(DiskQueue* self, int bytes) {
-		StringBuffer result(self->dbgid);
-		ASSERT(bytes >= 0);
-		result.clearReserve(bytes);
-
-		ASSERT(!self->recovered);
-
-		if (!self->initialized) {
-			bool recoveryComplete = co_await initializeRecovery(self, 0);
-
-			if (recoveryComplete) {
-				ASSERT(self->poppedSeq <= self->endLocation());
-
-				co_return Standalone<StringRef>();
-			}
-		}
-
-		while (true) {
-			if (self->readBufPage) {
-				self->readFromBuffer(&result, &bytes);
-				// if done, return
-				if (!bytes)
-					co_return result.str;
-				ASSERT(self->readBufPos == self->readBufPage->payloadSize);
-				self->readBufPage = 0;
-				self->nextReadLocation += sizeof(Page) - self->readBufPos;
-				self->readBufPos = 0;
-			}
-
-			Standalone<StringRef> page = co_await self->rawQueue->readNextPage();
-			if (page.empty()) {
-				TraceEvent("DQRecEOF", self->dbgid)
-				    .detail("NextReadLocation", self->nextReadLocation)
-				    .detail("File0Name", self->rawQueue->files[0].dbgFilename);
-				break;
-			}
-			ASSERT(page.size() == sizeof(Page));
-
-			self->readBufArena = page.arena();
-			self->readBufPage = (Page*)page.begin();
-			if (!self->readBufPage->checkHash() || self->readBufPage->seq < pageFloor(self->nextReadLocation)) {
-				TraceEvent("DQRecInvalidPage", self->dbgid)
-				    .detail("NextReadLocation", self->nextReadLocation)
-				    .detail("HashCheck", self->readBufPage->checkHash())
-				    .detail("Seq", self->readBufPage->seq)
-				    .detail("Expect", pageFloor(self->nextReadLocation))
-				    .detail("File0Name", self->rawQueue->files[0].dbgFilename);
-				co_await self->rawQueue->truncateBeforeLastReadPage();
-				break;
-			}
-			//TraceEvent("DQRecPage", self->dbgid).detail("NextReadLoc", self->nextReadLocation).detail("Seq", self->readBufPage->seq).detail("Pop", self->readBufPage->popped).detail("Payload", self->readBufPage->payloadSize).detail("File0Name", self->rawQueue->files[0].dbgFilename);
-			ASSERT(self->readBufPage->seq == pageFloor(self->nextReadLocation));
-			self->lastPoppedSeq = self->readBufPage->popped;
-		}
-
-		// Recovery complete.
-		// The fully durable popped point is self->lastPoppedSeq; tell the raw queue that.
-		int f;
-		int64_t p;
-		bool poppedNotDurable = self->lastPoppedSeq / sizeof(Page) != self->poppedSeq / sizeof(Page);
-		CODE_PROBE(poppedNotDurable, "DiskQueue: Recovery popped position not fully durable");
-		self->findPhysicalLocation(self->lastPoppedSeq, &f, &p, "lastPoppedSeq");
-		co_await self->rawQueue->setPoppedPage(f, p, pageFloor(self->lastPoppedSeq));
-
-		// Writes go at the end of our reads (but on the next page)
-		self->nextPageSeq = pageFloor(self->nextReadLocation);
-		if (self->nextReadLocation % sizeof(Page) > sizeof(PageHeader))
-			self->nextPageSeq += sizeof(Page);
-
-		TraceEvent("DQRecovered", self->dbgid)
-		    .detail("LastPoppedSeq", self->lastPoppedSeq)
-		    .detail("PoppedSeq", self->poppedSeq)
-		    .detail("NextPageSeq", self->nextPageSeq)
-		    .detail("File0Name", self->rawQueue->files[0].dbgFilename);
-		self->recovered = true;
-		ASSERT(self->poppedSeq <= self->endLocation());
-
-		CODE_PROBE(result.size() == 0, "End of queue at border between reads");
-		CODE_PROBE(result.size() != 0, "Partial read at end of queue");
-
-		// The next read location isn't necessarily the end of the last commit, but this is sufficient for helping us
-		// check an ASSERTion
-		self->lastCommittedSeq = self->nextReadLocation;
-
-		co_return result.str;
-	}
-
-	// recoverAt is the minimum position in the disk queue file that needs to be read to restore log's states.
-	// This allows log to read only a small portion of the most recent data from a large (e.g., 10GB) disk file.
-	// This is particularly useful for logSpilling feature.
-	static Future<bool> initializeRecovery(DiskQueue* self, location recoverAt) {
-		if (self->initialized) {
-			co_return self->recovered;
-		}
-		Standalone<StringRef> lastPageData = co_await self->rawQueue->readFirstAndLastPages(&comparePages);
-		self->initialized = true;
-
-		if (lastPageData.empty()) {
-			// There are no valid pages, so apparently this is a completely empty queue
-			self->nextReadLocation = 0;
-			self->lastCommittedSeq = 0;
-			self->recovered = true;
-			co_return true;
-		}
-
-		Page* lastPage = (Page*)lastPageData.begin();
-		self->poppedSeq = lastPage->popped;
-		self->nextReadLocation = std::max(recoverAt.lo, self->poppedSeq);
-
-		/*
-		state std::auto_ptr<Page> testPage(new Page);
-		state int fileNum;
-		for( fileNum=0; fileNum<2; fileNum++) {
-		    state int sizeNum;
-		    for( sizeNum=0; sizeNum < self->rawQueue->files[fileNum].size; sizeNum += sizeof(Page) ) {
-		        wait(success( self->rawQueue->files[fileNum].f->read( testPage.get(), sizeof(Page), sizeNum ) ));
-		        TraceEvent("PageData").detail("File", self->rawQueue->files[fileNum].dbgFilename).detail("SizeNum", sizeNum).detail("Seq", testPage->seq).detail("Hash", testPage->checkHash()).detail("Popped", testPage->popped);
-		    }
-		}
-		*/
-
-		int file;
-		int64_t page;
-		self->findPhysicalLocation(self->nextReadLocation, &file, &page, "FirstReadLocation");
-		self->rawQueue->setStartPage(file, page);
-
-		self->readBufPos = self->nextReadLocation % sizeof(Page) - sizeof(PageHeader);
-		if (self->readBufPos < 0) {
-			self->nextReadLocation -= self->readBufPos;
-			self->readBufPos = 0;
-		}
-		TraceEvent("DQRecStart", self->dbgid)
-		    .detail("ReadBufPos", self->readBufPos)
-		    .detail("NextReadLoc", self->nextReadLocation)
-		    .detail("Popped", self->poppedSeq)
-		    .detail("MinRecoverAt", recoverAt)
-		    .detail("File0Name", self->rawQueue->files[0].dbgFilename);
-
-		co_return false;
 	}
 
 	Page& firstPages(int i) {
@@ -1573,7 +1561,13 @@ public:
 
 	// IDiskQueue
 	Future<bool> initializeRecovery(location recoverAt) override { return queue->initializeRecovery(recoverAt); }
-	Future<Standalone<StringRef>> readNext(int bytes) override { return readNext(this, bytes); }
+	Future<Standalone<StringRef>> readNext(int bytes) override {
+		Standalone<StringRef> str = co_await queue->readNext(bytes);
+		if (str.size() < bytes)
+			pushed = getNextReadLocation();
+
+		co_return str;
+	}
 
 	location getNextReadLocation() const override { return queue->getNextReadLocation(); }
 
@@ -1631,14 +1625,6 @@ private:
 	location pushed;
 	location popped;
 	location committed;
-
-	static Future<Standalone<StringRef>> readNext(DiskQueue_PopUncommitted* self, int bytes) {
-		Standalone<StringRef> str = co_await self->queue->readNext(bytes);
-		if (str.size() < bytes)
-			self->pushed = self->getNextReadLocation();
-
-		co_return str;
-	}
 };
 
 IDiskQueue* openDiskQueue(std::string basename,

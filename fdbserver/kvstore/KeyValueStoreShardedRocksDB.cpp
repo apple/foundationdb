@@ -2239,14 +2239,13 @@ struct ShardedRocksDBKeyValueStore : IKeyValueStore {
 		}
 	}
 
-	static Future<Void> doRestore(ShardedRocksDBKeyValueStore* self,
-	                              std::string shardId,
-	                              std::vector<KeyRange> ranges,
-	                              std::vector<CheckpointMetaData> checkpoints) {
+	Future<Void> doRestore(std::string shardId,
+	                       std::vector<KeyRange> ranges,
+	                       std::vector<CheckpointMetaData> checkpoints) {
 		for (const KeyRange& range : ranges) {
-			std::vector<DataShard*> shards = self->shardManager.getDataShardsByRange(range);
+			std::vector<DataShard*> shards = shardManager.getDataShardsByRange(range);
 			if (!shards.empty()) {
-				TraceEvent te(SevWarnAlways, "RestoreRangesNotEmpty", self->id);
+				TraceEvent te(SevWarnAlways, "RestoreRangesNotEmpty", id);
 				te.detail("Range", range);
 				te.detail("RestoreShardID", shardId);
 				for (int i = 0; i < shards.size(); ++i) {
@@ -2257,18 +2256,18 @@ struct ShardedRocksDBKeyValueStore : IKeyValueStore {
 			}
 		}
 		for (const KeyRange& range : ranges) {
-			self->shardManager.addRange(range, shardId, true);
+			shardManager.addRange(range, shardId, true);
 		}
 		const Severity sevDm = static_cast<Severity>(SERVER_KNOBS->PHYSICAL_SHARD_MOVE_LOG_SEVERITY);
-		TraceEvent(sevDm, "ShardedRocksRestoreAddRange", self->id)
+		TraceEvent(sevDm, "ShardedRocksRestoreAddRange", id)
 		    .detail("Ranges", describe(ranges))
 		    .detail("ShardID", shardId)
 		    .detail("Checkpoints", describe(checkpoints));
-		PhysicalShard* ps = self->shardManager.getPhysicalShardForAllRanges(ranges);
+		PhysicalShard* ps = shardManager.getPhysicalShardForAllRanges(ranges);
 		ASSERT(ps != nullptr);
-		auto a = new Writer::RestoreAction(&self->shardManager, ps, self->path, shardId, ranges, checkpoints);
+		auto a = new Writer::RestoreAction(&shardManager, ps, path, shardId, ranges, checkpoints);
 		auto res = a->done.getFuture();
-		self->writeThread->post(a);
+		writeThread->post(a);
 
 		try {
 			co_await res;
@@ -2277,7 +2276,7 @@ struct ShardedRocksDBKeyValueStore : IKeyValueStore {
 				throw;
 			}
 			for (const KeyRange& range : ranges) {
-				self->shardManager.removeRange(range);
+				shardManager.removeRange(range);
 			}
 			throw;
 		}
@@ -3768,7 +3767,7 @@ struct ShardedRocksDBKeyValueStore : IKeyValueStore {
 	Future<Void> restore(const std::string& shardId,
 	                     const std::vector<KeyRange>& ranges,
 	                     const std::vector<CheckpointMetaData>& checkpoints) override {
-		return doRestore(this, shardId, ranges, checkpoints);
+		return doRestore(shardId, ranges, checkpoints);
 	}
 
 	std::vector<std::string> removeRange(KeyRangeRef range) override { return shardManager.removeRange(range); }
