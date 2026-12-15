@@ -415,6 +415,9 @@ function test_bulkdump_bulkload {
     if ! test_bulkdump_only_inspection "${local_build_dir}" "${local_scratch_dir}" "${local_url}" "${TAG}" "${credentials}"; then
       return 1
     fi
+    if ! test_bulkdump_backup_status "${local_build_dir}" "${local_scratch_dir}" "${local_url}" "${TAG}" "${credentials}"; then
+      return 1
+    fi
   fi
 
   # Cleanup test data.
@@ -467,6 +470,73 @@ function test_bulkdump_only_inspection {
   log "describe and query handle a bulkdump-only backup"
 
   s3_cleanup_url "${local_build_dir}" "${local_scratch_dir}" "$(echo "${only_url}" | sed -e "s/ctest/data\/ctest/")" "${credentials}" || true
+}
+
+# status on a running bulkdump backup. It must describe this backup's snapshot only: the rangefile CurrentSnapshot
+# block is never updated for a bulkdump snapshot, and the cluster's one bulkdump job may belong to someone else.
+# $1 build directory, $2 scratch directory, $3 backup url, $4 tag, $5 blob credentials file
+function test_bulkdump_backup_status {
+  local local_build_dir="${1}"
+  local local_scratch_dir="${2}"
+  local st_url="${3/test_bulkdump_bulkload/test_bulkdump_status}"
+  local st_tag="${4}_status"
+  local credentials="${5}"
+  local fdbcli="${local_build_dir}/bin/fdbcli"
+  local cluster_file="${local_scratch_dir}/loopback_cluster/fdb.cluster"
+
+  # -z keeps the backup running after its first snapshot, which is when status shows a running backup.
+  local start_args=("-t" "${st_tag}" "-d" "${st_url}" "-k" '"" \xff' "-z")
+  add_base_args start_args "${cluster_file}" "${local_scratch_dir}" "backup"
+  add_common_optional_args start_args "${credentials}" "bulkdump" ""
+  if ! "${local_build_dir}"/bin/fdbbackup start "${start_args[@]}"; then
+    err "Failed to start the bulkdump backup for the status test"
+    return 1
+  fi
+  local status_args=("-t" "${st_tag}" "-C" "${cluster_file}" "--log" "--logdir=${local_scratch_dir}")
+  local output i
+  for i in $(seq 1 120); do
+    sleep 5
+    output=$("${local_build_dir}"/bin/fdbbackup status "${status_args[@]}" 2>&1) || true
+    if output_contains "${output}" "is restorable"; then
+      break
+    fi
+  done
+  if ! output_contains "${output}" "is restorable"; then
+    err "The bulkdump backup for the status test never became restorable"
+    return 1
+  fi
+
+  output=$("${local_build_dir}"/bin/fdbbackup status "${status_args[@]}" --json 2>&1) || true
+  if output_contains "${output}" '"CurrentSnapshot"' || ! output_contains "${output}" '"SnapshotMode":"bulkdump"'; then
+    err "status --json of a bulkdump backup carried the rangefile CurrentSnapshot block"
+    echo "${output}"
+    return 1
+  fi
+
+  # Park a job that is not this backup's: submit it, then turn the mode off so it stays in flight.
+  "${fdbcli}" -C "${cluster_file}" --exec "bulkdump mode on" > /dev/null
+  "${fdbcli}" -C "${cluster_file}" --exec "bulkdump dump \"\" \\xff ${local_scratch_dir}/foreign_bulkdump" > /dev/null
+  "${fdbcli}" -C "${cluster_file}" --exec "bulkdump mode off" > /dev/null
+  local job_status job_id
+  job_status=$("${fdbcli}" -C "${cluster_file}" --exec "bulkdump status" 2>&1)
+  job_id=$(grep -oE '[0-9a-f]{32}' <<<"${job_status}" | head -1)
+  if [[ -z "${job_id}" ]]; then
+    err "Could not park a foreign bulkdump job for the status test: ${job_status}"
+    return 1
+  fi
+  output=$("${local_build_dir}"/bin/fdbbackup status "${status_args[@]}" 2>&1) || true
+  local json
+  json=$("${local_build_dir}"/bin/fdbbackup status "${status_args[@]}" --json 2>&1) || true
+  "${fdbcli}" -C "${cluster_file}" --exec "bulkdump mode on" > /dev/null
+  "${fdbcli}" -C "${cluster_file}" --exec "bulkdump cancel ${job_id}" > /dev/null
+  "${local_build_dir}"/bin/fdbbackup abort -t "${st_tag}" -C "${cluster_file}" --log --logdir="${local_scratch_dir}" || true
+  if output_contains "${output}" "Tasks:" || output_contains "${json}" '"BulkDumpProgress"'; then
+    err "status reported another bulkdump job's progress as this backup's snapshot"
+    echo "${output}"
+    return 1
+  fi
+  log "status of a bulkdump backup omits CurrentSnapshot and ignores another job's progress"
+  s3_cleanup_url "${local_build_dir}" "${local_scratch_dir}" "$(echo "${st_url}" | sed -e "s/ctest/data\/ctest/")" "${credentials}" || true
 }
 
 # (test_encryption_mismatches now in tests_common.sh as test_encryption_mismatches_s3)
