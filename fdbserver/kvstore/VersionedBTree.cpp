@@ -3558,7 +3558,8 @@ public:
 			                             (self->remapCleanupMinProgressBytes.get() % self->header.pageSize > 0 ? 1 : 0);
 
 			// Min progress only allows stopping earlier, never later than the tolerance would without it
-			minEntryCountToTerminate = std::max<int64_t>(self->remapQueue.numEntries - minProgressEntries, maxRemapEntries);
+			minEntryCountToTerminate =
+			    std::max<int64_t>(self->remapQueue.numEntries - minProgressEntries, maxRemapEntries);
 		}
 
 		debug_printf("DWALPager(%s) remapCleanup oldestRetainedVersion=%" PRId64 " remapCleanupWindowBytes=%" PRId64
