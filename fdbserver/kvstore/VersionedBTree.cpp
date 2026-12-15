@@ -2347,6 +2347,9 @@ public:
 				throw e;
 			}
 
+			// Page writes during recovery, including header repairs, stamp getLastCommittedVersion() + 1
+			self->lastCommittedHeader = self->header;
+
 			self->setPageSize(self->header.pageSize);
 			self->filePageCount = fileSize / self->physicalPageSize;
 			self->filePageCountPending = self->filePageCount;
