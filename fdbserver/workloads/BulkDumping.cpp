@@ -108,7 +108,7 @@ struct BulkDumping : TestWorkload {
 		jobSubmitTimeout = getOption(options, "jobSubmitTimeout"_sr, 60.0);
 	}
 
-	Future<Void> setup(Database const& cx) override { return _setup(this, cx); }
+	Future<Void> setup(Database const& cx) override { return _setup(cx); }
 
 	Future<bool> check(Database const& cx) override { return true; }
 
@@ -121,11 +121,11 @@ struct BulkDumping : TestWorkload {
 		return stringBuffer;
 	}
 
-	KeyRange getRandomRange(BulkDumping* self, KeyRange maxRange) const {
+	KeyRange getRandomRange(KeyRange maxRange) const {
 		constexpr int maxRandomRangeAttempts = 100;
 		for (int attempt = 0; attempt < maxRandomRangeAttempts; ++attempt) {
-			Standalone<StringRef> keyA = self->getRandomStringRef();
-			Standalone<StringRef> keyB = self->getRandomStringRef();
+			Standalone<StringRef> keyA = getRandomStringRef();
+			Standalone<StringRef> keyB = getRandomStringRef();
 			if (!maxRange.contains(keyA) || !maxRange.contains(keyB)) {
 				continue;
 			}
@@ -147,14 +147,14 @@ struct BulkDumping : TestWorkload {
 		return range.singleKeyRange() ? maxRange : range;
 	}
 
-	std::map<Key, Value> generateOrderedKVS(BulkDumping* self, KeyRange maxRange, size_t count) {
+	std::map<Key, Value> generateOrderedKVS(KeyRange maxRange, size_t count) {
 		std::map<Key, Value> kvs; // ordered
 		while (kvs.size() < count) {
-			Key key = self->getRandomStringRef();
+			Key key = getRandomStringRef();
 			if (!maxRange.contains(key)) {
 				continue;
 			}
-			Value val = self->getRandomStringRef();
+			Value val = getRandomStringRef();
 			auto res = kvs.insert({ key, val });
 			if (!res.second) {
 				continue;
@@ -183,11 +183,11 @@ struct BulkDumping : TestWorkload {
 		}
 	}
 
-	Future<Void> waitUntilDumpJobComplete(BulkDumping* self, Database cx) {
+	Future<Void> waitUntilDumpJobComplete(Database cx) {
 		double startTime = now();
 		while (true) {
 			// Check for timeout to prevent infinite waiting
-			if (now() - startTime > self->jobCompletionTimeout) {
+			if (now() - startTime > jobCompletionTimeout) {
 				TraceEvent(SevWarnAlways, "BulkDumpingWorkLoadDumpJobTimeout").detail("WaitTime", now() - startTime);
 				// Timeout: assume job has completed and proceed
 				break;
@@ -318,21 +318,18 @@ struct BulkDumping : TestWorkload {
 		co_return errorTasks;
 	}
 
-	Future<std::vector<BulkLoadTaskState>> waitUntilLoadJobCompleteOrError(BulkDumping* self,
-	                                                                       Database cx,
-	                                                                       UID jobId,
-	                                                                       KeyRange jobRange) {
+	Future<std::vector<BulkLoadTaskState>> waitUntilLoadJobCompleteOrError(Database cx, UID jobId, KeyRange jobRange) {
 		double startTime = now();
 		while (true) {
 			// Check for timeout to prevent infinite waiting
-			if (now() - startTime > self->jobCompletionTimeout) {
+			if (now() - startTime > jobCompletionTimeout) {
 				TraceEvent(SevWarnAlways, "BulkDumpingWorkLoadJobTimeout")
 				    .detail("Job", jobId.toString())
 				    .detail("Range", jobRange)
 				    .detail("WaitTime", now() - startTime);
 				// Timeout: validate what we have and return (allow intermediate states since job may still be running)
 				std::vector<BulkLoadTaskState> errorTasks =
-				    co_await self->validateAllBulkLoadTaskAcknowledgedOrError(cx, jobId, jobRange, true);
+				    co_await validateAllBulkLoadTaskAcknowledgedOrError(cx, jobId, jobRange, true);
 				co_return errorTasks;
 			}
 
@@ -343,12 +340,12 @@ struct BulkDumping : TestWorkload {
 				// We varies the timing of the job cancellation, we trigger the job cancellation with 10% probability at
 				// each time. Throughout the entire test, we inject the job cancellation at most maxCancelTimes times to
 				// ensure the job can complete fast.
-				if (SERVER_KNOBS->BULKLOAD_SIM_FAILURE_INJECTION && self->cancelTimes < self->maxCancelTimes &&
+				if (SERVER_KNOBS->BULKLOAD_SIM_FAILURE_INJECTION && cancelTimes < maxCancelTimes &&
 				    deterministicRandom()->random01() < 0.1) {
 					co_await cancelBulkLoadJob(cx, jobId);
-					self->cancelTimes++; // Inject cancellation. Then the bulkload job should run again.
+					cancelTimes++; // Inject cancellation. Then the bulkload job should run again.
 					TraceEvent("BulkDumpingWorkLoad").detail("Phase", "Job Cancelled").detail("Job", jobId.toString());
-					co_await self->clearRangeData(cx, jobRange);
+					co_await clearRangeData(cx, jobRange);
 					TraceEvent("BulkDumpingWorkLoad")
 					    .detail("Phase", "Data Cleared")
 					    .detail("Job", jobId.toString())
@@ -360,7 +357,7 @@ struct BulkDumping : TestWorkload {
 				continue;
 			}
 			std::vector<BulkLoadTaskState> errorTasks =
-			    co_await self->validateAllBulkLoadTaskAcknowledgedOrError(cx, jobId, jobRange);
+			    co_await validateAllBulkLoadTaskAcknowledgedOrError(cx, jobId, jobRange);
 			co_return errorTasks;
 		}
 	}
@@ -429,8 +426,7 @@ struct BulkDumping : TestWorkload {
 	// The bulkLoadJob may be failed with unretryable error. So, some ranges (i.e. ignoreRanges) is not loaded.
 	// This function compares the consistency between kvs and newKvs within bulkLoadJobRange and bulkDumpJobRange and
 	// outside ignoreRanges. If a key in kvs is outside the bulkDumpJobRange, the newKvs should not contain the key.
-	void processCheck(BulkDumping* self,
-	                  std::map<Key, Value> kvs,
+	void processCheck(std::map<Key, Value> kvs,
 	                  std::map<Key, Value> newKvs,
 	                  KeyRange bulkLoadJobRange,
 	                  KeyRange bulkDumpJobRange,
@@ -443,7 +439,7 @@ struct BulkDumping : TestWorkload {
 				keyOutsideDumpData.insert(key);
 				continue; // kvs may contain keys outside the bulkDumpJobRange
 			}
-			if (self->keyContainedInRanges(key, ignoreRanges)) {
+			if (keyContainedInRanges(key, ignoreRanges)) {
 				continue;
 			}
 			if (!bulkLoadJobRange.contains(key)) {
@@ -454,7 +450,7 @@ struct BulkDumping : TestWorkload {
 		for (const auto& [key, value] : newKvs) {
 			// newKvs should not contain keys outside the bulkDumpJobRange
 			ASSERT(keyOutsideDumpData.find(key) == keyOutsideDumpData.end() && bulkDumpJobRange.contains(key));
-			if (self->keyContainedInRanges(key, ignoreRanges)) {
+			if (keyContainedInRanges(key, ignoreRanges)) {
 				continue;
 			}
 			// newKvs should not contain keys outside the bulkLoadJobRange nor bulkDumpJobRange
@@ -494,11 +490,11 @@ struct BulkDumping : TestWorkload {
 		    .detail("JobRoot", jobRoot);
 
 		KeyRange bulkDumpJobRange =
-		    (targetFullKeyspace || deterministicRandom()->coinflip()) ? normalKeys : getRandomRange(this, normalKeys);
+		    (targetFullKeyspace || deterministicRandom()->coinflip()) ? normalKeys : getRandomRange(normalKeys);
 
 		std::map<Key, Value> kvs;
 		if (generateInitialData) {
-			kvs = generateOrderedKVS(this, normalKeys, 1000);
+			kvs = generateOrderedKVS(normalKeys, 1000);
 			co_await setKeys(cx, kvs);
 		}
 
@@ -566,7 +562,7 @@ struct BulkDumping : TestWorkload {
 		    .detail("Job", bulkDumpJob.toString());
 
 		// Wait until the dump job completes
-		co_await waitUntilDumpJobComplete(this, cx);
+		co_await waitUntilDumpJobComplete(cx);
 		TraceEvent("BulkDumpingWorkLoad").detail("Phase", "Dump Job Complete").detail("Job", bulkDumpJob.toString());
 
 		co_return bulkDumpJob;
@@ -679,7 +675,7 @@ struct BulkDumping : TestWorkload {
 			KeyRange bulkLoadJobRange =
 			    (deterministicRandom()->coinflip() || targetFullKeyspace)
 			        ? bulkDumpJob.getJobRange()
-			        : getRandomRange(this, deterministicRandom()->coinflip() ? normalKeys : bulkDumpJobRange);
+			        : getRandomRange(deterministicRandom()->coinflip() ? normalKeys : bulkDumpJobRange);
 			UID dataSourceId = bulkDumpJob.getJobId();
 			std::string dataSourceRoot = bulkDumpJob.getJobRoot();
 			BulkLoadJobState bulkLoadJob =
@@ -696,7 +692,7 @@ struct BulkDumping : TestWorkload {
 			// Wait until the load job complete
 			std::vector<KeyRange> errorRanges;
 			std::vector<BulkLoadTaskState> errorTasks =
-			    co_await waitUntilLoadJobCompleteOrError(this, cx, bulkLoadJob.getJobId(), bulkLoadJob.getJobRange());
+			    co_await waitUntilLoadJobCompleteOrError(cx, bulkLoadJob.getJobId(), bulkLoadJob.getJobRange());
 			// waitUntilLoadJobCompleteOrError can cancel the job and set cancelled to true.
 			// If this happens, the current job is intentionally cancelled and we should retry the job.
 			ASSERT(cancelTimes >= oldCancelTimes);
@@ -720,7 +716,7 @@ struct BulkDumping : TestWorkload {
 				// Check the loaded data in DB is same as the data in DB before dumping
 				std::map<Key, Value> newKvs = co_await getAllKVSFromDB(cx);
 				if (bulkDumpJobRange.contains(bulkLoadJobRange)) {
-					processCheck(this, kvs, newKvs, bulkLoadJobRange, bulkDumpJobRange, errorRanges);
+					processCheck(kvs, newKvs, bulkLoadJobRange, bulkDumpJobRange, errorRanges);
 					bulkDumpRangeContainBulkLoadRange = true;
 				} else {
 					TraceEvent(SevWarnAlways, "BulkDumpingWorkLoad")
@@ -749,13 +745,13 @@ struct BulkDumping : TestWorkload {
 		ASSERT(lockOwnersAfterRemove.empty());
 	}
 
-	Future<Void> _setup(BulkDumping* self, Database cx) {
+	Future<Void> _setup(Database cx) {
 		// Only client 0 registers the MockS3Server to avoid duplicates
-		if (self->clientId == 0 && self->bulkLoadTransportMethod == BulkLoadTransportMethod::BLOBSTORE) {
+		if (clientId == 0 && bulkLoadTransportMethod == BulkLoadTransportMethod::BLOBSTORE) {
 			// Check if we're using a local mock server URL pattern
-			bool useMockS3 = self->jobRoot.find("127.0.0.1") != std::string::npos ||
-			                 self->jobRoot.find("localhost") != std::string::npos ||
-			                 self->jobRoot.find("mock-s3-server") != std::string::npos;
+			bool useMockS3 = jobRoot.find("127.0.0.1") != std::string::npos ||
+			                 jobRoot.find("localhost") != std::string::npos ||
+			                 jobRoot.find("mock-s3-server") != std::string::npos;
 
 			if (useMockS3 && g_network->isSimulated()) {
 				// Check if 127.0.0.1:8080 is already registered in simulator's httpHandlers
@@ -766,12 +762,12 @@ struct BulkDumping : TestWorkload {
 					TraceEvent("BulkDumpingWorkload")
 					    .detail("Phase", "MockS3Server Already Registered")
 					    .detail("Address", serverKey)
-					    .detail("ChaosRequested", self->enableChaos)
+					    .detail("ChaosRequested", enableChaos)
 					    .detail("Reason", "Reusing existing HTTP handler from previous test");
-				} else if (self->enableChaos) {
+				} else if (enableChaos) {
 					TraceEvent("BulkDumpingWorkload")
 					    .detail("Phase", "Starting MockS3ServerChaos")
-					    .detail("JobRoot", self->jobRoot);
+					    .detail("JobRoot", jobRoot);
 
 					// Start MockS3ServerChaos - has internal duplicate detection
 					NetworkAddress listenAddress(IPAddress(0x7f000001), 8080);
@@ -783,7 +779,7 @@ struct BulkDumping : TestWorkload {
 				} else {
 					TraceEvent("BulkDumpingWorkload")
 					    .detail("Phase", "Registering MockS3Server")
-					    .detail("JobRoot", self->jobRoot);
+					    .detail("JobRoot", jobRoot);
 
 					// Register MockS3Server with persistence enabled
 					co_await registerMockS3Server("127.0.0.1", "8080");
@@ -797,21 +793,21 @@ struct BulkDumping : TestWorkload {
 
 		// Configure chaos rates for all clients if chaos is enabled
 		// This allows each test to have different chaos rates
-		if (self->enableChaos && g_network->isSimulated()) {
+		if (enableChaos && g_network->isSimulated()) {
 			auto injector = S3FaultInjector::injector();
-			injector->setErrorRate(self->errorRate);
-			injector->setThrottleRate(self->throttleRate);
-			injector->setDelayRate(self->delayRate);
-			injector->setCorruptionRate(self->corruptionRate);
-			injector->setMaxDelay(self->maxDelay);
+			injector->setErrorRate(errorRate);
+			injector->setThrottleRate(throttleRate);
+			injector->setDelayRate(delayRate);
+			injector->setCorruptionRate(corruptionRate);
+			injector->setMaxDelay(maxDelay);
 
 			TraceEvent("BulkDumpingWorkload")
 			    .detail("Phase", "Chaos Configured")
-			    .detail("ClientID", self->clientId)
-			    .detail("ErrorRate", self->errorRate)
-			    .detail("ThrottleRate", self->throttleRate)
-			    .detail("DelayRate", self->delayRate)
-			    .detail("CorruptionRate", self->corruptionRate);
+			    .detail("ClientID", clientId)
+			    .detail("ErrorRate", errorRate)
+			    .detail("ThrottleRate", throttleRate)
+			    .detail("DelayRate", delayRate)
+			    .detail("CorruptionRate", corruptionRate);
 		}
 	}
 };

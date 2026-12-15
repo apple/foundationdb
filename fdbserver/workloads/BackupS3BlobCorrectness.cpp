@@ -324,50 +324,47 @@ struct BackupS3BlobCorrectnessWorkload : TestWorkload {
 		if (clientId != 0 || multiBackupIdle) {
 			return Void();
 		}
-		return _setup(cx, this);
+		return _setup(cx);
 	}
 
-	Future<Void> _setup(Database cx, BackupS3BlobCorrectnessWorkload* self) {
+	Future<Void> _setup(Database cx) {
 		// S3-specific: Register MockS3Server or MockS3ServerChaos for blobstore URLs in simulation
 		// Only client 0 registers the server to avoid duplicates
 		// Persistence is automatically enabled in registration
 		// With several backup workloads sharing one mock server, only index 0 registers it.
-		if (self->clientId == 0 && self->multiBackupIndex <= 0 && self->backupURL.rfind("blobstore://", 0) == 0 &&
-		    (self->backupURL.find("127.0.0.1") != std::string::npos ||
-		     self->backupURL.find("localhost") != std::string::npos) &&
+		if (clientId == 0 && multiBackupIndex <= 0 && backupURL.rfind("blobstore://", 0) == 0 &&
+		    (backupURL.find("127.0.0.1") != std::string::npos || backupURL.find("localhost") != std::string::npos) &&
 		    g_network->isSimulated()) {
 			TraceEvent("BS3BCW_RegisterMockS3")
-			    .detail("URL", self->backupURL)
-			    .detail("ClientId", self->clientId)
-			    .detail("EnableChaos", self->enableChaos);
+			    .detail("URL", backupURL)
+			    .detail("ClientId", clientId)
+			    .detail("EnableChaos", enableChaos);
 
-			if (self->enableChaos) {
+			if (enableChaos) {
 				NetworkAddress listenAddress(IPAddress(0x7f000001), 8080);
 				co_await startMockS3ServerChaos(listenAddress);
 
 				// Configure chaos rates
 				auto injector = S3FaultInjector::injector();
-				injector->setErrorRate(self->errorRate);
-				injector->setThrottleRate(self->throttleRate);
-				injector->setDelayRate(self->delayRate);
-				injector->setCorruptionRate(self->corruptionRate);
-				injector->setMaxDelay(self->maxDelay);
+				injector->setErrorRate(errorRate);
+				injector->setThrottleRate(throttleRate);
+				injector->setDelayRate(delayRate);
+				injector->setCorruptionRate(corruptionRate);
+				injector->setMaxDelay(maxDelay);
 
 				TraceEvent("BS3BCW_RegisteredMockS3Chaos")
 				    .detail("Address", "127.0.0.1:8080")
-				    .detail("ClientId", self->clientId)
-				    .detail("ErrorRate", self->errorRate)
-				    .detail("ThrottleRate", self->throttleRate)
-				    .detail("DelayRate", self->delayRate)
-				    .detail("CorruptionRate", self->corruptionRate)
-				    .detail("MaxDelay", self->maxDelay);
+				    .detail("ClientId", clientId)
+				    .detail("ErrorRate", errorRate)
+				    .detail("ThrottleRate", throttleRate)
+				    .detail("DelayRate", delayRate)
+				    .detail("CorruptionRate", corruptionRate)
+				    .detail("MaxDelay", maxDelay);
 			} else {
 				co_await registerMockS3Server("127.0.0.1", "8080");
-				TraceEvent("BS3BCW_RegisteredMockS3")
-				    .detail("Address", "127.0.0.1:8080")
-				    .detail("ClientId", self->clientId);
+				TraceEvent("BS3BCW_RegisteredMockS3").detail("Address", "127.0.0.1:8080").detail("ClientId", clientId);
 			}
-			setMockS3RejectOverwrites(self->rejectOverwrites);
+			setMockS3RejectOverwrites(rejectOverwrites);
 		}
 
 		// Keys planted outside the backup ranges, each holding SENTINEL_BEFORE_BACKUP. Once the backup has
@@ -379,27 +376,27 @@ struct BackupS3BlobCorrectnessWorkload : TestWorkload {
 		for (int i = 0; i < 3; i++) {
 			Key candidate(SENTINEL_PREFIX.toString() + std::to_string(i));
 			bool covered = false;
-			for (const auto& range : self->backupRanges) {
+			for (const auto& range : backupRanges) {
 				if (range.contains(candidate)) {
 					covered = true;
 					break;
 				}
 			}
 			if (!covered) {
-				self->outOfRangeSentinels.push_back(candidate);
+				outOfRangeSentinels.push_back(candidate);
 			}
 		}
 
-		if (!self->outOfRangeSentinels.empty()) {
-			co_await runRYWTransaction(cx, [=](Reference<ReadYourWritesTransaction> tr) -> Future<Void> {
+		if (!outOfRangeSentinels.empty()) {
+			co_await runRYWTransaction(cx, [this](Reference<ReadYourWritesTransaction> tr) -> Future<Void> {
 				tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
 				tr->setOption(FDBTransactionOptions::LOCK_AWARE);
-				for (const auto& key : self->outOfRangeSentinels) {
+				for (const auto& key : outOfRangeSentinels) {
 					tr->set(key, SENTINEL_BEFORE_BACKUP);
 				}
 				return Void();
 			});
-			TraceEvent("BS3BCW_PlantedOutOfRangeSentinels").detail("Count", self->outOfRangeSentinels.size());
+			TraceEvent("BS3BCW_PlantedOutOfRangeSentinels").detail("Count", outOfRangeSentinels.size());
 		}
 	}
 
