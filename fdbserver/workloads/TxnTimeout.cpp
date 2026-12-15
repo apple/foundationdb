@@ -69,7 +69,7 @@ struct TxnTimeout : TestWorkload {
 		}
 
 		// Let in-flight transactions drain so the final success count includes every attempted transaction.
-		return reportErrors(workload(this, db), "TxnTimeoutError");
+		return reportErrors(workload(db), "TxnTimeoutError");
 	}
 
 	Future<bool> check(const Database& db) override {
@@ -298,30 +298,30 @@ struct TxnTimeout : TestWorkload {
 	 * Phase 2: Run concurrent transaction clients that test timeout behavior
 	 * Phase 3: Report final metrics
 	 */
-	Future<Void> workload(TxnTimeout* self, Database db) {
+	Future<Void> workload(Database db) {
 		TraceEvent("TxnTimeoutWorkloadStart")
-		    .detail("ClientId", self->clientId)
-		    .detail("TestDuration", self->testDuration)
-		    .detail("ActorsPerClient", self->actorsPerClient);
+		    .detail("ClientId", clientId)
+		    .detail("TestDuration", testDuration)
+		    .detail("ActorsPerClient", actorsPerClient);
 
 		// Phase 1: Initialize database with test data
 		co_await populateDatabaseAllActors(db);
 
 		// Phase 2: Run transaction clients that test timeout behavior
 		std::vector<Future<Void>> txnClients;
-		txnClients.reserve(self->actorsPerClient > 0 ? self->actorsPerClient : 0);
-		for (int actorIdx = 0; actorIdx < self->actorsPerClient; ++actorIdx) {
+		txnClients.reserve(actorsPerClient > 0 ? actorsPerClient : 0);
+		for (int actorIdx = 0; actorIdx < actorsPerClient; ++actorIdx) {
 			txnClients.emplace_back(txnClient(db, actorIdx));
 		}
 		co_await waitForAll(txnClients);
 
 		// Phase 3: Report final metrics
 		TraceEvent("TxnTimeoutWorkloadComplete")
-		    .detail("ClientId", self->clientId)
-		    .detail("TxnsSucceeded", self->txnsSucceeded)
-		    .detail("TxnsFailed", self->txnsFailed)
-		    .detail("TxnsTotal", self->txnsTotal)
-		    .detail("SuccessRate", self->txnsTotal > 0 ? (double)self->txnsSucceeded / self->txnsTotal : 0.0);
+		    .detail("ClientId", clientId)
+		    .detail("TxnsSucceeded", txnsSucceeded)
+		    .detail("TxnsFailed", txnsFailed)
+		    .detail("TxnsTotal", txnsTotal)
+		    .detail("SuccessRate", txnsTotal > 0 ? (double)txnsSucceeded / txnsTotal : 0.0);
 	}
 };
 

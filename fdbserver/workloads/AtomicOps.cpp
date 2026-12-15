@@ -112,13 +112,13 @@ struct AtomicOpsWorkload : TestWorkload {
 
 		if (clientId != 0)
 			return Void();
-		return _setup(cx, this);
+		return _setup(cx);
 	}
 
 	Future<Void> start(Database const& cx) override {
 		for (int c = 0; c < actorCount; c++) {
 			clients.push_back(
-			    timeout(atomicOpWorker(cx->clone(), this, actorCount / transactionsPerSecond), testDuration, Void()));
+			    timeout(atomicOpWorker(cx->clone(), actorCount / transactionsPerSecond), testDuration, Void()));
 		}
 
 		return delay(testDuration);
@@ -127,7 +127,7 @@ struct AtomicOpsWorkload : TestWorkload {
 	Future<bool> check(Database const& cx) override {
 		if (clientId != 0)
 			return true;
-		return _check(cx, this);
+		return _check(cx);
 	}
 
 	void getMetrics(std::vector<PerfMetric>& m) override {}
@@ -139,7 +139,7 @@ struct AtomicOpsWorkload : TestWorkload {
 		return std::make_pair(logKey, debugKey);
 	}
 
-	Future<Void> _setup(Database cx, AtomicOpsWorkload* self) {
+	Future<Void> _setup(Database cx) {
 		// Sanity check if log keyspace has elements
 		ReadYourWritesTransaction tr1(cx);
 		while (true) {
@@ -169,7 +169,7 @@ struct AtomicOpsWorkload : TestWorkload {
 			while (true) {
 				Error err;
 				try {
-					for (int i = 0; i < self->nodeCount / 100; i++) {
+					for (int i = 0; i < nodeCount / 100; i++) {
 						uint64_t intValue = 0;
 						tr.set(StringRef(format("ops%08x%08x", g, i)),
 						       StringRef((const uint8_t*)&intValue, sizeof(intValue)));
@@ -184,7 +184,7 @@ struct AtomicOpsWorkload : TestWorkload {
 		}
 	}
 
-	Future<Void> atomicOpWorker(Database cx, AtomicOpsWorkload* self, double delay) {
+	Future<Void> atomicOpWorker(Database cx, double delay) {
 		double lastTime = now();
 		while (true) {
 			co_await poisson(&lastTime, delay);
@@ -193,29 +193,29 @@ struct AtomicOpsWorkload : TestWorkload {
 				int group = deterministicRandom()->randomInt(0, 100);
 				uint64_t intValue = deterministicRandom()->randomInt(0, 10000000);
 				Key val = StringRef((const uint8_t*)&intValue, sizeof(intValue));
-				std::pair<Key, Key> logDebugKey = self->logDebugKey(group);
-				int nodeIndex = deterministicRandom()->randomInt(0, self->nodeCount / 100);
+				std::pair<Key, Key> logDebugKey = this->logDebugKey(group);
+				int nodeIndex = deterministicRandom()->randomInt(0, nodeCount / 100);
 				Key opsKey(format("ops%08x%08x", group, nodeIndex));
 				Error err;
 				try {
 					tr.set(logDebugKey.first, val); // set log key
 					tr.set(logDebugKey.second, opsKey); // set debug key; one opsKey can have multiple logs key
-					tr.atomicOp(opsKey, val, self->opType);
+					tr.atomicOp(opsKey, val, opType);
 					co_await tr.commit();
 					TraceEvent(SevAtomicOpDebug, "AtomicOpWorker")
 					    .detail("OpsKey", opsKey)
 					    .detail("LogKey", logDebugKey.first)
 					    .detail("Value", val.toString());
-					if (self->opType == MutationRef::AddValue) {
-						self->lbsum += intValue;
-						self->ubsum += intValue;
+					if (opType == MutationRef::AddValue) {
+						lbsum += intValue;
+						ubsum += intValue;
 					}
 					break;
 				} catch (Error& e) {
 					err = e;
 				}
 				if (err.code() == 1021) {
-					self->ubsum += intValue;
+					ubsum += intValue;
 					TraceEvent(SevInfo, "TxnCommitUnknownResult")
 					    .detail("Value", intValue)
 					    .detail("LogKey", logDebugKey.first)
@@ -299,7 +299,7 @@ struct AtomicOpsWorkload : TestWorkload {
 		co_await tr.onError(err);
 	}
 
-	Future<Void> validateOpsKey(Database cx, AtomicOpsWorkload* self, int g) {
+	Future<Void> validateOpsKey(Database cx, int g) {
 		// Get mapping between opsKeys and debugKeys
 		ReadYourWritesTransaction tr1(cx);
 		std::map<Key, Key> records; // <ops, debugKey>
@@ -343,7 +343,7 @@ struct AtomicOpsWorkload : TestWorkload {
 			if (!inRecord) {
 				TraceEvent(SevWarnAlways, "MissingLogKey").detail("OpsKey", kv.key);
 			}
-			if (inRecord && (self->actorCount == 1 && intValue != logVal[records[kv.key]])) {
+			if (inRecord && (actorCount == 1 && intValue != logVal[records[kv.key]])) {
 				// When multiple actors exist, 1 opsKey can have multiple log keys
 				TraceEvent(SevError, "InconsistentOpsKeyValue")
 				    .detail("OpsKey", kv.key)
@@ -361,7 +361,7 @@ struct AtomicOpsWorkload : TestWorkload {
 		}
 	}
 
-	Future<bool> _check(Database cx, AtomicOpsWorkload* self) {
+	Future<bool> _check(Database cx) {
 		bool ret = true;
 		for (int g = 0; g < 100; ++g) {
 			ReadYourWritesTransaction tr(cx);
@@ -380,7 +380,7 @@ struct AtomicOpsWorkload : TestWorkload {
 						for (auto& kv : log) {
 							uint64_t intValue = 0;
 							memcpy(&intValue, kv.value.begin(), kv.value.size());
-							tr.atomicOp("xlogResult"_sr, kv.value, self->opType);
+							tr.atomicOp("xlogResult"_sr, kv.value, opType);
 						}
 					}
 
@@ -394,7 +394,7 @@ struct AtomicOpsWorkload : TestWorkload {
 						for (auto& kv : ops) {
 							uint64_t intValue = 0;
 							memcpy(&intValue, kv.value.begin(), kv.value.size());
-							tr.atomicOp("xopsResult"_sr, kv.value, self->opType);
+							tr.atomicOp("xopsResult"_sr, kv.value, opType);
 						}
 
 						if (tr.get("xlogResult"_sr).get() != tr.get("xopsResult"_sr).get()) {
@@ -408,7 +408,7 @@ struct AtomicOpsWorkload : TestWorkload {
 							    .detail("OpsResult", printable(opsResult));
 						}
 
-						if (self->opType == MutationRef::AddValue) {
+						if (opType == MutationRef::AddValue) {
 							uint64_t opsResult = 0;
 							Key opsResultStr = tr.get("xopsResult"_sr).get().get();
 							memcpy(&opsResult, opsResultStr.begin(), opsResultStr.size());
@@ -424,12 +424,12 @@ struct AtomicOpsWorkload : TestWorkload {
 								    .detail("OpResult", opsResult)
 								    .detail("OpsResultStr", printable(opsResultStr))
 								    .detail("Size", opsResultStr.size())
-								    .detail("LowerBoundSum", self->lbsum)
-								    .detail("UpperBoundSum", self->ubsum);
-								co_await self->dumpLogKV(cx, g);
-								co_await self->dumpDebugKV(cx, g);
-								co_await self->dumpOpsKV(cx, g);
-								co_await self->validateOpsKey(cx, self, g);
+								    .detail("LowerBoundSum", lbsum)
+								    .detail("UpperBoundSum", ubsum);
+								co_await dumpLogKV(cx, g);
+								co_await dumpDebugKV(cx, g);
+								co_await dumpOpsKV(cx, g);
+								co_await validateOpsKey(cx, g);
 							}
 						}
 						break;

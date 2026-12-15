@@ -51,7 +51,7 @@ struct BackgroundSelectorWorkload : TestWorkload {
 
 	Future<Void> start(Database const& cx) override {
 		for (int c = 0; c < actorsPerClient; c++)
-			clients.push_back(timeout(backgroundSelectorWorker(cx, this), testDuration, Void()));
+			clients.push_back(timeout(backgroundSelectorWorker(cx), testDuration, Void()));
 		co_await waitForAll(clients);
 	}
 
@@ -72,7 +72,7 @@ struct BackgroundSelectorWorkload : TestWorkload {
 		m.push_back(retries.getMetric());
 	}
 
-	Future<Void> backgroundSelectorWorker(Database cx, BackgroundSelectorWorkload* self) {
+	Future<Void> backgroundSelectorWorker(Database cx) {
 		double lastTime = now();
 		bool forward{ false };
 		int direction{ 0 };
@@ -90,7 +90,7 @@ struct BackgroundSelectorWorkload : TestWorkload {
 		while (true) {
 			forward = deterministicRandom()->randomInt(0, 2) != 0;
 			direction = forward ? 1 : -1;
-			diff = deterministicRandom()->randomInt(0, self->maxDiff);
+			diff = deterministicRandom()->randomInt(0, maxDiff);
 
 			// Setup start and end key
 			while (true) {
@@ -125,14 +125,14 @@ struct BackgroundSelectorWorkload : TestWorkload {
 			}
 
 			while (true) {
-				co_await poisson(&lastTime, 1.0 / self->transactionsPerSecond);
+				co_await poisson(&lastTime, 1.0 / transactionsPerSecond);
 				tr.reset();
-				startDrift = direction * deterministicRandom()->randomInt(self->minDrift, self->maxDrift);
-				endDrift = direction * deterministicRandom()->randomInt(self->minDrift, self->maxDrift);
+				startDrift = direction * deterministicRandom()->randomInt(minDrift, maxDrift);
+				endDrift = direction * deterministicRandom()->randomInt(minDrift, maxDrift);
 
 				// max sure the end drift does not violate maxDiff
-				endDrift = std::max(endDrift, startDrift - self->maxDiff - diff);
-				endDrift = std::min(endDrift, startDrift + self->maxDiff - diff);
+				endDrift = std::max(endDrift, startDrift - maxDiff - diff);
+				endDrift = std::min(endDrift, startDrift + maxDiff - diff);
 
 				diff = diff + endDrift - startDrift;
 				if (diff == 0) {
@@ -147,7 +147,7 @@ struct BackgroundSelectorWorkload : TestWorkload {
 							RangeResult rangeResult_ =
 							    co_await tr.getRange(randomizedSelector(endKey, true, endDrift),
 							                         randomizedSelector(startKey, true, startDrift + 1),
-							                         self->resultLimit);
+							                         resultLimit);
 							rangeResult = rangeResult_;
 							Standalone<StringRef> endResult_ =
 							    co_await tr.getKey(randomizedSelector(startKey, true, startDrift));
@@ -159,7 +159,7 @@ struct BackgroundSelectorWorkload : TestWorkload {
 							RangeResult rangeResult_ =
 							    co_await tr.getRange(randomizedSelector(startKey, true, startDrift),
 							                         randomizedSelector(endKey, true, endDrift + 1),
-							                         self->resultLimit);
+							                         resultLimit);
 							rangeResult = rangeResult_;
 							Standalone<StringRef> startResult_ =
 							    co_await tr.getKey(randomizedSelector(startKey, true, startDrift));
@@ -175,7 +175,7 @@ struct BackgroundSelectorWorkload : TestWorkload {
 							break;
 						}
 
-						if (rangeResult.size() < self->resultLimit && startResult != allKeys.begin &&
+						if (rangeResult.size() < resultLimit && startResult != allKeys.begin &&
 						    startResult != allKeys.end) {
 							if (startResult != rangeResult[0].key) {
 								TraceEvent(SevError, "BackgroundSelectorError")
@@ -188,7 +188,7 @@ struct BackgroundSelectorWorkload : TestWorkload {
 							restartProcess = true;
 						}
 
-						if (rangeResult.size() < self->resultLimit && endResult != allKeys.begin &&
+						if (rangeResult.size() < resultLimit && endResult != allKeys.begin &&
 						    endResult != allKeys.end) {
 							if (endResult != rangeResult[rangeResult.size() - 1].key) {
 								TraceEvent(SevError, "BackgroundSelectorError")
@@ -201,7 +201,7 @@ struct BackgroundSelectorWorkload : TestWorkload {
 							restartProcess = true;
 						}
 
-						diff = std::min(rangeResult.size() - 1, self->maxDiff);
+						diff = std::min(rangeResult.size() - 1, maxDiff);
 						startKey = rangeResult[0].key;
 						endKey = rangeResult[diff].key;
 
@@ -210,12 +210,12 @@ struct BackgroundSelectorWorkload : TestWorkload {
 						err = e;
 					}
 					co_await tr.onError(err);
-					++self->retries;
+					++retries;
 				}
-				++self->operations;
+				++operations;
 				if (restartProcess)
 					break;
-				++self->checks;
+				++checks;
 			}
 		}
 	}

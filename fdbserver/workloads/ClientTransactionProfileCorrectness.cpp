@@ -300,8 +300,8 @@ struct ClientTransactionProfileCorrectnessWorkload : TestWorkload {
 		});
 	}
 
-	Future<bool> _check(Database cx, ClientTransactionProfileCorrectnessWorkload* self) {
-		co_await self->changeProfilingParameters(cx, self->trInfoSizeLimit, 0); // Disable sampling
+	Future<bool> _check(Database cx) {
+		co_await changeProfilingParameters(cx, trInfoSizeLimit, 0); // Disable sampling
 		// FIXME: Better way to ensure that all client profile data has been flushed to the database
 		co_await delay(CLIENT_KNOBS->CSI_STATUS_DELAY);
 
@@ -357,13 +357,13 @@ struct ClientTransactionProfileCorrectnessWorkload : TestWorkload {
 		TraceEvent(SevInfo, "ClientTransactionProfilingContentsSize").detail("ContentsSize", contentsSize);
 
 		// Check if the data format is as expected
-		co_return self->checkTxInfoEntriesFormat(txInfoEntries);
+		co_return checkTxInfoEntriesFormat(txInfoEntries);
 	}
 
 	Future<bool> check(Database const& cx) override {
 		if (clientId != 0)
 			return true;
-		return _check(cx, this);
+		return _check(cx);
 	}
 
 	void getMetrics(std::vector<PerfMetric>& m) override {}

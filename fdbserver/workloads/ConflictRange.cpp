@@ -67,10 +67,10 @@ struct ConflictRangeWorkload : TestWorkload {
 
 	Future<Void> start(Database const& cx) override {
 		if (clientId == 0)
-			co_await timeout(conflictRangeClient(cx, this), testDuration, Void());
+			co_await timeout(conflictRangeClient(cx), testDuration, Void());
 	}
 
-	Future<Void> conflictRangeClient(Database cx, ConflictRangeWorkload* self) {
+	Future<Void> conflictRangeClient(Database cx) {
 		std::string clientID;
 		std::string myKeyA;
 		std::string myKeyB;
@@ -96,7 +96,7 @@ struct ConflictRangeWorkload : TestWorkload {
 
 		// Set one key after the end of the tested range. If this key is included in the result, then
 		// we may have drifted into the system key-space and cannot evaluate the result.
-		Key sentinelKey = StringRef(format("%010d", self->maxKeySpace));
+		Key sentinelKey = StringRef(format("%010d", maxKeySpace));
 
 		while (true) {
 			randomSets = !randomSets;
@@ -109,21 +109,20 @@ struct ConflictRangeWorkload : TestWorkload {
 					TraceEvent("ConflictRangeReset").log();
 					insertedSet.clear();
 
-					if (self->testReadYourWrites) {
+					if (testReadYourWrites) {
 						clearedSet.clear();
-						int clearedA = deterministicRandom()->randomInt(0, self->maxKeySpace - 1);
-						int clearedB = deterministicRandom()->randomInt(0, self->maxKeySpace - 1);
+						int clearedA = deterministicRandom()->randomInt(0, maxKeySpace - 1);
+						int clearedB = deterministicRandom()->randomInt(0, maxKeySpace - 1);
 						clearedBegin = std::min(clearedA, clearedB);
 						clearedEnd = std::max(clearedA, clearedB) + 1;
 						TraceEvent("ConflictRangeClear").detail("Begin", clearedBegin).detail("End", clearedEnd);
 					}
 
-					tr0.clear(
-					    KeyRangeRef(StringRef(format("%010d", 0)), StringRef(format("%010d", self->maxKeySpace))));
-					for (int i = 0; i < self->maxKeySpace; i++) {
+					tr0.clear(KeyRangeRef(StringRef(format("%010d", 0)), StringRef(format("%010d", maxKeySpace))));
+					for (int i = 0; i < maxKeySpace; i++) {
 						if (deterministicRandom()->random01() > 0.5) {
 							TraceEvent("ConflictRangeInit").detail("Key", i);
-							if (self->testReadYourWrites && i >= clearedBegin && i < clearedEnd)
+							if (testReadYourWrites && i >= clearedBegin && i < clearedEnd)
 								clearedSet.insert(i);
 							else {
 								insertedSet.insert(i);
@@ -156,13 +155,13 @@ struct ConflictRangeWorkload : TestWorkload {
 				// Generate a random getRange operation and execute it, if it produces results, save them, otherwise
 				// retry.
 				while (true) {
-					myKeyA = format("%010d", deterministicRandom()->randomInt(0, self->maxKeySpace));
-					myKeyB = format("%010d", deterministicRandom()->randomInt(0, self->maxKeySpace));
+					myKeyA = format("%010d", deterministicRandom()->randomInt(0, maxKeySpace));
+					myKeyB = format("%010d", deterministicRandom()->randomInt(0, maxKeySpace));
 					onEqualA = deterministicRandom()->randomInt(0, 2) != 0;
 					onEqualB = deterministicRandom()->randomInt(0, 2) != 0;
-					offsetA = deterministicRandom()->randomInt(-1 * self->maxOffset, self->maxOffset);
-					offsetB = deterministicRandom()->randomInt(-1 * self->maxOffset, self->maxOffset);
-					randomLimit = deterministicRandom()->randomInt(1, self->maxKeySpace);
+					offsetA = deterministicRandom()->randomInt(-1 * maxOffset, maxOffset);
+					offsetB = deterministicRandom()->randomInt(-1 * maxOffset, maxOffset);
+					randomLimit = deterministicRandom()->randomInt(1, maxKeySpace);
 					reverse.set(deterministicRandom()->coinflip());
 
 					RangeResult res = co_await tr1.getRange(KeySelectorRef(StringRef(myKeyA), onEqualA, offsetA),
@@ -177,7 +176,7 @@ struct ConflictRangeWorkload : TestWorkload {
 					tr1 = Transaction(cx);
 				}
 
-				if (self->testReadYourWrites) {
+				if (testReadYourWrites) {
 					for (auto iter = clearedSet.begin(); iter != clearedSet.end(); ++iter)
 						tr1.set(StringRef(format("%010d", (*iter))),
 						        deterministicRandom()->randomUniqueID().toString());
@@ -188,7 +187,7 @@ struct ConflictRangeWorkload : TestWorkload {
 				// Create two transactions with the same read version
 				Version readVersion = co_await tr2.getReadVersion();
 
-				if (self->testReadYourWrites) {
+				if (testReadYourWrites) {
 					trRYOW.setVersion(readVersion);
 				} else {
 					tr3.setVersion(readVersion);
@@ -196,12 +195,12 @@ struct ConflictRangeWorkload : TestWorkload {
 
 				// Do random operations in one of the transactions and commit.
 				// Either do all sets in locations without existing data or all clears in locations with data.
-				for (int i = 0; i < deterministicRandom()->randomInt(self->minOperationsPerTransaction,
-				                                                     self->maxOperationsPerTransaction + 1);
+				for (int i = 0;
+				     i < deterministicRandom()->randomInt(minOperationsPerTransaction, maxOperationsPerTransaction + 1);
 				     i++) {
 					if (randomSets) {
 						for (int j = 0; j < 5; j++) {
-							int proposedKey = deterministicRandom()->randomInt(0, self->maxKeySpace);
+							int proposedKey = deterministicRandom()->randomInt(0, maxKeySpace);
 							if (!insertedSet.contains(proposedKey)) {
 								TraceEvent("ConflictRangeSet").detail("Key", proposedKey);
 								insertedSet.insert(proposedKey);
@@ -212,7 +211,7 @@ struct ConflictRangeWorkload : TestWorkload {
 						}
 					} else {
 						for (int j = 0; j < 5; j++) {
-							int proposedKey = deterministicRandom()->randomInt(0, self->maxKeySpace);
+							int proposedKey = deterministicRandom()->randomInt(0, maxKeySpace);
 							if (insertedSet.contains(proposedKey)) {
 								TraceEvent("ConflictRangeClear").detail("Key", proposedKey);
 								insertedSet.erase(proposedKey);
@@ -228,7 +227,7 @@ struct ConflictRangeWorkload : TestWorkload {
 				bool foundConflict = false;
 				try {
 					// Do the generated getRange in the other transaction and commit.
-					if (self->testReadYourWrites) {
+					if (testReadYourWrites) {
 						trRYOW.clear(KeyRangeRef(StringRef(format("%010d", clearedBegin)),
 						                         StringRef(format("%010d", clearedEnd))));
 						RangeResult res = co_await trRYOW.getRange(KeySelectorRef(StringRef(myKeyA), onEqualA, offsetA),
@@ -238,7 +237,7 @@ struct ConflictRangeWorkload : TestWorkload {
 						                                           reverse);
 						co_await trRYOW.commit();
 					} else {
-						tr3.clear(StringRef(format("%010d", self->maxKeySpace + 1)));
+						tr3.clear(StringRef(format("%010d", maxKeySpace + 1)));
 						RangeResult res = co_await tr3.getRange(KeySelectorRef(StringRef(myKeyA), onEqualA, offsetA),
 						                                        KeySelectorRef(StringRef(myKeyB), onEqualB, offsetB),
 						                                        randomLimit,
@@ -255,7 +254,7 @@ struct ConflictRangeWorkload : TestWorkload {
 				if (foundConflict) {
 					// If the commit fails, do the getRange again and check that the results are different from the
 					// first execution.
-					if (self->testReadYourWrites) {
+					if (testReadYourWrites) {
 						tr1.clear(KeyRangeRef(StringRef(format("%010d", clearedBegin)),
 						                      StringRef(format("%010d", clearedEnd))));
 						co_await tr1.commit();
@@ -267,7 +266,7 @@ struct ConflictRangeWorkload : TestWorkload {
 					                                        randomLimit,
 					                                        Snapshot::False,
 					                                        reverse);
-					++self->withConflicts;
+					++withConflicts;
 
 					if (res.size() == originalResults.size()) {
 						for (int i = 0; i < res.size(); i++)
@@ -336,8 +335,7 @@ struct ConflictRangeWorkload : TestWorkload {
 
 						tr4 = Transaction(cx);
 						RangeResult res = co_await tr4.getRange(
-						    KeyRangeRef(StringRef(format("%010d", 0)), StringRef(format("%010d", self->maxKeySpace))),
-						    200);
+						    KeyRangeRef(StringRef(format("%010d", 0)), StringRef(format("%010d", maxKeySpace))), 200);
 						std::string allKeyEntries = "";
 						for (int i = 0; i < res.size(); i++) {
 							allKeyEntries += printable(res[i].key) + " ";
@@ -353,7 +351,7 @@ struct ConflictRangeWorkload : TestWorkload {
 					                                        randomLimit,
 					                                        Snapshot::False,
 					                                        reverse);
-					++self->withoutConflicts;
+					++withoutConflicts;
 
 					if (res.size() == originalResults.size()) {
 						for (int i = 0; i < res.size(); i++) {
@@ -403,7 +401,7 @@ struct ConflictRangeWorkload : TestWorkload {
 				continue;
 			}
 			if (err.code() != error_code_not_committed)
-				++self->retries;
+				++retries;
 
 			co_await tr1.onError(err);
 			co_await tr2.onError(err);
