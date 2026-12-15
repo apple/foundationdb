@@ -1988,6 +1988,7 @@ public:
 		Future<Reference<ArenaPage>> readFuture;
 		Future<Reference<const ArenaPage>> readOnlyFuture;
 		Future<Void> writeFuture;
+		Future<Void> durableFuture = Future<Void>(Void());
 
 		static Future<Reference<const ArenaPage>> makeReadOnlyFutureSlow(Future<Reference<ArenaPage>> future) {
 			Reference<ArenaPage> page = co_await future;
@@ -2035,16 +2036,18 @@ public:
 
 		bool writing() const { return !writeFuture.isReady(); }
 
-		bool evictable() const {
-			// Don't evict if a page is still being read or written
-			return !reading() && !writing();
-		}
+		bool pendingDurable() const { return !durableFuture.isReady(); }
 
-		// Entry is evictable when its write and read futures are ready, even if they are
-		// errors, so any buffers they hold are no longer needed by the underlying file actors
-		Future<Void> onEvictable() const { return ready(readFuture) && ready(writeFuture); }
+		// A written page must stay cached until the write is durable, otherwise a read could go to disk and see the
+		// old or a partially written page
+		bool evictable() const { return !reading() && !writing() && !pendingDurable(); }
 
-		// Read and write futures are safe to cancel so just cancel them and return
+		// Write errors are propagated (callers can ignore them if needed), read errors are not, so failed reads can be
+		// retried once the entry ages out
+		Future<Void> onEvictable() const { return ready(readFuture) && writeFuture && durableFuture; }
+
+		// Read and write futures are safe to cancel so just cancel them and return. durableFuture is owned by the
+		// pager, so it is left alone.
 		Future<Void> cancel() {
 			writeFuture.cancel();
 			readOnlyFuture.cancel();
@@ -2397,6 +2400,7 @@ public:
 						             remaps.size(),
 						             self->remapQueue.numEntries);
 						for (auto& r : remaps) {
+							ASSERT_LE(r.version, self->header.committedVersion);
 							self->remappedPages[r.originalPageID][r.version] = r.newPageID;
 						}
 					} else if (res.index() == 1) {
@@ -2781,6 +2785,8 @@ public:
 			// Wait for the outstanding read to finish, then start the write
 			cacheEntry.writeFuture =
 			    writePhysicalPageAfter(this, success(cacheEntry.readFuture), reason, level, pageIDs, data);
+			// Track the delayed write now, or a commit could write a header before it is issued
+			operations.push_back(cacheEntry.writeFuture);
 		}
 
 		// If the page is being written, wait for this write before issuing the new write to ensure the
@@ -2789,9 +2795,14 @@ public:
 			// This is very unlikely, maybe impossible in the current pager use cases
 			// Wait for the previous write to finish, then start new write
 			cacheEntry.writeFuture = writePhysicalPageAfter(this, cacheEntry.writeFuture, reason, level, pageIDs, data);
+			operations.push_back(cacheEntry.writeFuture);
 		} else {
 			cacheEntry.writeFuture = detach(writePhysicalPage(reason, level, pageIDs, data));
 		}
+
+		// The page may already be readable (e.g. a remap cleanup that isn't committed yet), and until the next sync
+		// this entry is the only copy of the new contents, so pin it until then
+		cacheEntry.durableFuture = nextPageFileSync.getFuture();
 
 		// Always update the page contents immediately regardless of what happened above.
 		cacheEntry.setReadFuture(data);
@@ -3702,7 +3713,7 @@ public:
 		// For a newly created file, we do not want the file to be seen on the filesystem until after the first Sync 2,
 		// so skip Sync 1 for uninitialized files.
 		if (!self->memoryOnly && self->fileInitialized) {
-			co_await self->pageFile->sync();
+			co_await self->syncPageFile();
 			debug_printf("DWALPager(%s) commit version %" PRId64 " sync 1\n",
 			             self->filename.c_str(),
 			             self->header.committedVersion);
@@ -3721,6 +3732,17 @@ public:
 
 		// If there are prioritized evictions queued, flush them to the regular eviction order.
 		self->pageCache.flushPrioritizedEvictions();
+	}
+
+	// Also unpins the cache entries written before the sync (see updatePage). Memory-only mode has nothing to sync but
+	// still unpins.
+	Future<Void> syncPageFile() {
+		if (!memoryOnly) {
+			co_await pageFile->sync();
+		}
+		Promise<Void> synced;
+		synced.swap(nextPageFileSync);
+		synced.send(Void());
 	}
 
 	Future<Void> commit(Version v, Value commitRecord) override {
@@ -3744,7 +3766,9 @@ public:
 
 		// The next section explicitly cancels all pending operations held in the pager
 		debug_printf("DWALPager(%s) shutdown kill ioLock\n", self->filename.c_str());
-		self->ioLock->halt();
+		// kill() rather than halt() so operations still queued for the lock fail instead of waiting forever, since
+		// shutdown waits for every operation below
+		self->ioLock->kill();
 
 		debug_printf("DWALPager(%s) shutdown cancel recovery\n", self->filename.c_str());
 		self->recoverFuture.cancel();
@@ -3761,10 +3785,11 @@ public:
 		self->fileExtension.cancel();
 		self->fileExtension = Future<Void>();
 
-		debug_printf("DWALPager(%s) shutdown cancel operations\n", self->filename.c_str());
-		for (auto& f : self->operations) {
-			f.cancel();
-		}
+		// Page writes are uncancellable, so cancelling them doesn't stop their I/O. If the file is reopened in this
+		// process, a write still in flight could land after the new instance's recovery writes and corrupt the file, so
+		// wait for every operation to finish (errors are fine) instead.
+		debug_printf("DWALPager(%s) shutdown wait for operations\n", self->filename.c_str());
+		co_await waitForAllReady(self->operations);
 		self->operations.clear();
 
 		debug_printf("DWALPager(%s) shutdown cancel queues\n", self->filename.c_str());
@@ -3979,8 +4004,8 @@ private:
 
 		if (updatePrimary) {
 			co_await self->writeHeaderPage(primaryHeaderPageID, self->headerPage);
+			co_await self->syncPageFile();
 			if (!self->memoryOnly) {
-				co_await self->pageFile->sync();
 				debug_printf("DWALPager(%s) commit version %" PRId64 " sync 2\n",
 				             self->filename.c_str(),
 				             self->header.committedVersion);
@@ -3997,8 +4022,8 @@ private:
 		if (updateBackup) {
 			// Cloned because writing a page stamps its page ID into it
 			co_await self->writeHeaderPage(backupHeaderPageID, self->headerPage->clone());
+			co_await self->syncPageFile();
 			if (!self->memoryOnly) {
-				co_await self->pageFile->sync();
 				debug_printf("DWALPager(%s) commit version %" PRId64 " sync 3\n",
 				             self->filename.c_str(),
 				             self->header.committedVersion);
@@ -4092,6 +4117,7 @@ private:
 	bool remapCleanupStop;
 
 	Reference<IAsyncFile> pageFile;
+	Promise<Void> nextPageFileSync;
 
 	LogicalPageQueueT freeList;
 
