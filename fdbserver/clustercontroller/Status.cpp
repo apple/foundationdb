@@ -2962,6 +2962,18 @@ static JsonBuilderObject bulkLoadProgressStatus(const BulkLoadProgress& p) {
 	}
 	o["tasks_stalled"] = (int)p.stalledTasks.size();
 	o["longest_stalled_seconds"] = longestStalled;
+	if (!p.errorTaskDetails.empty()) {
+		JsonBuilderArray errorTasks;
+		for (const auto& t : p.errorTaskDetails) {
+			JsonBuilderObject e;
+			e["task_id"] = t.taskId.toString();
+			e["range_begin"] = printable(t.range.begin);
+			e["range_end"] = printable(t.range.end);
+			e["restart_count"] = t.restartCount;
+			errorTasks.push_back(e);
+		}
+		o["error_tasks"] = errorTasks;
+	}
 	return o;
 }
 

@@ -344,6 +344,15 @@ struct BulkDumpProgress {
 	}
 };
 
+// A task in the Error phase. The cause is not persisted with the task; search the trace log for its task id.
+struct BulkLoadErrorTask {
+	UID taskId;
+	KeyRange range;
+	int restartCount = 0;
+};
+
+constexpr int BULK_PROGRESS_MAX_ERROR_TASKS = 10;
+
 // Aggregated progress for a BulkLoad job
 struct BulkLoadProgress {
 	UID jobId;
@@ -359,6 +368,7 @@ struct BulkLoadProgress {
 	double elapsedSeconds;
 	double startTime;
 	std::vector<BulkLoadStalledTask> stalledTasks;
+	std::vector<BulkLoadErrorTask> errorTaskDetails; // at most BULK_PROGRESS_MAX_ERROR_TASKS
 
 	BulkLoadProgress()
 	  : totalTasks(0), submittedTasks(0), triggeredTasks(0), runningTasks(0), completeTasks(0), errorTasks(0),

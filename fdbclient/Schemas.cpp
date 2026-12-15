@@ -1047,6 +1047,14 @@ const KeyRef JSONSchemas::statusSchema = R"statusSchema(
             "tasks_error" : 0,
             "tasks_stalled" : 0,
             "longest_stalled_seconds" : 0.0,
+            "error_tasks" : [
+               {
+                  "task_id" : "00000000000000000000000000000000",
+                  "range_begin" : "",
+                  "range_end" : "",
+                  "restart_count" : 0
+               }
+            ],
             "bytes_completed" : 0,
             "bytes_total" : 0,
             "percent_complete" : 0.0,

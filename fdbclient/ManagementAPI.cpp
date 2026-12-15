@@ -3618,7 +3618,8 @@ Future<Optional<BulkLoadProgress>> getBulkLoadProgress(Database cx) {
 		try {
 			tr.setOption(FDBTransactionOptions::READ_SYSTEM_KEYS);
 			tr.setOption(FDBTransactionOptions::LOCK_AWARE);
-			Optional<BulkLoadJobState> runningJob = co_await getRunningBulkLoadJob(cx);
+			// A restore holds the database locked, which is when progress is wanted most.
+			Optional<BulkLoadJobState> runningJob = co_await getRunningBulkLoadJob(cx, /*lockAware=*/true);
 			if (!runningJob.present()) {
 				co_return Optional<BulkLoadProgress>();
 			}
@@ -3694,6 +3695,13 @@ Future<Optional<BulkLoadProgress>> getBulkLoadProgress(Database cx) {
 				break;
 			case BulkLoadPhase::Error:
 				progress.errorTasks++;
+				if (static_cast<int>(progress.errorTaskDetails.size()) < BULK_PROGRESS_MAX_ERROR_TASKS) {
+					BulkLoadErrorTask errorTask;
+					errorTask.taskId = taskState.getTaskId();
+					errorTask.range = taskState.getRange();
+					errorTask.restartCount = taskState.restartCount;
+					progress.errorTaskDetails.push_back(errorTask);
+				}
 				break;
 			default:
 				break;

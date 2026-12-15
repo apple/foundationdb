@@ -263,6 +263,8 @@ function test_bulkload_restore_abort {
       return 1
     fi
     sleep "${delay}"
+    local inflight_status
+    inflight_status=$("${fdbcli}" -C "${cluster_file}" --exec "bulkload status" 2>&1) || true
     if ! "${local_build_dir}"/bin/fdbrestore abort -t "${abort_tag}" --dest-cluster-file "${cluster_file}" \
       --log --logdir="${local_scratch_dir}"; then
       err "fdbrestore abort failed"
@@ -279,6 +281,12 @@ function test_bulkload_restore_abort {
 
     if output_contains "${locks}" "Total 0 locked ranges" && output_contains "${status}" "No bulk loading job is running"; then
       if (( cancelled_after > cancelled_before )); then
+        # The restore holds the database locked; status has to work then.
+        if ! output_contains "${inflight_status}" "is in progress"; then
+          err "bulkload status did not report the running restore job"
+          log "bulkload status: ${inflight_status}"
+          return 1
+        fi
         if [[ "${mode_after}" != "${mode_before}" ]]; then
           err "Abort left the bulkload mode as '${mode_after}', it was '${mode_before}' before the restore"
           return 1
