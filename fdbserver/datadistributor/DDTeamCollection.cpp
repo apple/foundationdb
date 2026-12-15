@@ -159,43 +159,6 @@ class DDTeamCollectionImpl {
 	}
 
 public:
-	static Future<Void> logOnCompletion(DDTeamCollection* self, Future<Void> signal) {
-		co_await signal;
-		co_await delay(SERVER_KNOBS->LOG_ON_COMPLETION_DELAY, TaskPriority::DataDistribution);
-
-		if (!self->primary || self->configuration.usableRegions == 1) {
-			TraceEvent("DDTrackerStarting", self->distributorId)
-			    .detail("State", "Active")
-			    .trackLatest(self->ddTrackerStartingEventHolder->trackingKey);
-		}
-	}
-
-	static Future<Void> interruptableBuildTeams(DDTeamCollection* self) {
-		if (!self->addSubsetComplete.isSet()) {
-			co_await addSubsetOfEmergencyTeams(self);
-			self->addSubsetComplete.send(Void());
-		}
-
-		while (true) {
-			auto res = co_await race(self->buildTeams(), self->restartTeamBuilder.onTrigger());
-			if (res.index() == 0) {
-				co_return;
-			}
-		}
-	}
-
-	static Future<Void> checkBuildTeams(DDTeamCollection* self) {
-		co_await self->checkTeamDelay;
-		while (!self->teamBuilder.isReady())
-			co_await self->teamBuilder;
-
-		if (self->doBuildTeams && self->readyToStart.isReady()) {
-			self->doBuildTeams = false;
-			self->teamBuilder = self->interruptableBuildTeams();
-			co_await self->teamBuilder;
-		}
-	}
-
 	// Find the team with the exact storage servers as req.src.
 	static void getTeamByServers(DDTeamCollection* self, GetTeamRequest req) {
 		getTeamByServersConsistencyCheckInSim(self);
@@ -746,72 +709,6 @@ public:
 		}
 	}
 
-	// FIXME: describe purpose
-	static Future<Void> addSubsetOfEmergencyTeams(DDTeamCollection* self) {
-		int idx = 0;
-		std::vector<Reference<TCServerInfo>> servers;
-		std::vector<UID> serverIds;
-		Reference<LocalitySet> tempSet = makeReference<LocalityMap<UID>>();
-		LocalityMap<UID>* tempMap = nullptr;
-		std::vector<Reference<TCTeamInfo>> largeOrBadTeams = self->badTeams;
-		largeOrBadTeams.insert(largeOrBadTeams.end(), self->largeTeams.begin(), self->largeTeams.end());
-		tempMap = static_cast<LocalityMap<UID>*>(tempSet.getPtr());
-
-		for (; idx < largeOrBadTeams.size(); idx++) {
-			servers.clear();
-			serverIds.clear();
-			for (const auto& server : largeOrBadTeams[idx]->getServers()) {
-				if (server->isInDesiredDC() && !self->server_status.get(server->getId()).isUnhealthy()) {
-					servers.push_back(server);
-					serverIds.push_back(server->getId());
-				}
-			}
-
-			// For the bad team that is too big (too many servers), we will try to find a subset of servers in the
-			// team to construct a new healthy team, so that moving data to the new healthy team will not cause too
-			// much data movement overhead
-			if (servers.size() >= self->configuration.storageTeamSize) {
-				if (!self->findTeamFromServers(serverIds, /*wantHealthy=*/false).present()) {
-					if (self->satisfiesPolicy(servers)) {
-						if (servers.size() == self->configuration.storageTeamSize ||
-						    self->satisfiesPolicy(servers, self->configuration.storageTeamSize)) {
-							servers.resize(self->configuration.storageTeamSize);
-							self->addTeam(servers, IsInitialTeam::True);
-						} else {
-							tempSet->clear();
-							for (const auto& it : servers) {
-								tempMap->add(it->getLastKnownInterface().locality, &it->getId());
-							}
-
-							std::vector<LocalityEntry> resultEntries, forcedEntries;
-							bool result = tempSet->selectReplicas(
-							    self->configuration.storagePolicy, forcedEntries, resultEntries);
-							ASSERT(result && resultEntries.size() == self->configuration.storageTeamSize);
-
-							serverIds.clear();
-							for (auto& it : resultEntries) {
-								serverIds.push_back(*tempMap->getObject(it));
-							}
-							std::sort(serverIds.begin(), serverIds.end());
-							self->addTeam(serverIds, IsInitialTeam::True);
-						}
-					} else {
-						serverIds.clear();
-						for (const auto& it : servers) {
-							serverIds.push_back(it->getId());
-						}
-						TraceEvent(SevWarnAlways, "CannotAddSubset", self->distributorId)
-						    .detail("Servers", describe(serverIds));
-					}
-				}
-			}
-			co_await yield();
-		}
-
-		// Trace and record the current number of teams for correctness test
-		self->traceTeamCollectionInfo();
-	}
-
 	static Future<Void> init(DDTeamCollection* self,
 	                         Reference<InitialDataDistribution> initTeams,
 	                         const DDEnabledState* ddEnabledState) {
@@ -843,155 +740,6 @@ public:
 			self->addTeam(*teamIter, IsInitialTeam::True);
 			co_await yield();
 		}
-	}
-
-	static Future<Void> buildTeams(DDTeamCollection* self) {
-		int desiredTeams{ 0 };
-		int serverCount = 0;
-		std::set<Optional<Standalone<StringRef>>> machines;
-
-		// wait to see whether restartTeamBuilder is triggered
-		co_await delay(0, g_network->getCurrentTask());
-		// make team builder don't build team during the interval between excluding the wiggled process and recruited a
-		// new SS to avoid redundant teams
-		while (self->pauseWiggle && !self->pauseWiggle->get() && self->waitUntilRecruited.get()) {
-			auto const recruitedOrPauseChanged =
-			    co_await timeout(self->waitUntilRecruited.onChange() || self->pauseWiggle->onChange(),
-			                     SERVER_KNOBS->PERPETUAL_WIGGLE_DELAY,
-			                     g_network->getCurrentTask());
-			if (!recruitedOrPauseChanged.present()) {
-				break;
-			}
-		}
-
-		for (const auto& [serverID, server] : self->server_info) {
-			if (!self->server_status.get(serverID).isUnhealthy()) {
-				++serverCount;
-				LocalityData const& serverLocation = server->getLastKnownInterface().locality;
-				machines.insert(serverLocation.zoneId());
-			}
-		}
-
-		int uniqueMachines = machines.size();
-		TraceEvent("BuildTeams", self->distributorId)
-		    .detail("ServerCount", self->server_info.size())
-		    .detail("UniqueMachines", uniqueMachines)
-		    .detail("Primary", self->primary)
-		    .detail("StorageTeamSize", self->configuration.storageTeamSize);
-
-		if (uniqueMachines >= self->configuration.storageTeamSize) {
-			desiredTeams = SERVER_KNOBS->DESIRED_TEAMS_PER_SERVER * serverCount;
-			int maxTeams = SERVER_KNOBS->MAX_TEAMS_PER_SERVER * serverCount;
-
-			// Exclude teams who have members in the wrong configuration, since we don't want these teams
-			int teamCount = 0;
-			int totalTeamCount = 0;
-			int wigglingTeams = 0;
-			for (int i = 0; i < self->teams.size(); ++i) {
-				if (!self->teams[i]->isWrongConfiguration()) {
-					if (self->teams[i]->isHealthy()) {
-						teamCount++;
-					}
-					totalTeamCount++;
-				}
-				if (self->teams[i]->getPriority() == SERVER_KNOBS->PRIORITY_PERPETUAL_STORAGE_WIGGLE) {
-					wigglingTeams++;
-				}
-			}
-
-			// teamsToBuild is calculated such that we will not build too many teams in the situation
-			// when all (or most of) teams become unhealthy temporarily and then healthy again
-			int teamsToBuild = std::max(0, std::min(desiredTeams - teamCount, maxTeams - totalTeamCount));
-
-			if (teamCount == 0 && teamsToBuild == 0 && SERVER_KNOBS->DD_BUILD_EXTRA_TEAMS_OVERRIDE > 0) {
-				// Use DD_BUILD_EXTRA_TEAMS_OVERRIDE > 0 as the feature flag: Set to 0 to disable it
-				TraceEvent(SevWarnAlways, "BuildServerTeamsHaveTooManyUnhealthyTeams")
-				    .detail("Hint", "Build teams may stuck and prevent DD from relocating data")
-				    .detail("BuildExtraServerTeamsOverride", SERVER_KNOBS->DD_BUILD_EXTRA_TEAMS_OVERRIDE);
-				teamsToBuild = SERVER_KNOBS->DD_BUILD_EXTRA_TEAMS_OVERRIDE;
-			}
-
-			TraceEvent("BuildTeamsBegin", self->distributorId)
-			    .detail("Primary", self->isPrimary())
-			    .detail("TeamsToBuild", teamsToBuild)
-			    .detail("DesiredTeams", desiredTeams)
-			    .detail("MaxTeams", maxTeams)
-			    .detail("BadServerTeams", self->badTeams.size())
-			    .detail("PerpetualWigglingTeams", wigglingTeams)
-			    .detail("UniqueMachines", uniqueMachines)
-			    .detail("TeamSize", self->configuration.storageTeamSize)
-			    .detail("Servers", self->server_info.size())
-			    .detail("HealthyServers", serverCount)
-			    .detail("CurrentTrackedServerTeams", self->teams.size())
-			    .detail("HealthyTeamCount", teamCount)
-			    .detail("TotalTeamCount", totalTeamCount)
-			    .detail("MachineTeamCount", self->machineTeams.size())
-			    .detail("MachineCount", self->machine_info.size())
-			    .detail("DesiredTeamsPerServer", SERVER_KNOBS->DESIRED_TEAMS_PER_SERVER);
-
-			self->lastBuildTeamsFailed = false;
-			if (teamsToBuild > 0 || self->notEnoughTeamsForAServer()) {
-				// addTeamsBestOf() will not add more teams than needed.
-				// If the team number is more than the desired, the extra teams are added in the code path when
-				// a team is added as an initial team
-				int addedTeams = self->addTeamsBestOf(teamsToBuild, desiredTeams, maxTeams);
-
-				if (addedTeams <= 0 && self->teams.empty()) {
-					TraceEvent(SevWarn, "NoTeamAfterBuildTeam", self->distributorId)
-					    .detail("ServerTeamNum", self->teams.size())
-					    .detail("Debug", "Check information below");
-					// Debug: set true for traceAllInfo() to print out more information
-					self->traceAllInfo();
-				}
-			} else {
-				int totalHealthyMachineCount = self->calculateHealthyMachineCount();
-
-				int desiredMachineTeams = SERVER_KNOBS->DESIRED_TEAMS_PER_SERVER * totalHealthyMachineCount;
-				int maxMachineTeams = SERVER_KNOBS->MAX_TEAMS_PER_SERVER * totalHealthyMachineCount;
-				int healthyMachineTeamCount = self->getHealthyMachineTeamCount();
-
-				auto [minTeamsOnServer, maxTeamsOnServer] = self->calculateMinMaxServerTeamsOnServer();
-				auto [minMachineTeamsOnMachine, maxMachineTeamsOnMachine] =
-				    self->calculateMinMaxMachineTeamsOnMachine();
-
-				TraceEvent("TeamCollectionInfo", self->distributorId)
-				    .detail("Primary", self->primary)
-				    .detail("AddedTeams", 0)
-				    .detail("TeamsToBuild", teamsToBuild)
-				    .detail("CurrentServerTeams", self->teams.size())
-				    .detail("Servers", self->server_info.size())
-				    .detail("HealthyServers", serverCount)
-				    .detail("DesiredTeams", desiredTeams)
-				    .detail("MaxTeams", maxTeams)
-				    .detail("StorageTeamSize", self->configuration.storageTeamSize)
-				    .detail("CurrentMachineTeams", self->machineTeams.size())
-				    .detail("CurrentHealthyMachineTeams", healthyMachineTeamCount)
-				    .detail("DesiredMachineTeams", desiredMachineTeams)
-				    .detail("MaxMachineTeams", maxMachineTeams)
-				    .detail("TotalHealthyMachines", totalHealthyMachineCount)
-				    .detail("MinTeamsOnServer", minTeamsOnServer)
-				    .detail("MaxTeamsOnServer", maxTeamsOnServer)
-				    .detail("MinMachineTeamsOnMachine", maxMachineTeamsOnMachine)
-				    .detail("MaxMachineTeamsOnMachine", minMachineTeamsOnMachine)
-				    .detail("DoBuildTeams", self->doBuildTeams)
-				    .trackLatest(self->teamCollectionInfoEventHolder->trackingKey);
-			}
-		} else {
-			// If there are too few machines to even build teams or there are too few represented datacenters, can't
-			// build any team.
-			self->lastBuildTeamsFailed = true;
-			TraceEvent(SevWarnAlways, "BuildTeamsLastBuildTeamsFailed", self->distributorId)
-			    .detail("Reason", "Do not have enough unique machines")
-			    .detail("Primary", self->primary)
-			    .detail("UniqueMachines", uniqueMachines)
-			    .detail("Replication", self->configuration.storageTeamSize);
-		}
-
-		self->evaluateTeamQuality();
-
-		// Building teams can cause servers to become undesired, which can make teams unhealthy.
-		// Let all of these changes get worked out before responding to the get team request
-		co_await delay(0, TaskPriority::DataDistributionLaunch);
 	}
 
 	// Track a team and issue RelocateShards when the level of degradation changes
@@ -1639,7 +1387,7 @@ public:
 					}
 				}
 
-				failureTracker = storageServerFailureTracker(self, server, &status, addedVersion);
+				failureTracker = self->storageServerFailureTracker(server, &status, addedVersion);
 				// We need to recruit new storage servers if the key value store type has changed
 				if (hasWrongDC || hasInvalidLocality || server->wrongStoreTypeToRemove.get()) {
 					self->restartRecruiting.trigger();
@@ -1781,7 +1529,7 @@ public:
 							// realistically don't expect this code probe to be hit.
 							CODE_PROBE(true, "Server locality change created bad teams", probe::decoration::rare);
 							self->doBuildTeams = true;
-							self->badTeamRemover = removeBadTeams(self);
+							self->badTeamRemover = self->removeBadTeams();
 							self->addActor.send(self->badTeamRemover);
 							// The team number changes, so we need to update the team number info
 							// self->traceTeamCollectionInfo();
@@ -1864,102 +1612,6 @@ public:
 		throw err;
 	}
 
-	static Future<Void> removeWrongStoreType(DDTeamCollection* self) {
-		// Wait for storage servers to initialize its storeType
-		co_await delay(SERVER_KNOBS->DD_REMOVE_STORE_ENGINE_DELAY);
-
-		Future<Void> fisServerRemoved = Never();
-
-		TraceEvent("WrongStoreTypeRemoverStart", self->distributorId).detail("Servers", self->server_info.size());
-		while (true) {
-			// Removing a server here when DD is not healthy may lead to rare failure scenarios, for example,
-			// the server with wrong storeType is shutting down while this actor marks it as to-be-removed.
-			// In addition, removing servers cause extra data movement, which should be done while a cluster is healthy
-			co_await self->waitUntilHealthy();
-
-			bool foundSSToRemove = false;
-
-			for (auto& server : self->server_info) {
-				// If this server isn't the right storage type and its wrong-type trigger has not yet been set
-				// then set it if we're in aggressive mode and log its presence either way.
-				if (!(server.second->isCorrectStoreType(self->configuration.storageServerStoreType) ||
-				      server.second->isCorrectStoreType(self->configuration.perpetualStoreType)) &&
-				    !server.second->wrongStoreTypeToRemove.get()) {
-					// Server may be removed due to failure while the wrongStoreTypeToRemove is sent to the
-					// storageServerTracker. This race may cause the server to be removed before react to
-					// wrongStoreTypeToRemove
-					if (self->configuration.storageMigrationType == StorageMigrationType::AGGRESSIVE) {
-						// if the Storage Migration type is aggressive, let DD remove SS with wrong storage type
-						server.second->wrongStoreTypeToRemove.set(true);
-					}
-					// Otherwise, wait Perpetual Wiggler to wiggle the SS with wrong storage type
-					foundSSToRemove = true;
-					TraceEvent("WrongStoreTypeRemover", self->distributorId)
-					    .detail("Server", server.first)
-					    .detail("StoreType", server.second->getStoreType())
-					    .detail("ConfiguredStoreType", self->configuration.storageServerStoreType)
-					    .detail("RemovingNow",
-					            self->configuration.storageMigrationType == StorageMigrationType::AGGRESSIVE);
-				}
-			}
-
-			// Stop if no incorrect storage types were found, or if we're not in aggressive mode and can't act on any
-			// found. Aggressive mode is checked at this location so that in non-aggressive mode the loop will execute
-			// once and log any incorrect storage types found.
-			if (!foundSSToRemove || self->configuration.storageMigrationType != StorageMigrationType::AGGRESSIVE) {
-				break;
-			}
-		}
-	}
-
-	// NOTE: this actor returns when the cluster is healthy and stable (no server is expected to be removed in a period)
-	// processingWiggle and processingUnhealthy indicate that some servers are going to be removed.
-	static Future<Void> waitUntilHealthy(DDTeamCollection const* self, double extraDelay, WaitWiggle waitWiggle) {
-		int waitCount = 0;
-		while (true) {
-			while (self->zeroHealthyTeams->get() || self->processingUnhealthy->get() ||
-			       (waitWiggle && self->processingWiggle->get())) {
-				// processingUnhealthy: true when there exists data movement
-				// processingWiggle: true when there exists data movement because we want to wiggle a SS
-				TraceEvent("WaitUntilHealthyStalled", self->distributorId)
-				    .detail("Primary", self->primary)
-				    .detail("ZeroHealthy", self->zeroHealthyTeams->get())
-				    .detail("ProcessingUnhealthy", self->processingUnhealthy->get())
-				    .detail("ProcessingPerpetualWiggle", self->processingWiggle->get());
-				co_await race(self->zeroHealthyTeams->onChange(),
-				              self->processingUnhealthy->onChange(),
-				              self->processingWiggle->onChange());
-				waitCount = 0;
-			}
-			co_await delay(SERVER_KNOBS->DD_STALL_CHECK_DELAY,
-			               TaskPriority::Low); // After the team trackers wait on the initial failure reaction delay,
-			                                   // they yield. We want to make sure every tracker has had the opportunity
-			                                   // to send their relocations to the queue.
-			if (!self->zeroHealthyTeams->get() && !self->processingUnhealthy->get() &&
-			    (!waitWiggle || !self->processingWiggle->get())) {
-				if (extraDelay <= 0.01 || waitCount >= 1) {
-					// Return healthy if we do not need extraDelay or when DD are healthy in at least two consecutive
-					// check
-					co_return;
-				} else {
-					co_await delay(extraDelay, TaskPriority::Low);
-					waitCount++;
-				}
-			}
-		}
-	}
-
-	static Future<Void> removeBadTeams(DDTeamCollection* self) {
-		co_await self->initialFailureReactionDelay;
-		co_await self->waitUntilHealthy();
-		co_await self->addSubsetComplete.getFuture();
-		TraceEvent("DDRemovingBadServerTeams", self->distributorId).detail("Primary", self->primary);
-		for (const auto& it : self->badTeams) {
-			it->tracker.cancel();
-		}
-		self->badTeams.clear();
-	}
-
 	static Future<Void> zeroServerLeftLoggerActor(DDTeamCollection* self, Reference<TCTeamInfo> team) {
 		co_await delay(SERVER_KNOBS->DD_TEAM_ZERO_SERVER_LEFT_LOG_DELAY);
 		std::vector<KeyRange> shards = self->shardsAffectedByTeamFailure->getShardsFor(
@@ -1985,392 +1637,6 @@ public:
 		TraceEvent(SevWarnAlways, "DDZeroServerLeftInTeam", self->distributorId)
 		    .detail("Team", team->getDesc())
 		    .detail("TotalBytesLost", bytesLost);
-	}
-
-	static Future<Void> storageServerFailureTracker(DDTeamCollection* self,
-	                                                TCServerInfo* server,
-	                                                ServerStatus* status,
-	                                                Version addedVersion) {
-		StorageServerInterface interf = server->getLastKnownInterface();
-		while (true) {
-			bool inHealthyZone = false; // healthChanged actor will be Never() if this flag is true
-			if (self->healthyZone.get().present()) {
-				if (interf.locality.zoneId() == self->healthyZone.get()) {
-					status->isFailed = false;
-					inHealthyZone = true;
-				} else if (self->healthyZone.get().get() == ignoreSSFailuresZoneString) {
-					// Ignore all SS failures
-					status->isFailed = false;
-					inHealthyZone = true;
-					TraceEvent("SSFailureTracker", self->distributorId)
-					    .suppressFor(1.0)
-					    .detail("IgnoredFailure", "BeforeChooseWhen")
-					    .detail("ServerID", interf.id())
-					    .detail("Status", status->toString());
-				}
-			}
-
-			if (!interf.isTss()) {
-				if (self->server_status.get(interf.id()).initialized) {
-					bool unhealthy = self->server_status.get(interf.id()).isUnhealthy();
-					if (unhealthy && !status->isUnhealthy()) {
-						TraceEvent("StorageServerBecomeHealthy", self->distributorId)
-						    .detail("ServerID", interf.id())
-						    .detail("ServerIpAddress", interf.address());
-						self->unhealthyServers--;
-					}
-					if (!unhealthy && status->isUnhealthy()) {
-						TraceEvent(SevWarn, "StorageServerUnhealthy", self->distributorId)
-						    .detail("ServerID", interf.id())
-						    .detail("ServerIpAddress", interf.address());
-						self->unhealthyServers++;
-					}
-				} else if (status->isUnhealthy()) {
-					TraceEvent(SevWarn, "StorageServerUnhealthy", self->distributorId)
-					    .detail("ServerID", interf.id())
-					    .detail("ServerIpAddress", interf.address());
-					self->unhealthyServers++;
-				}
-			}
-
-			self->server_status.set(interf.id(), *status);
-			if (status->isFailed) {
-				TraceEvent("RestartRecruiting", self->distributorId)
-				    .detail("FailedServerID", interf.id())
-				    .detail("IsTSS", interf.isTss());
-				self->restartRecruiting.trigger();
-			}
-
-			Future<Void> healthChanged = Never();
-			if (status->isFailed) {
-				ASSERT(!inHealthyZone);
-				healthChanged = IFailureMonitor::failureMonitor().onStateEqual(interf.waitFailure.getEndpoint(),
-				                                                               FailureStatus(false));
-			} else if (!inHealthyZone) {
-				healthChanged = waitFailureClientStrict(interf.waitFailure,
-				                                        SERVER_KNOBS->DATA_DISTRIBUTION_FAILURE_REACTION_TIME,
-				                                        TaskPriority::DataDistribution);
-			}
-			// Avoid starting a removal transaction when the earlier health-change branch is ready.
-			auto res = co_await race(healthChanged,
-			                         !healthChanged.isReady() && status->isUnhealthy()
-			                             ? self->waitForAllDataRemoved(interf.id(), addedVersion)
-			                             : Future<Void>(Never()),
-			                         self->healthyZone.onChange());
-			if (res.index() == 0) {
-				status->isFailed = !status->isFailed;
-				if (status->isFailed && self->healthyZone.get().present()) {
-					if (self->healthyZone.get().get() == ignoreSSFailuresZoneString) {
-						// Ignore the failed storage server
-						TraceEvent("SSFailureTracker", self->distributorId)
-						    .detail("IgnoredFailure", "InsideChooseWhen")
-						    .detail("ServerID", interf.id())
-						    .detail("Status", status->toString());
-						status->isFailed = false;
-					} else if (SERVER_KNOBS->DD_REMOVE_MAINTENANCE_ON_FAILURE &&
-					           self->clearHealthyZoneFuture.isReady()) {
-						self->clearHealthyZoneFuture = clearHealthyZone(self->dbContext());
-						// For now we are not logging the duration here, e.g. in cases where another storage
-						// server outside of the maintenance zone failed.
-						TraceEvent("MaintenanceZoneCleared", self->distributorId).log();
-						self->healthyZone.set(Optional<Key>());
-					}
-				}
-				if (!status->isUnhealthy()) {
-					// On server transition from unhealthy -> healthy, trigger buildTeam check,
-					// handles scenario when team building failed due to insufficient healthy servers.
-					// Operation cost is minimal if currentTeamCount == desiredTeamCount/maxTeamCount.
-					self->doBuildTeams = true;
-				}
-
-				TraceEvent(SevDebug, "StatusMapChange", self->distributorId)
-				    .detail("ServerID", interf.id())
-				    .detail("Status", status->toString())
-				    .detail("Available",
-				            IFailureMonitor::failureMonitor().getState(interf.waitFailure.getEndpoint()).isAvailable());
-			} else if (res.index() == 1) {
-				break;
-			}
-		}
-
-		co_return; // Don't ignore failures
-	}
-
-	static Future<Void> machineTeamRemover(DDTeamCollection* self) {
-		int numMachineTeamRemoved = 0;
-		while (true) {
-			// In case the machineTeamRemover cause problems in production, we can disable it
-			if (SERVER_KNOBS->TR_FLAG_DISABLE_MACHINE_TEAM_REMOVER) {
-				co_return;
-			}
-
-			// To avoid removing machine teams too fast, which is unlikely happen though
-			co_await delay(SERVER_KNOBS->TR_REMOVE_MACHINE_TEAM_DELAY, TaskPriority::DataDistribution);
-
-			co_await self->waitUntilHealthy(SERVER_KNOBS->TR_REMOVE_SERVER_TEAM_EXTRA_DELAY);
-
-			// Wait for the badTeamRemover() to avoid the potential race between adding the bad team (add the team
-			// tracker) and remove bad team (cancel the team tracker).
-			co_await self->badTeamRemover;
-
-			if (SERVER_KNOBS->TR_LOW_SPACE_PIVOT_DELAY_SEC > 0 &&
-			    self->teamPivots.pivotAvailableSpaceRatio < SERVER_KNOBS->TARGET_AVAILABLE_SPACE_RATIO) {
-				TraceEvent(SevWarn, "MachineTeamRemoverDelayedForLowSpacePivot", self->distributorId)
-				    .detail("IsPrimary", self->primary)
-				    .detail("CurrentSpacePivot", self->teamPivots.pivotAvailableSpaceRatio)
-				    .detail("TargetSpacePivot", SERVER_KNOBS->TARGET_AVAILABLE_SPACE_RATIO);
-				co_await delay(SERVER_KNOBS->TR_LOW_SPACE_PIVOT_DELAY_SEC);
-				continue;
-			}
-
-			int healthyMachineCount = self->calculateHealthyMachineCount();
-			// Check if all machines are healthy, if not, we wait for 1 second and loop back.
-			// Eventually, all machines will become healthy.
-			if (healthyMachineCount != self->machine_info.size()) {
-				continue;
-			}
-
-			// In most cases, all machine teams should be healthy teams at this point.
-			int desiredMachineTeams = SERVER_KNOBS->DESIRED_TEAMS_PER_SERVER * healthyMachineCount;
-			int totalMTCount = self->machineTeams.size();
-			// Pick the machine team to remove. After release-6.2 version,
-			// we remove the machine team with most machine teams, the same logic as serverTeamRemover
-			std::pair<Reference<TCMachineTeamInfo>, int> foundMTInfo =
-			    SERVER_KNOBS->TR_FLAG_REMOVE_MT_WITH_MOST_TEAMS ? self->getMachineTeamWithMostMachineTeams()
-			                                                    : self->getMachineTeamWithLeastProcessTeams();
-
-			if (totalMTCount > desiredMachineTeams && foundMTInfo.first.isValid()) {
-				Reference<TCMachineTeamInfo> mt = foundMTInfo.first;
-				int minNumProcessTeams = foundMTInfo.second;
-				ASSERT(mt.isValid());
-
-				// Pick one process team, and mark it as a bad team
-				// Remove the machine by removing its process team one by one
-				Reference<TCTeamInfo> team;
-				int teamIndex = 0;
-				for (teamIndex = 0; teamIndex < mt->getServerTeams().size(); ++teamIndex) {
-					team = mt->getServerTeams()[teamIndex];
-					ASSERT(team->machineTeam->getMachineIDs() == mt->getMachineIDs()); // Sanity check
-
-					// Check if a server will have 0 team after the team is removed
-					for (auto& s : team->getServers()) {
-						if (s->getTeams().empty()) {
-							TraceEvent(SevError, "MachineTeamRemoverTooAggressive", self->distributorId)
-							    .detail("Server", s->getId())
-							    .detail("ServerTeam", team->getDesc());
-							self->traceAllInfo(true);
-						}
-					}
-
-					// The team will be marked as a bad team
-					bool foundTeam = self->removeTeam(team);
-					ASSERT(foundTeam);
-					// removeTeam() has side effect of swapping the last element to the current pos
-					// in the serverTeams vector in the machine team.
-					--teamIndex;
-					self->addTeam(team->getServers(), IsInitialTeam::True, IsRedundantTeam::True);
-					CODE_PROBE(true, "Removed machine team");
-				}
-
-				self->doBuildTeams = true;
-
-				if (self->badTeamRemover.isReady()) {
-					self->badTeamRemover = removeBadTeams(self);
-					self->addActor.send(self->badTeamRemover);
-				}
-
-				TraceEvent("MachineTeamRemover", self->distributorId)
-				    .detail("MachineTeamIDToRemove", mt->id().shortString())
-				    .detail("ZoneIDsToRemove", mt->getMachineIDsStr())
-				    .detail("NumProcessTeamsOnTheMachineTeam", minNumProcessTeams)
-				    .detail("CurrentMachineTeams", self->machineTeams.size())
-				    .detail("DesiredMachineTeams", desiredMachineTeams);
-
-				// Remove the machine team
-				bool foundRemovedMachineTeam = self->removeMachineTeam(mt);
-				// When we remove the last server team on a machine team in removeTeam(), we also remove the machine
-				// team This is needed for removeTeam() functoin. So here the removeMachineTeam() should not find the
-				// machine team
-				ASSERT(foundRemovedMachineTeam);
-				numMachineTeamRemoved++;
-			} else {
-				if (numMachineTeamRemoved > 0) {
-					// Only trace the information when we remove a machine team
-					TraceEvent("MachineTeamRemoverDone", self->distributorId)
-					    .detail("HealthyMachines", healthyMachineCount)
-					    // .detail("CurrentHealthyMachineTeams", currentHealthyMTCount)
-					    .detail("CurrentMachineTeams", self->machineTeams.size())
-					    .detail("DesiredMachineTeams", desiredMachineTeams)
-					    .detail("NumMachineTeamsRemoved", numMachineTeamRemoved);
-					self->traceTeamCollectionInfo();
-					numMachineTeamRemoved = 0; // Reset the counter to avoid keep printing the message
-				}
-			}
-		}
-	}
-
-	static Future<Void> serverTeamRemover(DDTeamCollection* self) {
-		int numServerTeamRemoved = 0;
-		while (true) {
-			// In case the serverTeamRemover cause problems in production, we can disable it
-			if (SERVER_KNOBS->TR_FLAG_DISABLE_SERVER_TEAM_REMOVER) {
-				co_return;
-			}
-
-			double removeServerTeamDelay = SERVER_KNOBS->TR_REMOVE_SERVER_TEAM_DELAY;
-			if (g_network->isSimulated()) {
-				// Speed up the team remover in simulation; otherwise,
-				// it may time out because we need to remove hundreds of teams
-				removeServerTeamDelay = removeServerTeamDelay / 100;
-			}
-			// To avoid removing server teams too fast, which is unlikely happen though
-			co_await delay(removeServerTeamDelay, TaskPriority::DataDistribution);
-
-			if (SERVER_KNOBS->PERPETUAL_WIGGLE_DISABLE_REMOVER && self->pauseWiggle) {
-				while (!self->pauseWiggle->get()) {
-					co_await self->pauseWiggle->onChange();
-				}
-			} else {
-				co_await self->waitUntilHealthy(SERVER_KNOBS->TR_REMOVE_SERVER_TEAM_EXTRA_DELAY);
-			}
-			// Wait for the badTeamRemover() to avoid the potential race between
-			// adding the bad team (add the team tracker) and remove bad team (cancel the team tracker).
-			co_await self->badTeamRemover;
-
-			if (SERVER_KNOBS->TR_LOW_SPACE_PIVOT_DELAY_SEC > 0 &&
-			    self->teamPivots.pivotAvailableSpaceRatio < SERVER_KNOBS->TARGET_AVAILABLE_SPACE_RATIO) {
-				TraceEvent(SevWarn, "ServerTeamRemoverDelayedForLowSpacePivot", self->distributorId)
-				    .detail("IsPrimary", self->primary)
-				    .detail("CurrentSpacePivot", self->teamPivots.pivotAvailableSpaceRatio)
-				    .detail("TargetSpacePivot", SERVER_KNOBS->TARGET_AVAILABLE_SPACE_RATIO);
-				co_await delay(SERVER_KNOBS->TR_LOW_SPACE_PIVOT_DELAY_SEC);
-				continue;
-			}
-
-			// From this point, all server teams should be healthy, because we wait above
-			// until processingUnhealthy is done, and all machines are healthy
-			int desiredServerTeams = SERVER_KNOBS->DESIRED_TEAMS_PER_SERVER * self->server_info.size();
-			int totalSTCount = self->teams.size();
-			// Pick the server team whose members are on the most number of server teams, and mark it undesired
-			std::pair<Reference<TCTeamInfo>, int> foundSTInfo = self->getServerTeamWithMostProcessTeams();
-
-			if (totalSTCount > desiredServerTeams * (1 + SERVER_KNOBS->TR_REDUNDANT_TEAM_PERCENTAGE_THRESHOLD) &&
-			    foundSTInfo.first.isValid()) {
-				ASSERT(foundSTInfo.first.isValid());
-				Reference<TCTeamInfo> st = foundSTInfo.first;
-				int maxNumProcessTeams = foundSTInfo.second;
-				ASSERT(st.isValid());
-				// The team will be marked as a bad team
-				bool foundTeam = self->removeTeam(st);
-				ASSERT(foundTeam);
-				self->addTeam(st->getServers(), IsInitialTeam::True, IsRedundantTeam::True);
-				CODE_PROBE(true, "Marked team as a bad team");
-
-				self->doBuildTeams = true;
-
-				if (self->badTeamRemover.isReady()) {
-					self->badTeamRemover = removeBadTeams(self);
-					self->addActor.send(self->badTeamRemover);
-				}
-
-				TraceEvent("ServerTeamRemover", self->distributorId)
-				    .detail("ServerTeamToRemove", st->getServerIDsStr())
-				    .detail("ServerTeamID", st->getTeamID())
-				    .detail("NumProcessTeamsOnTheServerTeam", maxNumProcessTeams)
-				    .detail("CurrentServerTeams", totalSTCount)
-				    .detail("DesiredServerTeams", desiredServerTeams)
-				    .detail("Primary", self->primary);
-
-				numServerTeamRemoved++;
-			} else {
-				if (numServerTeamRemoved > 0) {
-					// Only trace the information when we remove a machine team
-					TraceEvent("ServerTeamRemoverDone", self->distributorId)
-					    .detail("CurrentServerTeams", self->teams.size())
-					    .detail("DesiredServerTeams", desiredServerTeams)
-					    .detail("NumServerTeamRemoved", numServerTeamRemoved)
-					    .detail("Primary", self->primary);
-					self->traceTeamCollectionInfo();
-					numServerTeamRemoved = 0; // Reset the counter to avoid keep printing the message
-				}
-			}
-		}
-	}
-
-	static Future<Void> fixUnderReplicationLoop(DDTeamCollection* self) {
-		while (true) {
-			co_await delay(SERVER_KNOBS->DD_FIX_WRONG_REPLICAS_DELAY);
-			self->cleanupLargeTeams();
-			self->fixUnderReplication();
-		}
-	}
-
-	static Future<Void> trackExcludedServers(DDTeamCollection* self) {
-		ExclusionTracker exclusionTracker(self->dbContext());
-		while (true) {
-			// wait for new set of excluded servers
-			co_await exclusionTracker.changed.onTrigger();
-
-			// Reset and reassign self->excludedServers based on excluded, but we only
-			// want to trigger entries that are different
-			// Do not retrigger and double-overwrite failed or wiggling servers
-			auto old = self->excludedServers.getKeys();
-			for (const auto& o : old) {
-				if (!exclusionTracker.excluded.contains(o) && !exclusionTracker.failed.contains(o) &&
-				    !(self->excludedServers.count(o) &&
-				      self->excludedServers.get(o) == DDTeamCollection::Status::WIGGLING)) {
-					self->excludedServers.set(o, DDTeamCollection::Status::NONE);
-				}
-			}
-			for (const auto& n : exclusionTracker.excluded) {
-				if (!exclusionTracker.failed.contains(n)) {
-					self->excludedServers.set(n, DDTeamCollection::Status::EXCLUDED);
-				}
-			}
-
-			for (const auto& f : exclusionTracker.failed) {
-				self->excludedServers.set(f, DDTeamCollection::Status::FAILED);
-			}
-
-			TraceEvent("DDExcludedServersChanged", self->distributorId)
-			    .detail("AddressesExcluded", exclusionTracker.excluded.size())
-			    .detail("AddressesFailed", exclusionTracker.failed.size())
-			    .detail("Primary", self->isPrimary());
-
-			self->restartRecruiting.trigger();
-		}
-	}
-
-	static Future<Void> updateNextWigglingStorageID(DDTeamCollection* self) {
-		auto* counters = updateNextWigglingStorageIDCounters();
-		StorageWiggleData wiggleState;
-		KeyBackedObjectMap<UID, StorageWiggleValue, decltype(IncludeVersion())> metadataMap =
-		    wiggleState.wigglingStorageServer(PrimaryRegion(self->primary));
-
-		UID nextId = co_await self->getNextWigglingServerID();
-		StorageWiggleValue value(nextId);
-		auto tr = makeReference<ReadYourWritesTransaction>(self->dbContext());
-		while (true) {
-			counters->started->increment(1);
-			// write the next server id
-			Error err;
-			try {
-				tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-				metadataMap.set(tr, nextId, value);
-				co_await tr->commit();
-				counters->committed->increment(1);
-				break;
-			} catch (Error& e) {
-				counters->aborted->increment(1);
-				err = e;
-			}
-			co_await tr->onError(err);
-		}
-
-		self->nextWiggleInfo.send(value);
-		TraceEvent(SevDebug, "PerpetualStorageWiggleNextID", self->distributorId)
-		    .detail("Primary", self->primary)
-		    .detail("WriteID", nextId);
 	}
 
 	static Future<Void> waitPerpetualWiggleDelay(DDTeamCollection* self) {
@@ -2473,7 +1739,7 @@ public:
 				// delay to avoid delete and update ServerList too frequently, which could result busy loop or over
 				// utilize the disk of other active SS
 				co_await perpetualStorageWiggleRest(teamCollection);
-				co_await updateNextWigglingStorageID(teamCollection);
+				co_await teamCollection->updateNextWigglingStorageID();
 			}
 			if (stopSignal->get()) {
 				break;
@@ -2528,7 +1794,7 @@ public:
 		Future<Void> ddQueueCheck = clusterHealthCheckForPerpetualWiggle(self, &extraTeamCount);
 		FutureStream<StorageWiggleValue> nextStream = self->nextWiggleInfo.getFuture();
 
-		co_await readStorageWiggleMap(self);
+		co_await self->readStorageWiggleMap();
 
 		if (!self->wigglingId.present()) {
 			// skip to the next valid ID
@@ -2618,62 +1884,6 @@ public:
 		}
 	}
 
-	// This coroutine sets a watch to monitor the value change of `perpetualStorageWiggleKey` which is controlled by
-	// command `configure perpetual_storage_wiggle=$value` if the value is 1, this actor start 2 actors,
-	// `perpetualStorageWiggleIterator` and `perpetualStorageWiggler`. Otherwise, it sends stop signal to them.
-	static Future<Void> monitorPerpetualStorageWiggle(DDTeamCollection* self) {
-		auto* counters = perpetualStorageWigglerCounters();
-		int speed = 0;
-		PromiseStream<Void> finishStorageWiggleSignal;
-		SignalableActorCollection collection;
-		self->pauseWiggle = makeReference<AsyncVar<bool>>(true);
-		ASSERT(self->storageWiggler->isStopped());
-
-		while (true) {
-			ReadYourWritesTransaction tr(self->dbContext());
-			while (true) {
-				counters->started->increment(1);
-				Error err;
-				try {
-					tr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-					Optional<Standalone<StringRef>> value = co_await tr.get(perpetualStorageWiggleKey);
-
-					if (value.present()) {
-						speed = std::stoi(value.get().toString());
-					}
-					Future<Void> watchFuture = tr.watch(perpetualStorageWiggleKey);
-					co_await tr.commit();
-					counters->committed->increment(1);
-
-					ASSERT(speed == 1 || speed == 0);
-					if (speed == 1 && self->storageWiggler->isStopped()) { // avoid duplicated start
-						self->storageWiggler->setStopSignal(false);
-						co_await self->storageWiggler->restoreStats();
-						collection.add(self->perpetualStorageWiggleIterator(self->storageWiggler->stopWiggleSignal,
-						                                                    finishStorageWiggleSignal.getFuture()));
-						collection.add(self->perpetualStorageWiggler(self->storageWiggler->stopWiggleSignal,
-						                                             finishStorageWiggleSignal));
-						TraceEvent("PerpetualStorageWiggleOpen", self->distributorId).detail("Primary", self->primary);
-					} else if (speed == 0) {
-						if (!self->storageWiggler->isStopped()) {
-							self->storageWiggler->setStopSignal(true);
-							co_await collection.signalAndReset();
-							self->pauseWiggle->set(true);
-						}
-						co_await self->storageWiggler->resetStats();
-						TraceEvent("PerpetualStorageWiggleClose", self->distributorId).detail("Primary", self->primary);
-					}
-					co_await watchFuture;
-					break;
-				} catch (Error& e) {
-					counters->aborted->increment(1);
-					err = e;
-				}
-				co_await tr.onError(err);
-			}
-		}
-	}
-
 	// Persists the version at which the current maintenance mode was started, so that a DD
 	// recruited mid-maintenance (see getOrRecordMaintenanceStart) can recover the true start.
 	static Version recordNewMaintenanceStart(ReadYourWritesTransaction* tr) {
@@ -2702,136 +1912,6 @@ public:
 			return -1.0;
 		}
 		return (tr->getReadVersion().get() - startVersion) / (double)SERVER_KNOBS->VERSIONS_PER_SECOND;
-	}
-
-	static Future<Void> waitHealthyZoneChange(DDTeamCollection* self) {
-		auto* counters = waitHealthyZoneChangeCounters();
-		ReadYourWritesTransaction tr(self->dbContext());
-		// maintenanceStartVersion tracks the version at which the current maintenance/disable-DD
-		// window began, durably persisted via healthyZoneStartVersionKey, so that
-		// MaintenanceZoneEnd*/DataDistributionDisabledForStorageServerFailuresEnd can report an
-		// accurate Duration even if this DD instance was recruited mid-window.
-		Version maintenanceStartVersion = invalidVersion;
-		while (true) {
-			counters->started->increment(1);
-			Error err;
-			bool hasErr = false;
-			try {
-				tr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-				tr.setOption(FDBTransactionOptions::LOCK_AWARE);
-				Optional<Value> val = co_await tr.get(healthyZoneKey);
-				Future<Void> healthyZoneTimeout = Never();
-				if (val.present()) {
-					auto p = decodeHealthyZoneValue(val.get());
-					if (p.first == ignoreSSFailuresZoneString) {
-						// healthyZone is now overloaded for DD disabling purpose, which does not timeout
-						if (self->healthyZone.get() != p.first) {
-							TraceEvent("DataDistributionDisabledForStorageServerFailuresStart", self->distributorId)
-							    .log();
-							maintenanceStartVersion = recordNewMaintenanceStart(&tr);
-						} else if (maintenanceStartVersion == invalidVersion) {
-							maintenanceStartVersion = co_await getOrRecordMaintenanceStart(&tr);
-						}
-						healthyZoneTimeout = Never();
-						self->healthyZone.set(p.first);
-					} else if (p.second > tr.getReadVersion().get()) {
-						double timeoutSeconds =
-						    (p.second - tr.getReadVersion().get()) / (double)SERVER_KNOBS->VERSIONS_PER_SECOND;
-						healthyZoneTimeout = delay(timeoutSeconds, TaskPriority::DataDistribution);
-						if (self->healthyZone.get() != p.first) {
-							TraceEvent("MaintenanceZoneStart", self->distributorId)
-							    .detail("ZoneID", printable(p.first))
-							    .detail("EndVersion", p.second)
-							    .detail("Duration", timeoutSeconds);
-							self->healthyZone.set(p.first);
-							maintenanceStartVersion = recordNewMaintenanceStart(&tr);
-						} else if (maintenanceStartVersion == invalidVersion) {
-							maintenanceStartVersion = co_await getOrRecordMaintenanceStart(&tr);
-						}
-					} else if (self->healthyZone.get().present()) {
-						// maintenance hits timeout
-						TraceEvent("MaintenanceZoneEndTimeout", self->distributorId)
-						    .detail("Duration", maintenanceDurationSeconds(&tr, maintenanceStartVersion));
-						self->healthyZone.set(Optional<Key>());
-						tr.clear(healthyZoneStartVersionKey);
-						maintenanceStartVersion = invalidVersion;
-					}
-				} else if (self->healthyZone.get().present()) {
-					// `healthyZone` has been cleared
-					double duration = maintenanceDurationSeconds(&tr, maintenanceStartVersion);
-					if (self->healthyZone.get().get() == ignoreSSFailuresZoneString) {
-						TraceEvent("DataDistributionDisabledForStorageServerFailuresEnd", self->distributorId)
-						    .detail("Duration", duration);
-					} else {
-						TraceEvent("MaintenanceZoneEndManualClear", self->distributorId).detail("Duration", duration);
-					}
-					self->healthyZone.set(Optional<Key>());
-					tr.clear(healthyZoneStartVersionKey);
-					maintenanceStartVersion = invalidVersion;
-				}
-
-				Future<Void> watchFuture = tr.watch(healthyZoneKey);
-				co_await tr.commit();
-				counters->committed->increment(1);
-				co_await (watchFuture || healthyZoneTimeout);
-				tr.reset();
-			} catch (Error& e) {
-				counters->aborted->increment(1);
-				err = e;
-				hasErr = true;
-			}
-			if (hasErr) {
-				co_await tr.onError(err);
-			}
-		}
-	}
-
-	static Future<Void> monitorStorageServerRecruitment(DDTeamCollection* self) {
-		bool recruiting = false;
-		bool lastIsTss = false;
-		TraceEvent("StorageServerRecruitment", self->distributorId)
-		    .detail("State", "Idle")
-		    .detail("Primary", self->primary)
-		    .trackLatest(self->storageServerRecruitmentEventHolder->trackingKey);
-		while (true) {
-			if (!recruiting) {
-				while (self->recruitingStream.get() == 0) {
-					co_await self->recruitingStream.onChange();
-				}
-				TraceEvent("StorageServerRecruitment", self->distributorId)
-				    .detail("State", "Recruiting")
-				    .detail("IsTSS", self->isTssRecruiting ? "True" : "False")
-				    .detail("Primary", self->primary)
-				    .trackLatest(self->storageServerRecruitmentEventHolder->trackingKey);
-				recruiting = true;
-				lastIsTss = self->isTssRecruiting;
-			} else {
-				while (true) {
-					auto res =
-					    co_await race(self->recruitingStream.onChange(),
-					                  self->recruitingStream.get() == 0
-					                      ? delay(SERVER_KNOBS->RECRUITMENT_IDLE_DELAY, TaskPriority::DataDistribution)
-					                      : Future<Void>(Never()));
-					if (res.index() == 0) {
-						if (lastIsTss != self->isTssRecruiting) {
-							TraceEvent("StorageServerRecruitment", self->distributorId)
-							    .detail("State", "Recruiting")
-							    .detail("Primary", self->primary)
-							    .detail("IsTSS", self->isTssRecruiting ? "True" : "False")
-							    .trackLatest(self->storageServerRecruitmentEventHolder->trackingKey);
-							lastIsTss = self->isTssRecruiting;
-						}
-					} else {
-						break;
-					}
-				}
-				TraceEvent("StorageServerRecruitment", self->distributorId)
-				    .detail("State", "Idle")
-				    .detail("Primary", self->primary)
-				    .trackLatest(self->storageServerRecruitmentEventHolder->trackingKey);
-				recruiting = false;
-			}
-		}
 	}
 
 	static Future<Void> initializeStorage(DDTeamCollection* self,
@@ -3318,66 +2398,6 @@ public:
 		}
 	}
 
-	static Future<Void> updateReplicasKey(DDTeamCollection* self, Optional<Key> dcId) {
-		std::vector<Future<Void>> serverUpdates;
-		serverUpdates.reserve(self->server_info.size());
-
-		for (auto& it : self->server_info) {
-			serverUpdates.push_back(it.second->updated.getFuture());
-		}
-
-		co_await (self->initialFailureReactionDelay && waitForAll(serverUpdates));
-		co_await self->waitUntilHealthy();
-		TraceEvent("DDUpdatingReplicas", self->distributorId)
-		    .detail("Primary", self->primary)
-		    .detail("DcId", dcId)
-		    .detail("Replicas", self->configuration.storageTeamSize);
-
-		int oldReplicas = co_await self->db->tryUpdateReplicasKeyForDc(dcId, self->configuration.storageTeamSize);
-		if (oldReplicas == self->configuration.storageTeamSize) {
-			TraceEvent("DDUpdatedAlready", self->distributorId)
-			    .detail("Primary", self->primary)
-			    .detail("DcId", dcId)
-			    .detail("Replicas", self->configuration.storageTeamSize);
-		} else {
-			TraceEvent("DDUpdatedReplicas", self->distributorId)
-			    .detail("Primary", self->primary)
-			    .detail("DcId", dcId)
-			    .detail("Replicas", self->configuration.storageTeamSize)
-			    .detail("OldReplicas", oldReplicas);
-		}
-	}
-
-	static Future<Void> serverGetTeamRequests(DDTeamCollection* self, TeamCollectionInterface tci) {
-		while (true) {
-			GetTeamRequest req = co_await tci.getTeam.getFuture();
-			if (req.findTeamByServers) {
-				getTeamByServers(self, req);
-			} else if (req.findTeamForBulkLoad) {
-				self->addActor.send(getTeamForBulkLoad(self, req));
-			} else {
-				self->addActor.send(self->getTeam(req));
-			}
-		}
-	}
-
-	static Future<Void> monitorHealthyTeams(DDTeamCollection* self) {
-		TraceEvent("DDMonitorHealthyTeamsStart").detail("ZeroHealthyTeams", self->zeroHealthyTeams->get());
-		while (true) {
-			if (self->zeroHealthyTeams->get()) {
-				auto const zeroHealthyTeamsChanged = co_await timeout(self->zeroHealthyTeams->onChange(),
-				                                                      SERVER_KNOBS->DD_ZERO_HEALTHY_TEAM_DELAY,
-				                                                      TaskPriority::DataDistribution);
-				if (!zeroHealthyTeamsChanged.present()) {
-					self->doBuildTeams = true;
-					co_await self->checkBuildTeams();
-				}
-			} else {
-				co_await self->zeroHealthyTeams->onChange();
-			}
-		}
-	}
-
 	static Future<Void> waitServerListChange(DDTeamCollection* self,
 	                                         FutureStream<Void> serverRemoved,
 	                                         const DDEnabledState* ddEnabledState) {
@@ -3462,133 +2482,6 @@ public:
 			}
 			co_return id.get();
 		}
-	}
-
-	// read the current map of `perpetualStorageWiggleIDPrefix`, then restore wigglingId.
-	static Future<Void> readStorageWiggleMap(DDTeamCollection* self) {
-		StorageWiggleData wiggleState;
-		KeyBackedObjectMap<UID, StorageWiggleValue, decltype(IncludeVersion())> metadataMap =
-		    wiggleState.wigglingStorageServer(PrimaryRegion(self->primary));
-		std::vector<std::pair<UID, StorageWiggleValue>> res =
-		    co_await readStorageWiggleValues(self->dbContext(), self->primary, false);
-
-		if (!res.empty()) {
-			// SOMEDAY: support wiggle multiple SS at once
-			ASSERT(!self->wigglingId.present()); // only single process wiggle is allowed
-
-			std::vector<std::pair<Optional<Value>, Optional<Value>>> localityKeyValues;
-			if (self->configuration.perpetualStorageWiggleLocality != "0") {
-				localityKeyValues =
-				    ParsePerpetualStorageWiggleLocality(self->configuration.perpetualStorageWiggleLocality);
-			}
-
-			// if perpetual_storage_wiggle_locality has value and not 0(disabled).
-			if (!localityKeyValues.empty()) {
-				if (self->server_info.contains(res.begin()->first)) {
-					auto server = self->server_info.at(res.begin()->first);
-					for (const auto& [localityKey, localityValue] : localityKeyValues) {
-						// Update the wigglingId only if it matches the locality.
-						if (server->getLastKnownInterface().locality.get(localityKey.get()) == localityValue) {
-							self->wigglingId = res.begin()->first;
-							break;
-						}
-					}
-
-					if (!self->wigglingId.present()) {
-						co_await self->eraseStorageWiggleMap(&metadataMap, res.begin()->first);
-					}
-				}
-			} else {
-				self->wigglingId = res.begin()->first;
-			}
-		}
-	}
-
-	static Future<Void> updateStorageMetadata(DDTeamCollection* self, TCServerInfo* server) {
-		{
-			TxnCounters* counters = updateStorageMetadataCounters();
-			KeyBackedObjectMap<UID, StorageMetadataType, decltype(IncludeVersion())> metadataMap(
-			    serverMetadataKeys.begin, IncludeVersion());
-			auto tr = makeReference<ReadYourWritesTransaction>(self->dbContext());
-
-			bool isTss = server->getLastKnownInterface().isTss();
-			// Update server's storeType, especially when it was created
-			co_await server->updateStoreType();
-			if (server->getStoreType() == KeyValueStoreType::SSD_SHARDED_ROCKSDB &&
-			    !self->configuration.shardMetadataFormatIsEncoded().orDefault(
-			        SERVER_KNOBS->SHARD_ENCODE_LOCATION_METADATA)) {
-				TraceEvent(SevError, "PhysicalShardNotEnabledForShardedRocks", self->getDistributorId())
-				    .detail("StorageServer", server->getId());
-				throw internal_error();
-			}
-			StorageMetadataType data(
-			    StorageMetadataType::currentTime(),
-			    server->getStoreType(),
-			    !(server->isCorrectStoreType(isTss ? self->configuration.testingStorageServerStoreType
-			                                       : (self->configuration.perpetualStoreType.isValid()
-			                                              ? self->configuration.perpetualStoreType
-			                                              : self->configuration.storageServerStoreType))));
-
-			bool metadataUpdated{ false };
-			// read storage metadata
-			while (true) {
-				counters->started->increment(1);
-				Error err;
-				try {
-					tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-					Optional<Value> serverInterfaceValue = co_await tr->get(serverListKeyFor(server->getId()));
-					// The storage server is removed
-					if (!serverInterfaceValue.present()) {
-						TraceEvent("UpdateStorageMetadataNoOp", self->getDistributorId())
-						    .detail("Server", server->getId())
-						    .detail("IsTss", isTss)
-						    .detail("Reason", "Absent server list item");
-						break;
-					}
-					Optional<StorageMetadataType> metadata = co_await metadataMap.get(tr, server->getId());
-					// NOTE: in upgrade testing, there may not be any metadata
-					// TODO: change to ASSERT(metadata.present()) in a release version only supports upgrade from 71.3
-					if (metadata.present()) {
-						data.createdTime = metadata.get().createdTime;
-					}
-					metadataMap.set(tr, server->getId(), data);
-					tr->set(serverMetadataChangeKey, deterministicRandom()->randomUniqueID().toString());
-					co_await tr->commit();
-					counters->committed->increment(1);
-					metadataUpdated = true;
-					break;
-				} catch (Error& e) {
-					counters->aborted->increment(1);
-					err = e;
-				}
-				co_await tr->onError(err);
-			}
-			if (metadataUpdated) {
-				// printf("------ updated metadata %s\n", server->getId().toString().c_str());
-				TraceEvent("UpdateStorageMetadata", self->getDistributorId())
-				    .detail("Server", server->getId())
-				    .detail("IsTss", isTss);
-
-				// wrong store type handler
-				if (!isTss) {
-					if (!(server->isCorrectStoreType(self->configuration.storageServerStoreType) ||
-					      server->isCorrectStoreType(self->configuration.perpetualStoreType)) &&
-					    self->wrongStoreTypeRemover.isReady()) {
-						self->wrongStoreTypeRemover = removeWrongStoreType(self);
-						self->addActor.send(self->wrongStoreTypeRemover);
-					}
-					// add server to wiggler
-					if (self->storageWiggler->contains(server->getId())) {
-						self->storageWiggler->updateMetadata(server->getId(), data);
-					} else {
-						self->storageWiggler->addServer(server->getId(), data);
-					}
-				}
-			}
-		}
-
-		// Release the metadata transaction before keeping the tracker pending.
-		co_await Future<Void>(Never());
 	}
 
 	static Future<Void> run(Reference<DDTeamCollection> teamCollection,
@@ -4319,23 +3212,109 @@ Optional<Reference<IDataDistributionTeam>> DDTeamCollection::findTeamFromServers
 }
 
 Future<Void> DDTeamCollection::logOnCompletion(Future<Void> signal) {
-	return DDTeamCollectionImpl::logOnCompletion(this, signal);
+	co_await signal;
+	co_await delay(SERVER_KNOBS->LOG_ON_COMPLETION_DELAY, TaskPriority::DataDistribution);
+
+	if (!primary || configuration.usableRegions == 1) {
+		TraceEvent("DDTrackerStarting", distributorId)
+		    .detail("State", "Active")
+		    .trackLatest(ddTrackerStartingEventHolder->trackingKey);
+	}
 }
 
 Future<Void> DDTeamCollection::interruptableBuildTeams() {
-	return DDTeamCollectionImpl::interruptableBuildTeams(this);
+	if (!addSubsetComplete.isSet()) {
+		co_await addSubsetOfEmergencyTeams();
+		addSubsetComplete.send(Void());
+	}
+
+	while (true) {
+		auto res = co_await race(buildTeams(), restartTeamBuilder.onTrigger());
+		if (res.index() == 0) {
+			co_return;
+		}
+	}
 }
 
 Future<Void> DDTeamCollection::checkBuildTeams() {
-	return DDTeamCollectionImpl::checkBuildTeams(this);
+	co_await checkTeamDelay;
+	while (!teamBuilder.isReady())
+		co_await teamBuilder;
+
+	if (doBuildTeams && readyToStart.isReady()) {
+		doBuildTeams = false;
+		teamBuilder = interruptableBuildTeams();
+		co_await teamBuilder;
+	}
 }
 
 Future<Void> DDTeamCollection::getTeam(GetTeamRequest req) {
 	return DDTeamCollectionImpl::getTeam(this, req);
 }
 
+// FIXME: describe purpose
 Future<Void> DDTeamCollection::addSubsetOfEmergencyTeams() {
-	return DDTeamCollectionImpl::addSubsetOfEmergencyTeams(this);
+	int idx = 0;
+	std::vector<Reference<TCServerInfo>> servers;
+	std::vector<UID> serverIds;
+	Reference<LocalitySet> tempSet = makeReference<LocalityMap<UID>>();
+	LocalityMap<UID>* tempMap = nullptr;
+	std::vector<Reference<TCTeamInfo>> largeOrBadTeams = badTeams;
+	largeOrBadTeams.insert(largeOrBadTeams.end(), largeTeams.begin(), largeTeams.end());
+	tempMap = static_cast<LocalityMap<UID>*>(tempSet.getPtr());
+
+	for (; idx < largeOrBadTeams.size(); idx++) {
+		servers.clear();
+		serverIds.clear();
+		for (const auto& server : largeOrBadTeams[idx]->getServers()) {
+			if (server->isInDesiredDC() && !server_status.get(server->getId()).isUnhealthy()) {
+				servers.push_back(server);
+				serverIds.push_back(server->getId());
+			}
+		}
+
+		// For the bad team that is too big (too many servers), we will try to find a subset of servers in the
+		// team to construct a new healthy team, so that moving data to the new healthy team will not cause too
+		// much data movement overhead
+		if (servers.size() >= configuration.storageTeamSize) {
+			if (!findTeamFromServers(serverIds, /*wantHealthy=*/false).present()) {
+				if (satisfiesPolicy(servers)) {
+					if (servers.size() == configuration.storageTeamSize ||
+					    satisfiesPolicy(servers, configuration.storageTeamSize)) {
+						servers.resize(configuration.storageTeamSize);
+						addTeam(servers, IsInitialTeam::True);
+					} else {
+						tempSet->clear();
+						for (const auto& it : servers) {
+							tempMap->add(it->getLastKnownInterface().locality, &it->getId());
+						}
+
+						std::vector<LocalityEntry> resultEntries, forcedEntries;
+						bool result =
+						    tempSet->selectReplicas(configuration.storagePolicy, forcedEntries, resultEntries);
+						ASSERT(result && resultEntries.size() == configuration.storageTeamSize);
+
+						serverIds.clear();
+						for (auto& it : resultEntries) {
+							serverIds.push_back(*tempMap->getObject(it));
+						}
+						std::sort(serverIds.begin(), serverIds.end());
+						addTeam(serverIds, IsInitialTeam::True);
+					}
+				} else {
+					serverIds.clear();
+					for (const auto& it : servers) {
+						serverIds.push_back(it->getId());
+					}
+					TraceEvent(SevWarnAlways, "CannotAddSubset", distributorId).detail("Servers", describe(serverIds));
+				}
+			}
+		}
+		co_await yield();
+	}
+
+	// Trace and record the current number of teams for correctness test
+	traceTeamCollectionInfo();
 }
 
 Future<Void> DDTeamCollection::init(Reference<InitialDataDistribution> initTeams,
@@ -4344,7 +3323,150 @@ Future<Void> DDTeamCollection::init(Reference<InitialDataDistribution> initTeams
 }
 
 Future<Void> DDTeamCollection::buildTeams() {
-	return DDTeamCollectionImpl::buildTeams(this);
+	int desiredTeams{ 0 };
+	int serverCount = 0;
+	std::set<Optional<Standalone<StringRef>>> machines;
+
+	// wait to see whether restartTeamBuilder is triggered
+	co_await delay(0, g_network->getCurrentTask());
+	// make team builder don't build team during the interval between excluding the wiggled process and recruited a
+	// new SS to avoid redundant teams
+	while (pauseWiggle && !pauseWiggle->get() && waitUntilRecruited.get()) {
+		auto const recruitedOrPauseChanged = co_await timeout(waitUntilRecruited.onChange() || pauseWiggle->onChange(),
+		                                                      SERVER_KNOBS->PERPETUAL_WIGGLE_DELAY,
+		                                                      g_network->getCurrentTask());
+		if (!recruitedOrPauseChanged.present()) {
+			break;
+		}
+	}
+
+	for (const auto& [serverID, server] : server_info) {
+		if (!server_status.get(serverID).isUnhealthy()) {
+			++serverCount;
+			LocalityData const& serverLocation = server->getLastKnownInterface().locality;
+			machines.insert(serverLocation.zoneId());
+		}
+	}
+
+	int uniqueMachines = machines.size();
+	TraceEvent("BuildTeams", distributorId)
+	    .detail("ServerCount", server_info.size())
+	    .detail("UniqueMachines", uniqueMachines)
+	    .detail("Primary", primary)
+	    .detail("StorageTeamSize", configuration.storageTeamSize);
+
+	if (uniqueMachines >= configuration.storageTeamSize) {
+		desiredTeams = SERVER_KNOBS->DESIRED_TEAMS_PER_SERVER * serverCount;
+		int maxTeams = SERVER_KNOBS->MAX_TEAMS_PER_SERVER * serverCount;
+
+		// Exclude teams who have members in the wrong configuration, since we don't want these teams
+		int teamCount = 0;
+		int totalTeamCount = 0;
+		int wigglingTeams = 0;
+		for (int i = 0; i < teams.size(); ++i) {
+			if (!teams[i]->isWrongConfiguration()) {
+				if (teams[i]->isHealthy()) {
+					teamCount++;
+				}
+				totalTeamCount++;
+			}
+			if (teams[i]->getPriority() == SERVER_KNOBS->PRIORITY_PERPETUAL_STORAGE_WIGGLE) {
+				wigglingTeams++;
+			}
+		}
+
+		// teamsToBuild is calculated such that we will not build too many teams in the situation
+		// when all (or most of) teams become unhealthy temporarily and then healthy again
+		int teamsToBuild = std::max(0, std::min(desiredTeams - teamCount, maxTeams - totalTeamCount));
+
+		if (teamCount == 0 && teamsToBuild == 0 && SERVER_KNOBS->DD_BUILD_EXTRA_TEAMS_OVERRIDE > 0) {
+			// Use DD_BUILD_EXTRA_TEAMS_OVERRIDE > 0 as the feature flag: Set to 0 to disable it
+			TraceEvent(SevWarnAlways, "BuildServerTeamsHaveTooManyUnhealthyTeams")
+			    .detail("Hint", "Build teams may stuck and prevent DD from relocating data")
+			    .detail("BuildExtraServerTeamsOverride", SERVER_KNOBS->DD_BUILD_EXTRA_TEAMS_OVERRIDE);
+			teamsToBuild = SERVER_KNOBS->DD_BUILD_EXTRA_TEAMS_OVERRIDE;
+		}
+
+		TraceEvent("BuildTeamsBegin", distributorId)
+		    .detail("Primary", isPrimary())
+		    .detail("TeamsToBuild", teamsToBuild)
+		    .detail("DesiredTeams", desiredTeams)
+		    .detail("MaxTeams", maxTeams)
+		    .detail("BadServerTeams", badTeams.size())
+		    .detail("PerpetualWigglingTeams", wigglingTeams)
+		    .detail("UniqueMachines", uniqueMachines)
+		    .detail("TeamSize", configuration.storageTeamSize)
+		    .detail("Servers", server_info.size())
+		    .detail("HealthyServers", serverCount)
+		    .detail("CurrentTrackedServerTeams", teams.size())
+		    .detail("HealthyTeamCount", teamCount)
+		    .detail("TotalTeamCount", totalTeamCount)
+		    .detail("MachineTeamCount", machineTeams.size())
+		    .detail("MachineCount", machine_info.size())
+		    .detail("DesiredTeamsPerServer", SERVER_KNOBS->DESIRED_TEAMS_PER_SERVER);
+
+		lastBuildTeamsFailed = false;
+		if (teamsToBuild > 0 || notEnoughTeamsForAServer()) {
+			// addTeamsBestOf() will not add more teams than needed.
+			// If the team number is more than the desired, the extra teams are added in the code path when
+			// a team is added as an initial team
+			int addedTeams = addTeamsBestOf(teamsToBuild, desiredTeams, maxTeams);
+
+			if (addedTeams <= 0 && teams.empty()) {
+				TraceEvent(SevWarn, "NoTeamAfterBuildTeam", distributorId)
+				    .detail("ServerTeamNum", teams.size())
+				    .detail("Debug", "Check information below");
+				// Debug: set true for traceAllInfo() to print out more information
+				traceAllInfo();
+			}
+		} else {
+			int totalHealthyMachineCount = calculateHealthyMachineCount();
+
+			int desiredMachineTeams = SERVER_KNOBS->DESIRED_TEAMS_PER_SERVER * totalHealthyMachineCount;
+			int maxMachineTeams = SERVER_KNOBS->MAX_TEAMS_PER_SERVER * totalHealthyMachineCount;
+			int healthyMachineTeamCount = getHealthyMachineTeamCount();
+
+			auto [minTeamsOnServer, maxTeamsOnServer] = calculateMinMaxServerTeamsOnServer();
+			auto [minMachineTeamsOnMachine, maxMachineTeamsOnMachine] = calculateMinMaxMachineTeamsOnMachine();
+
+			TraceEvent("TeamCollectionInfo", distributorId)
+			    .detail("Primary", primary)
+			    .detail("AddedTeams", 0)
+			    .detail("TeamsToBuild", teamsToBuild)
+			    .detail("CurrentServerTeams", teams.size())
+			    .detail("Servers", server_info.size())
+			    .detail("HealthyServers", serverCount)
+			    .detail("DesiredTeams", desiredTeams)
+			    .detail("MaxTeams", maxTeams)
+			    .detail("StorageTeamSize", configuration.storageTeamSize)
+			    .detail("CurrentMachineTeams", machineTeams.size())
+			    .detail("CurrentHealthyMachineTeams", healthyMachineTeamCount)
+			    .detail("DesiredMachineTeams", desiredMachineTeams)
+			    .detail("MaxMachineTeams", maxMachineTeams)
+			    .detail("TotalHealthyMachines", totalHealthyMachineCount)
+			    .detail("MinTeamsOnServer", minTeamsOnServer)
+			    .detail("MaxTeamsOnServer", maxTeamsOnServer)
+			    .detail("MinMachineTeamsOnMachine", maxMachineTeamsOnMachine)
+			    .detail("MaxMachineTeamsOnMachine", minMachineTeamsOnMachine)
+			    .detail("DoBuildTeams", doBuildTeams)
+			    .trackLatest(teamCollectionInfoEventHolder->trackingKey);
+		}
+	} else {
+		// If there are too few machines to even build teams or there are too few represented datacenters, can't
+		// build any team.
+		lastBuildTeamsFailed = true;
+		TraceEvent(SevWarnAlways, "BuildTeamsLastBuildTeamsFailed", distributorId)
+		    .detail("Reason", "Do not have enough unique machines")
+		    .detail("Primary", primary)
+		    .detail("UniqueMachines", uniqueMachines)
+		    .detail("Replication", configuration.storageTeamSize);
+	}
+
+	evaluateTeamQuality();
+
+	// Building teams can cause servers to become undesired, which can make teams unhealthy.
+	// Let all of these changes get worked out before responding to the get team request
+	co_await delay(0, TaskPriority::DataDistributionLaunch);
 }
 
 Future<Void> DDTeamCollection::teamTracker(Reference<TCTeamInfo> team,
@@ -4363,11 +3485,81 @@ Future<Void> DDTeamCollection::storageServerTracker(TCServerInfo* server,
 }
 
 Future<Void> DDTeamCollection::removeWrongStoreType() {
-	return DDTeamCollectionImpl::removeWrongStoreType(this);
+	// Wait for storage servers to initialize its storeType
+	co_await delay(SERVER_KNOBS->DD_REMOVE_STORE_ENGINE_DELAY);
+
+	Future<Void> fisServerRemoved = Never();
+
+	TraceEvent("WrongStoreTypeRemoverStart", distributorId).detail("Servers", server_info.size());
+	while (true) {
+		// Removing a server here when DD is not healthy may lead to rare failure scenarios, for example,
+		// the server with wrong storeType is shutting down while this actor marks it as to-be-removed.
+		// In addition, removing servers cause extra data movement, which should be done while a cluster is healthy
+		co_await waitUntilHealthy();
+
+		bool foundSSToRemove = false;
+
+		for (auto& server : server_info) {
+			// If this server isn't the right storage type and its wrong-type trigger has not yet been set
+			// then set it if we're in aggressive mode and log its presence either way.
+			if (!(server.second->isCorrectStoreType(configuration.storageServerStoreType) ||
+			      server.second->isCorrectStoreType(configuration.perpetualStoreType)) &&
+			    !server.second->wrongStoreTypeToRemove.get()) {
+				// Server may be removed due to failure while the wrongStoreTypeToRemove is sent to the
+				// storageServerTracker. This race may cause the server to be removed before react to
+				// wrongStoreTypeToRemove
+				if (configuration.storageMigrationType == StorageMigrationType::AGGRESSIVE) {
+					// if the Storage Migration type is aggressive, let DD remove SS with wrong storage type
+					server.second->wrongStoreTypeToRemove.set(true);
+				}
+				// Otherwise, wait Perpetual Wiggler to wiggle the SS with wrong storage type
+				foundSSToRemove = true;
+				TraceEvent("WrongStoreTypeRemover", distributorId)
+				    .detail("Server", server.first)
+				    .detail("StoreType", server.second->getStoreType())
+				    .detail("ConfiguredStoreType", configuration.storageServerStoreType)
+				    .detail("RemovingNow", configuration.storageMigrationType == StorageMigrationType::AGGRESSIVE);
+			}
+		}
+
+		// Stop if no incorrect storage types were found, or if we're not in aggressive mode and can't act on any
+		// found. Aggressive mode is checked at this location so that in non-aggressive mode the loop will execute
+		// once and log any incorrect storage types found.
+		if (!foundSSToRemove || configuration.storageMigrationType != StorageMigrationType::AGGRESSIVE) {
+			break;
+		}
+	}
 }
 
 Future<Void> DDTeamCollection::waitUntilHealthy(double extraDelay, WaitWiggle waitWiggle) const {
-	return DDTeamCollectionImpl::waitUntilHealthy(this, extraDelay, waitWiggle);
+	int waitCount = 0;
+	while (true) {
+		while (zeroHealthyTeams->get() || processingUnhealthy->get() || (waitWiggle && processingWiggle->get())) {
+			// processingUnhealthy: true when there exists data movement
+			// processingWiggle: true when there exists data movement because we want to wiggle a SS
+			TraceEvent("WaitUntilHealthyStalled", distributorId)
+			    .detail("Primary", primary)
+			    .detail("ZeroHealthy", zeroHealthyTeams->get())
+			    .detail("ProcessingUnhealthy", processingUnhealthy->get())
+			    .detail("ProcessingPerpetualWiggle", processingWiggle->get());
+			co_await race(zeroHealthyTeams->onChange(), processingUnhealthy->onChange(), processingWiggle->onChange());
+			waitCount = 0;
+		}
+		co_await delay(SERVER_KNOBS->DD_STALL_CHECK_DELAY,
+		               TaskPriority::Low); // After the team trackers wait on the initial failure reaction delay,
+		                                   // they yield. We want to make sure every tracker has had the opportunity
+		                                   // to send their relocations to the queue.
+		if (!zeroHealthyTeams->get() && !processingUnhealthy->get() && (!waitWiggle || !processingWiggle->get())) {
+			if (extraDelay <= 0.01 || waitCount >= 1) {
+				// Return healthy if we do not need extraDelay or when DD are healthy in at least two consecutive
+				// check
+				co_return;
+			} else {
+				co_await delay(extraDelay, TaskPriority::Low);
+				waitCount++;
+			}
+		}
+	}
 }
 
 bool DDTeamCollection::isCorrectDC(TCServerInfo const& server) const {
@@ -4377,7 +3569,14 @@ bool DDTeamCollection::isCorrectDC(TCServerInfo const& server) const {
 }
 
 Future<Void> DDTeamCollection::removeBadTeams() {
-	return DDTeamCollectionImpl::removeBadTeams(this);
+	co_await initialFailureReactionDelay;
+	co_await waitUntilHealthy();
+	co_await addSubsetComplete.getFuture();
+	TraceEvent("DDRemovingBadServerTeams", distributorId).detail("Primary", primary);
+	for (const auto& it : badTeams) {
+		it->tracker.cancel();
+	}
+	badTeams.clear();
 }
 
 bool DDTeamCollection::allServersHaveMinAvailableSpace(double minAvailableSpaceRatio) const {
@@ -4480,7 +3679,108 @@ int DDTeamCollection::numSSToBeLoadBytesBalanced(int64_t smallLoadThreshold) con
 Future<Void> DDTeamCollection::storageServerFailureTracker(TCServerInfo* server,
                                                            ServerStatus* status,
                                                            Version addedVersion) {
-	return DDTeamCollectionImpl::storageServerFailureTracker(this, server, status, addedVersion);
+	StorageServerInterface interf = server->getLastKnownInterface();
+	while (true) {
+		bool inHealthyZone = false; // healthChanged actor will be Never() if this flag is true
+		if (healthyZone.get().present()) {
+			if (interf.locality.zoneId() == healthyZone.get()) {
+				status->isFailed = false;
+				inHealthyZone = true;
+			} else if (healthyZone.get().get() == ignoreSSFailuresZoneString) {
+				// Ignore all SS failures
+				status->isFailed = false;
+				inHealthyZone = true;
+				TraceEvent("SSFailureTracker", distributorId)
+				    .suppressFor(1.0)
+				    .detail("IgnoredFailure", "BeforeChooseWhen")
+				    .detail("ServerID", interf.id())
+				    .detail("Status", status->toString());
+			}
+		}
+
+		if (!interf.isTss()) {
+			if (server_status.get(interf.id()).initialized) {
+				bool unhealthy = server_status.get(interf.id()).isUnhealthy();
+				if (unhealthy && !status->isUnhealthy()) {
+					TraceEvent("StorageServerBecomeHealthy", distributorId)
+					    .detail("ServerID", interf.id())
+					    .detail("ServerIpAddress", interf.address());
+					unhealthyServers--;
+				}
+				if (!unhealthy && status->isUnhealthy()) {
+					TraceEvent(SevWarn, "StorageServerUnhealthy", distributorId)
+					    .detail("ServerID", interf.id())
+					    .detail("ServerIpAddress", interf.address());
+					unhealthyServers++;
+				}
+			} else if (status->isUnhealthy()) {
+				TraceEvent(SevWarn, "StorageServerUnhealthy", distributorId)
+				    .detail("ServerID", interf.id())
+				    .detail("ServerIpAddress", interf.address());
+				unhealthyServers++;
+			}
+		}
+
+		server_status.set(interf.id(), *status);
+		if (status->isFailed) {
+			TraceEvent("RestartRecruiting", distributorId)
+			    .detail("FailedServerID", interf.id())
+			    .detail("IsTSS", interf.isTss());
+			restartRecruiting.trigger();
+		}
+
+		Future<Void> healthChanged = Never();
+		if (status->isFailed) {
+			ASSERT(!inHealthyZone);
+			healthChanged =
+			    IFailureMonitor::failureMonitor().onStateEqual(interf.waitFailure.getEndpoint(), FailureStatus(false));
+		} else if (!inHealthyZone) {
+			healthChanged = waitFailureClientStrict(interf.waitFailure,
+			                                        SERVER_KNOBS->DATA_DISTRIBUTION_FAILURE_REACTION_TIME,
+			                                        TaskPriority::DataDistribution);
+		}
+		// Avoid starting a removal transaction when the earlier health-change branch is ready.
+		auto res = co_await race(healthChanged,
+		                         !healthChanged.isReady() && status->isUnhealthy()
+		                             ? waitForAllDataRemoved(interf.id(), addedVersion)
+		                             : Future<Void>(Never()),
+		                         healthyZone.onChange());
+		if (res.index() == 0) {
+			status->isFailed = !status->isFailed;
+			if (status->isFailed && healthyZone.get().present()) {
+				if (healthyZone.get().get() == ignoreSSFailuresZoneString) {
+					// Ignore the failed storage server
+					TraceEvent("SSFailureTracker", distributorId)
+					    .detail("IgnoredFailure", "InsideChooseWhen")
+					    .detail("ServerID", interf.id())
+					    .detail("Status", status->toString());
+					status->isFailed = false;
+				} else if (SERVER_KNOBS->DD_REMOVE_MAINTENANCE_ON_FAILURE && clearHealthyZoneFuture.isReady()) {
+					clearHealthyZoneFuture = clearHealthyZone(dbContext());
+					// For now we are not logging the duration here, e.g. in cases where another storage
+					// server outside of the maintenance zone failed.
+					TraceEvent("MaintenanceZoneCleared", distributorId).log();
+					healthyZone.set(Optional<Key>());
+				}
+			}
+			if (!status->isUnhealthy()) {
+				// On server transition from unhealthy -> healthy, trigger buildTeam check,
+				// handles scenario when team building failed due to insufficient healthy servers.
+				// Operation cost is minimal if currentTeamCount == desiredTeamCount/maxTeamCount.
+				doBuildTeams = true;
+			}
+
+			TraceEvent(SevDebug, "StatusMapChange", distributorId)
+			    .detail("ServerID", interf.id())
+			    .detail("Status", status->toString())
+			    .detail("Available",
+			            IFailureMonitor::failureMonitor().getState(interf.waitFailure.getEndpoint()).isAvailable());
+		} else if (res.index() == 1) {
+			break;
+		}
+	}
+
+	co_return; // Don't ignore failures
 }
 
 Future<Void> DDTeamCollection::waitForAllDataRemoved(UID serverID, Version addedVersion) const {
@@ -4488,15 +3788,212 @@ Future<Void> DDTeamCollection::waitForAllDataRemoved(UID serverID, Version added
 }
 
 Future<Void> DDTeamCollection::machineTeamRemover() {
-	return DDTeamCollectionImpl::machineTeamRemover(this);
+	int numMachineTeamRemoved = 0;
+	while (true) {
+		// In case the machineTeamRemover cause problems in production, we can disable it
+		if (SERVER_KNOBS->TR_FLAG_DISABLE_MACHINE_TEAM_REMOVER) {
+			co_return;
+		}
+
+		// To avoid removing machine teams too fast, which is unlikely happen though
+		co_await delay(SERVER_KNOBS->TR_REMOVE_MACHINE_TEAM_DELAY, TaskPriority::DataDistribution);
+
+		co_await waitUntilHealthy(SERVER_KNOBS->TR_REMOVE_SERVER_TEAM_EXTRA_DELAY);
+
+		// Wait for the badTeamRemover() to avoid the potential race between adding the bad team (add the team
+		// tracker) and remove bad team (cancel the team tracker).
+		co_await badTeamRemover;
+
+		if (SERVER_KNOBS->TR_LOW_SPACE_PIVOT_DELAY_SEC > 0 &&
+		    teamPivots.pivotAvailableSpaceRatio < SERVER_KNOBS->TARGET_AVAILABLE_SPACE_RATIO) {
+			TraceEvent(SevWarn, "MachineTeamRemoverDelayedForLowSpacePivot", distributorId)
+			    .detail("IsPrimary", primary)
+			    .detail("CurrentSpacePivot", teamPivots.pivotAvailableSpaceRatio)
+			    .detail("TargetSpacePivot", SERVER_KNOBS->TARGET_AVAILABLE_SPACE_RATIO);
+			co_await delay(SERVER_KNOBS->TR_LOW_SPACE_PIVOT_DELAY_SEC);
+			continue;
+		}
+
+		int healthyMachineCount = calculateHealthyMachineCount();
+		// Check if all machines are healthy, if not, we wait for 1 second and loop back.
+		// Eventually, all machines will become healthy.
+		if (healthyMachineCount != machine_info.size()) {
+			continue;
+		}
+
+		// In most cases, all machine teams should be healthy teams at this point.
+		int desiredMachineTeams = SERVER_KNOBS->DESIRED_TEAMS_PER_SERVER * healthyMachineCount;
+		int totalMTCount = machineTeams.size();
+		// Pick the machine team to remove. After release-6.2 version,
+		// we remove the machine team with most machine teams, the same logic as serverTeamRemover
+		std::pair<Reference<TCMachineTeamInfo>, int> foundMTInfo = SERVER_KNOBS->TR_FLAG_REMOVE_MT_WITH_MOST_TEAMS
+		                                                               ? getMachineTeamWithMostMachineTeams()
+		                                                               : getMachineTeamWithLeastProcessTeams();
+
+		if (totalMTCount > desiredMachineTeams && foundMTInfo.first.isValid()) {
+			Reference<TCMachineTeamInfo> mt = foundMTInfo.first;
+			int minNumProcessTeams = foundMTInfo.second;
+			ASSERT(mt.isValid());
+
+			// Pick one process team, and mark it as a bad team
+			// Remove the machine by removing its process team one by one
+			Reference<TCTeamInfo> team;
+			int teamIndex = 0;
+			for (teamIndex = 0; teamIndex < mt->getServerTeams().size(); ++teamIndex) {
+				team = mt->getServerTeams()[teamIndex];
+				ASSERT(team->machineTeam->getMachineIDs() == mt->getMachineIDs()); // Sanity check
+
+				// Check if a server will have 0 team after the team is removed
+				for (auto& s : team->getServers()) {
+					if (s->getTeams().empty()) {
+						TraceEvent(SevError, "MachineTeamRemoverTooAggressive", distributorId)
+						    .detail("Server", s->getId())
+						    .detail("ServerTeam", team->getDesc());
+						traceAllInfo(true);
+					}
+				}
+
+				// The team will be marked as a bad team
+				bool foundTeam = removeTeam(team);
+				ASSERT(foundTeam);
+				// removeTeam() has side effect of swapping the last element to the current pos
+				// in the serverTeams vector in the machine team.
+				--teamIndex;
+				addTeam(team->getServers(), IsInitialTeam::True, IsRedundantTeam::True);
+				CODE_PROBE(true, "Removed machine team");
+			}
+
+			doBuildTeams = true;
+
+			if (badTeamRemover.isReady()) {
+				badTeamRemover = removeBadTeams();
+				addActor.send(badTeamRemover);
+			}
+
+			TraceEvent("MachineTeamRemover", distributorId)
+			    .detail("MachineTeamIDToRemove", mt->id().shortString())
+			    .detail("ZoneIDsToRemove", mt->getMachineIDsStr())
+			    .detail("NumProcessTeamsOnTheMachineTeam", minNumProcessTeams)
+			    .detail("CurrentMachineTeams", machineTeams.size())
+			    .detail("DesiredMachineTeams", desiredMachineTeams);
+
+			// Remove the machine team
+			bool foundRemovedMachineTeam = removeMachineTeam(mt);
+			// When we remove the last server team on a machine team in removeTeam(), we also remove the machine
+			// team This is needed for removeTeam() functoin. So here the removeMachineTeam() should not find the
+			// machine team
+			ASSERT(foundRemovedMachineTeam);
+			numMachineTeamRemoved++;
+		} else {
+			if (numMachineTeamRemoved > 0) {
+				// Only trace the information when we remove a machine team
+				TraceEvent("MachineTeamRemoverDone", distributorId)
+				    .detail("HealthyMachines", healthyMachineCount)
+				    // .detail("CurrentHealthyMachineTeams", currentHealthyMTCount)
+				    .detail("CurrentMachineTeams", machineTeams.size())
+				    .detail("DesiredMachineTeams", desiredMachineTeams)
+				    .detail("NumMachineTeamsRemoved", numMachineTeamRemoved);
+				traceTeamCollectionInfo();
+				numMachineTeamRemoved = 0; // Reset the counter to avoid keep printing the message
+			}
+		}
+	}
 }
 
 Future<Void> DDTeamCollection::serverTeamRemover() {
-	return DDTeamCollectionImpl::serverTeamRemover(this);
+	int numServerTeamRemoved = 0;
+	while (true) {
+		// In case the serverTeamRemover cause problems in production, we can disable it
+		if (SERVER_KNOBS->TR_FLAG_DISABLE_SERVER_TEAM_REMOVER) {
+			co_return;
+		}
+
+		double removeServerTeamDelay = SERVER_KNOBS->TR_REMOVE_SERVER_TEAM_DELAY;
+		if (g_network->isSimulated()) {
+			// Speed up the team remover in simulation; otherwise,
+			// it may time out because we need to remove hundreds of teams
+			removeServerTeamDelay = removeServerTeamDelay / 100;
+		}
+		// To avoid removing server teams too fast, which is unlikely happen though
+		co_await delay(removeServerTeamDelay, TaskPriority::DataDistribution);
+
+		if (SERVER_KNOBS->PERPETUAL_WIGGLE_DISABLE_REMOVER && pauseWiggle) {
+			while (!pauseWiggle->get()) {
+				co_await pauseWiggle->onChange();
+			}
+		} else {
+			co_await waitUntilHealthy(SERVER_KNOBS->TR_REMOVE_SERVER_TEAM_EXTRA_DELAY);
+		}
+		// Wait for the badTeamRemover() to avoid the potential race between
+		// adding the bad team (add the team tracker) and remove bad team (cancel the team tracker).
+		co_await badTeamRemover;
+
+		if (SERVER_KNOBS->TR_LOW_SPACE_PIVOT_DELAY_SEC > 0 &&
+		    teamPivots.pivotAvailableSpaceRatio < SERVER_KNOBS->TARGET_AVAILABLE_SPACE_RATIO) {
+			TraceEvent(SevWarn, "ServerTeamRemoverDelayedForLowSpacePivot", distributorId)
+			    .detail("IsPrimary", primary)
+			    .detail("CurrentSpacePivot", teamPivots.pivotAvailableSpaceRatio)
+			    .detail("TargetSpacePivot", SERVER_KNOBS->TARGET_AVAILABLE_SPACE_RATIO);
+			co_await delay(SERVER_KNOBS->TR_LOW_SPACE_PIVOT_DELAY_SEC);
+			continue;
+		}
+
+		// From this point, all server teams should be healthy, because we wait above
+		// until processingUnhealthy is done, and all machines are healthy
+		int desiredServerTeams = SERVER_KNOBS->DESIRED_TEAMS_PER_SERVER * server_info.size();
+		int totalSTCount = teams.size();
+		// Pick the server team whose members are on the most number of server teams, and mark it undesired
+		std::pair<Reference<TCTeamInfo>, int> foundSTInfo = getServerTeamWithMostProcessTeams();
+
+		if (totalSTCount > desiredServerTeams * (1 + SERVER_KNOBS->TR_REDUNDANT_TEAM_PERCENTAGE_THRESHOLD) &&
+		    foundSTInfo.first.isValid()) {
+			ASSERT(foundSTInfo.first.isValid());
+			Reference<TCTeamInfo> st = foundSTInfo.first;
+			int maxNumProcessTeams = foundSTInfo.second;
+			ASSERT(st.isValid());
+			// The team will be marked as a bad team
+			bool foundTeam = removeTeam(st);
+			ASSERT(foundTeam);
+			addTeam(st->getServers(), IsInitialTeam::True, IsRedundantTeam::True);
+			CODE_PROBE(true, "Marked team as a bad team");
+
+			doBuildTeams = true;
+
+			if (badTeamRemover.isReady()) {
+				badTeamRemover = removeBadTeams();
+				addActor.send(badTeamRemover);
+			}
+
+			TraceEvent("ServerTeamRemover", distributorId)
+			    .detail("ServerTeamToRemove", st->getServerIDsStr())
+			    .detail("ServerTeamID", st->getTeamID())
+			    .detail("NumProcessTeamsOnTheServerTeam", maxNumProcessTeams)
+			    .detail("CurrentServerTeams", totalSTCount)
+			    .detail("DesiredServerTeams", desiredServerTeams)
+			    .detail("Primary", primary);
+
+			numServerTeamRemoved++;
+		} else {
+			if (numServerTeamRemoved > 0) {
+				// Only trace the information when we remove a machine team
+				TraceEvent("ServerTeamRemoverDone", distributorId)
+				    .detail("CurrentServerTeams", teams.size())
+				    .detail("DesiredServerTeams", desiredServerTeams)
+				    .detail("NumServerTeamRemoved", numServerTeamRemoved)
+				    .detail("Primary", primary);
+				traceTeamCollectionInfo();
+				numServerTeamRemoved = 0; // Reset the counter to avoid keep printing the message
+			}
+		}
+	}
 }
 
 Future<Void> DDTeamCollection::fixUnderReplicationLoop() {
-	return DDTeamCollectionImpl::fixUnderReplicationLoop(this);
+	while (true) {
+		co_await delay(SERVER_KNOBS->DD_FIX_WRONG_REPLICAS_DELAY);
+		cleanupLargeTeams();
+		fixUnderReplication();
+	}
 }
 
 void DDTeamCollection::fixUnderReplication() {
@@ -4555,11 +4052,70 @@ void DDTeamCollection::fixUnderReplication() {
 }
 
 Future<Void> DDTeamCollection::trackExcludedServers() {
-	return DDTeamCollectionImpl::trackExcludedServers(this);
+	ExclusionTracker exclusionTracker(dbContext());
+	while (true) {
+		// wait for new set of excluded servers
+		co_await exclusionTracker.changed.onTrigger();
+
+		// Reset and reassign excludedServers based on excluded, but we only
+		// want to trigger entries that are different
+		// Do not retrigger and double-overwrite failed or wiggling servers
+		auto old = excludedServers.getKeys();
+		for (const auto& o : old) {
+			if (!exclusionTracker.excluded.contains(o) && !exclusionTracker.failed.contains(o) &&
+			    !(excludedServers.count(o) && excludedServers.get(o) == DDTeamCollection::Status::WIGGLING)) {
+				excludedServers.set(o, DDTeamCollection::Status::NONE);
+			}
+		}
+		for (const auto& n : exclusionTracker.excluded) {
+			if (!exclusionTracker.failed.contains(n)) {
+				excludedServers.set(n, DDTeamCollection::Status::EXCLUDED);
+			}
+		}
+
+		for (const auto& f : exclusionTracker.failed) {
+			excludedServers.set(f, DDTeamCollection::Status::FAILED);
+		}
+
+		TraceEvent("DDExcludedServersChanged", distributorId)
+		    .detail("AddressesExcluded", exclusionTracker.excluded.size())
+		    .detail("AddressesFailed", exclusionTracker.failed.size())
+		    .detail("Primary", isPrimary());
+
+		restartRecruiting.trigger();
+	}
 }
 
 Future<Void> DDTeamCollection::updateNextWigglingStorageID() {
-	return DDTeamCollectionImpl::updateNextWigglingStorageID(this);
+	auto* counters = updateNextWigglingStorageIDCounters();
+	StorageWiggleData wiggleState;
+	KeyBackedObjectMap<UID, StorageWiggleValue, decltype(IncludeVersion())> metadataMap =
+	    wiggleState.wigglingStorageServer(PrimaryRegion(primary));
+
+	UID nextId = co_await getNextWigglingServerID();
+	StorageWiggleValue value(nextId);
+	auto tr = makeReference<ReadYourWritesTransaction>(dbContext());
+	while (true) {
+		counters->started->increment(1);
+		// write the next server id
+		Error err;
+		try {
+			tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+			metadataMap.set(tr, nextId, value);
+			co_await tr->commit();
+			counters->committed->increment(1);
+			break;
+		} catch (Error& e) {
+			counters->aborted->increment(1);
+			err = e;
+		}
+		co_await tr->onError(err);
+	}
+
+	nextWiggleInfo.send(value);
+	TraceEvent(SevDebug, "PerpetualStorageWiggleNextID", distributorId)
+	    .detail("Primary", primary)
+	    .detail("WriteID", nextId);
 }
 
 Future<Void> DDTeamCollection::perpetualStorageWiggleIterator(AsyncVar<bool>& stopSignal,
@@ -4577,7 +4133,56 @@ Future<Void> DDTeamCollection::perpetualStorageWiggler(AsyncVar<bool>& stopSigna
 }
 
 Future<Void> DDTeamCollection::monitorPerpetualStorageWiggle() {
-	return DDTeamCollectionImpl::monitorPerpetualStorageWiggle(this);
+	auto* counters = perpetualStorageWigglerCounters();
+	int speed = 0;
+	PromiseStream<Void> finishStorageWiggleSignal;
+	SignalableActorCollection collection;
+	pauseWiggle = makeReference<AsyncVar<bool>>(true);
+	ASSERT(storageWiggler->isStopped());
+
+	while (true) {
+		ReadYourWritesTransaction tr(dbContext());
+		while (true) {
+			counters->started->increment(1);
+			Error err;
+			try {
+				tr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+				Optional<Standalone<StringRef>> value = co_await tr.get(perpetualStorageWiggleKey);
+
+				if (value.present()) {
+					speed = std::stoi(value.get().toString());
+				}
+				Future<Void> watchFuture = tr.watch(perpetualStorageWiggleKey);
+				co_await tr.commit();
+				counters->committed->increment(1);
+
+				ASSERT(speed == 1 || speed == 0);
+				if (speed == 1 && storageWiggler->isStopped()) { // avoid duplicated start
+					storageWiggler->setStopSignal(false);
+					co_await storageWiggler->restoreStats();
+					collection.add(perpetualStorageWiggleIterator(storageWiggler->stopWiggleSignal,
+					                                              finishStorageWiggleSignal.getFuture()));
+					collection.add(
+					    perpetualStorageWiggler(storageWiggler->stopWiggleSignal, finishStorageWiggleSignal));
+					TraceEvent("PerpetualStorageWiggleOpen", distributorId).detail("Primary", primary);
+				} else if (speed == 0) {
+					if (!storageWiggler->isStopped()) {
+						storageWiggler->setStopSignal(true);
+						co_await collection.signalAndReset();
+						pauseWiggle->set(true);
+					}
+					co_await storageWiggler->resetStats();
+					TraceEvent("PerpetualStorageWiggleClose", distributorId).detail("Primary", primary);
+				}
+				co_await watchFuture;
+				break;
+			} catch (Error& e) {
+				counters->aborted->increment(1);
+				err = e;
+			}
+			co_await tr.onError(err);
+		}
+	}
 }
 
 Future<Void> DDTeamCollection::waitServerListChange(FutureStream<Void> serverRemoved,
@@ -4586,11 +4191,132 @@ Future<Void> DDTeamCollection::waitServerListChange(FutureStream<Void> serverRem
 }
 
 Future<Void> DDTeamCollection::waitHealthyZoneChange() {
-	return DDTeamCollectionImpl::waitHealthyZoneChange(this);
+	auto* counters = waitHealthyZoneChangeCounters();
+	ReadYourWritesTransaction tr(dbContext());
+	// maintenanceStartVersion tracks the version at which the current maintenance/disable-DD
+	// window began, durably persisted via healthyZoneStartVersionKey, so that
+	// MaintenanceZoneEnd*/DataDistributionDisabledForStorageServerFailuresEnd can report an
+	// accurate Duration even if this DD instance was recruited mid-window.
+	Version maintenanceStartVersion = invalidVersion;
+	while (true) {
+		counters->started->increment(1);
+		Error err;
+		bool hasErr = false;
+		try {
+			tr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+			tr.setOption(FDBTransactionOptions::LOCK_AWARE);
+			Optional<Value> val = co_await tr.get(healthyZoneKey);
+			Future<Void> healthyZoneTimeout = Never();
+			if (val.present()) {
+				auto p = decodeHealthyZoneValue(val.get());
+				if (p.first == ignoreSSFailuresZoneString) {
+					// healthyZone is now overloaded for DD disabling purpose, which does not timeout
+					if (healthyZone.get() != p.first) {
+						TraceEvent("DataDistributionDisabledForStorageServerFailuresStart", distributorId).log();
+						maintenanceStartVersion = DDTeamCollectionImpl::recordNewMaintenanceStart(&tr);
+					} else if (maintenanceStartVersion == invalidVersion) {
+						maintenanceStartVersion = co_await DDTeamCollectionImpl::getOrRecordMaintenanceStart(&tr);
+					}
+					healthyZoneTimeout = Never();
+					healthyZone.set(p.first);
+				} else if (p.second > tr.getReadVersion().get()) {
+					double timeoutSeconds =
+					    (p.second - tr.getReadVersion().get()) / (double)SERVER_KNOBS->VERSIONS_PER_SECOND;
+					healthyZoneTimeout = delay(timeoutSeconds, TaskPriority::DataDistribution);
+					if (healthyZone.get() != p.first) {
+						TraceEvent("MaintenanceZoneStart", distributorId)
+						    .detail("ZoneID", printable(p.first))
+						    .detail("EndVersion", p.second)
+						    .detail("Duration", timeoutSeconds);
+						healthyZone.set(p.first);
+						maintenanceStartVersion = DDTeamCollectionImpl::recordNewMaintenanceStart(&tr);
+					} else if (maintenanceStartVersion == invalidVersion) {
+						maintenanceStartVersion = co_await DDTeamCollectionImpl::getOrRecordMaintenanceStart(&tr);
+					}
+				} else if (healthyZone.get().present()) {
+					// maintenance hits timeout
+					TraceEvent("MaintenanceZoneEndTimeout", distributorId)
+					    .detail("Duration",
+					            DDTeamCollectionImpl::maintenanceDurationSeconds(&tr, maintenanceStartVersion));
+					healthyZone.set(Optional<Key>());
+					tr.clear(healthyZoneStartVersionKey);
+					maintenanceStartVersion = invalidVersion;
+				}
+			} else if (healthyZone.get().present()) {
+				// `healthyZone` has been cleared
+				double duration = DDTeamCollectionImpl::maintenanceDurationSeconds(&tr, maintenanceStartVersion);
+				if (healthyZone.get().get() == ignoreSSFailuresZoneString) {
+					TraceEvent("DataDistributionDisabledForStorageServerFailuresEnd", distributorId)
+					    .detail("Duration", duration);
+				} else {
+					TraceEvent("MaintenanceZoneEndManualClear", distributorId).detail("Duration", duration);
+				}
+				healthyZone.set(Optional<Key>());
+				tr.clear(healthyZoneStartVersionKey);
+				maintenanceStartVersion = invalidVersion;
+			}
+
+			Future<Void> watchFuture = tr.watch(healthyZoneKey);
+			co_await tr.commit();
+			counters->committed->increment(1);
+			co_await (watchFuture || healthyZoneTimeout);
+			tr.reset();
+		} catch (Error& e) {
+			counters->aborted->increment(1);
+			err = e;
+			hasErr = true;
+		}
+		if (hasErr) {
+			co_await tr.onError(err);
+		}
+	}
 }
 
 Future<Void> DDTeamCollection::monitorStorageServerRecruitment() {
-	return DDTeamCollectionImpl::monitorStorageServerRecruitment(this);
+	bool recruiting = false;
+	bool lastIsTss = false;
+	TraceEvent("StorageServerRecruitment", distributorId)
+	    .detail("State", "Idle")
+	    .detail("Primary", primary)
+	    .trackLatest(storageServerRecruitmentEventHolder->trackingKey);
+	while (true) {
+		if (!recruiting) {
+			while (recruitingStream.get() == 0) {
+				co_await recruitingStream.onChange();
+			}
+			TraceEvent("StorageServerRecruitment", distributorId)
+			    .detail("State", "Recruiting")
+			    .detail("IsTSS", isTssRecruiting ? "True" : "False")
+			    .detail("Primary", primary)
+			    .trackLatest(storageServerRecruitmentEventHolder->trackingKey);
+			recruiting = true;
+			lastIsTss = isTssRecruiting;
+		} else {
+			while (true) {
+				auto res = co_await race(recruitingStream.onChange(),
+				                         recruitingStream.get() == 0 ? delay(SERVER_KNOBS->RECRUITMENT_IDLE_DELAY,
+				                                                             TaskPriority::DataDistribution)
+				                                                     : Future<Void>(Never()));
+				if (res.index() == 0) {
+					if (lastIsTss != isTssRecruiting) {
+						TraceEvent("StorageServerRecruitment", distributorId)
+						    .detail("State", "Recruiting")
+						    .detail("Primary", primary)
+						    .detail("IsTSS", isTssRecruiting ? "True" : "False")
+						    .trackLatest(storageServerRecruitmentEventHolder->trackingKey);
+						lastIsTss = isTssRecruiting;
+					}
+				} else {
+					break;
+				}
+			}
+			TraceEvent("StorageServerRecruitment", distributorId)
+			    .detail("State", "Idle")
+			    .detail("Primary", primary)
+			    .trackLatest(storageServerRecruitmentEventHolder->trackingKey);
+			recruiting = false;
+		}
+	}
 }
 
 Future<Void> DDTeamCollection::initializeStorage(RecruitStorageReply candidateWorker,
@@ -4607,15 +4333,62 @@ Future<Void> DDTeamCollection::storageRecruiter(
 }
 
 Future<Void> DDTeamCollection::updateReplicasKey(Optional<Key> dcId) {
-	return DDTeamCollectionImpl::updateReplicasKey(this, dcId);
+	std::vector<Future<Void>> serverUpdates;
+	serverUpdates.reserve(server_info.size());
+
+	for (auto& it : server_info) {
+		serverUpdates.push_back(it.second->updated.getFuture());
+	}
+
+	co_await (initialFailureReactionDelay && waitForAll(serverUpdates));
+	co_await waitUntilHealthy();
+	TraceEvent("DDUpdatingReplicas", distributorId)
+	    .detail("Primary", primary)
+	    .detail("DcId", dcId)
+	    .detail("Replicas", configuration.storageTeamSize);
+
+	int oldReplicas = co_await db->tryUpdateReplicasKeyForDc(dcId, configuration.storageTeamSize);
+	if (oldReplicas == configuration.storageTeamSize) {
+		TraceEvent("DDUpdatedAlready", distributorId)
+		    .detail("Primary", primary)
+		    .detail("DcId", dcId)
+		    .detail("Replicas", configuration.storageTeamSize);
+	} else {
+		TraceEvent("DDUpdatedReplicas", distributorId)
+		    .detail("Primary", primary)
+		    .detail("DcId", dcId)
+		    .detail("Replicas", configuration.storageTeamSize)
+		    .detail("OldReplicas", oldReplicas);
+	}
 }
 
 Future<Void> DDTeamCollection::serverGetTeamRequests(TeamCollectionInterface tci) {
-	return DDTeamCollectionImpl::serverGetTeamRequests(this, tci);
+	while (true) {
+		GetTeamRequest req = co_await tci.getTeam.getFuture();
+		if (req.findTeamByServers) {
+			DDTeamCollectionImpl::getTeamByServers(this, req);
+		} else if (req.findTeamForBulkLoad) {
+			addActor.send(DDTeamCollectionImpl::getTeamForBulkLoad(this, req));
+		} else {
+			addActor.send(getTeam(req));
+		}
+	}
 }
 
 Future<Void> DDTeamCollection::monitorHealthyTeams() {
-	return DDTeamCollectionImpl::monitorHealthyTeams(this);
+	TraceEvent("DDMonitorHealthyTeamsStart").detail("ZeroHealthyTeams", zeroHealthyTeams->get());
+	while (true) {
+		if (zeroHealthyTeams->get()) {
+			auto const zeroHealthyTeamsChanged = co_await timeout(
+			    zeroHealthyTeams->onChange(), SERVER_KNOBS->DD_ZERO_HEALTHY_TEAM_DELAY, TaskPriority::DataDistribution);
+			if (!zeroHealthyTeamsChanged.present()) {
+				doBuildTeams = true;
+				co_await checkBuildTeams();
+			}
+		} else {
+			co_await zeroHealthyTeams->onChange();
+		}
+	}
 }
 
 Future<UID> DDTeamCollection::getNextWigglingServerID() {
@@ -4630,11 +4403,125 @@ Future<UID> DDTeamCollection::getNextWigglingServerID() {
 }
 
 Future<Void> DDTeamCollection::readStorageWiggleMap() {
-	return DDTeamCollectionImpl::readStorageWiggleMap(this);
+	StorageWiggleData wiggleState;
+	KeyBackedObjectMap<UID, StorageWiggleValue, decltype(IncludeVersion())> metadataMap =
+	    wiggleState.wigglingStorageServer(PrimaryRegion(primary));
+	std::vector<std::pair<UID, StorageWiggleValue>> res = co_await readStorageWiggleValues(dbContext(), primary, false);
+
+	if (!res.empty()) {
+		// SOMEDAY: support wiggle multiple SS at once
+		ASSERT(!wigglingId.present()); // only single process wiggle is allowed
+
+		std::vector<std::pair<Optional<Value>, Optional<Value>>> localityKeyValues;
+		if (configuration.perpetualStorageWiggleLocality != "0") {
+			localityKeyValues = ParsePerpetualStorageWiggleLocality(configuration.perpetualStorageWiggleLocality);
+		}
+
+		// if perpetual_storage_wiggle_locality has value and not 0(disabled).
+		if (!localityKeyValues.empty()) {
+			if (server_info.contains(res.begin()->first)) {
+				auto server = server_info.at(res.begin()->first);
+				for (const auto& [localityKey, localityValue] : localityKeyValues) {
+					// Update the wigglingId only if it matches the locality.
+					if (server->getLastKnownInterface().locality.get(localityKey.get()) == localityValue) {
+						wigglingId = res.begin()->first;
+						break;
+					}
+				}
+
+				if (!wigglingId.present()) {
+					co_await eraseStorageWiggleMap(&metadataMap, res.begin()->first);
+				}
+			}
+		} else {
+			wigglingId = res.begin()->first;
+		}
+	}
 }
 
 Future<Void> DDTeamCollection::updateStorageMetadata(TCServerInfo* server) {
-	return DDTeamCollectionImpl::updateStorageMetadata(this, server);
+	{
+		TxnCounters* counters = updateStorageMetadataCounters();
+		KeyBackedObjectMap<UID, StorageMetadataType, decltype(IncludeVersion())> metadataMap(serverMetadataKeys.begin,
+		                                                                                     IncludeVersion());
+		auto tr = makeReference<ReadYourWritesTransaction>(dbContext());
+
+		bool isTss = server->getLastKnownInterface().isTss();
+		// Update server's storeType, especially when it was created
+		co_await server->updateStoreType();
+		if (server->getStoreType() == KeyValueStoreType::SSD_SHARDED_ROCKSDB &&
+		    !configuration.shardMetadataFormatIsEncoded().orDefault(SERVER_KNOBS->SHARD_ENCODE_LOCATION_METADATA)) {
+			TraceEvent(SevError, "PhysicalShardNotEnabledForShardedRocks", getDistributorId())
+			    .detail("StorageServer", server->getId());
+			throw internal_error();
+		}
+		StorageMetadataType data(StorageMetadataType::currentTime(),
+		                         server->getStoreType(),
+		                         !(server->isCorrectStoreType(isTss ? configuration.testingStorageServerStoreType
+		                                                            : (configuration.perpetualStoreType.isValid()
+		                                                                   ? configuration.perpetualStoreType
+		                                                                   : configuration.storageServerStoreType))));
+
+		bool metadataUpdated{ false };
+		// read storage metadata
+		while (true) {
+			counters->started->increment(1);
+			Error err;
+			try {
+				tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+				Optional<Value> serverInterfaceValue = co_await tr->get(serverListKeyFor(server->getId()));
+				// The storage server is removed
+				if (!serverInterfaceValue.present()) {
+					TraceEvent("UpdateStorageMetadataNoOp", getDistributorId())
+					    .detail("Server", server->getId())
+					    .detail("IsTss", isTss)
+					    .detail("Reason", "Absent server list item");
+					break;
+				}
+				Optional<StorageMetadataType> metadata = co_await metadataMap.get(tr, server->getId());
+				// NOTE: in upgrade testing, there may not be any metadata
+				// TODO: change to ASSERT(metadata.present()) in a release version only supports upgrade from 71.3
+				if (metadata.present()) {
+					data.createdTime = metadata.get().createdTime;
+				}
+				metadataMap.set(tr, server->getId(), data);
+				tr->set(serverMetadataChangeKey, deterministicRandom()->randomUniqueID().toString());
+				co_await tr->commit();
+				counters->committed->increment(1);
+				metadataUpdated = true;
+				break;
+			} catch (Error& e) {
+				counters->aborted->increment(1);
+				err = e;
+			}
+			co_await tr->onError(err);
+		}
+		if (metadataUpdated) {
+			// printf("------ updated metadata %s\n", server->getId().toString().c_str());
+			TraceEvent("UpdateStorageMetadata", getDistributorId())
+			    .detail("Server", server->getId())
+			    .detail("IsTss", isTss);
+
+			// wrong store type handler
+			if (!isTss) {
+				if (!(server->isCorrectStoreType(configuration.storageServerStoreType) ||
+				      server->isCorrectStoreType(configuration.perpetualStoreType)) &&
+				    wrongStoreTypeRemover.isReady()) {
+					wrongStoreTypeRemover = removeWrongStoreType();
+					addActor.send(wrongStoreTypeRemover);
+				}
+				// add server to wiggler
+				if (storageWiggler->contains(server->getId())) {
+					storageWiggler->updateMetadata(server->getId(), data);
+				} else {
+					storageWiggler->addServer(server->getId(), data);
+				}
+			}
+		}
+	}
+
+	// Release the metadata transaction before keeping the tracker pending.
+	co_await Future<Void>(Never());
 }
 
 void DDTeamCollection::resetLocalitySet() {

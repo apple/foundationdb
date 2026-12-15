@@ -2724,22 +2724,21 @@ Future<bool> rebalanceReadLoad(DDQueue* self,
 }
 
 // Move a random shard from sourceTeam if sourceTeam has much more data than provided destTeam
-static Future<bool> rebalanceTeams(DDQueue* self,
-                                   DataMovementReason moveReason,
-                                   Reference<IDataDistributionTeam const> sourceTeam,
-                                   Reference<IDataDistributionTeam const> destTeam,
-                                   bool primary,
-                                   TraceEvent* traceEvent) {
+Future<bool> DDQueue::rebalanceTeams(DataMovementReason moveReason,
+                                     Reference<const IDataDistributionTeam> sourceTeam,
+                                     Reference<const IDataDistributionTeam> destTeam,
+                                     bool primary,
+                                     TraceEvent* traceEvent) {
 	if (g_network->isSimulated() && g_simulator->speedUpSimulation) {
 		traceEvent->detail("CancelingDueToSimulationSpeedup", true);
 		co_return false;
 	}
 
 	Promise<int64_t> req;
-	self->getAverageShardBytes.send(req);
+	getAverageShardBytes.send(req);
 
 	int64_t averageShardBytes = co_await req.getFuture();
-	std::vector<KeyRange> shards = self->shardsAffectedByTeamFailure->getShardsFor(
+	std::vector<KeyRange> shards = shardsAffectedByTeamFailure->getShardsFor(
 	    ShardsAffectedByTeamFailure::Team(sourceTeam->getServerIDs(), primary));
 
 	traceEvent->detail("AverageShardBytes", averageShardBytes).detail("ShardsInSource", shards.size());
@@ -2755,7 +2754,7 @@ static Future<bool> rebalanceTeams(DDQueue* self,
 	while (retries < SERVER_KNOBS->REBALANCE_MAX_RETRIES) {
 		KeyRange testShard = deterministicRandom()->randomChoice(shards);
 		StorageMetrics testMetrics =
-		    co_await brokenPromiseToNever(self->getShardMetrics.getReply(GetMetricsRequest(testShard)));
+		    co_await brokenPromiseToNever(getShardMetrics.getReply(GetMetricsRequest(testShard)));
 		if (testMetrics.bytes > metrics.bytes) {
 			moveShard = testShard;
 			metrics = testMetrics;
@@ -2782,15 +2781,15 @@ static Future<bool> rebalanceTeams(DDQueue* self,
 	}
 
 	// Verify the shard is still in ShardsAffectedByTeamFailure
-	shards = self->shardsAffectedByTeamFailure->getShardsFor(
+	shards = shardsAffectedByTeamFailure->getShardsFor(
 	    ShardsAffectedByTeamFailure::Team(sourceTeam->getServerIDs(), primary));
 	for (int i = 0; i < shards.size(); i++) {
 		if (moveShard == shards[i]) {
 			UID traceId = deterministicRandom()->randomUniqueID();
-			self->output.send(RelocateShard(moveShard, moveReason, RelocateReason::REBALANCE_DISK, traceId));
+			output.send(RelocateShard(moveShard, moveReason, RelocateReason::REBALANCE_DISK, traceId));
 			traceEvent->detail("TraceId", traceId);
 
-			self->serverCounter.increaseForTeam(
+			serverCounter.increaseForTeam(
 			    sourceTeam->getServerIDs(), RelocateReason::REBALANCE_DISK, DDQueue::ServerCounter::ProposedSource);
 			co_return true;
 		}
@@ -2837,14 +2836,6 @@ Future<bool> DDQueue::rebalanceReadLoad(DataMovementReason moveReason,
                                         bool primary,
                                         TraceEvent* traceEvent) {
 	return ::rebalanceReadLoad(this, moveReason, sourceTeam, destTeam, primary, traceEvent);
-}
-
-Future<bool> DDQueue::rebalanceTeams(DataMovementReason moveReason,
-                                     Reference<const IDataDistributionTeam> sourceTeam,
-                                     Reference<const IDataDistributionTeam> destTeam,
-                                     bool primary,
-                                     TraceEvent* traceEvent) {
-	return ::rebalanceTeams(this, moveReason, sourceTeam, destTeam, primary, traceEvent);
 }
 
 Future<bool> getSkipRebalanceValue(Reference<IDDTxnProcessor> txnProcessor, bool readRebalance) {
