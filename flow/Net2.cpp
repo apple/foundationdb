@@ -143,6 +143,7 @@ private:
 	                             TaskPriority priority,
 	                             TaskPriority lastPriority,
 	                             double now);
+	Future<std::vector<NetworkAddress>> resolveTCPEndpointImpl(std::string host, std::string service);
 
 public:
 	Net2(const TLSConfig& tlsConfig, bool useThreadPool, bool useMetrics);
@@ -2157,8 +2158,8 @@ Future<Reference<IUDPSocket>> Net2::createUDPSocket(bool isV6) {
 	return UDPSocket::connect(&reactor.ios, Optional<NetworkAddress>(), isV6);
 }
 
-static Future<std::vector<NetworkAddress>> resolveTCPEndpoint_impl(Net2* self, std::string host, std::string service) {
-	tcp::resolver tcpResolver(self->reactor.ios);
+Future<std::vector<NetworkAddress>> Net2::resolveTCPEndpointImpl(std::string host, std::string service) {
+	tcp::resolver tcpResolver(reactor.ios);
 	Promise<std::vector<NetworkAddress>> promise;
 	Future<std::vector<NetworkAddress>> result = promise.getFuture();
 
@@ -2197,7 +2198,7 @@ static Future<std::vector<NetworkAddress>> resolveTCPEndpoint_impl(Net2* self, s
 }
 
 Future<std::vector<NetworkAddress>> Net2::resolveTCPEndpoint(const std::string& host, const std::string& service) {
-	return resolveTCPEndpoint_impl(this, host, service);
+	return resolveTCPEndpointImpl(host, service);
 }
 
 static Future<Void> coordinatorDNSCacheRefresh(Net2* self) {
@@ -2227,7 +2228,7 @@ static Future<Void> coordinatorDNSCacheRefresh(Net2* self) {
 			}
 
 			try {
-				std::vector<NetworkAddress> newAddrs = co_await resolveTCPEndpoint_impl(self, host, service);
+				std::vector<NetworkAddress> newAddrs = co_await self->resolveTCPEndpoint(host, service);
 				self->dnsCache.update(host, service, newAddrs);
 			} catch (Error& e) {
 				if (e.code() == error_code_actor_cancelled) {
@@ -2255,9 +2256,9 @@ Future<std::vector<NetworkAddress>> Net2::resolveTCPEndpointWithDNSCache(const s
 		if (cache.present()) {
 			return cache.get();
 		}
-		return cacheResolvedTCPEndpoint(&dnsCache, host, service, resolveTCPEndpoint_impl(this, host, service));
+		return cacheResolvedTCPEndpoint(&dnsCache, host, service, resolveTCPEndpointImpl(host, service));
 	}
-	return resolveTCPEndpoint_impl(this, host, service);
+	return resolveTCPEndpointImpl(host, service);
 }
 
 TEST_CASE("/flow/Net2/DNSCacheArgumentLifetime") {
