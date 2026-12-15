@@ -1361,7 +1361,8 @@ public:
 	// Maximum physical size of the remap queue itself in bytes, considering only the queue pages which make up the
 	// remap queue and not the remapped user page contents pointed to by the remap queue. A queue can be sparse (many
 	// queue pages with few entries each, e.g. from many small commits), so bounding the entry count alone doesn't
-	// bound its size on disk. Negative values mean no queue size limit.
+	// bound its size on disk. This is a cleanup target, not a hard cap: a commit's stop request or versions still
+	// readable can leave the queue larger. Negative values mean no queue size limit.
 	int64_t REDWOOD_REMAP_QUEUE_MAX_QUEUE_BYTES;
 	int REDWOOD_PAGEFILE_GROWTH_SIZE_PAGES; // Number of pages to grow page file by
 	double REDWOOD_METRICS_INTERVAL;
