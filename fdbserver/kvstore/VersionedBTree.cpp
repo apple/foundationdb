@@ -2291,6 +2291,7 @@ public:
 				// during initialization so the second phase found the file on disk but it is not recoverable.
 				if (g_network->isSimulated() && fdbSimulationPolicyState().restarted) {
 					e = e.asInjectedFault();
+					backupHeader = e;
 				}
 				if (!resumable) {
 					throw e;
@@ -2303,7 +2304,13 @@ public:
 				    .errorUnsuppressed(primaryHeader.getError())
 				    .detail("Filename", self->filename);
 				CODE_PROBE(true, "Redwood recovery found no usable headers");
-				throw primaryHeader.getError();
+				// If the backup read error is injected then the whole recovery failure is, since the only way to lose
+				// both copies is a fault injection
+				Error e = primaryHeader.getError();
+				if (!e.isInjectedFault() && backupHeader.getError().isInjectedFault()) {
+					e = e.asInjectedFault();
+				}
+				throw e;
 			}
 
 			// Whether recovery has to write the header to the primary and/or backup page to complete a commit
