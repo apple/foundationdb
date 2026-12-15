@@ -223,22 +223,20 @@ function run_backup {
     log "Waiting for BulkDump snapshot to be written (mode: ${backup_mode})..."
     local bulkdump_timeout=120  # Additional timeout for BulkDump
     local bulkdump_elapsed=0
-    local bulkdump_poll=5
+    local description
+    local describe_args=("-d" "${local_url}")
+    add_base_args describe_args "${cluster_file}" "${local_scratch_dir}" "backup"
+    add_common_optional_args describe_args "${blob_credentials}"
 
     while [[ $bulkdump_elapsed -lt $bulkdump_timeout ]]; do
-      sleep $bulkdump_poll
-      bulkdump_elapsed=$((bulkdump_elapsed + bulkdump_poll))
+      sleep "${poll_interval}"
+      bulkdump_elapsed=$((bulkdump_elapsed + poll_interval))
 
-      # Check for BulkDump snapshot file with ",bulk" suffix (used in 'both' mode)
-      # or check if any snapshot has bulkDumpJobId field
-      set +e
-      snapshot_list=$("${local_build_dir}"/bin/fdbbackup describe -d "${local_url}" -C "${local_scratch_dir}/loopback_cluster/fdb.cluster" --log --logdir="${local_scratch_dir}" 2>&1)
-      set -e
-
-      # Check if BulkDump snapshot exists (look for bulkDumpJobId in describe output)
-      if output_matches "${snapshot_list}" "bulkDumpJobId\|,bulk"; then
+      # Verbose HTTP logs share stdout with describe, even with --json.
+      if description=$("${local_build_dir}"/bin/fdbbackup describe "${describe_args[@]}") &&
+          output_matches_E "${description}" '^Snapshot:[[:space:]]+type=bulkdump([[:space:]]|$)'; then
         log "BulkDump snapshot found after ${bulkdump_elapsed}s"
-        break
+        return 0
       fi
 
       if [[ $((bulkdump_elapsed % 30)) -eq 0 ]]; then
@@ -246,10 +244,8 @@ function run_backup {
       fi
     done
 
-    if [[ $bulkdump_elapsed -ge $bulkdump_timeout ]]; then
-      log "Warning: Timeout waiting for BulkDump snapshot after ${bulkdump_timeout}s"
-      log "BulkDump may still be running - proceeding anyway"
-    fi
+    log "Warning: Timeout waiting for BulkDump snapshot after ${bulkdump_timeout}s"
+    log "BulkDump may still be running - proceeding anyway"
   fi
 
   return 0
