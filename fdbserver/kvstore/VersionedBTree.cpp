@@ -3546,7 +3546,7 @@ public:
 		// Physical size of remap queue (in number of queue pages) we want to reach by the end of cleanup
 		uint64_t maxRemapQueuePages = std::numeric_limits<uint64_t>::max();
 		if (self->remapQueueMaxQueueBytes.present()) {
-			maxRemapQueuePages = self->remapQueueMaxQueueBytes.get() / self->header.pageSize;
+			maxRemapQueuePages = self->remapQueueMaxQueueBytes.get() / self->physicalPageSize;
 		}
 
 		// Maximum number of remaining remap entries at which point we are willing to obey the stop command.
