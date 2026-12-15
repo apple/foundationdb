@@ -624,23 +624,29 @@ public:
 		}
 	}
 
-	// Starting at the first file covering beginVersion, follow exactly adjacent unpartitioned logs.
+	// Starting at the first file covering beginVersion, follow exactly adjacent unpartitioned logs,
+	// skipping repeat uploads of the same version range.
 	// The input is sorted by version. Stop early once the exclusive end covers throughVersion.
 	static Version findContinuousLogEnd(const std::vector<LogFile>& logs,
 	                                    Version beginVersion,
 	                                    Version throughVersion = std::numeric_limits<Version>::max()) {
-		auto it = std::find_if(logs.begin(), logs.end(), [beginVersion](const LogFile& log) {
+		auto current = std::find_if(logs.begin(), logs.end(), [beginVersion](const LogFile& log) {
 			return log.beginVersion <= beginVersion && beginVersion < log.endVersion;
 		});
-		if (it == logs.end()) {
+		if (current == logs.end()) {
 			return invalidVersion;
 		}
 
-		Version end = it->endVersion;
-		for (++it; end <= throughVersion && it != logs.end() && it->beginVersion == end; ++it) {
-			end = it->endVersion;
+		for (auto next = current + 1; current->endVersion <= throughVersion && next != logs.end(); ++next) {
+			if (next->beginVersion == current->beginVersion && next->endVersion == current->endVersion) {
+				continue;
+			}
+			if (next->beginVersion != current->endVersion) {
+				break;
+			}
+			current = next;
 		}
-		return end;
+		return current->endVersion;
 	}
 
 	static bool hasContinuousLogsForSnapshot(const std::vector<LogFile>& logs,
@@ -2911,6 +2917,12 @@ TEST_CASE("/backup/logs_continuous") {
 	ASSERT(BackupContainerFileSystemImpl::hasContinuousLogsForSnapshot(files, 10, 99));
 	ASSERT(!BackupContainerFileSystemImpl::hasContinuousLogsForSnapshot(files, 10, 100));
 
+	// A second copy of [10, 100) neither breaks the chain nor bridges the gap at 200.
+	files[1] = { 10, 100, 10, "duplicate", 100 };
+	ASSERT(BackupContainerFileSystemImpl::findContinuousLogEnd(files, 50) == 200);
+	ASSERT(BackupContainerFileSystemImpl::hasContinuousLogsForSnapshot(files, 50, 199));
+	ASSERT(!BackupContainerFileSystemImpl::hasContinuousLogsForSnapshot(files, 50, 200));
+
 	return Void();
 }
 
@@ -3407,6 +3419,20 @@ Future<Void> testBackupContinuousLogEndVer(std::string url, Optional<std::string
 	ASSERT_EQ(desc1.maxRestorableVersion, v - 1);
 	ASSERT_EQ(desc1.snapshots[0].restorable, true);
 	ASSERT_EQ(desc1.contiguousLogEnd, v);
+
+	// An earlier, disconnected log forces describe to check the snapshot's own chain.
+	// Duplicate a file needed by the snapshot and another needed to reach the last version.
+	co_await writeTestLogFile(c, 1, 5);
+	co_await writeTestLogFile(c, snapshotBeginVersion, snapshotBeginVersion + logSize);
+	co_await writeTestLogFile(c, nextLogBegin, nextLogBegin + logSize);
+	auto restore = co_await c->getRestoreSet(v - 1);
+	ASSERT(restore.present());
+	ASSERT_EQ(restore.get().logs.size(), numLogFiles);
+	auto afterGap = co_await c->describeBackup(/*deepScan=*/true);
+	ASSERT_EQ(afterGap.contiguousLogEnd, 5);
+	ASSERT_EQ(afterGap.snapshots[0].restorable, true);
+	ASSERT_EQ(afterGap.minRestorableVersion, snapshotEndVersion);
+	ASSERT_EQ(afterGap.maxRestorableVersion, v - 1);
 }
 
 TEST_CASE("/backup/containers/localdir/continuousLogEndVersion") {
