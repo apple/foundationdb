@@ -883,9 +883,11 @@ Future<Void> delayedHealthUpdate(HealthMonitor* healthMonitor, NetworkAddress ad
 	}
 }
 
-Future<Void> connectionKeeper(Reference<Peer> self,
+Future<Void> connectionKeeper(Reference<Peer> peer,
                               Reference<IConnection> conn = Reference<IConnection>(),
                               Future<Void> reader = Void()) {
+	// The peer owns the returned future. Release the peer before final suspend.
+	Reference<Peer> self = std::move(peer);
 	TraceEvent(SevDebug, "ConnectionKeeper", conn ? conn->getDebugID() : UID())
 	    .detail("PeerAddr", self->destination)
 	    .detail("PeerAddress", self->destination)
@@ -908,9 +910,24 @@ Future<Void> connectionKeeper(Reference<Peer> self,
 					// Override waiting, if we are in failed state to update failure monitoring status.
 					Future<Void> retryConnectF = Never();
 					if (retryConnect) {
-						retryConnectF = IFailureMonitor::failureMonitor().getState(self->destination).isAvailable()
-						                    ? delay(FLOW_KNOBS->FAILURE_DETECTION_DELAY)
-						                    : delay(FLOW_KNOBS->SERVER_REQUEST_INTERVAL);
+						if (IFailureMonitor::failureMonitor().getState(self->destination).isAvailable()) {
+							if (FlowTransport::isClient() && FLOW_KNOBS->CLIENT_SKIP_AVAILABLE_PEER_PROBE) {
+								// Reconnect only when there is something to send, so that a cluster restart does not
+								// make every client reconnect to every server it has cached at the same moment.
+								retryConnectF = Never();
+							} else {
+								retryConnectF = delay(FLOW_KNOBS->FAILURE_DETECTION_DELAY);
+							}
+						} else {
+							if (FlowTransport::isClient() && FLOW_KNOBS->CLIENT_FAILED_PEER_PROBE_JITTER > 0) {
+								// Spread out probes, so that clients do not probe restarted servers in lockstep.
+								double jitter =
+								    deterministicRandom()->random01() * FLOW_KNOBS->CLIENT_FAILED_PEER_PROBE_JITTER;
+								retryConnectF = delay(FLOW_KNOBS->SERVER_REQUEST_INTERVAL + jitter);
+							} else {
+								retryConnectF = delay(FLOW_KNOBS->SERVER_REQUEST_INTERVAL);
+							}
+						}
 					}
 
 					auto res = co_await race(self->dataToSend.onTrigger(), retryConnectF);
@@ -1361,10 +1378,17 @@ static void deliverNow(TransportData* self,
 				g_currentDeliveryPeerDisconnect = nullptr;
 			});
 			StringRef data = reader.arenaReadAll();
-			ASSERT_GT(data.size(), 8);
 			ArenaObjectReader objReader(std::move(reader.arena()), data, AssumeVersion(reader.protocolVersion()));
 			receiver->receive(objReader);
 		} catch (Error& e) {
+			if (e.code() == error_code_serialization_failed) {
+				// Malformed peer input is not a local invariant violation.
+				TraceEvent(SevWarnAlways, "ReceiverDeserializationFailed")
+				    .suppressFor(1.0)
+				    .detail("Token", destination.token.toString())
+				    .detail("PeerAddress", peerAddress);
+				return;
+			}
 			TraceEvent(SevError, "ReceiverError")
 			    .error(e)
 			    .detail("Token", destination.token.toString())
@@ -2594,6 +2618,27 @@ static ReliablePacket* sendPacket(TransportData* self,
 		peer->lastDataPacketSentTime = now();
 	}
 	return rp;
+}
+
+TEST_CASE("noSim/fdbrpc/FlowTransport/DisconnectedPeerOwnership") {
+	auto* network = INetworkConnections::net();
+	auto listener = network->listen(NetworkAddress::parse("127.0.0.1:0"));
+	auto client = co_await network->connect(listener->getListenAddress());
+	auto connection = co_await listener->accept();
+
+	TransportData transport(1, WLTOKEN_FIRST_AVAILABLE, nullptr);
+	auto address = connection->getPeerAddress();
+	auto peer = transport.getOrOpenPeer(address, false);
+	Promise<Void> reader;
+	peer->onIncomingConnection(peer, connection, reader.getFuture());
+	// The completed future must release its reference even while it is still held.
+	auto keeper = peer->connect;
+
+	client->close();
+	reader.sendError(connection_failed());
+	co_await keeper;
+	ASSERT(!transport.getPeer(address));
+	ASSERT_EQ(peer->debugGetReferenceCount(), 1);
 }
 
 TEST_CASE("noSim/fdbrpc/FlowTransport/PacketLimitOnSend") {
