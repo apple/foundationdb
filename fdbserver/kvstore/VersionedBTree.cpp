@@ -1890,7 +1890,8 @@ public:
 	}
 
 	// Get the object for i or create a new one.
-	// After a get(), the object for i is the last in evictionOrder.
+	// After a get(), a new object for i is the last in evictionOrder. A hit moves it last under Lru and leaves it in
+	// place under Clock.
 	// If noHit is set, do not consider this access to be cache hit if the object is present
 	// If noMiss is set, do not consider this access to be a cache miss if the object is not present
 	ObjectType& get(const IndexType& index, int size, bool noHit = false) {
