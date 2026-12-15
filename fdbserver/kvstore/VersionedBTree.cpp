@@ -10322,7 +10322,7 @@ static Future<Void> runChildUpdateTrackerTest(int64_t windowPages) {
 	std::string const file = "unittest_child_update_tracker.redwood-v1";
 	deleteFile(file);
 
-	VersionedBTree* btree = new VersionedBTree(new DWALPager(pageSize,
+	auto* btree = new VersionedBTree(new DWALPager(pageSize,
 	                                                         SERVER_KNOBS->REDWOOD_DEFAULT_EXTENT_SIZE,
 	                                                         file,
 	                                                         FLOW_KNOBS->PAGE_CACHE_4K,
@@ -10408,7 +10408,7 @@ static Future<Void> runChildUpdateTrackerExpiryTest(int64_t windowPages) {
 	                               windowPages * pageSize,
 	                               SERVER_KNOBS->REDWOOD_EXTENT_CONCURRENT_READS,
 	                               false);
-	VersionedBTree* btree = new VersionedBTree(pager, file, UID(), {});
+	auto* btree = new VersionedBTree(pager, file, UID(), {});
 	co_await btree->init();
 
 	constexpr int numKeys = 200000;
