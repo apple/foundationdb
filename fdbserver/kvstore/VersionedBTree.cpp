@@ -11507,8 +11507,10 @@ Future<Void> prefixClusteredInsert(IKeyValueStore* kvs,
 	int64_t kvBytesTotal = 0;
 	int records = 0;
 	Future<Void> commit = Void();
-	// Preserve the benchmark's random sequence before generating keys.
-	(void)deterministicRandom()->randomAlphaNumeric(1e6);
+	{
+		// Preserve the benchmark's random sequence and release the string before suspension.
+		[[maybe_unused]] const auto value = deterministicRandom()->randomAlphaNumeric(1e6);
+	}
 
 	co_await kvs->init();
 
@@ -11591,8 +11593,10 @@ Future<Void> sequentialInsert(IKeyValueStore* kvs, int prefixLen, int valueSize,
 	int64_t kvBytesTotal = 0;
 	int records = 0;
 	Future<Void> commit = Void();
-	// Preserve the benchmark's random sequence before generating keys.
-	(void)deterministicRandom()->randomAlphaNumeric(1e6);
+	{
+		// Preserve the benchmark's random sequence and release the string before suspension.
+		[[maybe_unused]] const auto value = deterministicRandom()->randomAlphaNumeric(1e6);
+	}
 
 	co_await kvs->init();
 

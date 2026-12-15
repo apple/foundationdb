@@ -36,7 +36,8 @@ Future<Void> includeLocalities(Reference<IDatabase> db,
                                std::vector<std::string> localities,
                                bool failed,
                                bool includeAll) {
-	(void)deterministicRandom()->randomUniqueID(); // Preserve the random sequence for the transaction.
+	// Preserve the random sequence for the transaction.
+	[[maybe_unused]] const auto randomID = deterministicRandom()->randomUniqueID();
 	Reference<ITransaction> tr = db->createTransaction();
 	while (true) {
 		tr->setOption(FDBTransactionOptions::SPECIAL_KEY_SPACE_ENABLE_WRITES);
@@ -66,7 +67,8 @@ Future<Void> includeLocalities(Reference<IDatabase> db,
 }
 
 Future<Void> includeServers(Reference<IDatabase> db, std::vector<AddressExclusion> servers, bool failed) {
-	(void)deterministicRandom()->randomUniqueID(); // Preserve the random sequence for the transaction.
+	// Preserve the random sequence for the transaction.
+	[[maybe_unused]] const auto randomID = deterministicRandom()->randomUniqueID();
 	Reference<ITransaction> tr = db->createTransaction();
 	while (true) {
 		tr->setOption(FDBTransactionOptions::SPECIAL_KEY_SPACE_ENABLE_WRITES);
