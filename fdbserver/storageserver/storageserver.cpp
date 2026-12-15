@@ -11025,10 +11025,11 @@ Future<Void> update(StorageServer* data, bool* pReceivedUpdate) {
 				// from which to serve reads.
 				Version proposedOldestVersion = data->version.get() - maxVersionsInMemory;
 
-				// A minKnownCommittedVersion of 0 holds the oldest version back below, so it should only happen for an
-				// empty cursor, a new database, or tlogs restored from a version that didn't persist it
+				// A minKnownCommittedVersion of 0 holds the oldest version back below. A new database's first commits
+				// carry 0 until the proxies see their first pushes complete, so only a 0 after this SS has seen a
+				// nonzero one means a tlog lost it (a reboot, or a restore from a version that didn't persist it)
 				if (cursor->getMinKnownCommittedVersion() == 0 && cursor->hasMessage() &&
-				    data->oldestVersion.get() > 0) {
+				    data->knownCommittedVersion.get() > 0) {
 					// A newly recruited remote tlog also reports 0 while it catches up from the log routers
 					bool const primary =
 					    data->primaryLocality == tagLocalitySpecial || data->tag.locality == data->primaryLocality;
