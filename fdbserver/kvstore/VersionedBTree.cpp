@@ -10413,30 +10413,29 @@ TEST_CASE("/redwood/correctness/unit/pageCacheClockMaxSecondChances") {
 }
 
 // The policy is read from the knob wherever a pager is constructed, so a store opened directly (as in a tester or
-// kvstore benchmark, without a storage server) uses it too.
+// kvstore benchmark, without a storage server) uses it too. Simulation randomizes the knob, so runs cover both values.
 TEST_CASE("/redwood/correctness/unit/pageCacheClockKnob") {
-	auto* knobs = const_cast<ServerKnobs*>(SERVER_KNOBS);
-	bool const savedClock = knobs->REDWOOD_PAGE_CACHE_CLOCK;
 	auto* evictor = DWALPager::PageCacheT::Evictor::getEvictor();
 	std::string const file = "unittest_page_cache_clock_knob.redwood-v1";
+	auto const knobPolicy = SERVER_KNOBS->REDWOOD_PAGE_CACHE_CLOCK ? DWALPager::PageCacheT::Evictor::Policy::Clock
+	                                                               : DWALPager::PageCacheT::Evictor::Policy::Lru;
+	auto const otherPolicy = knobPolicy == DWALPager::PageCacheT::Evictor::Policy::Clock
+	                             ? DWALPager::PageCacheT::Evictor::Policy::Lru
+	                             : DWALPager::PageCacheT::Evictor::Policy::Clock;
 
-	for (bool const clock : { true, false, true }) {
-		knobs->REDWOOD_PAGE_CACHE_CLOCK = clock;
-		deleteFile(file);
-		IKeyValueStore* kvStore = keyValueStoreRedwoodV1(file, UID(), {}, FLOW_KNOBS->PAGE_CACHE_4K);
-		co_await kvStore->init();
-		ASSERT(evictor->getPolicy() ==
-		       (clock ? DWALPager::PageCacheT::Evictor::Policy::Clock : DWALPager::PageCacheT::Evictor::Policy::Lru));
-		kvStore->set(KeyValueRef("key"_sr, "value"_sr));
-		co_await kvStore->commit();
-		Optional<Value> const v = co_await kvStore->readValue("key"_sr);
-		ASSERT(v.present() && v.get() == "value"_sr);
-		Future<Void> closed = kvStore->onClosed();
-		kvStore->dispose();
-		co_await closed;
-	}
-
-	knobs->REDWOOD_PAGE_CACHE_CLOCK = savedClock;
+	// Start from the other policy so the assert below fails if the pager doesn't apply the knob
+	evictor->setPolicy(otherPolicy, SERVER_KNOBS->REDWOOD_PAGE_CACHE_CLOCK_MAX_SECOND_CHANCES);
+	deleteFile(file);
+	IKeyValueStore* kvStore = keyValueStoreRedwoodV1(file, UID(), {}, FLOW_KNOBS->PAGE_CACHE_4K);
+	co_await kvStore->init();
+	ASSERT(evictor->getPolicy() == knobPolicy);
+	kvStore->set(KeyValueRef("key"_sr, "value"_sr));
+	co_await kvStore->commit();
+	Optional<Value> const v = co_await kvStore->readValue("key"_sr);
+	ASSERT(v.present() && v.get() == "value"_sr);
+	Future<Void> closed = kvStore->onClosed();
+	kvStore->dispose();
+	co_await closed;
 }
 
 TEST_CASE("/redwood/correctness/unit/pageCacheResize") {
