@@ -10448,32 +10448,29 @@ TEST_CASE("/redwood/correctness/remapCleanupMinProgress") {
 	deleteFile(fileName);
 }
 
-TEST_CASE("/redwood/correctness/remapQueueMaxQueueSize") {
-	g_redwoodMetricsActor = Void();
-	g_redwoodMetrics.clear();
-
-	int const pageSize = 4096;
+// A logical page size that isn't a multiple of the physical block size checks that the limit counts physical bytes
+static Future<Void> testRemapQueueMaxQueueSize(int pageSize) {
 	int const extentSize = pageSize * 4;
 	std::string const fileName = "unittest_remap-queue-max-queue-size.redwood-v1";
 
 	// Build a sparse remap queue by doing many commits which each write just one key. Each commit forces a new queue
 	// page to be flushed, resulting in a physically large remap queue with one remap entry per queue page. Use a large
 	// remap window so no remap cleanup occurs.
+	int physicalPageSize = 0;
 	deleteFile(fileName);
 	{
-		auto* btree = new VersionedBTree(new DWALPager(pageSize,
-		                                               extentSize,
-		                                               fileName,
-		                                               0 /* pageCacheSizeBytes */,
-		                                               1LL * 1024 * 1024 * 1024 /* 1GB: no limit during setup */,
-		                                               {} /* remapCleanupMinProgressBytes: unlimited */,
-		                                               {} /* remapQueueMaxQueueBytes: no limit during setup */,
-		                                               SERVER_KNOBS->REDWOOD_EXTENT_CONCURRENT_READS,
-		                                               false),
+		auto* setupPager = new DWALPager(pageSize,
+		                                 extentSize,
 		                                 fileName,
-		                                 UID(),
-		                                 {});
+		                                 0 /* pageCacheSizeBytes */,
+		                                 1LL * 1024 * 1024 * 1024 /* 1GB: no limit during setup */,
+		                                 {} /* remapCleanupMinProgressBytes: unlimited */,
+		                                 {} /* remapQueueMaxQueueBytes: no limit during setup */,
+		                                 SERVER_KNOBS->REDWOOD_EXTENT_CONCURRENT_READS,
+		                                 false);
+		auto* btree = new VersionedBTree(setupPager, fileName, UID(), {});
 		co_await btree->init();
+		physicalPageSize = setupPager->getPhysicalPageSize();
 
 		// The first commit initializes the page, subsequent commits overwrite it and each produce one remap entry.
 		std::string value(pageSize - 200, 'v');
@@ -10487,8 +10484,8 @@ TEST_CASE("/redwood/correctness/remapQueueMaxQueueSize") {
 
 		// We'd expect (entry count) = (page count) = (commit count) - 1, but buggifies (such as random b-tree page
 		// splits) can add more.
-		int64_t entries = btree->getStorageBytes().temp / pageSize;
-		printf("remapQueueMaxQueueSize: queue built with %" PRId64 " entries\n", entries);
+		int64_t entries = btree->getStorageBytes().temp / physicalPageSize;
+		printf("remapQueueMaxQueueSize(%d): queue built with %" PRId64 " entries\n", pageSize, entries);
 		ASSERT_GE(entries, numCommits - 1);
 
 		Future<Void> closed = btree->onClosed();
@@ -10506,7 +10503,7 @@ TEST_CASE("/redwood/correctness/remapQueueMaxQueueSize") {
 		                            0 /* pageCacheSizeBytes */,
 		                            1LL * 1024 * 1024 * 1024 /* 1GB: still no entry count cleanup */,
 		                            {} /* remapCleanupMinProgressBytes: unlimited */,
-		                            Optional<int64_t>(targetSizePages * pageSize),
+		                            Optional<int64_t>(targetSizePages * physicalPageSize),
 		                            SERVER_KNOBS->REDWOOD_EXTENT_CONCURRENT_READS,
 		                            false);
 		co_await pager->init();
@@ -10518,10 +10515,10 @@ TEST_CASE("/redwood/correctness/remapQueueMaxQueueSize") {
 		co_await pager->awaitRemapCleanupFinished();
 
 		// Each entry has its own queue page, plus one preallocated page for the queue's tail which has no data yet
-		int64_t remainingEntries = pager->getStorageBytes().temp / pageSize;
+		int64_t remainingEntries = pager->getStorageBytes().temp / physicalPageSize;
 		int64_t remainingPages = remainingEntries + 1;
 
-		printf("remapQueueMaxQueueSize: remainingPages = %" PRId64 " after cleanup\n", remainingPages);
+		printf("remapQueueMaxQueueSize(%d): remainingPages = %" PRId64 " after cleanup\n", pageSize, remainingPages);
 		ASSERT_EQ(remainingPages, targetSizePages);
 
 		Future<Void> closed = pager->onClosed();
@@ -10530,6 +10527,14 @@ TEST_CASE("/redwood/correctness/remapQueueMaxQueueSize") {
 	}
 
 	deleteFile(fileName);
+}
+
+TEST_CASE("/redwood/correctness/remapQueueMaxQueueSize") {
+	g_redwoodMetricsActor = Void();
+	g_redwoodMetrics.clear();
+
+	co_await testRemapQueueMaxQueueSize(4096);
+	co_await testRemapQueueMaxQueueSize(6000);
 }
 
 TEST_CASE("Lredwood/correctness/forwardErrorCancellationReleasesInput") {
