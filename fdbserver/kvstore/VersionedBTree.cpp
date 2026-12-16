@@ -11504,7 +11504,10 @@ Future<Void> prefixClusteredInsert(IKeyValueStore* kvs,
 	int64_t kvBytesTotal = 0;
 	int records = 0;
 	Future<Void> commit = Void();
-	std::string value = deterministicRandom()->randomAlphaNumeric(1e6);
+	{
+		// Preserve the benchmark's random sequence and release the string before suspension.
+		[[maybe_unused]] const auto value = deterministicRandom()->randomAlphaNumeric(1e6);
+	}
 
 	co_await kvs->init();
 
@@ -11587,7 +11590,10 @@ Future<Void> sequentialInsert(IKeyValueStore* kvs, int prefixLen, int valueSize,
 	int64_t kvBytesTotal = 0;
 	int records = 0;
 	Future<Void> commit = Void();
-	std::string value = deterministicRandom()->randomAlphaNumeric(1e6);
+	{
+		// Preserve the benchmark's random sequence and release the string before suspension.
+		[[maybe_unused]] const auto value = deterministicRandom()->randomAlphaNumeric(1e6);
+	}
 
 	co_await kvs->init();
 
@@ -11791,7 +11797,7 @@ TEST_CASE(":/redwood/performance/histograms") {
 	std::vector<Reference<Histogram>> histograms;
 	for (int i = 0; i < 33; i++) {
 		std::string levelString = "L" + std::to_string(i);
-		histograms.push_back(Histogram::getHistogram("histogramTest"_sr, "levelString"_sr, Histogram::Unit::bytes));
+		histograms.push_back(Histogram::getHistogram("histogramTest"_sr, levelString, Histogram::Unit::bytes));
 	}
 	for (int i = 0; i < 33; i++) {
 		for (int j = 0; j < 32; j++) {

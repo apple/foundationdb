@@ -296,24 +296,10 @@ void LatencySample::logSample() {
 			createOtelGauge(p999id, name + "p99_9", p99_9);
 			break;
 		}
-		case MetricsDataModel::STATSD: {
-			std::vector<std::pair<std::string, std::string>> statsd_attributes{ { "ip", ip_str },
-				                                                                { "port", port_str } };
-			auto median_gauge =
-			    createStatsdMessage(name + "p50", StatsDMetric::GAUGE, std::to_string(p50) /*, statsd_attributes*/);
-			auto p90_gauge =
-			    createStatsdMessage(name + "p90", StatsDMetric::GAUGE, std::to_string(p90) /*, statsd_attributes*/);
-			auto p95_gauge =
-			    createStatsdMessage(name + "p95", StatsDMetric::GAUGE, std::to_string(p95) /*, statsd_attributes*/);
-			auto p99_gauge =
-			    createStatsdMessage(name + "p99", StatsDMetric::GAUGE, std::to_string(p99) /*, statsd_attributes*/);
-			auto p999_gauge =
-			    createStatsdMessage(name + "p99.9", StatsDMetric::GAUGE, std::to_string(p99_9) /*, statsd_attributes*/);
-			break;
-		}
+		case MetricsDataModel::STATSD:
 		case MetricsDataModel::NONE:
-		default: {
-		}
+		default:
+			break;
 		}
 	}
 	sketch.clear();
