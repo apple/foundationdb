@@ -38,6 +38,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache/informertest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllertest"
 )
 
@@ -122,6 +123,63 @@ var _ = Describe("Testing FDB Pod client", func() {
 				Expect(err).NotTo(HaveOccurred())
 				Expect(internalCache.InformersByGVK).To(HaveLen(2))
 			})
+		})
+	})
+
+	// The event handler is registered on the typed Pod/Node informers. The metadata must be read from those informers
+	// too, as the informer for metav1.PartialObjectMetadata has its own watch and can be behind the typed informer when
+	// an event is handled. That could lose changes like the IsolateProcessGroupAnnotation.
+	When("reading the pod and node metadata", func() {
+		var metadataClient *kubernetesClient
+		var partialMetadataReads int
+
+		BeforeEach(func() {
+			partialMetadataReads = 0
+			typedClient := fake.NewClientBuilder().
+				WithScheme(fakeClient.Scheme()).
+				WithObjects(
+					&corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+						Name:        podName,
+						Namespace:   namespace,
+						Annotations: map[string]string{api.IsolateProcessGroupAnnotation: "true"},
+					}},
+					&corev1.Node{ObjectMeta: metav1.ObjectMeta{
+						Name:   nodeName,
+						Labels: map[string]string{"foundationdb.org/testing": "awesome"},
+					}},
+				).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, ok := obj.(*metav1.PartialObjectMetadata); ok {
+							partialMetadataReads++
+						}
+
+						return c.Get(ctx, key, obj, opts...)
+					},
+				}).
+				Build()
+
+			metadataClient = &kubernetesClient{
+				Client:    typedClient,
+				namespace: namespace,
+				podName:   podName,
+				nodeName:  nodeName,
+			}
+		})
+
+		It("should return the metadata without reading from the metadata informer", func() {
+			podMetadata, err := metadataClient.getPodMetadata(context.Background())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(podMetadata.Name).To(Equal(podName))
+			Expect(podMetadata.Namespace).To(Equal(namespace))
+			Expect(podMetadata.Annotations).To(HaveKeyWithValue(api.IsolateProcessGroupAnnotation, "true"))
+
+			nodeMetadata, err := metadataClient.getNodeMetadata(context.Background())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(nodeMetadata.Name).To(Equal(nodeName))
+			Expect(nodeMetadata.Labels).To(HaveKeyWithValue("foundationdb.org/testing", "awesome"))
+
+			Expect(partialMetadataReads).To(BeZero())
 		})
 	})
 
