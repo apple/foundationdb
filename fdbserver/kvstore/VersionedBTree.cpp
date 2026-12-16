@@ -651,7 +651,8 @@ public:
 		Future<Void> write_impl(T item) {
 			ASSERT(this->mode == WRITE);
 
-			FlowMutex::Lock lock;
+			// The cursor mutex hangs on a dropped lock, so the holder releases it if an exception is thrown
+			FlowMutexLockHolder lockHolder;
 			bool mustWait = this->isBusy();
 			int bytesNeeded = Codec::bytesNeeded(item);
 			bool needNewPage =
@@ -673,7 +674,8 @@ public:
 
 			// If we have to wait for the mutex because it's busy, or we need a new page, then wait for the mutex.
 			if (mustWait || needNewPage) {
-				lock = co_await this->mutex.take();
+				FlowMutex::Lock newLock = co_await this->mutex.take();
+				lockHolder = std::move(newLock);
 
 				// If we had to wait because the mutex was busy, then update needNewPage as another writer
 				// would have changed the cursor state
@@ -739,8 +741,6 @@ public:
 					sinceYield = 0;
 					co_await delay(0);
 				}
-
-				lock.release();
 			}
 		}
 
@@ -761,13 +761,13 @@ public:
 		// The next page will be waited for if load is true.
 		// Only mutex holders will wait on the page read.
 		Future<Optional<T>> waitThenReadNext(Optional<T> inclusiveMaximum, FlowMutex::Lock* lock, bool load) {
-			FlowMutex::Lock localLock;
+			FlowMutexLockHolder lockHolder;
 
 			// Lock the mutex if it wasn't already locked, so we didn't get a lock pointer
 			if (lock == nullptr) {
 				debug_printf("FIFOQueue::Cursor(%s) waitThenReadNext locking mutex\n", this->toString().c_str());
 				FlowMutex::Lock newLock = co_await this->mutex.take();
-				localLock = newLock;
+				lockHolder = std::move(newLock);
 			}
 
 			if (load) {
@@ -776,7 +776,7 @@ public:
 				co_await this->nextPageReader;
 			}
 
-			Optional<T> result = co_await this->readNext(inclusiveMaximum, &localLock);
+			Optional<T> result = co_await this->readNext(inclusiveMaximum, lockHolder.getLock());
 
 			// If a lock was not passed in, so this actor locked the mutex above, then unlock it
 			if (lock == nullptr) {
@@ -787,9 +787,6 @@ public:
 					sinceYield = 0;
 					co_await delay(0);
 				}
-
-				debug_printf("FIFOQueue::Cursor(%s) waitThenReadNext unlocking mutex\n", this->toString().c_str());
-				localLock.release();
 			}
 
 			co_return result;
