@@ -1236,6 +1236,9 @@ public:
 		// Count of all fetchKey clearRange operations to the storage engine.
 		Counter kvClearRangesInFetchKeys;
 
+		// Bulkload fetches: SST ingests, fetches that fell back to key-value writes, and bytes of SST data downloaded.
+		Counter bulkLoadSstIngests, bulkLoadKvFallbacks, bulkLoadBytesDownloaded;
+
 		Counter sampledBytesCleared;
 		Counter atomicMutations;
 		Counter updateBatches, updateVersions;
@@ -1310,7 +1313,9 @@ public:
 		    pTreeSets("PTreeSets", cc), pTreeClears("PTreeClears", cc), pTreeClearSplits("PTreeClearSplits", cc),
 		    changeServerKeysAssigned("ChangeServerKeysAssigned", cc),
 		    changeServerKeysUnassigned("ChangeServerKeysUnassigned", cc),
-		    kvClearRangesInFetchKeys("KvClearRangesInFetchKeys", cc), readLatencySamples(self->thisServerID),
+		    kvClearRangesInFetchKeys("KvClearRangesInFetchKeys", cc), bulkLoadSstIngests("BulkLoadSstIngests", cc),
+		    bulkLoadKvFallbacks("BulkLoadKvFallbacks", cc), bulkLoadBytesDownloaded("BulkLoadBytesDownloaded", cc),
+		    readLatencySamples(self->thisServerID),
 		    updateLatencySample(std::make_unique<LatencySample>("UpdateLatencyMetrics",
 		                                                        self->thisServerID,
 		                                                        SERVER_KNOBS->LATENCY_METRICS_LOGGING_INTERVAL,
@@ -7416,6 +7421,7 @@ Future<Void> bulkLoadFetchKeyValueFileToLoad(StorageServer* data,
 	// Do not need byte sampling locally in fetchKeys
 	const double duration = now() - fetchStartTime;
 	const int64_t totalBytes = bulkLoadTaskState.getTotalBytes();
+	data->counters.bulkLoadBytesDownloaded += totalBytes;
 
 	std::string localFileSetString;
 	int count = 0;
@@ -8094,26 +8100,43 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 					    .detail("FKID", fetchKeysID);
 					// Clear the key range before ingestion. This mirrors the replaceRange done in the case were
 					// we do not ingest SST files.
+					const double phasesStartTime = g_network->timer();
 					data->storage.getKeyValueStore()->clear(keys);
 
 					// Now wait on the durableVersion to be updated so clear has been committed.
 					co_await data->durableVersion.whenAtLeast(data->storageVersion() + 1);
+					const double clearDurableTime = g_network->timer();
 
 					// Compact the range before ingestion to optimize storage
 					co_await data->storage.getKeyValueStore()->compactRange(keys);
+					const double preCompactTime = g_network->timer();
 
 					// Ingest the SST files.
 					// Measure duration at this level so we capture the inter-thread handoff time.
 					double ingestStartTime = g_network->timer(); // Record start time
 					co_await data->storage.getKeyValueStore()->ingestSSTFiles(ownedBulkLoadFileSets);
+					++data->counters.bulkLoadSstIngests;
 					const double ingestDuration = g_network->timer() - ingestStartTime;
 					data->counters.ingestDurationLatencySample->addMeasurement(ingestDuration);
 
+					const double ingestEndTime = ingestStartTime + ingestDuration;
 					// Compact the range after ingestion to avoid accumulating compaction overtime
 					co_await data->storage.getKeyValueStore()->compactRange(keys);
+					const double postCompactTime = g_network->timer();
 
 					// Process sample files after SST ingestion
 					co_await processSampleFiles(data, keys, ownedBulkLoadFileSets, readOptions);
+
+					TraceEvent(bulkLoadPerfEventSev(), "SSBulkLoadTaskIngestPhases", data->thisServerID)
+					    .detail("DataMoveId", dataMoveId.toString())
+					    .detail("Range", keys)
+					    .detail("FKID", fetchKeysID)
+					    .detail("FileSets", ownedBulkLoadFileSets->size())
+					    .detail("ClearDurable", clearDurableTime - phasesStartTime)
+					    .detail("PreCompact", preCompactTime - clearDurableTime)
+					    .detail("Ingest", ingestDuration)
+					    .detail("PostCompact", postCompactTime - ingestEndTime)
+					    .detail("SampleFiles", g_network->timer() - postCompactTime);
 
 					// NOTICE: We break the 'fetchKeys' loop here if we successfully ingest the SST files.
 					// EARLY EXIT FROM 'fetchKeys' LOOP!!!
@@ -8124,6 +8147,7 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 						// Falling back to KV-based writes because either:
 						// - Task range is not aligned with manifests (bulkloadCanIngestSSTFile=false)
 						// - File ranges don't fit within shard (allFilesContained=false)
+						++data->counters.bulkLoadKvFallbacks;
 						TraceEvent(bulkLoadVerboseEventSev(), "SSBulkLoadTaskFetchKey", data->thisServerID)
 						    .detail("DataMoveId", dataMoveId.toString())
 						    .detail("Range", keys)
@@ -10677,7 +10701,7 @@ Future<Void> update(StorageServer* data, bool* pReceivedUpdate) {
 			}
 			data->ssVersionLockLatencyHistogram->sampleSeconds(now() - start);
 
-			start = now();
+			const double eagerReadsStart = g_network->timer_monotonic();
 			FetchInjectionInfo fii;
 			Reference<IReplayPeekCursor> cloneCursor2 = cursor->cloneNoMore();
 
@@ -10768,12 +10792,13 @@ Future<Void> update(StorageServer* data, bool* pReceivedUpdate) {
 				eager = UpdateEagerReadInfo(enableClearRangeEagerReads);
 				cloneCursor2 = cursor->cloneNoMore();
 			}
-			data->eagerReadsLatencyHistogram->sampleSeconds(now() - start);
+			const double eagerReadsDuration = g_network->timer_monotonic() - eagerReadsStart;
+			data->eagerReadsLatencyHistogram->sampleSeconds(eagerReadsDuration);
 
-			if (now() - start > 0.1) {
+			if (eagerReadsDuration > 0.1) {
 				TraceEvent("SSSlowTakeLock2", data->thisServerID)
 				    .detailf("From", "%016llx", debug_lastLoadBalanceResultEndpointToken)
-				    .detail("Duration", now() - start)
+				    .detail("Duration", eagerReadsDuration)
 				    .detail("Version", data->version.get());
 			}
 			data->updateEagerReads = &eager;
@@ -12797,6 +12822,11 @@ Future<Void> serveWatchValueRequestsImpl(StorageServer* self, FutureStream<Watch
 					    span.context, metadata->key, latest, metadata->tags, options, VersionVector());
 					Future<Void> getValue = getValueQ(self, getReq);
 					GetValueReply reply = co_await getReq.reply.getFuture();
+					// GetValue reports errors in the reply, and an error reply's empty value would look like a change
+					if (reply.error.present()) {
+						CODE_PROBE(true, "watch case 5 GetValue returned an error");
+						throw reply.error.get();
+					}
 					metadata = self->getWatchMetadata(req.key.contents());
 
 					if (metadata.isValid() && reply.value != metadata->value) { // valSS != valMap
