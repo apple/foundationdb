@@ -38,6 +38,7 @@ enum EMkCertOpt : int {
 	OPT_HELP,
 	OPT_SERVER_CHAIN_LEN,
 	OPT_CLIENT_CHAIN_LEN,
+	OPT_SERVER_LOOPBACK,
 	OPT_SERVER_CERT_FILE,
 	OPT_SERVER_KEY_FILE,
 	OPT_SERVER_CA_FILE,
@@ -59,6 +60,7 @@ CSimpleOpt::SOption gOptions[] = { { OPT_HELP, "--help", SO_NONE },
 	                               { OPT_SERVER_CHAIN_LEN, "-S", SO_REQ_SEP },
 	                               { OPT_CLIENT_CHAIN_LEN, "--client-chain-length", SO_REQ_SEP },
 	                               { OPT_CLIENT_CHAIN_LEN, "-C", SO_REQ_SEP },
+	                               { OPT_SERVER_LOOPBACK, "--server-loopback", SO_NONE },
 	                               { OPT_SERVER_CERT_FILE, "--server-cert-file", SO_REQ_SEP },
 	                               { OPT_SERVER_KEY_FILE, "--server-key-file", SO_REQ_SEP },
 	                               { OPT_SERVER_CA_FILE, "--server-ca-file", SO_REQ_SEP },
@@ -94,6 +96,8 @@ void printUsage(std::string_view binary) {
 	printOptionUsage("--client-chain-length LENGTH, -C LENGTH (default: 2)",
 	                 { "Length of client certificate chain including root CA certificate.",
 	                   "Use zero-length to test to setup untrusted clients." });
+	printOptionUsage("--server-loopback",
+	                 { "Add localhost and 127.0.0.1 to the server certificate's subject alternative names." });
 	printOptionUsage("--server-cert-file PATH (default: 'server_cert.pem')",
 	                 { "Output filename for server certificate chain excluding root CA.",
 	                   "Intended for SERVERS to use as 'tls_certificate_file'.",
@@ -140,6 +144,7 @@ struct ChainSpec {
 	std::string caFile;
 	mkcert::ESide side;
 	bool expireLeaf;
+	bool loopback = false;
 	void transformPathToAbs() {
 		certFile = abspath(certFile);
 		keyFile = abspath(keyFile);
@@ -171,6 +176,10 @@ mkcert::CertChainRef ChainSpec::makeChain(Arena& arena, Optional<mkcert::CertAnd
 	if (!length)
 		return {};
 	auto specs = mkcert::makeCertChainSpec(arena, length, side);
+	if (loopback) {
+		// Flow uses SSL_set1_host even for numeric hosts. Also cover clients that match IP addresses directly.
+		specs[0].extensions.push_back(arena, { "subjectAltName"_sr, "DNS:localhost,DNS:127.0.0.1,IP:127.0.0.1"_sr });
+	}
 	if (expireLeaf) {
 		specs[0].offsetNotBefore = -60l * 60 * 24 * 365;
 		specs[0].offsetNotAfter = -10l;
@@ -245,6 +254,9 @@ int main(int argc, char** argv) {
 					fmt::print(stderr, "ERROR: Invalid chain length ({})\n", ex.what());
 					return FDB_EXIT_ERROR;
 				}
+				break;
+			case OPT_SERVER_LOOPBACK:
+				serverArgs.loopback = true;
 				break;
 			case OPT_SERVER_CERT_FILE:
 				serverArgs.certFile.assign(args.OptionArg());

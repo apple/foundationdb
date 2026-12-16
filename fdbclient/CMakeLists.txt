@@ -205,6 +205,7 @@ endif()
 if (NOT WIN32 AND NOT OPEN_FOR_IDE)
   enable_testing()
   if(Python3_EXECUTABLE AND NOT FOUNDATIONDB_CROSS_COMPILING)
+    add_dependencies(fdbclient_test mkcert)
     add_test(NAME azure_backup_test
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/azure_backup_test.py
               $<TARGET_FILE:fdbbackup> $<TARGET_FILE:fdbclient_test>)

@@ -1,4 +1,4 @@
-"""Usage: python3 azure_backup_test.py FDBBACKUP [FDBCLIENT_TEST]. Requires openssl."""
+"""Usage: python3 azure_backup_test.py FDBBACKUP [FDBCLIENT_TEST]. Requires mkcert next to fdbbackup."""
 
 import base64
 import hashlib
@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 from xml.sax.saxutils import escape
 
+HOST = "127.0.0.1"
 OLD = "test-token-before-rotation"
 NEW = "test-token-after-rotation"
 MARKER = "opaque+/=%"
@@ -26,7 +27,7 @@ def md5(data):
 
 
 def write_token(path, token):
-    path.write_text(json.dumps({"accounts": {"azure@localhost": {"token": token}}}))
+    path.write_text(json.dumps({"accounts": {f"azure@{HOST}": {"token": token}}}))
 
 
 class AzureServer(ThreadingHTTPServer):
@@ -192,9 +193,9 @@ class AzureHandler(BaseHTTPRequestHandler):
         )
 
 
-def roundtrip(binary, server, cert, env):
+def roundtrip(binary, server, ca, env):
     url = (
-        f"blobstore://localhost:{server.server_port}/roundtrip"
+        f"blobstore://{HOST}:{server.server_port}/roundtrip"
         "?bucket=test&provider=azure&prefix=team&minps=262144"
     )
     baseline = server.blobs.copy()
@@ -203,7 +204,7 @@ def roundtrip(binary, server, cert, env):
         env=dict(
             env,
             FDB_TEST_BACKUP_URL=url,
-            FDB_TLS_CA_FILE=str(cert),
+            FDB_TLS_CA_FILE=str(ca),
             FDB_BLOB_CREDENTIALS=str(server.credentials),
         ),
         capture_output=True,
@@ -220,32 +221,16 @@ def roundtrip(binary, server, cert, env):
 
 
 def run(binary, directory, client_test=None):
-    cert, key = directory / "cert.pem", directory / "key.pem"
+    mkcert = Path(binary).resolve().with_name("mkcert")
     subprocess.run(
-        [
-            "openssl",
-            "req",
-            "-x509",
-            "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-days",
-            "1",
-            "-subj",
-            "/CN=localhost",
-            "-addext",
-            "subjectAltName=DNS:localhost",
-            "-keyout",
-            key,
-            "-out",
-            cert,
-        ],
+        [mkcert, "--server-loopback", "-S", "2", "-C", "0"],
         check=True,
-        stderr=subprocess.DEVNULL,
+        cwd=directory,
     )
+    ca = directory / "server_ca.pem"
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.load_cert_chain(cert, key)
-    with AzureServer(("127.0.0.1", 0), AzureHandler) as server:
+    context.load_cert_chain(directory / "server_cert.pem", directory / "server_key.pem")
+    with AzureServer((HOST, 0), AzureHandler) as server:
         server.socket = context.wrap_socket(
             server.socket, server_side=True, do_handshake_on_connect=False
         )
@@ -255,7 +240,12 @@ def run(binary, directory, client_test=None):
         server.blocks = {}
         server.dropped = None
         server.replayed = False
-        env = {k: v for k, v in os.environ.items() if not k.startswith("FDB_")}
+        # fdbbackup uses these proxies even for loopback URLs.
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith("FDB_") and k not in ("HTTP_PROXY", "HTTPS_PROXY")
+        }
         server.credentials = directory / "credentials.json"
         write_token(server.credentials, OLD)
 
@@ -265,7 +255,7 @@ def run(binary, directory, client_test=None):
                     binary,
                     *args,
                     "--tls-ca-file",
-                    cert,
+                    ca,
                     "--blob-credentials",
                     server.credentials,
                     "--knob_http_verbose_level=3",
@@ -287,7 +277,7 @@ def run(binary, directory, client_test=None):
         thread.start()
         try:
             base = (
-                f"blobstore://localhost:{server.server_port}/"
+                f"blobstore://{HOST}:{server.server_port}/"
                 "?provider=azure&bucket=test&prefix=team&eoic=1"
             )
             listed = backup("list", "-b", base)
@@ -302,7 +292,7 @@ def run(binary, directory, client_test=None):
             described = backup("describe", "-d", urls[0])
             assert "ExpiredEndVersion: 42" in " ".join(described.split()), described
             if client_test:
-                roundtrip(client_test, server, cert, env)
+                roundtrip(client_test, server, ca, env)
             for log in directory.glob("trace.*"):
                 data = log.read_bytes()
                 assert OLD.encode() not in data and NEW.encode() not in data

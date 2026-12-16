@@ -48,6 +48,7 @@ public:
 		}
 		IBlobStoreEndpoint::ListResult contents = co_await bstore->listObjects(bucket, basePath);
 		std::vector<std::string> results;
+		results.reserve(contents.objects.size());
 		for (const auto& f : contents.objects) {
 			// The provider already decoded its listing. A literal percent escape belongs to the key.
 			results.push_back(bstore->getResourceURL(f.name.substr(basePath.size()), params));
