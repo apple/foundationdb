@@ -181,6 +181,7 @@ void LogPushData::setMutations(uint32_t totalMutations, VectorRef<StringRef> mut
 #include <utility>
 
 #include "fdbrpc/ReplicationUtils.h"
+#include "fdbrpc/SlowTLogMetrics.h"
 #include "fdbserver/core/WaitFailure.h"
 
 #include "flow/CoroUtils.h"
@@ -820,6 +821,7 @@ Future<Void> LogSystem::pushResetChecker(Reference<ConnectionResetInfo> self, Ne
 
 Future<TLogCommitReply> LogSystem::recordPushMetrics(Reference<ConnectionResetInfo> self,
                                                      Reference<Histogram> dist,
+                                                     UID logId,
                                                      NetworkAddress addr,
                                                      Future<TLogCommitReply> in) {
 	double startTime = now();
@@ -834,7 +836,9 @@ Future<TLogCommitReply> LogSystem::recordPushMetrics(Reference<ConnectionResetIn
 			self->fastReplies++;
 		}
 	}
-	dist->sampleSeconds(now() - startTime);
+	const double latency = now() - startTime;
+	dist->sampleSeconds(latency);
+	slow_tlog::record(slow_tlog::Metric::Push, latency, logId);
 	co_return t;
 }
 
@@ -928,6 +932,7 @@ Future<Version> LogSystem::push(const LogPushVersionSet& versionSet,
 			                                       debugID);
 			auto tLogReply = recordPushMetrics(it->connectionResetTrackers[loc],
 			                                   it->tlogPushDistTrackers[loc],
+			                                   interface.id(),
 			                                   interface.address(),
 			                                   interface.commit.getReply(request, TaskPriority::ProxyTLogCommitReply));
 

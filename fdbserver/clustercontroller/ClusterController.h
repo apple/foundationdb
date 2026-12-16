@@ -3664,6 +3664,7 @@ public:
 	                      Reference<AsyncVar<Optional<UID>>> clusterId);
 
 	void updateClusterHealthMonitorInputs();
+	Future<Void> monitorSlowTLogs();
 
 	~ClusterControllerData() {
 		ac.clear(false);

@@ -3599,6 +3599,9 @@ Future<Void> clusterControllerCore(ClusterControllerFullInterface interf,
 
 	self.addActor.send(monitorConsistencyScan(&self));
 	self.addActor.send(self.clusterHealthMonitor.run());
+	if (FLOW_KNOBS->ENABLE_SLOW_TLOG_DETECTION) {
+		self.addActor.send(self.monitorSlowTLogs());
+	}
 	self.addActor.send(dbInfoUpdater(&self));
 	self.addActor.send(updateClusterId(&self));
 	self.addActor.send(handleGetEncryptionAtRestMode(&self, interf));
