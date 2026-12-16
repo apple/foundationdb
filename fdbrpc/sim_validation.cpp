@@ -204,7 +204,8 @@ Optional<int64_t> debug_checkValidRollback(UID id, RollbackVersions rollback, bo
 		return {};
 	}
 	auto& clusterData = currentClusterRollbackData();
-	if (!clusterData.rollbacks.insert({ rollback.fromVersion, RollbackInfo{ .rollback = rollback, .processedBy = {}, .forced = false } })
+	if (!clusterData.rollbacks
+	         .insert({ rollback.fromVersion, RollbackInfo{ .rollback = rollback, .processedBy = {}, .forced = false } })
 	         .second) {
 		return {};
 	}
