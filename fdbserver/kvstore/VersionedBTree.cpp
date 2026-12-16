@@ -2228,6 +2228,10 @@ public:
 				throw storage_engine_not_initialized();
 			}
 
+			// A previous process may have died before syncing writes that are still in the OS cache, so make them
+			// durable before recovery reads them and builds on them (e.g. rewrites one header from the other)
+			co_await self->syncPageFile();
+
 			// Read both header pages to decide which commit to recover, see commitHeaders()
 			Future<HeaderReadResult> primaryHeader = self->readHeaderPage(primaryHeaderPageID);
 			Future<HeaderReadResult> backupHeader = self->readHeaderPage(backupHeaderPageID);
