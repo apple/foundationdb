@@ -157,7 +157,18 @@ struct PerpetualWiggleStatsWorkload : public TestWorkload {
 		return Void();
 	};
 
-	Future<bool> check(Database const& cx) override { return true; };
+	Future<bool> check(Database const& cx) override {
+		if (clientId == 0) {
+			return _check(cx);
+		}
+		return true;
+	}
+
+	Future<bool> _check(Database cx) {
+		// Re-enable DD after all workloads finish start() so concurrent workloads cannot restore the disabled mode
+		co_await setDDMode(cx, 1);
+		co_return true;
+	}
 
 	Future<Void> _start(Database cx) {
 		co_await prepareTestEnv(cx);
@@ -168,8 +179,6 @@ struct PerpetualWiggleStatsWorkload : public TestWorkload {
 
 		co_await prepareTestEnv(cx);
 		co_await finishWiggleAfterPWDisabled(cx, lastMetrics);
-
-		co_await setDDMode(cx, 1);
 	}
 
 	void getMetrics(std::vector<PerfMetric>& m) override { return; }
