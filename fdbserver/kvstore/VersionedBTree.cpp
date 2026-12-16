@@ -10604,6 +10604,7 @@ TEST_CASE("Lredwood/correctness/btree") {
 	auto* btree = new VersionedBTree(pager, file, UID(), /*db=*/{});
 	co_await btree->init();
 
+	// Null outside of simulation, such as when run with -r unittests
 	DecodeBoundaryVerifier* pBoundaries = DecodeBoundaryVerifier::getVerifier(file);
 	std::map<std::pair<std::string, Version>, Optional<std::string>> written;
 	int64_t totalRecordsRead = 0;
@@ -10673,7 +10674,7 @@ TEST_CASE("Lredwood/correctness/btree") {
 					end = *i;
 			}
 
-			if (!pBoundaries->boundarySamples.empty() &&
+			if (pBoundaries && !pBoundaries->boundarySamples.empty() &&
 			    deterministicRandom()->random01() < clearKnownNodeBoundaryProbability) {
 				start = pBoundaries->getSample();
 
@@ -10683,7 +10684,7 @@ TEST_CASE("Lredwood/correctness/btree") {
 				}
 			}
 
-			if (!pBoundaries->boundarySamples.empty() &&
+			if (pBoundaries && !pBoundaries->boundarySamples.empty() &&
 			    deterministicRandom()->random01() < clearKnownNodeBoundaryProbability) {
 				end = pBoundaries->getSample();
 			}
