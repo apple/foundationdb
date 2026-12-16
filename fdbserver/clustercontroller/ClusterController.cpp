@@ -2662,10 +2662,13 @@ Future<Void> updatedChangedDatacenters(ClusterControllerData* self) {
 
 Future<Void> updateDatacenterVersionDifference(ClusterControllerData* self) {
 	double lastLogTime = 0;
+	Optional<std::tuple<DBRecoveryCount, UID, UID, UID>> lagSources;
 	while (true) {
 		self->versionDifferenceUpdated = false;
 		if (self->db.serverInfo->get().recoveryState >= RecoveryState::ACCEPTING_COMMITS &&
 		    self->db.config.usableRegions == 1) {
+			lagSources = {};
+			self->clusterHealthWorkerEventProvider->setDatacenterLag({});
 			bool oldDifferenceTooLarge = !self->versionDifferenceUpdated ||
 			                             self->datacenterVersionDifference >= SERVER_KNOBS->MAX_VERSION_DIFFERENCE;
 			self->versionDifferenceUpdated = true;
@@ -2705,12 +2708,27 @@ Future<Void> updateDatacenterVersionDifference(ClusterControllerData* self) {
 		}
 
 		if (!primaryLog.present() || !remoteLog.present() || !self->db.serverInfo->get().ratekeeper.present()) {
+			lagSources = {};
+			const bool lagExpected = self->db.config.usableRegions > 1 &&
+			                         self->db.serverInfo->get().recoveryState >= RecoveryState::ALL_LOGS_RECRUITED;
+			self->clusterHealthWorkerEventProvider->setDatacenterLag({ lagExpected, {}, 0 });
 			co_await self->db.serverInfo->onChange();
 			continue;
 		}
 
+		// Unrelated ServerDBInfo changes restart sampling. Keep a fresh reading from the same sources.
+		const auto sources = std::make_tuple(self->db.serverInfo->get().recoveryCount,
+		                                     primaryLog.get().id(),
+		                                     remoteLog.get().id(),
+		                                     self->db.serverInfo->get().ratekeeper.get().id());
+		if (!lagSources.present() || lagSources.get() != sources) {
+			lagSources = sources;
+			self->clusterHealthWorkerEventProvider->setDatacenterLag({ true, {}, 0 });
+		}
+
 		Future<Void> onChange = self->db.serverInfo->onChange();
 		while (true) {
+			const double sampleTime = now();
 			Future<TLogQueuingMetricsReply> primaryMetrics =
 			    brokenPromiseToNever(primaryLog.get().getQueuingMetrics.getReply(TLogQueuingMetricsRequest()));
 			Future<TLogQueuingMetricsReply> remoteMetrics =
@@ -2734,6 +2752,8 @@ Future<Void> updateDatacenterVersionDifference(ClusterControllerData* self) {
 				        : 0;
 				self->datacenterVersionDifference =
 				    std::max(self->dcLogServerVersionDifference, self->dcStorageServerVersionDifference);
+				self->clusterHealthWorkerEventProvider->setDatacenterLag(
+				    { true, self->datacenterVersionDifference, sampleTime });
 
 				TraceEvent("VersionDifferenceOldLarge").detail("OldDifference", oldDifferenceTooLarge);
 
@@ -2748,6 +2768,8 @@ Future<Void> updateDatacenterVersionDifference(ClusterControllerData* self) {
 					    .detail("LogServerVersionDifference", self->dcLogServerVersionDifference)
 					    .detail("StorageServerVersionDifference", self->dcStorageServerVersionDifference);
 				}
+			} else {
+				self->clusterHealthWorkerEventProvider->setDatacenterLag({ true, {}, 0 });
 			}
 
 			co_await (delay(SERVER_KNOBS->VERSION_LAG_METRIC_INTERVAL) || onChange);
