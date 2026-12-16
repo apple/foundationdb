@@ -33,6 +33,7 @@ static std::set<UID> disabledMachines;
 struct RollbackInfo {
 	RollbackVersions rollback;
 	std::unordered_set<UID> processedBy;
+	bool forced;
 };
 
 struct ClusterRollbackData {
@@ -191,7 +192,7 @@ Optional<RollbackVersions> debug_checkValidDurableVersion(UID id, int64_t durabl
 	}
 
 	auto it = clusterData.rollbacks.lower_bound(durableVersion);
-	if (it != clusterData.rollbacks.end() && durableVersion > it->second.rollback.toVersion &&
+	if (it != clusterData.rollbacks.end() && !it->second.forced && durableVersion > it->second.rollback.toVersion &&
 	    durableVersion < it->second.rollback.fromVersion && !it->second.processedBy.contains(id)) {
 		return it->second.rollback;
 	}
@@ -203,7 +204,7 @@ Optional<int64_t> debug_checkValidRollback(UID id, RollbackVersions rollback, bo
 		return {};
 	}
 	auto& clusterData = currentClusterRollbackData();
-	if (!clusterData.rollbacks.insert({ rollback.fromVersion, RollbackInfo{ .rollback = rollback, .processedBy = {} } })
+	if (!clusterData.rollbacks.insert({ rollback.fromVersion, RollbackInfo{ .rollback = rollback, .processedBy = {}, .forced = false } })
 	         .second) {
 		return {};
 	}
@@ -213,6 +214,16 @@ Optional<int64_t> debug_checkValidRollback(UID id, RollbackVersions rollback, bo
 		return *it;
 	}
 	return {};
+}
+
+void debug_registerForcedRecoveryRollback(RollbackVersions rollback, bool force) {
+	if (!force && versionValidationDisabled()) {
+		return;
+	}
+	auto& clusterData = currentClusterRollbackData();
+	auto [it, inserted] = clusterData.rollbacks.try_emplace(
+	    rollback.fromVersion, RollbackInfo{ .rollback = rollback, .processedBy = {}, .forced = true });
+	it->second.forced = true;
 }
 
 void debug_processRollbackInDurableVersionUpdate(UID id, RollbackVersions rollback, bool force) {
@@ -255,6 +266,14 @@ TEST_CASE("/fdbrpc/rollbackValidation") {
 	debug_processRollbackInDurableVersionUpdate(processed, { 40, 30 }, true);
 	ASSERT(!debug_checkValidDurableVersion(processed, 36, true).present());
 	ASSERT_EQ(debug_checkValidDurableVersion(UID(), 37, true), Optional<RollbackVersions>(RollbackVersions{ 40, 30 }));
+	perClusterRollbackData.clear();
+
+	// a forced recovery's window may hold durable versions, whether they came before or after it
+	ASSERT(!debug_checkValidDurableVersion(UID(), 15, true).present());
+	debug_registerForcedRecoveryRollback({ 40, 10 }, true);
+	ASSERT(!debug_checkValidRollback(UID(), { 40, 10 }, true).present());
+	ASSERT(!debug_checkValidDurableVersion(UID(), 25, true).present());
+	debug_processRollbackInDurableVersionUpdate(UID(), { 40, 10 }, true);
 	perClusterRollbackData.clear();
 
 	return Void();

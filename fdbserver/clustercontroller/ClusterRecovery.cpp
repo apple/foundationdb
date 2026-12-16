@@ -1892,6 +1892,8 @@ Future<Void> clusterRecoveryCore(Reference<ClusterRecoveryData> self) {
 		tr.set(recoveryCommitRequest.arena, lastEpochEndKey, (bw << self->lastEpochEnd).toValue());
 
 		if (self->forceRecovery) {
+			debug_registerForcedRecoveryRollback(
+			    { .fromVersion = self->recoveryTransactionVersion, .toVersion = self->lastEpochEnd });
 			tr.set(recoveryCommitRequest.arena, rebootWhenDurableKey, StringRef());
 			tr.set(recoveryCommitRequest.arena,
 			       moveKeysLockOwnerKey,
