@@ -10273,15 +10273,15 @@ static Future<Void> runChildUpdateTrackerTest(int64_t windowPages) {
 	deleteFile(file);
 
 	auto* btree = new VersionedBTree(new DWALPager(pageSize,
-	                                                         SERVER_KNOBS->REDWOOD_DEFAULT_EXTENT_SIZE,
-	                                                         file,
-	                                                         FLOW_KNOBS->PAGE_CACHE_4K,
-	                                                         windowPages * pageSize,
-	                                                         SERVER_KNOBS->REDWOOD_EXTENT_CONCURRENT_READS,
-	                                                         false),
-	                                           file,
-	                                           UID(),
-	                                           {});
+	                                               SERVER_KNOBS->REDWOOD_DEFAULT_EXTENT_SIZE,
+	                                               file,
+	                                               FLOW_KNOBS->PAGE_CACHE_4K,
+	                                               windowPages * pageSize,
+	                                               SERVER_KNOBS->REDWOOD_EXTENT_CONCURRENT_READS,
+	                                               false),
+	                                 file,
+	                                 UID(),
+	                                 {});
 	co_await btree->init();
 
 	constexpr int numKeys = 50000;
