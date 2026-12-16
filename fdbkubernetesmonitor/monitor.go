@@ -129,6 +129,10 @@ type monitor struct {
 	// non-nil after the retry has finished, cancelling it is then a no-op. Access is guarded by mutex.
 	binaryRetryCancel context.CancelFunc
 
+	// binaryRetries tracks the running retry goroutines. They keep running briefly after being cancelled,
+	// e.g. to finish  updating the annotations, so this allows waiting until they have stopped.
+	binaryRetries sync.WaitGroup
+
 	// binaryRetryBackoff returns the wait time before the given retry attempt. If nil getBinaryRetryBackoff is used.
 	// This is used to overwrite the default retry mechanism in unit-tests.
 	binaryRetryBackoff func(attempt int) time.Duration
@@ -410,7 +414,7 @@ func (monitor *monitor) startBinaryRetry(ctx context.Context) {
 		backoff = getBinaryRetryBackoff
 	}
 
-	go func() {
+	monitor.binaryRetries.Go(func() {
 		defer cancel()
 
 		for attempt := 1; ; attempt++ {
@@ -430,7 +434,7 @@ func (monitor *monitor) startBinaryRetry(ctx context.Context) {
 
 			return
 		}
-	}()
+	})
 }
 
 // getBinaryRetryBackoff returns the wait time before the given binary retry attempt, starting at 1. It uses
