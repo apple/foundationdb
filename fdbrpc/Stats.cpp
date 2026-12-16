@@ -24,6 +24,7 @@
 #include "flow/OTELMetrics.h"
 #include "flow/TDMetric.h"
 #include "flow/Trace.h"
+#include "flow/UnitTest.h"
 #include "flow/flow.h"
 #include "flow/network.h"
 #include <string>
@@ -148,14 +149,19 @@ public:
 		double last_interval = now();
 
 		while (true) {
-			TraceEvent te(traceEventName.c_str(), traceEventID);
-			te.detail("Elapsed", now() - last_interval);
+			// A TraceEvent is written when it is destroyed, and a coroutine's locals live until the end of their scope,
+			// across co_await. So the event must go out of scope before the delay: otherwise each event is written one
+			// interval after its counters were read, with that later time, and its values are an interval stale.
+			{
+				TraceEvent te(traceEventName.c_str(), traceEventID);
+				te.detail("Elapsed", now() - last_interval);
 
-			counters->logToTraceEvent(te);
-			decorator(te);
+				counters->logToTraceEvent(te);
+				decorator(te);
 
-			if (!trackLatestName.empty()) {
-				te.trackLatest(traceEventHolder->trackingKey);
+				if (!trackLatestName.empty()) {
+					te.trackLatest(traceEventHolder->trackingKey);
+				}
 			}
 
 			last_interval = now();
@@ -304,4 +310,21 @@ void LatencySample::logSample() {
 	}
 	sketch.clear();
 	sampleEmit = now();
+}
+
+// traceCounters must write each event, and update the latest-event cache, as soon as it reads the counters, not after
+// waiting for the next interval; otherwise every event carries values that are one interval old.
+TEST_CASE("/fdbrpc/Stats/traceCounters/writesEventBeforeWaiting") {
+	CounterCollection cc("TraceCountersTest");
+	Counter counter("Count", cc);
+	counter += 5;
+	std::string trackingKey = "TraceCountersTest/" + deterministicRandom()->randomUniqueID().toString();
+	Future<Void> logger = cc.traceCounters("TraceCountersTest", UID(), 3600.0, trackingKey);
+
+	co_await delay(1.0);
+
+	TraceEventFields latest = latestEventCache.get(trackingKey);
+	ASSERT(latest.size() > 0);
+	std::string count;
+	ASSERT(latest.tryGetValue("Count", count));
 }
