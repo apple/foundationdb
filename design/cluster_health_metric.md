@@ -14,7 +14,7 @@ The monitor is controlled by these server knobs:
 | `CLUSTER_HEALTH_METRIC_TLOG_CRITICAL_THRESHOLD` | `0.10` | TLog queue-disk free-space critical threshold. This should be less than or equal to the TLog intervention threshold. |
 | `CLUSTER_HEALTH_METRIC_RK_CRITICAL_RELEASED_TPS_RATIO_THRESHOLD` | `1.2` | Ratekeeper critical throttling threshold for `TPSLimit / ReleasedTPS`. With the default, ratekeeper is critical when the current TPS limit is less than 120% of recently released TPS. |
 
-Threshold comparisons are strict: a value equal to a threshold does not trigger that threshold's health level.
+Space and ratekeeper thresholds use strict comparisons. The datacenter lag factor uses the cluster controller's regional switch threshold, where equality blocks a switch.
 
 ## Health Levels
 
@@ -152,6 +152,15 @@ For `CLUSTER_HEALTH_METRIC_RK_CRITICAL_RELEASED_TPS_RATIO_THRESHOLD`, lower rati
 - `TPSLimit / ReleasedTPS == 1.0` means ratekeeper's current limit is equal to the recently released transaction rate, so this factor is critical with the default threshold of `1.2`.
 - `TPSLimit / ReleasedTPS < 1.0` means ratekeeper's current limit is below the recently released transaction rate, which is also critical.
 
+### `DatacenterLag`
+
+The cluster controller measures how far the remote region trails the primary in versions. It uses the larger of the TLog and storage server gaps, the same value reported as `cluster.datacenter_lag.versions` in status. When either regional storage version is unavailable, the storage gap contributes zero.
+
+- With one usable region or before `ALL_LOGS_RECRUITED`, the factor returns `HEALTHY` because no comparison is expected.
+- Once a comparison is expected, absent or invalid samples return `METRICS_MISSING`. Samples apply only to the current recovery epoch, TLog pair and ratekeeper. A sample expires when its age from request start exceeds `VERSION_LAG_METRIC_INTERVAL` plus `CLUSTER_HEALTH_METRIC_POLL_INTERVAL`.
+- Lag at or above `MAX_VERSION_DIFFERENCE` (default `20 * VERSIONS_PER_SECOND`) returns `INTERVENTION_REQUIRED`. The cluster may still serve transactions, but the lag prevents a normal region switch.
+- Lower lag returns `HEALTHY`.
+
 ## Missing Metrics Semantics
 
 Most factors treat missing or malformed inputs as `METRICS_MISSING`.
@@ -178,6 +187,7 @@ Fields:
 - `FactorCoordinatorReachability`: same enum
 - `FactorProcessErrors`: same enum
 - `FactorRkThrottling`: same enum
+- `FactorDatacenterLag`: same enum
 - `Aggregate`: same enum, computed from the most limiting factor
 - `AggregateValue`: numeric aggregate score, currently one of `0`, `20`, `40`, `60`, `80`, or `100`
 - `LimitingFactor`: factor name string, present when not healthy

@@ -323,4 +323,30 @@ Future<Level> RkThrottlingFactor::fetchLevel(Reference<IWorkerEventProvider cons
 	}
 }
 
+std::string_view DatacenterLagFactor::getName() const {
+	return "DatacenterLag";
+}
+
+Future<Level> DatacenterLagFactor::fetchLevel(Reference<IWorkerEventProvider const> workerEventProvider,
+                                              TrackCodeProbes trackCodeProbes) {
+	const auto lag = workerEventProvider->getDatacenterLag();
+	if (!lag.expected) {
+		co_return Level::HEALTHY;
+	}
+
+	// A metrics RPC can stall indefinitely. Allow one health poll beyond the normal sampling interval.
+	const double maxAge = SERVER_KNOBS->VERSION_LAG_METRIC_INTERVAL + SERVER_KNOBS->CLUSTER_HEALTH_METRIC_POLL_INTERVAL;
+	if (!lag.versions.present() || now() - lag.sampleTime > maxAge) {
+		co_return Level::METRICS_MISSING;
+	}
+
+	// The cluster controller requires strictly less lag than this to switch regions.
+	const Level level =
+	    lag.versions.get() >= SERVER_KNOBS->MAX_VERSION_DIFFERENCE ? Level::INTERVENTION_REQUIRED : Level::HEALTHY;
+	CODE_PROBE(trackCodeProbes && level == Level::INTERVENTION_REQUIRED,
+	           "ClusterHealth DatacenterLagFactor returns INTERVENTION_REQUIRED");
+	CODE_PROBE(trackCodeProbes && level == Level::HEALTHY, "ClusterHealth DatacenterLagFactor returns HEALTHY");
+	co_return level;
+}
+
 } // namespace cluster_health
