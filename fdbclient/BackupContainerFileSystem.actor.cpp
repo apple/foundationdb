@@ -3019,6 +3019,53 @@ TEST_CASE("/backup/containers/localdir/partitionedLogs/restorableAfterGap/single
 	return Void();
 }
 
+// All tags: [0, 100), gap, [200, 400), with every tag 1 file uploaded twice.
+TEST_CASE("/backup/containers/localdir/partitionedLogs/restorableAfterGap/duplicateLogs") {
+	std::vector<std::pair<Version, Version>> logs = { { 0, 100 }, { 200, 300 }, { 300, 400 } };
+	std::vector<std::pair<Version, Version>> tag1Logs = { { 0, 100 },   { 0, 100 },   { 200, 300 },
+		                                                  { 200, 300 }, { 300, 400 }, { 300, 400 } };
+	wait(
+	    testPartitionedLogsRestorability(format("file://%s/fdb_backups/%llx", params.getDataDir().c_str(), timer_int()),
+	                                     { logs, tag1Logs },
+	                                     { { 10, 50 }, { 250, 280 } },
+	                                     280,
+	                                     399,
+	                                     { { 50, true }, { 99, true }, { 100, false } }));
+	return Void();
+}
+
+// All tags: [0, 100), gap, [200, 400). Tag 1 also has [200, 250) and [300, 350), left by uploads that were retried
+// from the same begin version.
+TEST_CASE("/backup/containers/localdir/partitionedLogs/restorableAfterGap/retriedLogs") {
+	std::vector<std::pair<Version, Version>> logs = { { 0, 100 }, { 200, 300 }, { 300, 400 } };
+	std::vector<std::pair<Version, Version>> tag1Logs = {
+		{ 0, 100 }, { 200, 250 }, { 200, 300 }, { 300, 350 }, { 300, 400 }
+	};
+	wait(
+	    testPartitionedLogsRestorability(format("file://%s/fdb_backups/%llx", params.getDataDir().c_str(), timer_int()),
+	                                     { logs, tag1Logs },
+	                                     { { 10, 50 }, { 250, 280 } },
+	                                     280,
+	                                     399));
+	return Void();
+}
+
+// All tags: [0, 100), gap, [200, 500), except that tag 1 is missing [350, 400). Tag 1's duplicates must not hide
+// that gap.
+TEST_CASE("/backup/containers/localdir/partitionedLogs/restorableAfterGap/duplicateLogsWithSingleTagGap") {
+	std::vector<std::pair<Version, Version>> logs = { { 0, 100 }, { 200, 300 }, { 300, 400 }, { 400, 500 } };
+	std::vector<std::pair<Version, Version>> tag1Logs = { { 0, 100 },   { 200, 300 }, { 200, 300 },
+		                                                  { 300, 350 }, { 300, 350 }, { 400, 500 } };
+	wait(
+	    testPartitionedLogsRestorability(format("file://%s/fdb_backups/%llx", params.getDataDir().c_str(), timer_int()),
+	                                     { logs, tag1Logs, logs },
+	                                     { { 10, 50 }, { 250, 280 } },
+	                                     280,
+	                                     349,
+	                                     { { 450, false } }));
+	return Void();
+}
+
 // Verifies that IBackupContainer::ExpireProgress reports both the requested expire version and
 // the version expiration was actually performed to, in the two cases where they can differ:
 //   1. The requested version falls inside a log file, so the actual version is rolled back to
