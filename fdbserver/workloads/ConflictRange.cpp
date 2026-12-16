@@ -71,10 +71,8 @@ struct ConflictRangeWorkload : TestWorkload {
 	}
 
 	Future<Void> conflictRangeClient(Database cx, ConflictRangeWorkload* self) {
-		std::string clientID;
 		std::string myKeyA;
 		std::string myKeyB;
-		std::string myValue;
 		bool onEqualA{ false };
 		bool onEqualB{ false };
 		int offsetA{ 0 };

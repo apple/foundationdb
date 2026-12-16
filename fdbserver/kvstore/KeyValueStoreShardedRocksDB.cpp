@@ -1144,7 +1144,6 @@ public:
 					shard->db->GetColumnFamilyMetaData(shard->cf, &cfMetadata);
 					e.detail("NumFiles", cfMetadata.file_count);
 					numSstFiles += cfMetadata.file_count;
-					std::string levelProp;
 					int numLevels = 0;
 					for (auto it = cfMetadata.levels.begin(); it != cfMetadata.levels.end(); ++it) {
 						std::string propValue = "";
@@ -4376,7 +4375,6 @@ TEST_CASE("noSim/ShardedRocksDBRangeOps/RemoveSplitRange") {
 	}
 	co_await kvStore->commit();
 
-	std::string key;
 	for (const auto& key : currentKeys) {
 		Optional<Value> val = co_await kvStore->readValue(key);
 		ASSERT(val.present());
@@ -4809,8 +4807,8 @@ Future<Void> testWrites(IKeyValueStore* kvStore, int writeCount) {
 
 			// Add random clear ranges.
 			if (deterministicRandom()->random01() < 0.1) {
-				std::string clearKey = format("key-%d", deterministicRandom()->randomInt(0, i + 1));
-				kvStore->clear({ key, key + "/" });
+				std::string clearKey = format("key-%6d", deterministicRandom()->randomInt(0, i + 1));
+				kvStore->clear({ clearKey, clearKey + "/" });
 			}
 
 			if (deterministicRandom()->random01() < 0.2) {

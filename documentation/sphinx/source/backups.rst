@@ -172,6 +172,10 @@ Here is a complete list of valid parameters:
 
  *aws_v4_header* (or *v4*) - Set 1 to sign requests with AWS Signature Version 4, or 0 to use Version 2.  Overrides the ``HTTP_REQUEST_AWS_V4_HEADER`` knob for this URL. The URL is saved with the backup, so each backup can use its own value.
 
+ *overwrite_via_delete* (or *ovd*) - Set 1 to delete an object and write it again when the blobstore rejects replacing it with HTTP status 412, as a proxy in front of the blobstore can do for a write that would replace an existing object with different content.  Applies only to the metadata files under ``properties/`` that a backup rewrites in place.  Any other rejected overwrite is reported as an error.  Defaults to 0.
+
+ *round_robin_connect* (or *rrc*) - Set 1 to make new connections cycle through the addresses the endpoint hostname resolves to, instead of picking one at random.  Useful when the hostname resolves to several backends, such as a Kubernetes headless Service, because with few connections a random choice can leave a backend with none.  DNS is still resolved for every new connection.  This spreads connections, not requests, and has no effect when the hostname resolves to a single address or when connecting through an HTTP proxy.  Default 0.
+
  *header* - Add an additional HTTP header to each blob store REST API request.  Can be specified multiple times.  Format is *header=<FieldName>:<FieldValue>* where both strings are non-empty.
 
  *server_side_encryption* (or *sse*) - Value of the *x-amz-server-side-encryption* header sent on requests that create objects, for example *AES256* or *aws:kms*.  Overrides the ``BLOBSTORE_ENCRYPTION_TYPE`` knob for this URL.  Use *sse=none* to send no server-side encryption header even when the knob is set.  The URL is saved with the backup, so each backup can use its own value.

@@ -70,7 +70,7 @@ public:
 	bool DBCONTEXT_EAGER_PROXY_UPDATE;
 	double STATUS_IDLE_TIMEOUT;
 	double STATUS_TIMEOUT;
-	double GRPC_CTL_SERVICE_DEFAULT_TIMEOUT; // Default timeout for gRPC FDBCTL service requests
+	double GRPC_SERVICE_DEFAULT_TIMEOUT; // Default timeout for gRPC fdbgrpc service requests
 	bool SEND_ENTIRE_VERSION_VECTOR;
 
 	// wrong_shard_server sometimes comes from the only nonfailed server, so we need to avoid a fast spin
@@ -210,6 +210,7 @@ public:
 	double BACKUP_RANGE_MINWAIT;
 	double BULKDUMP_JOB_TIMEOUT;
 	double BULKLOAD_JOB_TIMEOUT;
+	bool BULKLOAD_RESTORE_SIM_INCOMPLETE_DATASET;
 	int BACKUP_SNAPSHOT_DISPATCH_INTERVAL_SEC;
 	int BACKUP_DEFAULT_SNAPSHOT_INTERVAL_SEC;
 	int BACKUP_SHARD_TASK_LIMIT;
@@ -242,6 +243,7 @@ public:
 	bool RESTORE_RANGE_READ_BEFORE_CLEAR; // clear a range-file restore span only if it holds keys
 	bool RESTORE_RANGE_DISABLE_RYW; // disable read-your-writes in the range-file restore write transactions
 	int RESTORE_PARTITIONED_BATCH_VERSION_SIZE;
+	int RESTORE_PARTITIONED_LOG_FILE_PAGE_SIZE; // Log files read per getRange while selecting a window's log files.
 	int APPLY_MAX_LOCK_BYTES;
 	int APPLY_MIN_LOCK_BYTES;
 	int APPLY_BLOCK_SIZE;

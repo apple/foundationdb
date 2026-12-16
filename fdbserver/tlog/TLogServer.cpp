@@ -2815,8 +2815,17 @@ Future<Void> doQueueCommit(TLogData* self,
 		logData->logSystemConsumer->get()->pop(ver, logData->remoteTag, knownCommittedVersion, logData->locality);
 	}
 
+	// Either notification can wake commitQueue and destroy self through an inline disk error.
+	// A stopped log's final version can hand the queue to a replacement with a large batch already buffered.
 	logData->queueCommittedVersion.set(ver);
+	if (logData->terminated.isReady()) {
+		throw actor_cancelled();
+	}
+
 	self->queueCommitEnd.set(commitNumber);
+	if (logData->terminated.isReady()) {
+		throw actor_cancelled();
+	}
 
 	for (auto& it : missingFinalCommit) {
 		TraceEvent("TLogCommitMissingFinalCommit", self->dbgid)
@@ -2861,6 +2870,12 @@ Future<Void> commitQueue(TLogData* self) {
 		}
 
 		while (true) {
+			// A failed commit can destroy self inside sharedActors.send(). Check termination through
+			// logData because the next race reads self->newLogData before co_await observes cancellation.
+			if (logData->terminated.isReady()) {
+				throw actor_cancelled();
+			}
+
 			// Insert enough of a delay to allow this tlog to be stopped and a new one registered
 			// before the commit is issued. These are the conditions which trigger a missingFinalCommit.
 			if (buggify(0.0001) && !g_simulator->speedUpSimulation) {
@@ -3063,16 +3078,18 @@ Future<Void> initPersistentState(TLogData* self, Reference<LogData> logData) {
 	co_await self->persistentData->commit();
 }
 
-// send stopped promise instead of LogData* to avoid reference cycles
-Future<Void> rejoinClusterController(TLogData* self,
+// LogData::removed can outlive the shared TLog. Own the state needed across suspension points.
+Future<Void> rejoinClusterController(Reference<AsyncVar<ServerDBInfo> const> dbInfo,
+                                     UID tlogDataId,
+                                     Future<Void> terminated,
                                      TLogInterface tli,
                                      DBRecoveryCount recoveryCount,
                                      Promise<Void> stoppedPromise,
                                      Future<Void> registerWithCC,
                                      bool isPrimary) {
 	LifetimeToken lastMasterLifetime;
-	while (true) {
-		auto const& inf = self->dbInfo->get();
+	while (!terminated.isReady()) {
+		auto const& inf = dbInfo->get();
 		bool isDisplaced =
 		    std::find(inf.priorCommittedLogServers.begin(), inf.priorCommittedLogServers.end(), tli.id()) ==
 		    inf.priorCommittedLogServers.end();
@@ -3094,48 +3111,49 @@ Future<Void> rejoinClusterController(TLogData* self,
 			    .detail("LogSysConf", describe(inf.logSystemConfig.tLogs))
 			    .detail("PriorLogs", describe(inf.priorCommittedLogServers))
 			    .detail("OldLogGens", inf.logSystemConfig.oldTLogs.size());
-			if (buggify())
-				co_await delay(SERVER_KNOBS->BUGGIFY_WORKER_REMOVED_MAX_LAG * deterministicRandom()->random01());
+			if (buggify()) {
+				co_await race(delay(SERVER_KNOBS->BUGGIFY_WORKER_REMOVED_MAX_LAG * deterministicRandom()->random01()),
+				              terminated);
+			}
 			throw worker_removed();
 		} else if (inf.recoveryCount > recoveryCount && stoppedPromise.canBeSet()) {
 			CODE_PROBE(true, "Stopping tlog because new dbinfo has a higher recovery count");
-			TraceEvent("StoppingTLog", self->dbgid)
+			TraceEvent("StoppingTLog", tlogDataId)
 			    .detail("LogId", tli.id())
 			    .detail("NewRecoveryCount", inf.recoveryCount)
 			    .detail("MyRecoveryCount", recoveryCount);
 			stoppedPromise.send(Void());
-		}
-
-		if (self->terminated.isSet()) {
-			co_return;
+			if (terminated.isReady()) {
+				break;
+			}
 		}
 
 		if (registerWithCC.isReady()) {
-			if (!lastMasterLifetime.isEqual(self->dbInfo->get().masterLifetime)) {
+			if (!lastMasterLifetime.isEqual(dbInfo->get().masterLifetime)) {
 				// The TLogRejoinRequest is needed to establish communications with a new master, which doesn't have our
 				// TLogInterface
 				TLogRejoinRequest req(tli);
 				TraceEvent("TLogRejoining", tli.id())
-				    .detail("ClusterController", self->dbInfo->get().clusterInterface.id())
-				    .detail("DbInfoMasterLifeTime", self->dbInfo->get().masterLifetime.toString())
+				    .detail("ClusterController", dbInfo->get().clusterInterface.id())
+				    .detail("DbInfoMasterLifeTime", dbInfo->get().masterLifetime.toString())
 				    .detail("LastMasterLifeTime", lastMasterLifetime.toString());
-				auto res =
-				    co_await race(brokenPromiseToNever(self->dbInfo->get().clusterInterface.tlogRejoin.getReply(req)),
-				                  self->dbInfo->onChange());
+				auto res = co_await race(brokenPromiseToNever(dbInfo->get().clusterInterface.tlogRejoin.getReply(req)),
+				                         dbInfo->onChange(),
+				                         terminated);
 				if (res.index() == 0) {
 					TLogRejoinReply rep = std::get<0>(res);
 					if (rep.masterIsRecovered)
-						lastMasterLifetime = self->dbInfo->get().masterLifetime;
-				} else {
-					ASSERT(res.index() == 1);
+						lastMasterLifetime = dbInfo->get().masterLifetime;
 				}
 			} else {
-				co_await self->dbInfo->onChange();
+				co_await race(dbInfo->onChange(), terminated);
 			}
 		} else {
-			co_await (registerWithCC || self->dbInfo->onChange());
+			co_await race(registerWithCC, dbInfo->onChange(), terminated);
 		}
 	}
+	// Callers race this future against initialization and expect it to finish with an error.
+	throw actor_cancelled();
 }
 
 Future<Void> respondToRecovered(TLogInterface tli, Promise<Void> recoveryComplete) {
@@ -3376,16 +3394,24 @@ class ServeTLogInterface {
 		}
 	}
 
-	Future<Void> serveCommits() {
+	// Dispatch can tear down the interface inline. Own the stream so the next await can observe cancellation safely.
+	static Future<Void> serveCommits(TLogData* self,
+	                                 FutureStream<TLogCommitRequest> requests,
+	                                 Reference<LogData> logData,
+	                                 PromiseStream<Void> warningCollectorInput) {
 		while (true) {
-			TLogCommitRequest req = co_await tli.commit.getFuture();
+			TLogCommitRequest req = co_await requests;
 			//TraceEvent("TLogCommitReq", logData->logId).detail("Ver", req.version).detail("PrevVer", req.prevVersion).detail("LogVer", logData->version.get());
 			ASSERT(logData->isPrimary);
 			CODE_PROBE(logData->stopped(), "TLogCommitRequest while stopped");
 			if (logData->stopped()) {
 				req.reply.sendError(tlog_stopped());
 			} else {
-				logData->addActor.send(tLogCommit(self, req, logData, warningCollectorInput));
+				Future<Void> commit = tLogCommit(self, req, logData, warningCollectorInput);
+				if (logData->terminated.isReady()) {
+					throw actor_cancelled();
+				}
+				logData->addActor.send(std::move(commit));
 			}
 		}
 	}
@@ -3459,7 +3485,7 @@ public:
 		              servePeekStreams(),
 		              servePeeks(),
 		              servePops(),
-		              serveCommits(),
+		              serveCommits(self, tli.commit.getFuture(), logData, warningCollectorInput),
 		              serveLocks(),
 		              serveQueuingMetrics(),
 		              serveConfirmRunning(),
@@ -3996,8 +4022,14 @@ Future<Void> restorePersistentState(TLogData* self,
 		logData->version.set(ver);
 		logData->recoveryCount =
 		    BinaryReader::fromStringRef<DBRecoveryCount>(fRecoverCounts.get()[idx].value, Unversioned());
-		logData->removed = rejoinClusterController(
-		    self, recruited, logData->recoveryCount, logData->stoppedPromise, registerWithCC.getFuture(), false);
+		logData->removed = rejoinClusterController(self->dbInfo,
+		                                           self->dbgid,
+		                                           self->terminated.getFuture(),
+		                                           recruited,
+		                                           logData->recoveryCount,
+		                                           logData->stoppedPromise,
+		                                           registerWithCC.getFuture(),
+		                                           false);
 		removed.push_back(errorOr(logData->removed));
 		logsByVersion.emplace_back(ver, id1);
 
@@ -4254,8 +4286,14 @@ Future<Void> tLogStart(TLogData* self, InitializeTLogRequest req, LocalityData l
 	logData->locality = req.locality;
 	logData->recoveryCount = req.epoch;
 	logData->recoveryTxnVersion = req.recoveryTransactionVersion;
-	logData->removed = rejoinClusterController(
-	    self, recruited, req.epoch, logData->stoppedPromise, Future<Void>(Void()), req.isPrimary);
+	logData->removed = rejoinClusterController(self->dbInfo,
+	                                           self->dbgid,
+	                                           self->terminated.getFuture(),
+	                                           recruited,
+	                                           req.epoch,
+	                                           logData->stoppedPromise,
+	                                           Future<Void>(Void()),
+	                                           req.isPrimary);
 	self->popOrder.push_back(recruited.id());
 	self->spillOrder.push_back(recruited.id());
 
@@ -4525,6 +4563,25 @@ Future<Void> tLog(IKeyValueStore* persistentData,
 }
 
 // UNIT TESTS
+TEST_CASE("/fdbserver/tlogserver/RejoinClusterControllerStopsOnSharedTLogTermination") {
+	auto dbInfo = makeReference<AsyncVar<ServerDBInfo>>(ServerDBInfo());
+	Promise<Void> terminated;
+	Future<Void> rejoin = rejoinClusterController(dbInfo,
+	                                              UID(1, 1),
+	                                              terminated.getFuture(),
+	                                              TLogInterface(UID(2, 2), UID(1, 1), LocalityData()),
+	                                              dbInfo->get().recoveryCount,
+	                                              Promise<Void>(),
+	                                              Future<Void>(Void()),
+	                                              false);
+
+	ASSERT(!rejoin.isReady());
+	terminated.send(Void());
+	ASSERT(rejoin.isError());
+	ASSERT_EQ(rejoin.getError().code(), error_code_actor_cancelled);
+	return Void();
+}
+
 namespace {
 
 class CommittedPeekTestKnobs : NonCopyable {
