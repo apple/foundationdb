@@ -3247,3 +3247,60 @@ TEST_CASE("/flow/coro/raceAsyncResultError") {
 	}
 	co_return;
 }
+
+TEST_CASE("/flow/coro/FlowLockTakeNoYield") {
+	FlowLock lock(1);
+
+	// With permits available the take completes immediately.
+	Future<Void> first = lock.takeNoYield();
+	ASSERT(first.isReady());
+	ASSERT_EQ(lock.activePermits(), 1);
+
+	// Later takers queue in FIFO order.
+	Future<Void> a = lock.takeNoYield();
+	Future<Void> b = lock.takeNoYield();
+	Future<Void> c = lock.takeNoYield();
+	ASSERT(!a.isReady() && !b.isReady() && !c.isReady());
+	ASSERT_EQ(lock.waiters(), 3);
+
+	// A taker cancelled while queued is removed and does not block the ones behind it.
+	b.cancel();
+	ASSERT_EQ(lock.waiters(), 2);
+
+	// Waking a taker does not yield: it is ready as soon as the permit is handed over.
+	lock.release();
+	ASSERT(a.isReady());
+	ASSERT(!c.isReady());
+	ASSERT_EQ(lock.activePermits(), 1);
+	lock.release();
+	ASSERT(c.isReady());
+	lock.release();
+	ASSERT_EQ(lock.activePermits(), 0);
+	ASSERT_EQ(lock.waiters(), 0);
+
+	// Cancelling the only queued taker leaves the lock usable.
+	co_await lock.takeNoYield();
+	Future<Void> d = lock.takeNoYield();
+	d.cancel();
+	lock.release();
+	ASSERT_EQ(lock.activePermits(), 0);
+	ASSERT_EQ(lock.waiters(), 0);
+	co_await lock.takeNoYield();
+	lock.release();
+
+	// Cancelling a head-of-line taker that needs more permits than are free lets the taker behind it proceed.
+	FlowLock wide(2);
+	co_await wide.takeNoYield();
+	co_await wide.takeNoYield();
+	Future<Void> big = wide.takeNoYield(2);
+	Future<Void> small = wide.takeNoYield();
+	ASSERT(!big.isReady() && !small.isReady());
+	wide.release();
+	ASSERT(!big.isReady() && !small.isReady());
+	big.cancel();
+	ASSERT(small.isReady());
+	ASSERT_EQ(wide.activePermits(), 2);
+	wide.release(2);
+	ASSERT_EQ(wide.activePermits(), 0);
+	ASSERT_EQ(wide.waiters(), 0);
+}

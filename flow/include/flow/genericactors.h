@@ -2006,31 +2006,6 @@ private:
 	Promise<Void> lastPromise;
 };
 
-// Owns a FlowMutex::Lock and releases it when destroyed, so an exception can't leave the mutex held. It doesn't take
-// the lock itself since a constructor can't be a coroutine: `FlowMutexLockHolder holder = co_await mutex.take();`
-struct FlowMutexLockHolder {
-	FlowMutexLockHolder() = default;
-	FlowMutexLockHolder(FlowMutexLockHolder const&) = delete;
-	FlowMutexLockHolder& operator=(FlowMutexLockHolder const&) = delete;
-	FlowMutexLockHolder(FlowMutexLockHolder&&) = delete;
-	FlowMutexLockHolder& operator=(FlowMutexLockHolder&&) = delete;
-	explicit(false) FlowMutexLockHolder(FlowMutex::Lock const&) = delete;
-	explicit(false) FlowMutexLockHolder(FlowMutex::Lock const&& l) : lock(l) {}
-	FlowMutexLockHolder& operator=(FlowMutex::Lock const&& l) {
-		lock = l;
-		return *this;
-	}
-	~FlowMutexLockHolder() {
-		if (lock.promise.canBeSet()) {
-			lock.release();
-		}
-	}
-	FlowMutex::Lock* getLock() { return &lock; }
-
-private:
-	FlowMutex::Lock lock;
-};
-
 template <class T, class V>
 Future<T> forwardErrors(Future<T> f, PromiseStream<V> output, ExplicitVoid = {}) {
 	try {
@@ -2046,7 +2021,7 @@ struct FlowLock : NonCopyable, public ReferenceCounted<FlowLock> {
 	// FlowLock implements a nonblocking critical section: there can be only a limited number of clients executing code
 	// between wait(take()) and release(). Not thread safe. take() returns only when the number of holders of the lock
 	// is fewer than the number of permits, and release() makes the caller no longer a holder of the lock. release()
-	// only runs waiting take()rs after the caller wait()s
+	// only runs waiting take()rs after the caller wait()s, except for takeNoYield() takers, which run inside release().
 
 	struct Releaser : NonCopyable {
 		FlowLock* lock;
@@ -2086,6 +2061,16 @@ struct FlowLock : NonCopyable, public ReferenceCounted<FlowLock> {
 			return safeYieldActor(taskID, amount);
 		}
 		return takeActor(taskID, amount);
+	}
+	// Like take(), but never yields: not when permits are available and not when woken from the queue, so a woken
+	// taker runs on the stack of the release() that granted it. Callers that can chain many such wake-ups must bound
+	// the depth themselves. The permits taken must still be released. A woken taker does not observe kill().
+	Future<Void> takeNoYield(int64_t amount = 1) {
+		if (active + amount <= permits || active == 0) {
+			active += amount;
+			return Void();
+		}
+		return takeActor(TaskPriority::DefaultYield, amount, false);
 	}
 	void release(int64_t amount = 1) {
 		ASSERT((active > 0 || amount == 0) && active - amount >= 0);
@@ -2129,7 +2114,7 @@ private:
 	int64_t active;
 	Promise<Void> broken_on_destruct;
 
-	Future<Void> takeActor(TaskPriority taskID, int64_t amount) {
+	Future<Void> takeActor(TaskPriority taskID, int64_t amount, bool yieldOnWake = true) {
 		auto it = takers.emplace(takers.end(), Promise<Void>(), amount);
 
 		try {
@@ -2140,6 +2125,9 @@ private:
 				release(0);
 			}
 			throw;
+		}
+		if (!yieldOnWake) {
+			co_return;
 		}
 		try {
 			double duration =
