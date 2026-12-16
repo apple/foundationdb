@@ -3470,6 +3470,69 @@ Future<Standalone<VectorRef<KeyRef>>> getRangeSplitPoints(Reference<TransactionS
                                                           KeyRange keys,
                                                           int64_t chunkSize,
                                                           int limit);
+
+static std::pair<Key, Key> getRangeStreamConflictRange(const KeySelector& begin,
+                                                       const KeySelector& end,
+                                                       const Key& resolvedBegin,
+                                                       const Key& resolvedEnd) {
+	Key originalBegin(begin.getKey(), begin.arena());
+	Key originalEnd(end.getKey(), end.arena());
+	// Either selector can depend on keys beyond the other selector's anchor, even for an empty result.
+	return { std::min({ resolvedBegin, resolvedEnd, originalBegin, originalEnd }),
+		     std::max({ resolvedBegin, resolvedEnd, originalBegin, originalEnd }) };
+}
+
+TEST_CASE("/fdbclient/NativeAPI/getRangeStream/selectorConflicts") {
+	auto check = [](KeySelector begin, KeySelector end, Key mutation, bool insert) {
+		std::vector<Key> keys;
+		keys.reserve(10);
+		for (int i = 0; i < 10; ++i) {
+			keys.emplace_back(format("%02d", i * 10));
+		}
+		begin.removeOrEqual(begin.arena());
+		end.removeOrEqual(end.arena());
+		auto resolve = [](const std::vector<Key>& keys, const KeySelector& selector) -> Key {
+			if (selector.isFirstGreaterOrEqual()) {
+				return Key(selector.getKey(), selector.arena());
+			}
+			auto index =
+			    std::lower_bound(keys.begin(), keys.end(), selector.getKey()) - keys.begin() + selector.offset - 1;
+			ASSERT(index >= 0 && static_cast<size_t>(index) < keys.size());
+			return keys[index];
+		};
+		auto read = [&](const std::vector<Key>& keys) {
+			Key b = resolve(keys, begin);
+			Key e = resolve(keys, end);
+			std::vector<Key> result;
+			for (const auto& key : keys) {
+				if (b <= key && key < e) {
+					result.push_back(key);
+				}
+			}
+			return result;
+		};
+		auto before = read(keys);
+		auto conflict = getRangeStreamConflictRange(begin, end, resolve(keys, begin), resolve(keys, end));
+		auto pos = std::lower_bound(keys.begin(), keys.end(), mutation);
+		if (insert) {
+			ASSERT(pos == keys.end() || *pos != mutation);
+			keys.insert(pos, mutation);
+		} else {
+			ASSERT(pos != keys.end() && *pos == mutation);
+			keys.erase(pos);
+		}
+		ASSERT(before != read(keys));
+		ASSERT(KeyRangeRef(conflict.first, conflict.second).contains(mutation));
+	};
+
+	check(KeySelectorRef("82"_sr, true, -3), firstGreaterOrEqual("58"_sr), "81"_sr, true);
+	check(firstGreaterOrEqual("42"_sr), KeySelectorRef("18"_sr, false, 5), "19"_sr, true);
+	check(KeySelectorRef("82"_sr, true, -3), firstGreaterOrEqual("48"_sr), "80"_sr, false);
+	check(firstGreaterOrEqual("42"_sr), KeySelectorRef("18"_sr, false, 4), "20"_sr, false);
+	check(firstGreaterOrEqual("50"_sr), firstGreaterOrEqual("58"_sr), "50"_sr, false);
+	co_return;
+}
+
 // Streams the requested key range directly from storage servers without fragment-level parallelism.
 Future<Void> getRangeStream(Reference<TransactionState> trStateInput,
                             PromiseStream<RangeResult> _resultsInput,
@@ -3500,8 +3563,7 @@ Future<Void> getRangeStream(Reference<TransactionState> trStateInput,
 
 	if (!snapshot) {
 		// FIXME: this conflict range is too large, and should be updated continuously as results are returned
-		conflictRange.send(std::make_pair(std::min(b, Key(begin.getKey(), begin.arena())),
-		                                  std::max(e, Key(end.getKey(), end.arena()))));
+		conflictRange.send(getRangeStreamConflictRange(begin, end, b, e));
 	}
 
 	if (b >= e) {

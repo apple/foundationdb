@@ -1,0 +1,41 @@
+# FDB storage: notify the FDB storage reviewer group on storage, data distribution and backup/restore changes.
+# GitHub reads this file from the PR's base branch. Last matching pattern wins.
+
+# storage engines, storage server, checkpoints
+/fdbserver/kvstore/                       @apple/fdb-storage-reviewers
+/fdbserver/storageserver/                 @apple/fdb-storage-reviewers
+/fdbserver/checkpoint/                    @apple/fdb-storage-reviewers
+/fdbserver/core/**/ServerCheckpoint*      @apple/fdb-storage-reviewers
+/fdbserver/core/**/StorageMetrics*        @apple/fdb-storage-reviewers
+/contrib/sqlite/                          @apple/fdb-storage-reviewers
+
+# data distribution, move keys, shard location metadata
+/fdbserver/datadistributor/               @apple/fdb-storage-reviewers
+/fdbserver/core/**/MoveKeys*              @apple/fdb-storage-reviewers
+/fdbserver/core/**/DataMovement*          @apple/fdb-storage-reviewers
+/fdbserver/core/**/ShardSizing*           @apple/fdb-storage-reviewers
+/fdbserver/core/**/ShardMetrics*          @apple/fdb-storage-reviewers
+/fdbserver/core/**/SeedShardServers*      @apple/fdb-storage-reviewers
+/fdbserver/core/**/DataDistributorInterface*  @apple/fdb-storage-reviewers
+/fdbclient/**/DataDistributionConfig*     @apple/fdb-storage-reviewers
+/fdbcli/DataDistributionCommand*          @apple/fdb-storage-reviewers
+/fdbcli/LocationMetadataCommand*          @apple/fdb-storage-reviewers
+/fdbcli/TriggerDDTeamInfoLogCommand*      @apple/fdb-storage-reviewers
+
+# backup / restore / bulk load+dump / blobstore
+/fdbserver/backupworker/                  @apple/fdb-storage-reviewers
+/fdbserver/mocks3/                        @apple/fdb-storage-reviewers
+/fdbserver/core/**/Backup*                @apple/fdb-storage-reviewers
+/fdbserver/core/**/BulkLoadUtil*          @apple/fdb-storage-reviewers
+/fdbserver/core/**/BulkDumpUtil*          @apple/fdb-storage-reviewers
+/fdbserver/core/**/AccumulativeChecksumUtil*  @apple/fdb-storage-reviewers
+/fdbbackup/                               @apple/fdb-storage-reviewers
+/fdbclient/**/*Backup*                    @apple/fdb-storage-reviewers
+/fdbclient/**/*Restore*                   @apple/fdb-storage-reviewers
+/fdbclient/**/*BulkLoad*                  @apple/fdb-storage-reviewers
+/fdbclient/**/*BulkDump*                  @apple/fdb-storage-reviewers
+/fdbclient/**/*BlobStore*                 @apple/fdb-storage-reviewers
+/fdbclient/**/S3*                         @apple/fdb-storage-reviewers
+/fdbclient/**/*Audit*                     @apple/fdb-storage-reviewers
+/fdbclient/**/AccumulativeChecksum*       @apple/fdb-storage-reviewers
+/contrib/metadata_audit/                  @apple/fdb-storage-reviewers
