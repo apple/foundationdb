@@ -2632,30 +2632,37 @@ Future<UID> cancelAuditStorage(Reference<IClusterConnectionRecord> clusterFile,
 	co_return auditId;
 }
 
+Future<int> setBulkLoadMode(Transaction* tr, int mode) {
+	int oldMode = 0;
+	Optional<Value> oldModeValue = co_await tr->get(bulkLoadModeKey);
+	if (oldModeValue.present()) {
+		BinaryReader rd(oldModeValue.get(), Unversioned());
+		rd >> oldMode;
+	}
+	if (oldMode != mode) {
+		BinaryWriter wrMyOwner(Unversioned());
+		wrMyOwner << dataDistributionModeLock;
+		tr->set(moveKeysLockOwnerKey, wrMyOwner.toValue());
+		BinaryWriter wrLastWrite(Unversioned());
+		wrLastWrite << deterministicRandom()->randomUniqueID(); // trigger DD restart
+		tr->set(moveKeysLockWriteKey, wrLastWrite.toValue());
+		BinaryWriter wr(Unversioned());
+		wr << mode;
+		tr->set(bulkLoadModeKey, wr.toValue());
+	}
+	co_return oldMode;
+}
+
 Future<int> setBulkLoadMode(Database cx, int mode) {
 	Transaction tr(cx);
-	BinaryWriter wr(Unversioned());
-	wr << mode;
 	while (true) {
 		Error err;
 		try {
 			tr.setOption(FDBTransactionOptions::LOCK_AWARE);
 			tr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
 			tr.setOption(FDBTransactionOptions::PRIORITY_SYSTEM_IMMEDIATE);
-			int oldMode = 0;
-			Optional<Value> oldModeValue = co_await tr.get(bulkLoadModeKey);
-			if (oldModeValue.present()) {
-				BinaryReader rd(oldModeValue.get(), Unversioned());
-				rd >> oldMode;
-			}
+			int oldMode = co_await setBulkLoadMode(&tr, mode);
 			if (oldMode != mode) {
-				BinaryWriter wrMyOwner(Unversioned());
-				wrMyOwner << dataDistributionModeLock;
-				tr.set(moveKeysLockOwnerKey, wrMyOwner.toValue());
-				BinaryWriter wrLastWrite(Unversioned());
-				wrLastWrite << deterministicRandom()->randomUniqueID(); // triger DD restarts
-				tr.set(moveKeysLockWriteKey, wrLastWrite.toValue());
-				tr.set(bulkLoadModeKey, wr.toValue());
 				co_await tr.commit();
 				TraceEvent(bulkLoadVerboseEventSev(), "DDBulkLoadEngineModeKeyChanged")
 				    .detail("NewMode", mode)
@@ -2988,7 +2995,7 @@ Future<Void> cancelBulkLoadJob(Database cx, UID jobId) {
 }
 
 // TODO(Zhe): clear bulkload task metadata within the input range
-Future<Void> submitBulkLoadJob(Database cx, BulkLoadJobState jobState, bool lockAware) {
+Future<bool> submitBulkLoadJob(Transaction* tr, BulkLoadJobState jobState) {
 	ASSERT(jobState.getPhase() == BulkLoadJobPhase::Submitted);
 
 	// TODO(BulkLoad): validate cluster preconditions before accepting the job.
@@ -2999,6 +3006,105 @@ Future<Void> submitBulkLoadJob(Database cx, BulkLoadJobState jobState, bool lock
 	// This check must read live cluster knob state — SERVER_KNOBS in fdbclient is the
 	// caller's local defaults and tells us nothing about the cluster.
 
+	// There is at most one bulkLoad job or bulkDump job at a time globally
+	Optional<BulkDumpState> aliveBulkDumpJob = co_await getSubmittedBulkDumpJob(tr);
+	if (aliveBulkDumpJob.present()) {
+		TraceEvent(SevWarn, "SubmitBulkLoadJobFailed")
+		    .setMaxEventLength(-1)
+		    .setMaxFieldLength(-1)
+		    .detail("Reason", "Conflict to a running BulkDump job")
+		    .detail("SubmitBulkLoadJob", jobState.toString())
+		    .detail("ExistBulkDumpJob", aliveBulkDumpJob.get().toString());
+		throw bulkload_task_failed();
+	}
+	Optional<BulkLoadJobState> aliveJob = co_await getSubmittedBulkLoadJob(tr);
+	if (aliveJob.present()) {
+		if (aliveJob.get().getJobId() == jobState.getJobId()) {
+			co_return false; // The job has been submitted.
+		}
+		TraceEvent(SevWarn, "SubmitBulkLoadJobFailed")
+		    .setMaxEventLength(-1)
+		    .setMaxFieldLength(-1)
+		    .detail("Reason", "Conflict to a running BulkLoad job")
+		    .detail("SubmitJob", jobState.toString())
+		    .detail("ExistJob", aliveJob.get().toString());
+		throw bulkload_task_failed();
+	}
+	if (jobState.getPhase() != BulkLoadJobPhase::Submitted) {
+		TraceEvent(g_network->isSimulated() ? SevError : SevWarnAlways, "SubmitBulkLoadJobError")
+		    .setMaxEventLength(-1)
+		    .setMaxFieldLength(-1)
+		    .detail("Reason", "Input input phase is not submit")
+		    .detail("Task", jobState.toString());
+		throw bulkload_task_failed();
+	}
+	if (!normalKeys.contains(jobState.getJobRange())) {
+		TraceEvent(g_network->isSimulated() ? SevError : SevWarnAlways, "SubmitBulkLoadJobError")
+		    .setMaxEventLength(-1)
+		    .setMaxFieldLength(-1)
+		    .detail("Reason", "Input range is out of scope")
+		    .detail("SubmitBulkLoadJob", jobState.toString());
+		throw bulkload_task_failed();
+	}
+	ASSERT(!jobState.getJobRange().empty());
+	// Bulkload ingests storage-engine files without committing mutations, so a backup or DR logging the
+	// range would record any earlier clear of it but never the loaded data.
+	tr->setOption(FDBTransactionOptions::READ_SYSTEM_KEYS);
+	RangeResult logRanges = co_await tr->getRange(logRangesRange, CLIENT_KNOBS->TOO_MANY);
+	ASSERT(!logRanges.more && logRanges.size() < CLIENT_KNOBS->TOO_MANY);
+	std::set<UID> loggingUids;
+	for (const auto& kv : logRanges) {
+		Key logEnd = logRangesDecodeValue(kv.value);
+		UID logUid;
+		KeyRange logRange = KeyRangeRef(logRangesDecodeKey(kv.key, &logUid), logEnd);
+		loggingUids.insert(logUid);
+		if (logRange.intersects(jobState.getJobRange())) {
+			TraceEvent(SevWarnAlways, "SubmitBulkLoadJobFailed")
+			    .setMaxEventLength(-1)
+			    .setMaxFieldLength(-1)
+			    .detail("Reason", "Job range is covered by a running backup or DR")
+			    .detail("LogRange", logRange)
+			    .detail("SubmitJob", jobState.toString());
+			throw bulkload_range_under_backup();
+		}
+	}
+	// Partitioned-log backups are written by backup workers from the TLogs, which bulkload also bypasses.
+	Optional<Value> backupStarted = co_await tr->get(backupStartedKey);
+	if (backupStarted.present() && !decodeBackupStartedValue(backupStarted.get()).empty()) {
+		TraceEvent(SevWarnAlways, "SubmitBulkLoadJobFailed")
+		    .setMaxEventLength(-1)
+		    .setMaxFieldLength(-1)
+		    .detail("Reason", "A partitioned-log backup is running")
+		    .detail("SubmitJob", jobState.toString());
+		throw bulkload_range_under_backup();
+	}
+	// A backup or DR writes backupLatestVersions before it registers its log range (a file backup at submit, a
+	// DR when its start task runs), and its range is unknown until then, so refuse for the whole window.
+	RangeResult submittedBackups =
+	    co_await tr->getRange(prefixRange(backupLatestVersionsPrefix), CLIENT_KNOBS->TOO_MANY);
+	ASSERT(!submittedBackups.more && submittedBackups.size() < CLIENT_KNOBS->TOO_MANY);
+	for (const auto& kv : submittedBackups) {
+		UID destUid = BinaryReader::fromStringRef<UID>(
+		    kv.key.removePrefix(backupLatestVersionsPrefix).substr(0, sizeof(UID)), Unversioned());
+		if (!loggingUids.contains(destUid)) {
+			TraceEvent(SevWarnAlways, "SubmitBulkLoadJobFailed")
+			    .setMaxEventLength(-1)
+			    .setMaxFieldLength(-1)
+			    .detail("Reason", "A submitted backup or DR has not yet registered its log range")
+			    .detail("SubmitJob", jobState.toString());
+			throw bulkload_range_under_backup();
+		}
+	}
+	// Init the map of task states
+	co_await krmSetRange(tr, bulkLoadTaskPrefix, jobState.getJobRange(), bulkLoadTaskStateValue(BulkLoadTaskState()));
+	// Persist job metadata
+	co_await krmSetRange(tr, bulkLoadJobPrefix, jobState.getJobRange(), bulkLoadJobValue(jobState));
+	// Take lock on the job range
+	co_await takeExclusiveReadLockOnRange(tr, jobState.getJobRange(), rangeLockNameForBulkLoad);
+	co_return true;
+}
+
+Future<Void> submitBulkLoadJob(Database cx, BulkLoadJobState jobState, bool lockAware) {
 	Transaction tr(cx);
 	while (true) {
 		Error err;
@@ -3006,102 +3112,9 @@ Future<Void> submitBulkLoadJob(Database cx, BulkLoadJobState jobState, bool lock
 			if (lockAware) {
 				tr.setOption(FDBTransactionOptions::LOCK_AWARE);
 			}
-			// There is at most one bulkLoad job or bulkDump job at a time globally
-			Optional<BulkDumpState> aliveBulkDumpJob = co_await getSubmittedBulkDumpJob(&tr);
-			if (aliveBulkDumpJob.present()) {
-				TraceEvent(SevWarn, "SubmitBulkLoadJobFailed")
-				    .setMaxEventLength(-1)
-				    .setMaxFieldLength(-1)
-				    .detail("Reason", "Conflict to a running BulkDump job")
-				    .detail("SubmitBulkLoadJob", jobState.toString())
-				    .detail("ExistBulkDumpJob", aliveBulkDumpJob.get().toString());
-				throw bulkload_task_failed();
+			if (!(co_await submitBulkLoadJob(&tr, jobState))) {
+				co_return;
 			}
-			Optional<BulkLoadJobState> aliveJob = co_await getSubmittedBulkLoadJob(&tr);
-			if (aliveJob.present()) {
-				if (aliveJob.get().getJobId() == jobState.getJobId()) {
-					co_return; // The job has been submitted.
-				}
-				TraceEvent(SevWarn, "SubmitBulkLoadJobFailed")
-				    .setMaxEventLength(-1)
-				    .setMaxFieldLength(-1)
-				    .detail("Reason", "Conflict to a running BulkLoad job")
-				    .detail("SubmitJob", jobState.toString())
-				    .detail("ExistJob", aliveJob.get().toString());
-				throw bulkload_task_failed();
-			}
-			if (jobState.getPhase() != BulkLoadJobPhase::Submitted) {
-				TraceEvent(g_network->isSimulated() ? SevError : SevWarnAlways, "SubmitBulkLoadJobError")
-				    .setMaxEventLength(-1)
-				    .setMaxFieldLength(-1)
-				    .detail("Reason", "Input input phase is not submit")
-				    .detail("Task", jobState.toString());
-				throw bulkload_task_failed();
-			}
-			if (!normalKeys.contains(jobState.getJobRange())) {
-				TraceEvent(g_network->isSimulated() ? SevError : SevWarnAlways, "SubmitBulkLoadJobError")
-				    .setMaxEventLength(-1)
-				    .setMaxFieldLength(-1)
-				    .detail("Reason", "Input range is out of scope")
-				    .detail("SubmitBulkLoadJob", jobState.toString());
-				throw bulkload_task_failed();
-			}
-			ASSERT(!jobState.getJobRange().empty());
-			// Bulkload ingests storage-engine files without committing mutations, so a backup or DR logging the
-			// range would record any earlier clear of it but never the loaded data.
-			tr.setOption(FDBTransactionOptions::READ_SYSTEM_KEYS);
-			RangeResult logRanges = co_await tr.getRange(logRangesRange, CLIENT_KNOBS->TOO_MANY);
-			ASSERT(!logRanges.more && logRanges.size() < CLIENT_KNOBS->TOO_MANY);
-			std::set<UID> loggingUids;
-			for (const auto& kv : logRanges) {
-				Key logEnd = logRangesDecodeValue(kv.value);
-				UID logUid;
-				KeyRange logRange = KeyRangeRef(logRangesDecodeKey(kv.key, &logUid), logEnd);
-				loggingUids.insert(logUid);
-				if (logRange.intersects(jobState.getJobRange())) {
-					TraceEvent(SevWarnAlways, "SubmitBulkLoadJobFailed")
-					    .setMaxEventLength(-1)
-					    .setMaxFieldLength(-1)
-					    .detail("Reason", "Job range is covered by a running backup or DR")
-					    .detail("LogRange", logRange)
-					    .detail("SubmitJob", jobState.toString());
-					throw bulkload_range_under_backup();
-				}
-			}
-			// Partitioned-log backups are written by backup workers from the TLogs, which bulkload also bypasses.
-			Optional<Value> backupStarted = co_await tr.get(backupStartedKey);
-			if (backupStarted.present() && !decodeBackupStartedValue(backupStarted.get()).empty()) {
-				TraceEvent(SevWarnAlways, "SubmitBulkLoadJobFailed")
-				    .setMaxEventLength(-1)
-				    .setMaxFieldLength(-1)
-				    .detail("Reason", "A partitioned-log backup is running")
-				    .detail("SubmitJob", jobState.toString());
-				throw bulkload_range_under_backup();
-			}
-			// A backup or DR writes backupLatestVersions before it registers its log range (a file backup at submit, a
-			// DR when its start task runs), and its range is unknown until then, so refuse for the whole window.
-			RangeResult submittedBackups =
-			    co_await tr.getRange(prefixRange(backupLatestVersionsPrefix), CLIENT_KNOBS->TOO_MANY);
-			ASSERT(!submittedBackups.more && submittedBackups.size() < CLIENT_KNOBS->TOO_MANY);
-			for (const auto& kv : submittedBackups) {
-				UID destUid = BinaryReader::fromStringRef<UID>(
-				    kv.key.removePrefix(backupLatestVersionsPrefix).substr(0, sizeof(UID)), Unversioned());
-				if (!loggingUids.contains(destUid)) {
-					TraceEvent(SevWarnAlways, "SubmitBulkLoadJobFailed")
-					    .setMaxEventLength(-1)
-					    .setMaxFieldLength(-1)
-					    .detail("Reason", "A submitted backup or DR has not yet registered its log range")
-					    .detail("SubmitJob", jobState.toString());
-					throw bulkload_range_under_backup();
-				}
-			}
-			// Init the map of task states
-			co_await krmSetRange(
-			    &tr, bulkLoadTaskPrefix, jobState.getJobRange(), bulkLoadTaskStateValue(BulkLoadTaskState()));
-			// Persist job metadata
-			co_await krmSetRange(&tr, bulkLoadJobPrefix, jobState.getJobRange(), bulkLoadJobValue(jobState));
-			// Take lock on the job range
-			co_await takeExclusiveReadLockOnRange(&tr, jobState.getJobRange(), rangeLockNameForBulkLoad);
 			co_await tr.commit();
 			TraceEvent(SevInfo, "BulkLoadJobSubmitted")
 			    .setMaxEventLength(-1)
@@ -3254,39 +3267,27 @@ Future<int> getBulkDumpMode(Database cx) {
 // A job of a range can spawn multiple tasks according to the shard boundary.
 // Those tasks share the same job Id (aka belonging to the same job).
 Future<Optional<BulkDumpState>> getSubmittedBulkDumpJob(Transaction* tr) {
-	RangeResult rangeResult;
-	KeyRange rangeToRead = normalKeys;
 	Key beginKey = normalKeys.begin;
 	while (beginKey < normalKeys.end) {
-		Error err;
-		try {
-			rangeResult.clear();
-			rangeResult = co_await krmGetRanges(tr,
-			                                    bulkDumpPrefix,
-			                                    KeyRangeRef(beginKey, normalKeys.end),
-			                                    CLIENT_KNOBS->KRM_GET_RANGE_LIMIT,
-			                                    CLIENT_KNOBS->KRM_GET_RANGE_LIMIT_BYTES);
-			// krmGetRanges splits the result into batches.
-			// Check first batch is enough since we only check if any task exists
-			if (rangeResult.empty()) {
-				break;
-			}
-			for (int i = 0; i < static_cast<int>(rangeResult.size()) - 1; ++i) {
-				if (rangeResult[i].value.empty()) {
-					continue;
-				}
-				BulkDumpState bulkDumpState = decodeBulkDumpState(rangeResult[i].value);
-				if (!bulkDumpState.isValid()) {
-					continue;
-				}
-				co_return bulkDumpState;
-			}
-			beginKey = rangeResult.back().key;
-			continue;
-		} catch (Error& e) {
-			err = e;
+		RangeResult rangeResult = co_await krmGetRanges(tr,
+		                                                bulkDumpPrefix,
+		                                                KeyRangeRef(beginKey, normalKeys.end),
+		                                                CLIENT_KNOBS->KRM_GET_RANGE_LIMIT,
+		                                                CLIENT_KNOBS->KRM_GET_RANGE_LIMIT_BYTES);
+		if (rangeResult.empty()) {
+			break;
 		}
-		co_await tr->onError(err);
+		for (int i = 0; i < static_cast<int>(rangeResult.size()) - 1; ++i) {
+			if (rangeResult[i].value.empty()) {
+				continue;
+			}
+			BulkDumpState bulkDumpState = decodeBulkDumpState(rangeResult[i].value);
+			if (!bulkDumpState.isValid()) {
+				continue;
+			}
+			co_return bulkDumpState;
+		}
+		beginKey = rangeResult.back().key;
 	}
 	co_return Optional<BulkDumpState>();
 }
