@@ -7955,6 +7955,7 @@ public:
 		return m_lastCommit;
 	}
 
+	// Test and benchmark only, requires exclusive access; see IKeyValueStore::vacuum()
 	Future<Void> vacuum() override {
 		ASSERT(!m_vacuuming);
 		m_vacuuming = true;

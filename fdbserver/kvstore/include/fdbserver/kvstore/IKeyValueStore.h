@@ -142,7 +142,9 @@ public:
 
 	// Completes deferred on-disk work (e.g. Redwood's lazy clear and remap queues, RocksDB compaction) so the files
 	// reach a steady state layout. Starts once the last commit completes. Must be called with no uncommitted mutations,
-	// and no mutations or commits may be issued until it completes.
+	// and no mutations or commits may be issued until it completes. Test and benchmark only: it also requires exclusive
+	// access, so no reads may run concurrently and no snapshots may be outstanding (remap cleanup waits on them).
+	// Concurrent use is not handled.
 	virtual Future<Void> vacuum() { throw not_implemented(); }
 
 	/*
