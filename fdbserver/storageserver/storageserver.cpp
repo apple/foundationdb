@@ -10373,8 +10373,7 @@ TEST_CASE("/fdbserver/storageserver/readV6SpanContext") {
 }
 
 Future<Void> update(StorageServer* data, bool* pReceivedUpdate) {
-	double updateStart = g_network->timer();
-	double start{ 0 };
+	const double updateStart = g_network->timer_monotonic();
 	bool enableClearRangeEagerReads = (data->storage.getKeyValueStoreType() == KeyValueStoreType::SSD_ROCKSDB_V1 ||
 	                                   data->storage.getKeyValueStoreType() == KeyValueStoreType::SSD_SHARDED_ROCKSDB)
 	                                      ? SERVER_KNOBS->ROCKSDB_ENABLE_CLEAR_RANGE_EAGER_READS
@@ -10449,14 +10448,14 @@ Future<Void> update(StorageServer* data, bool* pReceivedUpdate) {
 
 			Reference<IReplayPeekCursor> cursor = data->logCursor;
 
-			double beforeTLogCursorReads = now();
+			const double beforeTLogCursorReads = g_network->timer_monotonic();
 			while (true) {
 				co_await cursor->getMore();
 				if (!cursor->isExhausted()) {
 					break;
 				}
 			}
-			data->tlogCursorReadsLatencyHistogram->sampleSeconds(now() - beforeTLogCursorReads);
+			data->tlogCursorReadsLatencyHistogram->sampleSeconds(g_network->timer_monotonic() - beforeTLogCursorReads);
 			if (cursor->popped() > 0) {
 				TraceEvent("StorageServerWorkerRemoved", data->thisServerID)
 				    .detail("Reason", "PeekPoppedTLogData")
@@ -10474,16 +10473,17 @@ Future<Void> update(StorageServer* data, bool* pReceivedUpdate) {
 			ASSERT(*pReceivedUpdate == false);
 			*pReceivedUpdate = true;
 
-			start = now();
+			const double lockStart = g_network->timer_monotonic();
 			co_await data->durableVersionLock.take(TaskPriority::TLogPeekReply, 1);
 			FlowLock::Releaser holdingDVL(data->durableVersionLock);
-			if (now() - start > 0.1) {
+			const double lockDuration = g_network->timer_monotonic() - lockStart;
+			if (lockDuration > 0.1) {
 				TraceEvent("SSSlowTakeLock1", data->thisServerID)
 				    .detailf("From", "%016llx", debug_lastLoadBalanceResultEndpointToken)
-				    .detail("Duration", now() - start)
+				    .detail("Duration", lockDuration)
 				    .detail("Version", data->version.get());
 			}
-			data->ssVersionLockLatencyHistogram->sampleSeconds(now() - start);
+			data->ssVersionLockLatencyHistogram->sampleSeconds(lockDuration);
 
 			const double eagerReadsStart = g_network->timer_monotonic();
 			FetchInjectionInfo fii;
@@ -10597,7 +10597,7 @@ Future<Void> update(StorageServer* data, bool* pReceivedUpdate) {
 			bool injectedChanges = false;
 			int changeNum = 0;
 			int mutationBytes = 0;
-			double beforeFetchKeysUpdates = now();
+			const double beforeFetchKeysUpdates = g_network->timer_monotonic();
 			for (; changeNum < fii.changes.size(); changeNum++) {
 				int mutationNum = 0;
 				VerUpdateRef* pUpdate = &fii.changes[changeNum];
@@ -10613,12 +10613,13 @@ Future<Void> update(StorageServer* data, bool* pReceivedUpdate) {
 					}
 				}
 			}
-			data->fetchKeysPTreeUpdatesLatencyHistogram->sampleSeconds(now() - beforeFetchKeysUpdates);
+			data->fetchKeysPTreeUpdatesLatencyHistogram->sampleSeconds(g_network->timer_monotonic() -
+			                                                           beforeFetchKeysUpdates);
 
 			Version ver = invalidVersion;
 			cloneCursor2->setProtocolVersion(data->logProtocol);
 			SpanContext spanContext = SpanContext();
-			double beforeTLogMsgsUpdates = now();
+			const double beforeTLogMsgsUpdates = g_network->timer_monotonic();
 			for (; cloneCursor2->hasMessage(); cloneCursor2->nextMessage()) {
 				if (mutationBytes > SERVER_KNOBS->DESIRED_UPDATE_BYTES) {
 					mutationBytes = 0;
@@ -10731,7 +10732,8 @@ Future<Void> update(StorageServer* data, bool* pReceivedUpdate) {
 				data->acsValidator->clearCache(data->thisServerID, data->tag, data->version.get());
 			}
 
-			data->tLogMsgsPTreeUpdatesLatencyHistogram->sampleSeconds(now() - beforeTLogMsgsUpdates);
+			data->tLogMsgsPTreeUpdatesLatencyHistogram->sampleSeconds(g_network->timer_monotonic() -
+			                                                          beforeTLogMsgsUpdates);
 
 			if (ver != invalidVersion) {
 				data->lastVersionWithData = ver;
@@ -10841,7 +10843,7 @@ Future<Void> update(StorageServer* data, bool* pReceivedUpdate) {
 				}
 				data->behind = false;
 			}
-			const double duration = g_network->timer() - updateStart;
+			const double duration = g_network->timer_monotonic() - updateStart;
 			data->counters.updateLatencySample->addMeasurement(duration);
 
 			co_return; // update will get called again ASAP
@@ -11217,7 +11219,7 @@ Future<Void> updateStorage(StorageServer* data) {
 
 		// Write mutations to storage until we reach the desiredVersion or have written too much (bytesleft)
 		// or until we reach clearRanges limit, in case of rocksdb.
-		double beforeStorageUpdates = now();
+		const double beforeStorageUpdates = g_network->timer_monotonic();
 		while (true) {
 			bool done = data->storage.makeVersionMutationsDurable(newOldestVersion,
 			                                                      desiredVersion,
@@ -11305,13 +11307,13 @@ Future<Void> updateStorage(StorageServer* data) {
 		// Set the new durable version as part of the outstanding change set, before commit
 		if (startOldestVersion != newOldestVersion)
 			data->storage.makeVersionDurable(newOldestVersion);
-		data->storageUpdatesDurableLatencyHistogram->sampleSeconds(now() - beforeStorageUpdates);
+		data->storageUpdatesDurableLatencyHistogram->sampleSeconds(g_network->timer_monotonic() - beforeStorageUpdates);
 		data->fetchKeysHistograms.bytesPerCommit->sample(data->fetchKeysTotalCommitBytes);
 		recentCommitStats.back().fetchKeyBytes = data->fetchKeysTotalCommitBytes;
 		data->fetchKeysTotalCommitBytes = 0;
 
 		debug_advanceMaxCommittedVersion(data->thisServerID, newOldestVersion);
-		double beforeStorageCommit = now();
+		const double beforeStorageCommit = g_network->timer_monotonic();
 		recentCommitStats.back().beforeStorageCommit = beforeStorageCommit;
 		co_await data->storage.canCommit();
 		Future<Void> durable = data->storage.commit();
@@ -11323,7 +11325,7 @@ Future<Void> updateStorage(StorageServer* data) {
 		                   ? delay(SERVER_KNOBS->STORAGE_COMMIT_INTERVAL, TaskPriority::UpdateStorage)
 		                   : Void();
 
-		recentCommitStats.back().whenCommit = now();
+		recentCommitStats.back().whenCommit = g_network->timer_monotonic();
 		try {
 			while (true) {
 				if ((co_await timeout(ioTimeoutError(durable, SERVER_KNOBS->MAX_STORAGE_COMMIT_TIME, "StorageCommit"),
@@ -11345,7 +11347,8 @@ Future<Void> updateStorage(StorageServer* data) {
 		} catch (Error& e) {
 			if (e.code() == error_code_io_timeout) {
 				if (SERVER_KNOBS->LOGGING_STORAGE_COMMIT_WHEN_IO_TIMEOUT) {
-					recentCommitStats.back().incompleteCommitDuration = now() - recentCommitStats.back().whenCommit;
+					recentCommitStats.back().incompleteCommitDuration =
+					    g_network->timer_monotonic() - recentCommitStats.back().whenCommit;
 					for (const auto& commitStats : recentCommitStats) {
 						commitStats.log(data->thisServerID, "I/O timeout error");
 					}
@@ -11357,8 +11360,9 @@ Future<Void> updateStorage(StorageServer* data) {
 			}
 			throw e;
 		}
-		recentCommitStats.back().commitDuration = now() - recentCommitStats.back().whenCommit;
-		recentCommitStats.back().duration = now() - beforeStorageCommit;
+		const double commitEnd = g_network->timer_monotonic();
+		recentCommitStats.back().commitDuration = commitEnd - recentCommitStats.back().whenCommit;
+		recentCommitStats.back().duration = commitEnd - beforeStorageCommit;
 
 		if (SERVER_KNOBS->LOGGING_COMPLETE_STORAGE_COMMIT_PROBABILITY > 0 &&
 		    deterministicRandom()->random01() < SERVER_KNOBS->LOGGING_COMPLETE_STORAGE_COMMIT_PROBABILITY) {
@@ -11370,7 +11374,7 @@ Future<Void> updateStorage(StorageServer* data) {
 			data->storage.logRecentRocksDBBackgroundWorkStats(data->thisServerID, "normal");
 		}
 
-		data->storageCommitLatencyHistogram->sampleSeconds(now() - beforeStorageCommit);
+		data->storageCommitLatencyHistogram->sampleSeconds(recentCommitStats.back().duration);
 
 		debug_advanceMinCommittedVersion(data->thisServerID, data->storageMinRecoverVersion);
 
@@ -11439,7 +11443,7 @@ Future<Void> updateStorage(StorageServer* data) {
 		// effective and are applied after we change the durable version. Also ensure that we have to lock while
 		// calling changeDurableVersion, because otherwise the latest version of mutableData might be partially
 		// loaded.
-		double beforeSSDurableVersionUpdate = now();
+		const double beforeSSDurableVersionUpdate = g_network->timer_monotonic();
 		co_await data->durableVersionLock.take();
 		data->popVersion(data->storageMinRecoverVersion + 1);
 
@@ -11452,7 +11456,8 @@ Future<Void> updateStorage(StorageServer* data) {
 		}
 
 		data->durableVersionLock.release();
-		data->ssDurableVersionUpdateLatencyHistogram->sampleSeconds(now() - beforeSSDurableVersionUpdate);
+		data->ssDurableVersionUpdateLatencyHistogram->sampleSeconds(g_network->timer_monotonic() -
+		                                                            beforeSSDurableVersionUpdate);
 
 		//TraceEvent("StorageServerDurable", data->thisServerID).detail("Version", newOldestVersion);
 		if (data->shardAware) {
