@@ -39,7 +39,8 @@ struct RollbackInfo {
 struct ClusterRollbackData {
 	// keyed by fromVersion
 	std::map<int64_t, RollbackInfo> rollbacks;
-	std::set<int64_t> durableVersions;
+	// the storage servers that made each version durable
+	std::map<int64_t, std::unordered_set<UID>> durableVersions;
 };
 
 static std::unordered_map<int, ClusterRollbackData> perClusterRollbackData;
@@ -187,10 +188,10 @@ Optional<RollbackVersions> debug_checkValidDurableVersion(UID id, int64_t durabl
 		return {};
 	}
 	auto& clusterData = currentClusterRollbackData();
-	if (!clusterData.durableVersions.insert(durableVersion).second) {
-		return {};
-	}
+	clusterData.durableVersions[durableVersion].insert(id);
 
+	// A storage server that hasn't seen a forced recovery yet may be in the region it dropped, so its durable versions
+	// inside the window are only checked once it processes the recovery (see debug_checkValidRollback)
 	auto it = clusterData.rollbacks.lower_bound(durableVersion);
 	if (it != clusterData.rollbacks.end() && !it->second.forced && durableVersion > it->second.rollback.toVersion &&
 	    durableVersion < it->second.rollback.fromVersion && !it->second.processedBy.contains(id)) {
@@ -204,15 +205,21 @@ Optional<int64_t> debug_checkValidRollback(UID id, RollbackVersions rollback, bo
 		return {};
 	}
 	auto& clusterData = currentClusterRollbackData();
-	if (!clusterData.rollbacks
-	         .insert({ rollback.fromVersion, RollbackInfo{ .rollback = rollback, .processedBy = {}, .forced = false } })
-	         .second) {
-		return {};
-	}
+	auto const& info =
+	    clusterData.rollbacks
+	        .try_emplace(rollback.fromVersion, RollbackInfo{ .rollback = rollback, .processedBy = {}, .forced = false })
+	        .first->second;
 
-	auto it = clusterData.durableVersions.upper_bound(rollback.toVersion);
-	if (it != clusterData.durableVersions.end() && *it < rollback.fromVersion) {
-		return *it;
+	// A forced recovery drops versions the region it lost committed, so only this storage server's own durable versions
+	// must stay out of the window, since it survived the recovery
+	for (auto it = clusterData.durableVersions.upper_bound(rollback.toVersion);
+	     it != clusterData.durableVersions.end() && it->first < rollback.fromVersion;
+	     ++it) {
+		for (UID const& server : it->second) {
+			if (!info.processedBy.contains(server) && (!info.forced || server == id)) {
+				return it->first;
+			}
+		}
 	}
 	return {};
 }
@@ -262,19 +269,39 @@ TEST_CASE("/fdbrpc/rollbackValidation") {
 	ASSERT(!debug_checkValidDurableVersion(UID(), 29, true).present());
 	ASSERT_EQ(debug_checkValidDurableVersion(UID(), 35, true), Optional<RollbackVersions>(RollbackVersions{ 40, 30 }));
 
-	// a storage server that processed the rollback may make versions inside it durable
+	// a storage server that processed the rollback may make versions inside it durable, even one another server that
+	// hasn't processed it also proposes
 	UID const processed = deterministicRandom()->randomUniqueID();
 	debug_processRollbackInDurableVersionUpdate(processed, { 40, 30 }, true);
 	ASSERT(!debug_checkValidDurableVersion(processed, 36, true).present());
-	ASSERT_EQ(debug_checkValidDurableVersion(UID(), 37, true), Optional<RollbackVersions>(RollbackVersions{ 40, 30 }));
+	ASSERT_EQ(debug_checkValidDurableVersion(UID(), 36, true), Optional<RollbackVersions>(RollbackVersions{ 40, 30 }));
 	perClusterRollbackData.clear();
 
-	// a forced recovery's window may hold durable versions, whether they came before or after it
-	ASSERT(!debug_checkValidDurableVersion(UID(), 15, true).present());
+	// every server that sees a rollback checks it, not just the first, and processed servers' durable versions are
+	// skipped
+	UID const first = deterministicRandom()->randomUniqueID();
+	UID const second = deterministicRandom()->randomUniqueID();
+	ASSERT(!debug_checkValidRollback(first, { 40, 30 }, true).present());
+	debug_processRollbackInDurableVersionUpdate(first, { 40, 30 }, true);
+	ASSERT(!debug_checkValidDurableVersion(first, 35, true).present());
+	ASSERT(!debug_checkValidRollback(second, { 40, 30 }, true).present());
+	ASSERT_EQ(debug_checkValidDurableVersion(UID(), 33, true), Optional<RollbackVersions>(RollbackVersions{ 40, 30 }));
+	ASSERT_EQ(debug_checkValidRollback(second, { 40, 30 }, true), Optional<int64_t>(33));
+	perClusterRollbackData.clear();
+
+	// a forced recovery's window may hold durable versions of servers in the region it dropped, but not of a server
+	// that survived it
+	UID const dropped = deterministicRandom()->randomUniqueID();
+	UID const survivor = deterministicRandom()->randomUniqueID();
+	UID const lagging = deterministicRandom()->randomUniqueID();
+	ASSERT(!debug_checkValidDurableVersion(dropped, 15, true).present());
 	debug_registerForcedRecoveryRollback({ 40, 10 }, true);
-	ASSERT(!debug_checkValidRollback(UID(), { 40, 10 }, true).present());
-	ASSERT(!debug_checkValidDurableVersion(UID(), 25, true).present());
-	debug_processRollbackInDurableVersionUpdate(UID(), { 40, 10 }, true);
+	ASSERT(!debug_checkValidDurableVersion(dropped, 25, true).present());
+	ASSERT(!debug_checkValidRollback(survivor, { 40, 10 }, true).present());
+	debug_processRollbackInDurableVersionUpdate(survivor, { 40, 10 }, true);
+	ASSERT(!debug_checkValidDurableVersion(survivor, 30, true).present());
+	ASSERT(!debug_checkValidDurableVersion(lagging, 20, true).present());
+	ASSERT_EQ(debug_checkValidRollback(lagging, { 40, 10 }, true), Optional<int64_t>(20));
 	perClusterRollbackData.clear();
 
 	return Void();

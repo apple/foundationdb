@@ -72,7 +72,8 @@ struct Traceable<RollbackVersions> : std::true_type {
 Optional<RollbackVersions> debug_checkValidDurableVersion(UID id, int64_t durableVersion, bool force = false);
 // Returns a durable version inside this new rollback's window, if any
 Optional<int64_t> debug_checkValidRollback(UID id, RollbackVersions rollback, bool force = false);
-// A forced recovery drops versions the old primary committed, so durable versions inside its window are expected
+// A forced recovery drops versions the lost region committed, so durable versions inside its window are only an error
+// for a storage server that survives it
 void debug_registerForcedRecoveryRollback(RollbackVersions rollback, bool force = false);
 // Durable versions of this storage server may fall inside the rollback's window once it has processed the rollback
 void debug_processRollbackInDurableVersionUpdate(UID id, RollbackVersions rollback, bool force = false);
