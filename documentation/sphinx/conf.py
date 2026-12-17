@@ -149,8 +149,8 @@ html_context = {
     "source_docs_path": "/documentation/sphinx/source/",
 }
 
-# Create table of contents entries for domain objects
-# (e.g. functions, classes, attributes, etc.) (in left column ToC in our theme)
+# If true, create table of contents entries for domain objects
+# (e.g. functions, classes, attributes, etc.)
 toc_object_entries = False
 
 # A shorter title for the navigation bar.  Default is the same as html_title.
