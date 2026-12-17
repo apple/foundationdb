@@ -173,8 +173,6 @@ Total 112 bytes
 typedef struct mappedkeyvalue {
 	FDBKey key;
 	FDBKey value;
-	/* It's complicated to map a std::variant to C. For now we assume the underlying requests are always getRange and
-	 * take the shortcut. */
 	FDBGetRangeReqAndResult getRange;
 	unsigned char buffer[32];
 } FDBMappedKeyValue;
@@ -505,6 +503,9 @@ DLLEXPORT WARN_UNUSED_RESULT FDBFuture* fdb_transaction_get_range(FDBTransaction
                                                                   fdb_bool_t reverse);
 #endif
 
+/* The future fails with unsupported_operation (2108) for a point result or
+ * quick_get_key_values_has_more (2033) for an incomplete secondary range.
+ * The more flag from fdb_future_get_mappedkeyvalue_array applies to the outer range only. */
 DLLEXPORT WARN_UNUSED_RESULT FDBFuture* fdb_transaction_get_mapped_range(FDBTransaction* tr,
                                                                          uint8_t const* begin_key_name,
                                                                          int begin_key_name_length,
