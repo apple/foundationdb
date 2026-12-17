@@ -1121,9 +1121,9 @@ struct FuzzApiCorrectnessWorkload : TestWorkload {
 				                        ExceptionContract::requiredIf((key >= workload->getMaxKey(tr)))),
 				         std::make_pair(error_code_client_invalid_operation,
 				                        ExceptionContract::requiredIf((op == MutationRef::SetVersionstampedKey &&
-				                                                       (pos < 0 || pos + 10 > key.size() - 4)) ||
+				                                                       (pos < 0 || pos > key.size() - 4 - 10)) ||
 				                                                      (op == MutationRef::SetVersionstampedValue &&
-				                                                       (pos < 0 || pos + 10 > value.size() - 4)))) };
+				                                                       (pos < 0 || pos > value.size() - 4 - 10)))) };
 		}
 
 		void callback(Reference<ITransaction> tr) override { tr->atomicOp(key, value, (FDBMutationTypes::Option)op); }

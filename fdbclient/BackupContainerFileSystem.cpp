@@ -624,79 +624,30 @@ public:
 		}
 	}
 
-	// Checks if list of sorted logfiles have the logs from snapshotBeginVersion to snapshotEndversion.
-	// Which means the sorted log files(have beginVersion and endVersion) should cover
-	// all the versions between snapshotBegingVersion and snapshotEndversion.
-	// Note: logs should be pre-sorted according to version order.
+	// Starting at the first file covering beginVersion, follow exactly adjacent unpartitioned logs.
+	// The input is sorted by version. Stop early once the exclusive end covers throughVersion.
+	static Version findContinuousLogEnd(const std::vector<LogFile>& logs,
+	                                    Version beginVersion,
+	                                    Version throughVersion = std::numeric_limits<Version>::max()) {
+		auto it = std::find_if(logs.begin(), logs.end(), [beginVersion](const LogFile& log) {
+			return log.beginVersion <= beginVersion && beginVersion < log.endVersion;
+		});
+		if (it == logs.end()) {
+			return invalidVersion;
+		}
+
+		Version end = it->endVersion;
+		for (++it; end <= throughVersion && it != logs.end() && it->beginVersion == end; ++it) {
+			end = it->endVersion;
+		}
+		return end;
+	}
+
 	static bool hasContinuousLogsForSnapshot(const std::vector<LogFile>& logs,
 	                                         Version snapshotBeginVersion,
 	                                         Version snapshotEndVersion) {
-		auto it = logs.begin();
-
-		// find the first mutation log file that covers snapshotBeginVersion
-		while (it != logs.end()) {
-			if (it->beginVersion <= snapshotBeginVersion && it->endVersion > snapshotBeginVersion)
-				break;
-			++it;
-		}
-
-		// no log find found covering snaphostBeginVersion, return false
-		if (it == logs.end())
-			return false;
-
-		// If current log entry(it), covers the entire snapshot, return true
-		if (it->endVersion > snapshotEndVersion)
-			return true;
-
-		// Iterate over the next logs, check if they are continuous and if
-		// the log file is covering the snapshot.
-		Version prevEnd = it->endVersion;
-		++it;
-
-		while (it != logs.end()) {
-			if (it->beginVersion == prevEnd &&
-			    it->endVersion > snapshotEndVersion) // continuous logs until snapshot is covered
-				return true;
-			else if (it->beginVersion != prevEnd) // not continuous logs
-				return false;
-
-			prevEnd = it->endVersion;
-			++it;
-		} // comes out if the logs are not found until snapshotEndVersion.
-
-		return prevEnd > snapshotEndVersion;
-	}
-
-	// Find the continuous log end version starting from beginVersion in the
-	// given list of sorted logfiles.
-	// Note: logs should be pre-sorted according to version order.
-	static Version findContinuousLogEnd(const std::vector<LogFile>& logs, Version beginVersion) {
-		auto it = logs.begin();
-
-		// find the first mutation log file that covers beginVersion
-		while (it != logs.end()) {
-			if (it->beginVersion <= beginVersion && it->endVersion > beginVersion)
-				break;
-			++it;
-		}
-
-		// no log find found covering beginVersion, return invalidVersion
-		if (it == logs.end())
-			return invalidVersion;
-
-		// Iterate over the next logs, check if they are continuous
-		Version prevEnd = it->endVersion;
-		++it;
-
-		while (it != logs.end()) {
-			if (it->beginVersion != prevEnd) // not continuous logs
-				return prevEnd;
-
-			prevEnd = it->endVersion;
-			++it;
-		} // out of logs.
-
-		return prevEnd;
+		Version end = findContinuousLogEnd(logs, snapshotBeginVersion, snapshotEndVersion);
+		return end != invalidVersion && end > snapshotEndVersion;
 	}
 
 	// Read encryption metadata from JSON file
@@ -939,6 +890,88 @@ public:
 			}
 		}
 
+		// Verify the job and use its actual bounds before computing restorability. Older
+		// descriptors recorded the job start as a point snapshot. Even a correctly bounded
+		// descriptor cannot protect an earlier snapshot from expiration if its job is missing. Snapshots that are
+		// skipped here keep the default snapshot type, so one ending before unreliableEndVersion shows as a range file.
+		for (auto& s : desc.snapshots) {
+			if (s.totalSize != 0 || s.endVersion < desc.unreliableEndVersion.orDefault(0)) {
+				continue;
+			}
+			try {
+				auto job = co_await readBulkDumpJobId(bc, s, true);
+				if (job.empty()) {
+					continue;
+				}
+				// A plain bulkdump snapshot's file name carries no type, so only its manifest says what it is.
+				s.snapshotType = "bulkdump";
+				auto batches = co_await BackupContainerFileSystem::readBulkDumpRanges(bc, job);
+				auto bounds = std::minmax_element(
+				    batches.begin(), batches.end(), [](const auto& a, const auto& b) { return a.version < b.version; });
+				s.beginVersion = bounds.first->version;
+				s.endVersion = bounds.second->version;
+			} catch (Error& e) {
+				if (!unusableSnapshot(e)) {
+					throw;
+				}
+				TraceEvent(SevWarn, "BackupDescribeUnreadableBulkDump").error(e).detail("Snapshot", s.fileName);
+				s.restorable = false;
+			}
+		}
+		// The stored begin can be too high: log files finish out of order, and a describe that ran before the first one
+		// existed stored the begin of the first file it saw. A snapshot that begins before the stored begin shows it,
+		// so look for files that extend the logs backwards.
+		if (metaLogBegin.present() && desc.minLogBegin.present() && !desc.snapshots.empty()) {
+			// A snapshot of a single version needs no logs.
+			Version firstSnapshotBegin = std::numeric_limits<Version>::max();
+			for (auto const& s : desc.snapshots) {
+				if (!s.isSingleVersion()) {
+					firstSnapshotBegin = std::min(firstSnapshotBegin, s.beginVersion);
+				}
+			}
+			if (firstSnapshotBegin < desc.minLogBegin.get()) {
+				Version unreliableEnd = desc.unreliableEndVersion.orDefault(0);
+				std::vector<LogFile> earlier =
+				    co_await bc->listLogFiles(unreliableEnd, desc.minLogBegin.get(), desc.mutationLogType);
+				Version begin = desc.minLogBegin.get();
+				if (desc.mutationLogType == MutationLogType::PARTITIONED_LOG) {
+					// The earliest begin from which every tag is covered up to the stored begin.
+					std::sort(earlier.begin(), earlier.end());
+					Version tried = invalidVersion;
+					for (auto const& f : earlier) {
+						if (f.beginVersion >= begin) {
+							break;
+						}
+						if (f.beginVersion != tried && getPartitionedLogsContinuousEndVersion(
+						                                   earlier, f.beginVersion) >= desc.minLogBegin.get() - 1) {
+							begin = f.beginVersion;
+							break;
+						}
+						tried = f.beginVersion;
+					}
+				} else {
+					for (bool extended = true; extended;) {
+						extended = false;
+						for (auto const& f : earlier) {
+							if (f.beginVersion < begin && f.endVersion >= begin) {
+								begin = f.beginVersion;
+								extended = true;
+							}
+						}
+					}
+				}
+				begin = std::max(begin, unreliableEnd);
+				if (begin < desc.minLogBegin.get()) {
+					TraceEvent(SevWarn, "BackupContainerLogBeginExtended")
+					    .detail("URL", bc->getURL())
+					    .detail("RecordedLogBegin", desc.minLogBegin.get())
+					    .detail("LogBegin", begin)
+					    .detail("FirstSnapshotBegin", firstSnapshotBegin);
+					desc.minLogBegin = begin;
+				}
+			}
+		}
+
 		// Only update stored contiguous log begin and end versions if we did NOT use a log start override.
 		// Otherwise, a series of describe operations can result in a version range which is actually missing data.
 		if (logStartVersionOverride == invalidVersion) {
@@ -969,31 +1002,6 @@ public:
 			}
 		}
 
-		// Verify the job and use its actual bounds before computing restorability. Older
-		// descriptors recorded the job start as a point snapshot. Even a correctly bounded
-		// descriptor cannot protect an earlier snapshot from expiration if its job is missing.
-		for (auto& s : desc.snapshots) {
-			if (s.totalSize != 0 || s.endVersion < desc.unreliableEndVersion.orDefault(0)) {
-				continue;
-			}
-			try {
-				auto job = co_await readBulkDumpJobId(bc, s, true);
-				if (job.empty()) {
-					continue;
-				}
-				auto batches = co_await BackupContainerFileSystem::readBulkDumpRanges(bc, job);
-				auto bounds = std::minmax_element(
-				    batches.begin(), batches.end(), [](const auto& a, const auto& b) { return a.version < b.version; });
-				s.beginVersion = bounds.first->version;
-				s.endVersion = bounds.second->version;
-			} catch (Error& e) {
-				if (!unusableSnapshot(e)) {
-					throw;
-				}
-				TraceEvent(SevWarn, "BackupDescribeUnreadableBulkDump").error(e).detail("Snapshot", s.fileName);
-				s.restorable = false;
-			}
-		}
 		std::sort(desc.snapshots.begin(), desc.snapshots.end());
 
 		for (auto& s : desc.snapshots) {
@@ -2897,6 +2905,12 @@ TEST_CASE("/backup/logs_continuous") {
 	ASSERT(BackupContainerFileSystemImpl::findContinuousLogEnd(files, 401) == invalidVersion);
 	ASSERT(BackupContainerFileSystemImpl::findContinuousLogEnd(files, 450) == invalidVersion);
 
+	// [10, 100), [90, 130), [100, 200): the overlap breaks the chain starting at version 10.
+	files.insert(files.begin() + 1, { 90, 130, 10, "overlap", 100 });
+	ASSERT(BackupContainerFileSystemImpl::findContinuousLogEnd(files, 10) == 100);
+	ASSERT(BackupContainerFileSystemImpl::hasContinuousLogsForSnapshot(files, 10, 99));
+	ASSERT(!BackupContainerFileSystemImpl::hasContinuousLogsForSnapshot(files, 10, 100));
+
 	return Void();
 }
 
@@ -3176,6 +3190,111 @@ TEST_CASE("/backup/containers/localdir/incrementalBeginVersion") {
 	ASSERT_EQ(ordinarySet.get().logs.size(), 1);
 	ASSERT_EQ(ordinarySet.get().logs.front().fileName, log->getFileName());
 	co_await container->deleteContainer();
+}
+
+// An empty log file covering [begin, end), written by a test.
+static Future<Void> writeTestLogFile(Reference<IBackupContainer> c, Version begin, Version end) {
+	Reference<IBackupFile> log = co_await c->writeLogFile(begin, end, 10);
+	co_await log->finish();
+}
+
+// The same for the partitioned log file of `tag` out of two.
+static Future<Void> writeTestTaggedLogFile(Reference<IBackupContainer> c, Version begin, Version end, int tag) {
+	Reference<IBackupFile> log = co_await c->writeTaggedLogFile(begin, end, 10, tag, 2);
+	co_await log->finish();
+}
+
+// Log files can be written out of order. A describe that runs before the first one exists records the begin of the
+// first file it sees; once the earlier file is written, a later describe must find it, or the snapshot stays
+// unrestorable for good.
+TEST_CASE("/backup/containers/localdir/logBeginAfterLateFirstLogFile") {
+	std::string url = format("file://%s/fdb_backups/%llx", params.getDataDir().c_str(), timer_int());
+	Reference<IBackupContainer> c = IBackupContainer::openContainer(url, {}, {}, 0);
+	co_await c->create();
+
+	Key begin = ""_sr;
+	Key end = "\xff"_sr;
+	uint32_t blockSize = 3 * sizeof(uint32_t) + begin.size() + end.size() + 8;
+	// A snapshot taken over versions 55..60 needs the logs from 55 on.
+	Reference<IBackupFile> range1 = co_await c->writeRangeFile(50, 0, 55, blockSize);
+	co_await testWriteSnapshotFile(range1, begin, end, blockSize);
+	Reference<IBackupFile> range2 = co_await c->writeRangeFile(50, 1, 60, blockSize);
+	co_await testWriteSnapshotFile(range2, begin, end, blockSize);
+	std::vector<std::string> snapshotFiles = { range1->getFileName(), range2->getFileName() };
+	std::vector<std::pair<Key, Key>> snapshotRanges = { { begin, end }, { begin, end } };
+	co_await c->writeKeyspaceSnapshotFile(snapshotFiles, snapshotRanges, 200, IncludeKeyRangeMap::False);
+
+	co_await writeTestLogFile(c, 70, 90);
+	co_await writeTestLogFile(c, 90, 110);
+
+	// The first file is missing: the snapshot at 50..60 is not covered, and the begin 70 is recorded.
+	BackupDescription before = co_await c->describeBackup();
+	ASSERT(before.minLogBegin.present());
+	ASSERT_EQ(before.minLogBegin.get(), 70);
+	ASSERT(!before.maxRestorableVersion.present());
+
+	// A file that does not connect to the recorded begin does not extend it.
+	co_await writeTestLogFile(c, 20, 30);
+	BackupDescription apart = co_await c->describeBackup();
+	ASSERT_EQ(apart.minLogBegin.get(), 70);
+	ASSERT(!apart.maxRestorableVersion.present());
+
+	// The files that cover the snapshot are written late, both after the recorded begin: the begin follows the chain.
+	co_await writeTestLogFile(c, 60, 70);
+	co_await writeTestLogFile(c, 50, 60);
+	BackupDescription after = co_await c->describeBackup();
+	ASSERT_EQ(after.minLogBegin.get(), 50);
+	ASSERT(after.maxRestorableVersion.present());
+	ASSERT_GE(after.maxRestorableVersion.get(), 60);
+
+	// The corrected begin is recorded: a describe that trusts the recorded values agrees.
+	BackupDescription again = co_await c->describeBackup();
+	ASSERT_EQ(again.minLogBegin.get(), 50);
+	ASSERT_EQ(again.maxRestorableVersion.get(), after.maxRestorableVersion.get());
+
+	co_await c->deleteContainer();
+}
+
+// The same for partitioned logs: the begin must not move until every tag covers the earlier range.
+TEST_CASE("/backup/containers/localdir/logBeginAfterLatePartitionedLogFile") {
+	std::string url = format("file://%s/fdb_backups/%llx", params.getDataDir().c_str(), timer_int());
+	Reference<IBackupContainer> c = IBackupContainer::openContainer(url, {}, {}, 0);
+	co_await c->create();
+
+	Key begin = ""_sr;
+	Key end = "\xff"_sr;
+	uint32_t blockSize = 3 * sizeof(uint32_t) + begin.size() + end.size() + 8;
+	Reference<IBackupFile> range1 = co_await c->writeRangeFile(50, 0, 55, blockSize);
+	co_await testWriteSnapshotFile(range1, begin, end, blockSize);
+	Reference<IBackupFile> range2 = co_await c->writeRangeFile(50, 1, 60, blockSize);
+	co_await testWriteSnapshotFile(range2, begin, end, blockSize);
+	std::vector<std::string> snapshotFiles = { range1->getFileName(), range2->getFileName() };
+	std::vector<std::pair<Key, Key>> snapshotRanges = { { begin, end }, { begin, end } };
+	co_await c->writeKeyspaceSnapshotFile(snapshotFiles, snapshotRanges, 200, IncludeKeyRangeMap::False);
+
+	for (int tag = 0; tag < 2; ++tag) {
+		co_await writeTestTaggedLogFile(c, 70, 90, tag);
+		co_await writeTestTaggedLogFile(c, 90, 110, tag);
+	}
+
+	BackupDescription before = co_await c->describeBackup();
+	ASSERT_EQ(before.minLogBegin.get(), 70);
+	ASSERT(!before.maxRestorableVersion.present());
+
+	// One tag has the earlier range: it is not covered, so the begin stays.
+	co_await writeTestTaggedLogFile(c, 40, 70, 0);
+	BackupDescription partial = co_await c->describeBackup();
+	ASSERT_EQ(partial.minLogBegin.get(), 70);
+	ASSERT(!partial.maxRestorableVersion.present());
+
+	// Both tags have it.
+	co_await writeTestTaggedLogFile(c, 40, 70, 1);
+	BackupDescription after = co_await c->describeBackup();
+	ASSERT_EQ(after.minLogBegin.get(), 40);
+	ASSERT(after.maxRestorableVersion.present());
+	ASSERT_GE(after.maxRestorableVersion.get(), 60);
+
+	co_await c->deleteContainer();
 }
 
 TEST_CASE("/backup/containers/localdir/missingLogRangesRestorability") {

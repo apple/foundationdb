@@ -235,6 +235,69 @@ function cleanup_validation_prefix {
   log "Validation prefix data cleaned up"
 }
 
+# Abort a BulkLoad restore while its job is running. The restore's tasks are cancelled, so the abort has to
+# cancel the job itself or the job and its exclusive range lock outlive the restore and block writes.
+# A job that never existed would pass vacuously, so a cancelled job in the history is required as proof one did.
+# $1 build directory, $2 scratch directory, $3 backup url, $4 tag, $5 blob credentials file
+function test_bulkload_restore_abort {
+  local local_build_dir="${1}"
+  local local_scratch_dir="${2}"
+  local local_url="${3}"
+  local abort_tag="${4}_abort"
+  local credentials="${5}"
+
+  local fdbcli="${local_build_dir}/bin/fdbcli"
+  local cluster_file="${local_scratch_dir}/loopback_cluster/fdb.cluster"
+  local delay
+  for delay in 3 2 4 1; do
+    clear_data "${local_build_dir}" "${local_scratch_dir}" || return 1
+    local cancelled_before mode_before
+    mode_before=$("${fdbcli}" -C "${cluster_file}" --exec "bulkload mode" 2>&1)
+    cancelled_before=$("${fdbcli}" -C "${cluster_file}" --exec "bulkload history" 2>&1 | grep -c "exited with status Cancelled" || true)
+
+    local cmd_args=("-t" "${abort_tag}" "-r" "${local_url}")
+    add_base_args cmd_args "${cluster_file}" "${local_scratch_dir}"
+    add_common_optional_args cmd_args "${credentials}" "bulkload" ""
+    if ! "${local_build_dir}"/bin/fdbrestore start "${cmd_args[@]}"; then
+      err "Start fdbrestore for the abort test failed"
+      return 1
+    fi
+    sleep "${delay}"
+    if ! "${local_build_dir}"/bin/fdbrestore abort -t "${abort_tag}" --dest-cluster-file "${cluster_file}" \
+      --log --logdir="${local_scratch_dir}"; then
+      err "fdbrestore abort failed"
+      return 1
+    fi
+
+    local history locks status mode_after
+    history=$("${fdbcli}" -C "${cluster_file}" --exec "bulkload history" 2>&1)
+    locks=$("${fdbcli}" -C "${cluster_file}" --exec "bulkload printlock" 2>&1)
+    status=$("${fdbcli}" -C "${cluster_file}" --exec "bulkload status" 2>&1)
+    local cancelled_after
+    cancelled_after=$(grep -c "exited with status Cancelled" <<<"${history}" || true)
+    mode_after=$("${fdbcli}" -C "${cluster_file}" --exec "bulkload mode" 2>&1)
+
+    if output_contains "${locks}" "Total 0 locked ranges" && output_contains "${status}" "No bulk loading job is running"; then
+      if (( cancelled_after > cancelled_before )); then
+        if [[ "${mode_after}" != "${mode_before}" ]]; then
+          err "Abort left the bulkload mode as '${mode_after}', it was '${mode_before}' before the restore"
+          return 1
+        fi
+        log "Abort ${delay}s into the restore cancelled its bulkload job and released the range lock"
+        return 0
+      fi
+      log "No bulkload job existed ${delay}s into the restore; trying another delay"
+      continue
+    fi
+    err "Abort ${delay}s into the restore left the bulkload job or its range lock behind"
+    log "bulkload status: ${status}"
+    log "bulkload printlock: ${locks}"
+    return 1
+  done
+  err "Never caught a running bulkload job to abort"
+  return 1
+}
+
 # Run simple BulkDump backup and BulkLoad restore test.
 # $1 The url to use
 # $2 the scratch directory
@@ -337,10 +400,25 @@ function test_bulkdump_bulkload {
     return 1
   fi
   log "BulkLoad restore verification PASSED"
+
+  if [[ -z "${local_encryption_key_file}" ]]; then
+    if ! test_bulkload_restore_abort "${local_build_dir}" "${local_scratch_dir}" "${local_url}" "${TAG}" "${credentials}"; then
+      return 1
+    fi
+  fi
   
   # Test encryption mismatches (using shared function)
   log "Testing encryption mismatches"
   test_encryption_mismatches "${local_build_dir}" "${local_scratch_dir}" "${local_url}" "${TAG}" "${local_encryption_key_file}" "${credentials}"
+
+  if [[ -z "${local_encryption_key_file}" ]]; then
+    if ! test_bulkdump_only_inspection "${local_build_dir}" "${local_scratch_dir}" "${local_url}" "${TAG}" "${credentials}"; then
+      return 1
+    fi
+    if ! test_bulkdump_backup_status "${local_build_dir}" "${local_scratch_dir}" "${local_url}" "${TAG}" "${credentials}"; then
+      return 1
+    fi
+  fi
 
   # Cleanup test data.
   if ! s3_cleanup_url "${local_build_dir}" "${local_scratch_dir}" "${edited_url}" "${credentials}"; then
@@ -351,6 +429,114 @@ function test_bulkdump_bulkload {
     err "Found Severity=40 errors in logs"
     return 1
   fi
+}
+
+# describe and query on a container that holds only bulkdump snapshots. describe has to say what the snapshots
+# are, and query has to find a restore set in them: both once treated every snapshot as a range file snapshot.
+# $1 build directory, $2 scratch directory, $3 backup url, $4 tag, $5 blob credentials file
+function test_bulkdump_only_inspection {
+  local local_build_dir="${1}"
+  local local_scratch_dir="${2}"
+  local only_url="${3/test_bulkdump_bulkload/test_bulkdump_only}"
+  local only_tag="${4}_only"
+  local credentials="${5}"
+
+  if ! run_backup "${local_build_dir}" "${local_scratch_dir}" "${only_url}" "${only_tag}" "" "bulkdump" "${credentials}"; then
+    err "Failed bulkdump-only backup"
+    return 1
+  fi
+
+  local cmd_args=("-d" "${only_url}")
+  add_base_args cmd_args "${local_scratch_dir}/loopback_cluster/fdb.cluster" "${local_scratch_dir}" "backup"
+  add_common_optional_args cmd_args "${credentials}" "" ""
+  local output
+  output=$("${local_build_dir}"/bin/fdbbackup describe "${cmd_args[@]}" 2>&1) || true
+  if ! output_contains "${output}" "type=bulkdump" || output_contains "${output}" "type=rangefile"; then
+    err "describe did not label the bulkdump snapshot as bulkdump"
+    echo "${output}"
+    return 1
+  fi
+  output=$("${local_build_dir}"/bin/fdbbackup describe "${cmd_args[@]}" --json 2>&1) || true
+  if ! output_contains "${output}" '"Type":"bulkdump"'; then
+    err "describe --json did not label the bulkdump snapshot as bulkdump"
+    echo "${output}"
+    return 1
+  fi
+  if ! output=$("${local_build_dir}"/bin/fdbbackup query "${cmd_args[@]}" 2>&1) || ! output_contains "${output}" '"bulkdump_job_id"'; then
+    err "query found no restore set in a restorable bulkdump backup"
+    echo "${output}"
+    return 1
+  fi
+  log "describe and query handle a bulkdump-only backup"
+
+  s3_cleanup_url "${local_build_dir}" "${local_scratch_dir}" "$(echo "${only_url}" | sed -e "s/ctest/data\/ctest/")" "${credentials}" || true
+}
+
+# status on a running bulkdump backup. It must describe this backup's snapshot only: the rangefile CurrentSnapshot
+# block is never updated for a bulkdump snapshot, and the cluster's one bulkdump job may belong to someone else.
+# $1 build directory, $2 scratch directory, $3 backup url, $4 tag, $5 blob credentials file
+function test_bulkdump_backup_status {
+  local local_build_dir="${1}"
+  local local_scratch_dir="${2}"
+  local st_url="${3/test_bulkdump_bulkload/test_bulkdump_status}"
+  local st_tag="${4}_status"
+  local credentials="${5}"
+  local fdbcli="${local_build_dir}/bin/fdbcli"
+  local cluster_file="${local_scratch_dir}/loopback_cluster/fdb.cluster"
+
+  # -z keeps the backup running after its first snapshot, which is when status shows a running backup.
+  local start_args=("-t" "${st_tag}" "-d" "${st_url}" "-k" '"" \xff' "-z")
+  add_base_args start_args "${cluster_file}" "${local_scratch_dir}" "backup"
+  add_common_optional_args start_args "${credentials}" "bulkdump" ""
+  if ! "${local_build_dir}"/bin/fdbbackup start "${start_args[@]}"; then
+    err "Failed to start the bulkdump backup for the status test"
+    return 1
+  fi
+  local status_args=("-t" "${st_tag}" "-C" "${cluster_file}" "--log" "--logdir=${local_scratch_dir}")
+  local output i
+  for i in $(seq 1 120); do
+    sleep 5
+    output=$("${local_build_dir}"/bin/fdbbackup status "${status_args[@]}" 2>&1) || true
+    if output_contains "${output}" "is restorable"; then
+      break
+    fi
+  done
+  if ! output_contains "${output}" "is restorable"; then
+    err "The bulkdump backup for the status test never became restorable"
+    return 1
+  fi
+
+  output=$("${local_build_dir}"/bin/fdbbackup status "${status_args[@]}" --json 2>&1) || true
+  if output_contains "${output}" '"CurrentSnapshot"' || ! output_contains "${output}" '"SnapshotMode":"bulkdump"'; then
+    err "status --json of a bulkdump backup carried the rangefile CurrentSnapshot block"
+    echo "${output}"
+    return 1
+  fi
+
+  # Park a job that is not this backup's: submit it, then turn the mode off so it stays in flight.
+  "${fdbcli}" -C "${cluster_file}" --exec "bulkdump mode on" > /dev/null
+  "${fdbcli}" -C "${cluster_file}" --exec "bulkdump dump \"\" \\xff ${local_scratch_dir}/foreign_bulkdump" > /dev/null
+  "${fdbcli}" -C "${cluster_file}" --exec "bulkdump mode off" > /dev/null
+  local job_status job_id
+  job_status=$("${fdbcli}" -C "${cluster_file}" --exec "bulkdump status" 2>&1)
+  job_id=$(grep -oE '[0-9a-f]{32}' <<<"${job_status}" | head -1)
+  if [[ -z "${job_id}" ]]; then
+    err "Could not park a foreign bulkdump job for the status test: ${job_status}"
+    return 1
+  fi
+  output=$("${local_build_dir}"/bin/fdbbackup status "${status_args[@]}" 2>&1) || true
+  local json
+  json=$("${local_build_dir}"/bin/fdbbackup status "${status_args[@]}" --json 2>&1) || true
+  "${fdbcli}" -C "${cluster_file}" --exec "bulkdump mode on" > /dev/null
+  "${fdbcli}" -C "${cluster_file}" --exec "bulkdump cancel ${job_id}" > /dev/null
+  "${local_build_dir}"/bin/fdbbackup abort -t "${st_tag}" -C "${cluster_file}" --log --logdir="${local_scratch_dir}" || true
+  if output_contains "${output}" "Tasks:" || output_contains "${json}" '"BulkDumpProgress"'; then
+    err "status reported another bulkdump job's progress as this backup's snapshot"
+    echo "${output}"
+    return 1
+  fi
+  log "status of a bulkdump backup omits CurrentSnapshot and ignores another job's progress"
+  s3_cleanup_url "${local_build_dir}" "${local_scratch_dir}" "$(echo "${st_url}" | sed -e "s/ctest/data\/ctest/")" "${credentials}" || true
 }
 
 # (test_encryption_mismatches now in tests_common.sh as test_encryption_mismatches_s3)

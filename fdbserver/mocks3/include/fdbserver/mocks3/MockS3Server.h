@@ -63,6 +63,10 @@ Future<Void> startMockS3ServerReal(const NetworkAddress& listenAddress, const st
 // to prevent data accumulation across multiple tests
 void clearMockS3Storage();
 
+// Reject a write that would replace an existing object with different content, with a 412, as a proxy in front of S3
+// might do. Writing identical content is accepted. Cleared along with the storage.
+void setMockS3RejectOverwrites(bool reject);
+
 // Register MockS3 server in simulation - this is the preferred way to register MockS3
 // as it automatically enables persistence and prevents duplicate registrations
 Future<Void> registerMockS3Server(std::string ip, std::string port);
