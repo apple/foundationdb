@@ -447,11 +447,8 @@ struct BackupS3BlobCorrectnessWorkload : TestWorkload {
 		while (true) {
 			bool active = co_await agent.checkActive(cx);
 			TraceEvent("BS3BCW_AgentActivityCheck").detail("IsActive", active);
-			std::string statusText = co_await agent.getStatus(cx, ShowErrors::True, tag);
-			// S3-specific: Suppress backup status output during testing to reduce noise
-			// puts(statusText.c_str());
-			std::string statusJSON = co_await agent.getStatusJSON(cx, tag);
-			// puts(statusJSON.c_str());
+			co_await agent.getStatus(cx, ShowErrors::True, tag);
+			co_await agent.getStatusJSON(cx, tag);
 			co_await delay(2.0);
 		}
 	}

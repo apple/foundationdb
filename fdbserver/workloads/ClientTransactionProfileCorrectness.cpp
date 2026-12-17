@@ -237,7 +237,6 @@ struct ClientTransactionProfileCorrectnessWorkload : TestWorkload {
 	std::string getTrId(KeyRef key) const { return key.substr(trIdStartIndex, trIdFormatSize).toString(); }
 
 	bool checkTxInfoEntriesFormat(const RangeResult& txInfoEntries) {
-		std::string val;
 		std::map<std::string, std::vector<ValueRef>> trInfoChunks;
 		for (auto kv : txInfoEntries) {
 			int numChunks = getNumChunks(kv.key);
