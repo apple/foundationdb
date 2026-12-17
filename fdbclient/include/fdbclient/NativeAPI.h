@@ -608,19 +608,8 @@ Future<std::vector<std::pair<UID, StorageWiggleValue>>> readStorageWiggleValues(
                                                                                 bool primary,
                                                                                 bool use_system_priority);
 
-// Returns the maximum legal size of a key. This size will be determined by the prefix of the passed in key
-// (system keys have a larger maximum size). This should be used for generic max key size requests.
+// Returns the maximum legal key size for this key's prefix.
 int64_t getMaxKeySize(KeyRef const& key);
-
-// Returns the maximum legal size of a key that can be read. Keys larger than this will be assumed not to exist.
-int64_t getMaxReadKeySize(KeyRef const& key);
-
-// Returns the maximum legal size of a key that can be written. If using raw access, writes to normal keys will
-// be allowed to be slightly larger to accommodate the prefix.
-int64_t getMaxWriteKeySize(KeyRef const& key, bool hasRawAccess);
-
-// Returns the maximum legal size of a key that can be cleared. Keys larger than this will be assumed not to exist.
-int64_t getMaxClearKeySize(KeyRef const& key);
 
 struct KeyRangeLocationInfo;
 // Return the aggregated StorageMetrics of range keys to the caller. The locations tell which interface should

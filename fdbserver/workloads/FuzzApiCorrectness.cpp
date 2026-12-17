@@ -343,7 +343,7 @@ struct FuzzApiCorrectnessWorkload : TestWorkload {
 								for (int j = i; j < end; j++) {
 									if (deterministicRandom()->random01() < self->initialKeyDensity) {
 										Key key = self->getKeyForIndex(tenantNum, j);
-										if (key.size() <= getMaxWriteKeySize(key, false)) {
+										if (key.size() <= getMaxKeySize(key)) {
 											Value value = self->getRandomValue();
 											value = value.substr(
 											    0, std::min<int>(value.size(), CLIENT_KNOBS->VALUE_SIZE_LIMIT));
@@ -1109,9 +1109,7 @@ struct FuzzApiCorrectnessWorkload : TestWorkload {
 			}
 
 			contract = { std::make_pair(error_code_key_too_large,
-				                        key.size() > getMaxWriteKeySize(key, true)    ? ExceptionContract::Always
-				                        : key.size() > getMaxWriteKeySize(key, false) ? ExceptionContract::Possible
-				                                                                      : ExceptionContract::Never),
+				                        ExceptionContract::requiredIf(key.size() > getMaxKeySize(key))),
 				         std::make_pair(error_code_value_too_large,
 				                        ExceptionContract::requiredIf(value.size() > CLIENT_KNOBS->VALUE_SIZE_LIMIT)),
 				         std::make_pair(error_code_invalid_mutation_type,
@@ -1147,9 +1145,7 @@ struct FuzzApiCorrectnessWorkload : TestWorkload {
 			}
 			value = makeValue();
 			contract = { std::make_pair(error_code_key_too_large,
-				                        key.size() > getMaxWriteKeySize(key, true)    ? ExceptionContract::Always
-				                        : key.size() > getMaxWriteKeySize(key, false) ? ExceptionContract::Possible
-				                                                                      : ExceptionContract::Never),
+				                        ExceptionContract::requiredIf(key.size() > getMaxKeySize(key))),
 				         std::make_pair(error_code_value_too_large,
 				                        ExceptionContract::requiredIf(value.size() > CLIENT_KNOBS->VALUE_SIZE_LIMIT)),
 				         std::make_pair(error_code_key_outside_legal_range,
@@ -1285,9 +1281,7 @@ struct FuzzApiCorrectnessWorkload : TestWorkload {
 			printf("Watching: %d %s\n", key.size(), printable(key.substr(0, std::min(key.size(), 20))).c_str());
 			contract = {
 				std::make_pair(error_code_key_too_large,
-				               key.size() > getMaxWriteKeySize(key, true)    ? ExceptionContract::Always
-				               : key.size() > getMaxWriteKeySize(key, false) ? ExceptionContract::Possible
-				                                                             : ExceptionContract::Never),
+				               ExceptionContract::requiredIf(key.size() > getMaxKeySize(key))),
 				std::make_pair(error_code_watches_disabled, ExceptionContract::Possible),
 				std::make_pair(error_code_key_outside_legal_range,
 				               ExceptionContract::requiredIf((key >= workload->getMaxKey(tr)))),

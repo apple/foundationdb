@@ -126,15 +126,37 @@ TEST_CASE("/KeyRangeUtil/randomKeyBetween") {
 	return Void();
 }
 
-void KeySelectorRef::setKey(KeyRef const& key) {
-	// There are no keys in the database with size greater than the max key size, so if this key selector has a key
-	// which is large, then we can translate it to an equivalent key selector with a smaller key
-	int64_t maxKeySize = getMaxKeySize(key);
-	if (key.size() > maxKeySize) {
-		this->key = key.substr(0, maxKeySize + 1);
-	} else {
-		this->key = key;
+static KeyRef truncateRangeEndpoint(KeyRef key) {
+	// The extra byte keeps an oversized endpoint strictly after its longest legal prefix.
+	const int64_t limit = getMaxKeySize(key);
+	return key.size() > limit ? key.substr(0, limit + 1) : key;
+}
+
+KeyRangeRef truncateRangeEndpoints(KeyRangeRef range) {
+	return KeyRangeRef(truncateRangeEndpoint(range.begin), truncateRangeEndpoint(range.end));
+}
+
+TEST_CASE("/KeyRangeUtil/truncateRangeEndpoints") {
+	std::string ordinary(CLIENT_KNOBS->KEY_SIZE_LIMIT + 2, 'k');
+	std::string system(CLIENT_KNOBS->SYSTEM_KEY_SIZE_LIMIT + 2, 'k');
+	system[0] = '\xff';
+	for (KeyRef key : { KeyRef(ordinary), KeyRef(system) }) {
+		KeyRef legal = key.substr(0, key.size() - 2);
+		KeyRef boundary = key.substr(0, key.size() - 1);
+		KeyRangeRef range = truncateRangeEndpoints(KeyRangeRef(legal, key));
+		ASSERT(range.begin == legal);
+		ASSERT(range.end == boundary);
+		ASSERT(truncateRangeEndpoints(KeyRangeRef(boundary, key)).empty());
+		ASSERT(firstGreaterOrEqual(key).getKey() == boundary);
 	}
+	KeyRangeRef mixed = truncateRangeEndpoints(KeyRangeRef(ordinary, system));
+	ASSERT(mixed.begin.size() == CLIENT_KNOBS->KEY_SIZE_LIMIT + 1);
+	ASSERT(mixed.end.size() == CLIENT_KNOBS->SYSTEM_KEY_SIZE_LIMIT + 1);
+	return Void();
+}
+
+void KeySelectorRef::setKey(KeyRef const& key) {
+	this->key = truncateRangeEndpoint(key);
 }
 
 void KeySelectorRef::setKeyUnlimited(KeyRef const& key) {
