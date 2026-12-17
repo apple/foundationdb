@@ -44,7 +44,7 @@ struct TagThrottleApiWorkload : TestWorkload {
 	Future<Void> start(Database const& cx) override {
 		if (this->clientId != 0)
 			return Void();
-		return timeout(runThrottleApi(this, cx), testDuration, Void());
+		return timeout(runThrottleApi(cx), testDuration, Void());
 	}
 
 	Future<bool> check(Database const& cx) override { return true; }
@@ -141,7 +141,6 @@ struct TagThrottleApiWorkload : TestWorkload {
 	}
 
 	Future<Void> getTags(
-	    TagThrottleApiWorkload* self,
 	    Database cx,
 	    std::map<std::pair<TransactionTag, TransactionPriority>, TagThrottleInfo> const* manuallyThrottledTags) {
 
@@ -152,7 +151,7 @@ struct TagThrottleApiWorkload : TestWorkload {
 		int activeAutoThrottledTags = 0;
 		for (auto& tag : tags) {
 			if (tag.throttleType == TagThrottleType::AUTO) {
-				ASSERT(self->autoThrottleEnabled);
+				ASSERT(autoThrottleEnabled);
 			} else if (tag.throttleType == TagThrottleType::MANUAL) {
 				ASSERT(manuallyThrottledTags->find(std::make_pair(tag.tag, tag.priority)) !=
 				       manuallyThrottledTags->end());
@@ -177,7 +176,7 @@ struct TagThrottleApiWorkload : TestWorkload {
 		ASSERT(manualThrottledTags >= minManualThrottledTags && manualThrottledTags <= maxManualThrottledTags);
 	}
 
-	Future<Void> getRecommendedTags(TagThrottleApiWorkload* self, Database cx) {
+	Future<Void> getRecommendedTags(Database cx) {
 		std::vector<TagThrottleInfo> tags =
 		    co_await ThrottleApi::getRecommendedTags(cx.getReference(), CLIENT_KNOBS->TOO_MANY);
 
@@ -218,21 +217,21 @@ struct TagThrottleApiWorkload : TestWorkload {
 		}
 	}
 
-	Future<Void> enableAutoThrottling(TagThrottleApiWorkload* self, Database cx) {
+	Future<Void> enableAutoThrottling(Database cx) {
 		Reference<DatabaseContext> db = cx.getReference();
 		if (deterministicRandom()->coinflip()) {
 			co_await ThrottleApi::enableAuto(db, true);
-			self->autoThrottleEnabled = true;
+			autoThrottleEnabled = true;
 			if (deterministicRandom()->coinflip()) {
 				co_await ThrottleApi::unthrottleAll(db, TagThrottleType::AUTO, Optional<TransactionPriority>());
 			}
 		} else {
 			co_await ThrottleApi::enableAuto(db, false);
-			self->autoThrottleEnabled = false;
+			autoThrottleEnabled = false;
 		}
 	}
 
-	Future<Void> runThrottleApi(TagThrottleApiWorkload* self, Database cx) {
+	Future<Void> runThrottleApi(Database cx) {
 		std::map<std::pair<TransactionTag, TransactionPriority>, TagThrottleInfo> manuallyThrottledTags;
 		while (true) {
 			double delayTime = deterministicRandom()->random01() * 5;
@@ -241,17 +240,17 @@ struct TagThrottleApiWorkload : TestWorkload {
 			int action = deterministicRandom()->randomInt(0, 6);
 
 			if (action == 0) {
-				co_await self->throttleTag(cx, &manuallyThrottledTags);
+				co_await throttleTag(cx, &manuallyThrottledTags);
 			} else if (action == 1) {
-				co_await self->unthrottleTag(cx, &manuallyThrottledTags);
+				co_await unthrottleTag(cx, &manuallyThrottledTags);
 			} else if (action == 2) {
-				co_await self->getTags(self, cx, &manuallyThrottledTags);
+				co_await getTags(cx, &manuallyThrottledTags);
 			} else if (action == 3) {
-				co_await self->unthrottleTagGroup(cx, &manuallyThrottledTags);
+				co_await unthrottleTagGroup(cx, &manuallyThrottledTags);
 			} else if (action == 4) {
-				co_await self->enableAutoThrottling(self, cx);
+				co_await enableAutoThrottling(cx);
 			} else if (action == 5) {
-				co_await self->getRecommendedTags(self, cx);
+				co_await getRecommendedTags(cx);
 			}
 		}
 	}

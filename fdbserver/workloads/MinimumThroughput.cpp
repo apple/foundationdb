@@ -49,8 +49,7 @@ struct MinimumThroughputWorkload : TestWorkload {
 
 	Future<Void> start(Database const& cx) override {
 		for (int c = 0; c < actorCount; c++) {
-			clients.push_back(
-			    timeout(client(cx->clone(), this, actorCount / transactionsPerSecond), testDuration, Void()));
+			clients.push_back(timeout(client(cx->clone(), actorCount / transactionsPerSecond), testDuration, Void()));
 		}
 		return delay(testDuration);
 	}
@@ -88,14 +87,14 @@ struct MinimumThroughputWorkload : TestWorkload {
 
 	static Key keyForIndex(int i) { return StringRef(format("MTP/%08d", i)); }
 
-	Future<Void> client(Database cx, MinimumThroughputWorkload* self, double delay) {
+	Future<Void> client(Database cx, double delay) {
 		double lastTime = now();
 		try {
 			while (true) {
 				co_await poisson(&lastTime, delay);
 				double tstart = now();
-				Key key = keyForIndex(deterministicRandom()->randomInt(0, self->nodeCount));
-				bool readOnly = deterministicRandom()->random01() < self->readFraction;
+				Key key = keyForIndex(deterministicRandom()->randomInt(0, nodeCount));
+				bool readOnly = deterministicRandom()->random01() < readFraction;
 				Transaction tr(cx);
 				while (true) {
 					Error err;
@@ -110,10 +109,10 @@ struct MinimumThroughputWorkload : TestWorkload {
 						err = e;
 					}
 					co_await tr.onError(err);
-					++self->retries;
+					++retries;
 				}
-				++self->transactions;
-				self->totalLatency += now() - tstart;
+				++transactions;
+				totalLatency += now() - tstart;
 			}
 		} catch (Error& e) {
 			TraceEvent(SevError, "MinimumThroughputClient").error(e);

@@ -114,7 +114,7 @@ struct StalePeerTestWorkload : TestWorkload {
 	Future<Void> start(Database const& cx) override {
 		if (clientId != 0)
 			return Void();
-		return _start(this, cx);
+		return _start(cx);
 	}
 
 	void disableFailureInjectionWorkloads(std::set<std::string>& out) const override { out.insert("all"); }
@@ -272,20 +272,20 @@ struct StalePeerTestWorkload : TestWorkload {
 		return result;
 	}
 
-	static Future<Void> _start(StalePeerTestWorkload* self, Database cx) {
+	Future<Void> _start(Database cx) {
 		// Wait for cluster to stabilize
 		co_await delay(10.0);
-		while (self->dbInfo->get().recoveryState < RecoveryState::FULLY_RECOVERED) {
-			co_await self->dbInfo->onChange();
+		while (dbInfo->get().recoveryState < RecoveryState::FULLY_RECOVERED) {
+			co_await dbInfo->onChange();
 		}
 
 		// Tracker role for the killed dst (deterministic from dstKillRole), used
 		// for both the pre-kill reference snapshot and the post-kill Delta check.
-		std::string trackerRole = self->computeTrackerRole();
+		std::string trackerRole = computeTrackerRole();
 
 		// Resolve kill targets.
 		std::vector<NetworkAddress> targetAddresses;
-		if (self->dstKillRole == "ss") {
+		if (dstKillRole == "ss") {
 			// #1 non-vacuity: target an ACTUAL recruited storage server from the
 			// cluster's authoritative serverList, not just any StorageClass
 			// process. Killing a process that hosts no recruited SS would leave no
@@ -293,10 +293,10 @@ struct StalePeerTestWorkload : TestWorkload {
 			// would pass without ever exercising the client-side eviction path.
 			std::vector<StorageServerInterface> ssis = co_await getStorageServers(cx);
 			for (const auto& ssi : ssis) {
-				self->addIfKillable(targetAddresses, ssi.address());
+				addIfKillable(targetAddresses, ssi.address());
 			}
 		} else {
-			targetAddresses = self->findAddressesForRole(cx);
+			targetAddresses = findAddressesForRole(cx);
 		}
 
 		if (targetAddresses.empty()) {
@@ -305,15 +305,13 @@ struct StalePeerTestWorkload : TestWorkload {
 			// single-region cluster). Skip the test -- there's nothing to
 			// leak refs for.
 			TraceEvent("StalePeerTestNoTargets")
-			    .detail("Role", self->dstKillRole)
+			    .detail("Role", dstKillRole)
 			    .detail("Note", "No killable addresses found; treating as skip");
-			self->skippedNoTargets = true;
+			skippedNoTargets = true;
 			co_return;
 		}
 
-		TraceEvent("StalePeerTestStarting")
-		    .detail("Role", self->dstKillRole)
-		    .detail("TargetsFound", targetAddresses.size());
+		TraceEvent("StalePeerTestStarting").detail("Role", dstKillRole).detail("TargetsFound", targetAddresses.size());
 
 		// Pick the target to kill. For SS, choose the recruited server that the
 		// most inspected sources currently reference (cached interface / live
@@ -323,13 +321,13 @@ struct StalePeerTestWorkload : TestWorkload {
 		// all cases snapshot how many inspected sources reference the chosen
 		// target right before the kill -- that count is the non-vacuity signal.
 		NetworkAddress oldAddr;
-		if (self->dstKillRole == "ss") {
+		if (dstKillRole == "ss") {
 			double warmDeadline = now() + 30.0;
 			for (;;) {
 				NetworkAddress best;
 				int bestN = -1;
 				for (const auto& a : targetAddresses) {
-					int n = self->countSourcesReferencing(a, trackerRole);
+					int n = countSourcesReferencing(a, trackerRole);
 					if (n > bestN) {
 						bestN = n;
 						best = a;
@@ -337,14 +335,14 @@ struct StalePeerTestWorkload : TestWorkload {
 				}
 				if (bestN > 0 || now() >= warmDeadline) {
 					oldAddr = best;
-					self->preKillRefSources = bestN;
+					preKillRefSources = bestN;
 					break;
 				}
 				co_await delay(2.0);
 			}
 		} else {
 			oldAddr = targetAddresses[0];
-			self->preKillRefSources = self->countSourcesReferencing(oldAddr, trackerRole);
+			preKillRefSources = countSourcesReferencing(oldAddr, trackerRole);
 		}
 
 		// Non-vacuity gate: if no inspected source referenced the target at kill
@@ -353,36 +351,36 @@ struct StalePeerTestWorkload : TestWorkload {
 		// Coordinator is exempt -- its endpoints use well-known tokens that are
 		// not tracked here, and its meaningful signal is connection-string
 		// removal (handled below), not a peer-ref drain.
-		if (self->dstKillRole != "coordinator" && self->preKillRefSources <= 0) {
+		if (dstKillRole != "coordinator" && preKillRefSources <= 0) {
 			TraceEvent(SevWarnAlways, "StalePeerTestVacuousNoPreKillRef")
-			    .detail("Role", self->dstKillRole)
+			    .detail("Role", dstKillRole)
 			    .detail("Address", oldAddr)
 			    .detail("TrackerRole", trackerRole)
 			    .detail("Note", "No inspected source referenced the target at kill time; skipping as inconclusive");
-			self->skippedVacuous = true;
+			skippedVacuous = true;
 			co_return;
 		}
 
 		ISimulator::ProcessInfo* proc = g_simulator->getProcessByAddress(oldAddr);
 		if (!proc || proc->failed) {
 			TraceEvent(SevError, "StalePeerTestProcessNotFound").detail("Address", oldAddr);
-			self->testPassed = false;
+			testPassed = false;
 			co_return;
 		}
 
-		self->oldKillAddresses.push_back(oldAddr);
+		oldKillAddresses.push_back(oldAddr);
 
 		TraceEvent("StalePeerTestKilling")
-		    .detail("Role", self->dstKillRole)
+		    .detail("Role", dstKillRole)
 		    .detail("Address", oldAddr)
-		    .detail("PreKillRefSources", self->preKillRefSources)
+		    .detail("PreKillRefSources", preKillRefSources)
 		    .detail("ProcessClass", getSimulatorProcessClass(proc).toString())
 		    .detail("Zone", proc->locality.zoneId());
 
 		g_simulator->killProcess(proc, ISimulator::KillType::KillInstantly);
 		TraceEvent("StalePeerTestKillDone")
 		    .detail("Address", oldAddr)
-		    .detail("Role", self->dstKillRole)
+		    .detail("Role", dstKillRole)
 		    .detail("ProcFailedFlag", proc->failed);
 
 		// Guard: sim2 silently refuses to kill protected addresses. If our
@@ -394,7 +392,7 @@ struct StalePeerTestWorkload : TestWorkload {
 			    .detail("Address", oldAddr)
 			    .detail("Protected", g_simulator->isProtectedAddress(oldAddr))
 			    .detail("Rebooting", proc->rebooting);
-			self->testPassed = false;
+			testPassed = false;
 			co_return;
 		}
 
@@ -411,14 +409,14 @@ struct StalePeerTestWorkload : TestWorkload {
 		// can never hang.
 		TraceEvent("StalePeerTestWaitingForRecovery");
 		double recoveryTriggerDeadline = now() + 30.0;
-		while (self->dbInfo->get().recoveryState >= RecoveryState::FULLY_RECOVERED && now() < recoveryTriggerDeadline) {
-			co_await race(self->dbInfo->onChange(), delay(1.0));
+		while (dbInfo->get().recoveryState >= RecoveryState::FULLY_RECOVERED && now() < recoveryTriggerDeadline) {
+			co_await race(dbInfo->onChange(), delay(1.0));
 		}
 		double recoveryCompleteDeadline = now() + 180.0;
-		while (self->dbInfo->get().recoveryState < RecoveryState::FULLY_RECOVERED && now() < recoveryCompleteDeadline) {
-			co_await race(self->dbInfo->onChange(), delay(5.0));
+		while (dbInfo->get().recoveryState < RecoveryState::FULLY_RECOVERED && now() < recoveryCompleteDeadline) {
+			co_await race(dbInfo->onChange(), delay(5.0));
 		}
-		TraceEvent("StalePeerTestRecovered").detail("RecoveryState", (int)self->dbInfo->get().recoveryState);
+		TraceEvent("StalePeerTestRecovered").detail("RecoveryState", (int)dbInfo->get().recoveryState);
 
 		// Coordinator-only: the dead coordinator stays in the cluster's
 		// connection string indefinitely, so every live process keeps a
@@ -429,7 +427,7 @@ struct StalePeerTestWorkload : TestWorkload {
 		// what `coordinators auto` does in fdbcli. Once the dead address
 		// is no longer in the connection string the LeaderMonitor refs
 		// drop and the strict peerRefs == 0 check is meaningful.
-		if (self->dstKillRole == "coordinator") {
+		if (dstKillRole == "coordinator") {
 			TraceEvent("StalePeerTestCoordinatorAutoChange");
 			int autoChangeAttempts = 0;
 			for (;;) {
@@ -449,8 +447,8 @@ struct StalePeerTestWorkload : TestWorkload {
 			}
 		}
 
-		TraceEvent("StalePeerTestWaiting").detail("WaitSeconds", self->waitAfterKill);
-		co_await delay(self->waitAfterKill);
+		TraceEvent("StalePeerTestWaiting").detail("WaitSeconds", waitAfterKill);
+		co_await delay(waitAfterKill);
 
 		// Cluster-health guard: if the cluster never recovered to
 		// FULLY_RECOVERED within the wait window (e.g. perpetual_storage_wiggle
@@ -461,12 +459,12 @@ struct StalePeerTestWorkload : TestWorkload {
 		// rather than fail: the contract this test verifies is "kill of role X
 		// drains its peer refs in a healthy cluster", not "every cluster
 		// configuration recovers within 240s".
-		if (self->dbInfo->get().recoveryState < RecoveryState::FULLY_RECOVERED) {
+		if (dbInfo->get().recoveryState < RecoveryState::FULLY_RECOVERED) {
 			TraceEvent("StalePeerTestClusterUnhealthy")
-			    .detail("RecoveryState", (int)self->dbInfo->get().recoveryState)
-			    .detail("KillRole", self->dstKillRole)
+			    .detail("RecoveryState", (int)dbInfo->get().recoveryState)
+			    .detail("KillRole", dstKillRole)
 			    .detail("Note", "Cluster did not return to FULLY_RECOVERED; skipping peer-ref check");
-			self->skippedClusterUnhealthy = true;
+			skippedClusterUnhealthy = true;
 			co_return;
 		}
 
@@ -507,7 +505,7 @@ struct StalePeerTestWorkload : TestWorkload {
 		// by the other four roles. (Tightening the coordinator path to a strict
 		// peer-ref assertion -- by waiting for the generation rollover -- is
 		// a possible follow-up.)
-		if (self->dstKillRole == "coordinator") {
+		if (dstKillRole == "coordinator") {
 			TraceEvent("StalePeerTestChecking").detail("Mode", "coordinator/skip-peer-refs");
 			co_return;
 		}
@@ -526,11 +524,11 @@ struct StalePeerTestWorkload : TestWorkload {
 			// isInspectedSource): drops failed/rebooting and, in "tester_client"
 			// mode, keeps only customer-client (TesterClass) processes while
 			// excluding the simulator's internal TestSystem driver (IP 1.1.1.1).
-			if (!self->isInspectedSource(proc))
+			if (!isInspectedSource(proc))
 				continue;
 			auto* transport = static_cast<FlowTransport*>((void*)proc->global(INetwork::enFlowTransport));
 			++clientSourcesChecked;
-			for (const auto& oldKillAddr : self->oldKillAddresses) {
+			for (const auto& oldKillAddr : oldKillAddresses) {
 				auto& allPeers = transport->getAllPeers();
 				auto it = allPeers.find(oldKillAddr);
 				const int peerRefs = (it != allPeers.end()) ? it->second->peerReferences : 0;
@@ -539,19 +537,19 @@ struct StalePeerTestWorkload : TestWorkload {
 					++clientSourcesWithLeak;
 				}
 				if (delta > 0) {
-					transport->interfaceTracker.prettyPrint(proc->address, self->oldKillAddresses);
-					transport->interfaceTracker.prettyPrintLeakedReceivers(proc->address, self->oldKillAddresses);
-					transport->interfaceTracker.prettyPrintLeakedRefs(proc->address, self->oldKillAddresses);
+					transport->interfaceTracker.prettyPrint(proc->address, oldKillAddresses);
+					transport->interfaceTracker.prettyPrintLeakedReceivers(proc->address, oldKillAddresses);
+					transport->interfaceTracker.prettyPrintLeakedRefs(proc->address, oldKillAddresses);
 					TraceEvent(SevError, "StalePeerTestFailed")
 					    .detail("CheckedProcess", proc->address)
 					    .detail("CheckedProcessClass", getSimulatorProcessClass(proc).toString())
-					    .detail("SrcCheckRole", self->srcCheckRole)
+					    .detail("SrcCheckRole", srcCheckRole)
 					    .detail("OldAddress", oldKillAddr)
-					    .detail("KillRole", self->dstKillRole)
+					    .detail("KillRole", dstKillRole)
 					    .detail("TrackerRole", trackerRole)
 					    .detail("TrackerDelta", delta)
 					    .detail("PeerReferences", peerRefs);
-					self->testPassed = false;
+					testPassed = false;
 				}
 			}
 		}
@@ -562,9 +560,9 @@ struct StalePeerTestWorkload : TestWorkload {
 		// reference to the target before the drain -- it is > 0 here by
 		// construction (the non-vacuity gate above skips the run otherwise).
 		TraceEvent("StalePeerTestCheckCoverage")
-		    .detail("SrcCheckRole", self->srcCheckRole)
-		    .detail("KillRole", self->dstKillRole)
-		    .detail("PreKillRefSources", self->preKillRefSources)
+		    .detail("SrcCheckRole", srcCheckRole)
+		    .detail("KillRole", dstKillRole)
+		    .detail("PreKillRefSources", preKillRefSources)
 		    .detail("ClientSourcesChecked", clientSourcesChecked)
 		    .detail("ClientSourcesWithLeak", clientSourcesWithLeak);
 
@@ -575,10 +573,10 @@ struct StalePeerTestWorkload : TestWorkload {
 		// rather than report a hollow pass.
 		if (clientSourcesChecked == 0) {
 			TraceEvent(SevError, "StalePeerTestNoSourcesInspected")
-			    .detail("KillRole", self->dstKillRole)
-			    .detail("SrcCheckRole", self->srcCheckRole)
-			    .detail("PreKillRefSources", self->preKillRefSources);
-			self->testPassed = false;
+			    .detail("KillRole", dstKillRole)
+			    .detail("SrcCheckRole", srcCheckRole)
+			    .detail("PreKillRefSources", preKillRefSources);
+			testPassed = false;
 		}
 
 		co_return;

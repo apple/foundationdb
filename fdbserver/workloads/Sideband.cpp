@@ -64,10 +64,10 @@ struct SidebandWorkload : TestWorkload {
 		operationsPerSecond = getOption(options, "operationsPerSecond"_sr, 50.0);
 	}
 
-	Future<Void> setup(Database const& cx) override { return persistInterface(this, cx->clone()); }
+	Future<Void> setup(Database const& cx) override { return persistInterface(cx->clone()); }
 	Future<Void> start(Database const& cx) override {
-		clients.push_back(mutator(this, cx->clone()));
-		clients.push_back(checker(this, cx->clone()));
+		clients.push_back(mutator(cx->clone()));
+		clients.push_back(checker(cx->clone()));
 		return delay(testDuration);
 	}
 	Future<bool> check(Database const& cx) override {
@@ -88,21 +88,21 @@ struct SidebandWorkload : TestWorkload {
 		m.push_back(keysUnexpectedlyPresent.getMetric());
 	}
 
-	Future<Void> persistInterface(SidebandWorkload* self, Database cx) {
+	Future<Void> persistInterface(Database cx) {
 		Transaction tr(cx);
 		BinaryWriter wr(IncludeVersion());
-		wr << self->interf;
+		wr << interf;
 		Standalone<StringRef> serializedInterface = wr.toValue();
 		while (true) {
 			Error err;
 			try {
-				Optional<Value> val = co_await tr.get(StringRef(format("Sideband/Client/%d", self->clientId)));
+				Optional<Value> val = co_await tr.get(StringRef(format("Sideband/Client/%d", clientId)));
 				if (val.present()) {
 					if (val.get() != serializedInterface)
 						throw operation_failed();
 					break;
 				}
-				tr.set(format("Sideband/Client/%d", self->clientId), serializedInterface);
+				tr.set(format("Sideband/Client/%d", clientId), serializedInterface);
 				co_await tr.commit();
 				break;
 			} catch (Error& e) {
@@ -110,23 +110,23 @@ struct SidebandWorkload : TestWorkload {
 			}
 			co_await tr.onError(err);
 		}
-		TraceEvent("SidebandPersisted", self->interf.id()).detail("ClientIdx", self->clientId);
+		TraceEvent("SidebandPersisted", interf.id()).detail("ClientIdx", clientId);
 	}
 
-	Future<SidebandInterface> fetchSideband(SidebandWorkload* self, Database cx) {
+	Future<SidebandInterface> fetchSideband(Database cx) {
 		Transaction tr(cx);
 		while (true) {
 			Error err;
 			try {
 				Optional<Value> val =
-				    co_await tr.get(StringRef(format("Sideband/Client/%d", (self->clientId + 1) % self->clientCount)));
+				    co_await tr.get(StringRef(format("Sideband/Client/%d", (clientId + 1) % clientCount)));
 				if (!val.present()) {
 					throw operation_failed();
 				}
 				SidebandInterface sideband;
 				BinaryReader br(val.get(), IncludeVersion());
 				br >> sideband;
-				TraceEvent("SidebandFetched", sideband.id()).detail("ClientIdx", self->clientId);
+				TraceEvent("SidebandFetched", sideband.id()).detail("ClientIdx", clientId);
 				co_return sideband;
 			} catch (Error& e) {
 				err = e;
@@ -135,13 +135,13 @@ struct SidebandWorkload : TestWorkload {
 		}
 	}
 
-	Future<Void> mutator(SidebandWorkload* self, Database cx) {
-		SidebandInterface checker = co_await self->fetchSideband(self, cx->clone());
+	Future<Void> mutator(Database cx) {
+		SidebandInterface checker = co_await fetchSideband(cx->clone());
 		double lastTime = now();
 		Version commitVersion{ 0 };
 
 		while (true) {
-			co_await poisson(&lastTime, 1.0 / self->operationsPerSecond);
+			co_await poisson(&lastTime, 1.0 / operationsPerSecond);
 			Transaction tr(cx);
 			uint64_t key = deterministicRandom()->randomUniqueID().hash();
 
@@ -152,7 +152,7 @@ struct SidebandWorkload : TestWorkload {
 					Optional<Value> val = co_await tr.get(messageKey);
 					if (val.present()) {
 						commitVersion = tr.getReadVersion().get();
-						++self->keysUnexpectedlyPresent;
+						++keysUnexpectedlyPresent;
 						break;
 					}
 					tr.set(messageKey, "deadbeef"_sr);
@@ -164,14 +164,14 @@ struct SidebandWorkload : TestWorkload {
 				}
 				co_await tr.onError(err);
 			}
-			++self->messages;
+			++messages;
 			checker.updates.send(SidebandMessage(key, commitVersion));
 		}
 	}
 
-	Future<Void> checker(SidebandWorkload* self, Database cx) {
+	Future<Void> checker(Database cx) {
 		while (true) {
-			SidebandMessage message = co_await self->interf.updates.getFuture();
+			SidebandMessage message = co_await interf.updates.getFuture();
 			Standalone<StringRef> messageKey(format("Sideband/Message/%llx", message.key));
 			Transaction tr(cx);
 			while (true) {
@@ -179,12 +179,12 @@ struct SidebandWorkload : TestWorkload {
 				try {
 					Optional<Value> val = co_await tr.get(messageKey);
 					if (!val.present()) {
-						TraceEvent(SevError, "CausalConsistencyError", self->interf.id())
+						TraceEvent(SevError, "CausalConsistencyError", interf.id())
 						    .detail("MessageKey", messageKey.toString().c_str())
 						    .detail("RemoteCommitVersion", message.commitVersion)
 						    .detail("LocalReadVersion",
 						            tr.getReadVersion().get()); // will assert that ReadVersion is set
-						++self->consistencyErrors;
+						++consistencyErrors;
 					}
 					break;
 				} catch (Error& e) {

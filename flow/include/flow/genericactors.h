@@ -2006,6 +2006,31 @@ private:
 	Promise<Void> lastPromise;
 };
 
+// Owns a FlowMutex::Lock and releases it when destroyed, so an exception can't leave the mutex held. It doesn't take
+// the lock itself since a constructor can't be a coroutine: `FlowMutexLockHolder holder = co_await mutex.take();`
+struct FlowMutexLockHolder {
+	FlowMutexLockHolder() = default;
+	FlowMutexLockHolder(FlowMutexLockHolder const&) = delete;
+	FlowMutexLockHolder& operator=(FlowMutexLockHolder const&) = delete;
+	FlowMutexLockHolder(FlowMutexLockHolder&&) = delete;
+	FlowMutexLockHolder& operator=(FlowMutexLockHolder&&) = delete;
+	explicit(false) FlowMutexLockHolder(FlowMutex::Lock const&) = delete;
+	explicit(false) FlowMutexLockHolder(FlowMutex::Lock const&& l) : lock(l) {}
+	FlowMutexLockHolder& operator=(FlowMutex::Lock const&& l) {
+		lock = l;
+		return *this;
+	}
+	~FlowMutexLockHolder() {
+		if (lock.promise.canBeSet()) {
+			lock.release();
+		}
+	}
+	FlowMutex::Lock* getLock() { return &lock; }
+
+private:
+	FlowMutex::Lock lock;
+};
+
 template <class T, class V>
 Future<T> forwardErrors(Future<T> f, PromiseStream<V> output, ExplicitVoid = {}) {
 	try {

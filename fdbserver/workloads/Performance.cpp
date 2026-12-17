@@ -57,13 +57,13 @@ struct PerformanceWorkload : TestWorkload {
 
 	Future<Void> setup(Database const& cx) override {
 		if (!clientId)
-			return _setup(cx, this);
+			return _setup(cx);
 		return Void();
 	}
 
 	Future<Void> start(Database const& cx) override {
 		if (!clientId)
-			return _start(cx, this);
+			return _start(cx);
 		return Void();
 	}
 
@@ -107,14 +107,14 @@ struct PerformanceWorkload : TestWorkload {
 	}
 
 	// FIXME: does not use testers which are recruited on workers
-	Future<std::vector<TesterInterface>> getTesters(PerformanceWorkload* self) {
+	Future<std::vector<TesterInterface>> getTesters() {
 		std::vector<WorkerDetails> workers;
 
 		while (true) {
 			auto choice = co_await race(
-			    brokenPromiseToNever(self->dbInfo->get().clusterInterface.getWorkers.getReply(GetWorkersRequest(
+			    brokenPromiseToNever(dbInfo->get().clusterInterface.getWorkers.getReply(GetWorkersRequest(
 			        GetWorkersRequest::TESTER_CLASS_ONLY | GetWorkersRequest::NON_EXCLUDED_PROCESSES_ONLY))),
-			    self->dbInfo->onChange());
+			    dbInfo->onChange());
 			if (choice.index() == 0) {
 				std::vector<WorkerDetails> w = std::get<0>(std::move(choice));
 
@@ -130,12 +130,12 @@ struct PerformanceWorkload : TestWorkload {
 		co_return ts;
 	}
 
-	Future<Void> _setup(Database cx, PerformanceWorkload* self) {
-		Standalone<VectorRef<VectorRef<KeyValueRef>>> options = self->getOpts(1000.0);
-		self->logOptions(options);
+	Future<Void> _setup(Database cx) {
+		Standalone<VectorRef<VectorRef<KeyValueRef>>> options = getOpts(1000.0);
+		logOptions(options);
 
-		std::vector<TesterInterface> testers = co_await self->getTesters(self);
-		self->testers = testers;
+		std::vector<TesterInterface> testers = co_await getTesters();
+		this->testers = testers;
 
 		TestSpec spec("PerformanceSetup"_sr, false, false);
 		spec.options = options;
@@ -152,14 +152,14 @@ struct PerformanceWorkload : TestWorkload {
 		return PerfMetric();
 	}
 
-	Future<Void> getSaturation(Database cx, PerformanceWorkload* self) {
+	Future<Void> getSaturation(Database cx) {
 		double tps = 400;
 		bool reported = false;
 		bool retry = false;
 		double multiplier = 2.0;
 
 		while (true) {
-			Standalone<VectorRef<VectorRef<KeyValueRef>>> options = self->getOpts(tps);
+			Standalone<VectorRef<VectorRef<KeyValueRef>>> options = getOpts(tps);
 			TraceEvent start("PerformaceProbeStarting");
 			start.detail("RateTarget", tps);
 			for (int i = 0; i < options.size(); i++) {
@@ -173,25 +173,23 @@ struct PerformanceWorkload : TestWorkload {
 				TestSpec spec("PerformanceRun"_sr, false, false);
 				spec.phases = TestWorkload::EXECUTION | TestWorkload::METRICS;
 				spec.options = options;
-				DistributedTestResults r = co_await runWorkload(cx, self->testers, spec);
+				DistributedTestResults r = co_await runWorkload(cx, testers, spec);
 				results = r;
 			} catch (Error& e) {
-				TraceEvent("PerformanceRunError")
-				    .errorUnsuppressed(e)
-				    .detail("Workload", printable(self->probeWorkload));
+				TraceEvent("PerformanceRunError").errorUnsuppressed(e).detail("Workload", printable(probeWorkload));
 				break;
 			}
-			PerfMetric tpsMetric = self->getNamedMetric("Transactions/sec", results.metrics);
-			PerfMetric latencyMetric = self->getNamedMetric("Median Latency (ms, averaged)", results.metrics);
+			PerfMetric tpsMetric = getNamedMetric("Transactions/sec", results.metrics);
+			PerfMetric latencyMetric = getNamedMetric("Median Latency (ms, averaged)", results.metrics);
 
 			logMetrics(results.metrics);
 
-			if (!reported || self->latencyBaseline.value() > latencyMetric.value())
-				self->latencyBaseline = latencyMetric;
-			if (!reported || self->maxAchievedTPS.value() < tpsMetric.value()) {
-				self->maxAchievedTPS = tpsMetric;
-				self->latencySaturation = latencyMetric;
-				self->metrics = results.metrics;
+			if (!reported || latencyBaseline.value() > latencyMetric.value())
+				latencyBaseline = latencyMetric;
+			if (!reported || maxAchievedTPS.value() < tpsMetric.value()) {
+				maxAchievedTPS = tpsMetric;
+				latencySaturation = latencyMetric;
+				this->metrics = results.metrics;
 			}
 			reported = true;
 
@@ -219,11 +217,11 @@ struct PerformanceWorkload : TestWorkload {
 		}
 	}
 
-	Future<Void> _start(Database cx, PerformanceWorkload* self) {
-		co_await self->getSaturation(cx, self);
+	Future<Void> _start(Database cx) {
+		co_await getSaturation(cx);
 		TraceEvent("PerformanceSaturation")
-		    .detail("SaturationRate", self->maxAchievedTPS.value())
-		    .detail("SaturationLatency", self->latencySaturation.value());
+		    .detail("SaturationRate", maxAchievedTPS.value())
+		    .detail("SaturationLatency", latencySaturation.value());
 	}
 };
 
