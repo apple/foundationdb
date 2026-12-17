@@ -437,6 +437,8 @@ struct YCSBKVStoreWorkload : YCSBBase {
 		double const stopAt = now() + testDuration;
 		double lastTime = now();
 		double const targetActorTps = targetTps > 0 ? static_cast<double>(targetTps) / numActors : 0.0;
+		// One deadline for the whole actor. Racing a new delayUntil(stopAt) per op leaves a timer queued for every op.
+		Future<Void> const deadline = delayUntil(stopAt);
 		// Simulation fires delays within TIME_EPS without advancing time, so now() < stopAt would spin
 		while (stopAt - now() > INetwork::TIME_EPS) {
 			// Unlimited only yields off simulation, so a fixed per-op delay doesn't cap throughput; simulation keeps
@@ -470,7 +472,7 @@ struct YCSBKVStoreWorkload : YCSBBase {
 			latencies.addSample(latency);
 			addWindowLatency(opType, latency);
 			++operations;
-			co_await race(rateDelay, delayUntil(stopAt));
+			co_await race(rateDelay, deadline);
 		}
 	}
 
