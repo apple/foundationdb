@@ -651,7 +651,8 @@ public:
 		Future<Void> write_impl(T item) {
 			ASSERT(this->mode == WRITE);
 
-			FlowMutex::Lock lock;
+			// The cursor mutex hangs on a dropped lock, so the holder releases it if an exception is thrown
+			FlowMutexLockHolder lockHolder;
 			bool mustWait = this->isBusy();
 			int bytesNeeded = Codec::bytesNeeded(item);
 			bool needNewPage =
@@ -673,7 +674,8 @@ public:
 
 			// If we have to wait for the mutex because it's busy, or we need a new page, then wait for the mutex.
 			if (mustWait || needNewPage) {
-				lock = co_await this->mutex.take();
+				FlowMutex::Lock newLock = co_await this->mutex.take();
+				lockHolder = std::move(newLock);
 
 				// If we had to wait because the mutex was busy, then update needNewPage as another writer
 				// would have changed the cursor state
@@ -739,8 +741,6 @@ public:
 					sinceYield = 0;
 					co_await delay(0);
 				}
-
-				lock.release();
 			}
 		}
 
@@ -761,13 +761,13 @@ public:
 		// The next page will be waited for if load is true.
 		// Only mutex holders will wait on the page read.
 		Future<Optional<T>> waitThenReadNext(Optional<T> inclusiveMaximum, FlowMutex::Lock* lock, bool load) {
-			FlowMutex::Lock localLock;
+			FlowMutexLockHolder lockHolder;
 
 			// Lock the mutex if it wasn't already locked, so we didn't get a lock pointer
 			if (lock == nullptr) {
 				debug_printf("FIFOQueue::Cursor(%s) waitThenReadNext locking mutex\n", this->toString().c_str());
 				FlowMutex::Lock newLock = co_await this->mutex.take();
-				localLock = newLock;
+				lockHolder = std::move(newLock);
 			}
 
 			if (load) {
@@ -776,7 +776,7 @@ public:
 				co_await this->nextPageReader;
 			}
 
-			Optional<T> result = co_await this->readNext(inclusiveMaximum, &localLock);
+			Optional<T> result = co_await this->readNext(inclusiveMaximum, lockHolder.getLock());
 
 			// If a lock was not passed in, so this actor locked the mutex above, then unlock it
 			if (lock == nullptr) {
@@ -787,9 +787,6 @@ public:
 					sinceYield = 0;
 					co_await delay(0);
 				}
-
-				debug_printf("FIFOQueue::Cursor(%s) waitThenReadNext unlocking mutex\n", this->toString().c_str());
-				localLock.release();
 			}
 
 			co_return result;
@@ -11507,7 +11504,10 @@ Future<Void> prefixClusteredInsert(IKeyValueStore* kvs,
 	int64_t kvBytesTotal = 0;
 	int records = 0;
 	Future<Void> commit = Void();
-	std::string value = deterministicRandom()->randomAlphaNumeric(1e6);
+	{
+		// Preserve the benchmark's random sequence and release the string before suspension.
+		[[maybe_unused]] const auto value = deterministicRandom()->randomAlphaNumeric(1e6);
+	}
 
 	co_await kvs->init();
 
@@ -11590,7 +11590,10 @@ Future<Void> sequentialInsert(IKeyValueStore* kvs, int prefixLen, int valueSize,
 	int64_t kvBytesTotal = 0;
 	int records = 0;
 	Future<Void> commit = Void();
-	std::string value = deterministicRandom()->randomAlphaNumeric(1e6);
+	{
+		// Preserve the benchmark's random sequence and release the string before suspension.
+		[[maybe_unused]] const auto value = deterministicRandom()->randomAlphaNumeric(1e6);
+	}
 
 	co_await kvs->init();
 
@@ -11794,7 +11797,7 @@ TEST_CASE(":/redwood/performance/histograms") {
 	std::vector<Reference<Histogram>> histograms;
 	for (int i = 0; i < 33; i++) {
 		std::string levelString = "L" + std::to_string(i);
-		histograms.push_back(Histogram::getHistogram("histogramTest"_sr, "levelString"_sr, Histogram::Unit::bytes));
+		histograms.push_back(Histogram::getHistogram("histogramTest"_sr, levelString, Histogram::Unit::bytes));
 	}
 	for (int i = 0; i < 33; i++) {
 		for (int j = 0; j < 32; j++) {
