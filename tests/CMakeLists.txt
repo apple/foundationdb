@@ -231,6 +231,7 @@ if(WITH_PYTHON)
   add_fdb_test(TEST_FILES fast/MutationLogReaderCorrectness.toml)
 
   add_fdb_test(TEST_FILES fast/GetEstimatedRangeSize.toml)
+  add_fdb_test(TEST_FILES fast/GetEstimatedRangeSizePaged.toml)
   add_fdb_test(TEST_FILES fast/GetMappedRange.toml)
 
   add_fdb_test(TEST_FILES fast/PerpetualWiggleStats.toml)
@@ -271,8 +272,10 @@ if(WITH_PYTHON)
   add_fdb_test(TEST_FILES fast/ReadHotDetectionCorrectness.toml IGNORE) # TODO re-enable once read hot detection is enabled.
   add_fdb_test(TEST_FILES fast/ReportConflictingKeys.toml)
   add_fdb_test(TEST_FILES fast/RESTUnit.toml IGNORE)
+  add_fdb_test(TEST_FILES fast/RestoreWriterRecovery.toml)
   add_fdb_test(TEST_FILES fast/SelectorCorrectness.toml)
   add_fdb_test(TEST_FILES fast/ShardedRocksNondeterministicTest.toml)
+  add_fdb_test(TEST_FILES fast/StaleCoordinatorProtocolMonitor.toml)
   add_fdb_test(TEST_FILES fast/StalePeerTest.toml)
   add_fdb_test(TEST_FILES fast/Sideband.toml)
   add_fdb_test(TEST_FILES fast/SidebandSingle.toml)
