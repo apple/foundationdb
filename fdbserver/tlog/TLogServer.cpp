@@ -4320,8 +4320,9 @@ Future<Void> tLogStart(TLogData* self, InitializeTLogRequest req, LocalityData l
 			Version recoverAt = req.recoverAt;
 			logData->recoveredAt = recoverAt;
 			logData->knownCommittedVersion = req.startVersion - 1;
-			// the recovery's known committed version is already durable in the prior generation
-			logData->minKnownCommittedVersion.advance(req.knownCommittedVersion);
+			// versions before the start are durable in this locality's prior generation, but a remote log set can start
+			// below the recovery's known committed version, and a forced recovery to that region drops versions past it
+			logData->minKnownCommittedVersion.advance(std::min(req.knownCommittedVersion, req.startVersion - 1));
 			logData->persistentDataVersion = logData->unrecoveredBefore - 1;
 			logData->persistentDataDurableVersion = logData->unrecoveredBefore - 1;
 			logData->queueCommittedVersion.set(logData->unrecoveredBefore - 1);
