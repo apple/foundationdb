@@ -182,7 +182,18 @@ void WorkerEventProvider::setTLogs(std::vector<TLogInterface> tlogs) {
 	this->tlogs = std::move(tlogs);
 }
 
+void WorkerEventProvider::setInputRefresher(std::function<void()> inputRefresher) {
+	this->inputRefresher = std::move(inputRefresher);
+}
+
+void WorkerEventProvider::refreshInputs() const {
+	if (inputRefresher) {
+		inputRefresher();
+	}
+}
+
 Optional<RecoveryState> WorkerEventProvider::getRecoveryState() const {
+	refreshInputs();
 	return recoveryState;
 }
 
@@ -191,6 +202,7 @@ DatacenterLag WorkerEventProvider::getDatacenterLag() const {
 }
 
 bool WorkerEventProvider::shouldTreatStorageTeamOneReplicaLeftAsCritical() const {
+	refreshInputs();
 	return storageTeamOneReplicaLeftIsCritical;
 }
 
@@ -232,10 +244,12 @@ AsyncResult<Optional<bool>> WorkerEventProvider::areAllCoordinatorsReachable() c
 }
 
 AsyncResult<LatestWorkerEvents> WorkerEventProvider::getLatestEvents(std::string const& eventName) const {
+	refreshInputs();
 	return latestEventOnWorkers(workers, eventName);
 }
 
 AsyncResult<LatestWorkerEvents> WorkerEventProvider::getLatestRatekeeperEvents(std::string const& eventName) const {
+	refreshInputs();
 	if (!ratekeeperWorker.present()) {
 		co_return LatestWorkerEvents();
 	}
@@ -244,6 +258,7 @@ AsyncResult<LatestWorkerEvents> WorkerEventProvider::getLatestRatekeeperEvents(s
 
 AsyncResult<LatestWorkerEvents> WorkerEventProvider::getLatestDataDistributorEvents(
     std::string const& eventName) const {
+	refreshInputs();
 	if (!dataDistributorWorker.present()) {
 		co_return LatestWorkerEvents();
 	}
@@ -251,6 +266,7 @@ AsyncResult<LatestWorkerEvents> WorkerEventProvider::getLatestDataDistributorEve
 }
 
 AsyncResult<LatestWorkerEvents> WorkerEventProvider::getLatestStorageServerEvents(std::string const& eventName) const {
+	refreshInputs();
 	std::unordered_map<NetworkAddress, WorkerInterface> addressWorkers;
 	addressWorkers.reserve(workers.size());
 	for (auto const& worker : workers) {
@@ -260,6 +276,7 @@ AsyncResult<LatestWorkerEvents> WorkerEventProvider::getLatestStorageServerEvent
 }
 
 AsyncResult<LatestWorkerEvents> WorkerEventProvider::getLatestTLogEvents(std::string const& eventName) const {
+	refreshInputs();
 	std::unordered_map<NetworkAddress, WorkerInterface> addressWorkers;
 	addressWorkers.reserve(workers.size());
 	for (auto const& worker : workers) {

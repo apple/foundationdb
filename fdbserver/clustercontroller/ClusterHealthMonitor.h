@@ -20,6 +20,7 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -84,6 +85,9 @@ class WorkerEventProvider final : public IWorkerEventProvider, public ReferenceC
 	Optional<WorkerInterface> dataDistributorWorker;
 	std::vector<StorageServerInterface> storageServers;
 	std::vector<TLogInterface> tlogs;
+	std::function<void()> inputRefresher;
+
+	void refreshInputs() const;
 
 public:
 	void addref() const override { ReferenceCounted<WorkerEventProvider>::addref(); }
@@ -97,6 +101,9 @@ public:
 	void setDataDistributorWorker(Optional<WorkerInterface> dataDistributorWorker);
 	void setStorageServers(std::vector<StorageServerInterface> storageServers);
 	void setTLogs(std::vector<TLogInterface> tlogs);
+	// Called at the start of every read, so the owner can rebuild stale inputs only when they are used. The owner must
+	// clear it before it is destroyed, since reads in flight hold references to this provider.
+	void setInputRefresher(std::function<void()> inputRefresher);
 	Optional<RecoveryState> getRecoveryState() const override;
 	DatacenterLag getDatacenterLag() const override;
 	bool shouldTreatStorageTeamOneReplicaLeftAsCritical() const override;
