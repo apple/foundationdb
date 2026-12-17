@@ -3736,15 +3736,15 @@ struct BackupSnapshotManifest : BackupTaskFuncBase {
 		static TaskParam<bool> foundLogGap() { return __FUNCTION__sr; }
 	} Params;
 
-	// Returns true if the mutation logs spanning the snapshot have a gap.
+	// Returns true if describeBackup says the snapshot isn't restorable, which today means a gap in its logs.
 	// Returns false if (a) no gap found, (b) on error, or (c) when no next snapshot will start.
 	static Future<bool> findLogGap(Database cx,
 	                               BackupConfig config,
 	                               Reference<IBackupContainer> bc,
-	                               Version oldestRangeVersion,
-	                               Version newestRangeVersion) {
+	                               Version beginVersion,
+	                               Version endVersion) {
 		// A single-version snapshot needs no logs.
-		if (oldestRangeVersion == newestRangeVersion) {
+		if (beginVersion == endVersion) {
 			co_return false;
 		}
 		try {
@@ -3755,8 +3755,9 @@ struct BackupSnapshotManifest : BackupTaskFuncBase {
 				tr->setOption(FDBTransactionOptions::LOCK_AWARE);
 				return store(logType, config.mutationLogType().getD(tr, Snapshot::False, MutationLogType::DEFAULT));
 			});
-			// getRestoreSet can't read range-partitioned logs, so we don't check in that case.
+			// describeBackup can't read range-partitioned logs, so we don't check in that case.
 			// This is fine considering range-partitioned log is v3, experimental.
+			ASSERT_WE_THINK(logType != MutationLogType::RANGE_PARTITIONED_LOG);
 			if (logType == MutationLogType::RANGE_PARTITIONED_LOG) {
 				co_return false;
 			}
@@ -3779,19 +3780,25 @@ struct BackupSnapshotManifest : BackupTaskFuncBase {
 				if (stopWhenDone) {
 					co_return false;
 				}
-				if (savedLogEnd.orDefault(0) > newestRangeVersion) {
+				if (savedLogEnd.orDefault(0) > endVersion) {
 					break;
 				}
 				co_await delay(CLIENT_KNOBS->BACKUP_POLL_PROGRESS_SECONDS);
 			}
-			Optional<RestorableFileSet> logs =
-			    co_await bc->getRestoreSet(newestRangeVersion, {}, /*logsOnly=*/true, oldestRangeVersion);
-			bool hasGap = !logs.present();
-			TraceEvent(hasGap ? SevWarnAlways : SevInfo, "FileBackupSnapshotLogCheck")
+			BackupDescription desc = co_await bc->describeBackup(/*deepScan=*/false, invalidVersion);
+			// The manifest this task just wrote. Snapshots don't overlap, so its versions are unique.
+			auto snapshot =
+			    std::find_if(desc.snapshots.begin(), desc.snapshots.end(), [&](const KeyspaceSnapshotFile& s) {
+				    return s.beginVersion == beginVersion && s.endVersion == endVersion;
+			    });
+			bool found = snapshot != desc.snapshots.end();
+			bool hasGap = found && !snapshot->restorable.orDefault(true);
+			TraceEvent(hasGap ? SevWarnAlways : (found ? SevInfo : SevWarn), "FileBackupSnapshotLogCheck")
 			    .detail("BackupUID", config.getUid())
-			    .detail("BeginVersion", oldestRangeVersion)
-			    .detail("EndVersion", newestRangeVersion)
+			    .detail("BeginVersion", beginVersion)
+			    .detail("EndVersion", endVersion)
 			    .detail("WaitedSeconds", now() - startTime)
+			    .detail("SnapshotFound", found)
 			    .detail("HasGap", hasGap);
 			co_return hasGap;
 		} catch (Error& e) {
