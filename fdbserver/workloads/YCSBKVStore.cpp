@@ -210,6 +210,40 @@ struct YCSBKVStoreWorkload : YCSBBase {
 	// Engines that use fn as a directory rather than a file name
 	bool storeIsDirectory() const { return storeType == KeyValueStoreType::SSD_ROCKSDB_V1; }
 
+	// Written by the load that created a kept store, so a reuse can tell it apart from an unrelated file or directory
+	std::string storeMetaPath() const { return storeIsDirectory() ? joinPath(fn, "ycsb-store.meta") : fn + ".ycsb-meta"; }
+
+	std::string storeLayout() const {
+		return format("variant=%s storeType=%s nodeCount=%lld fieldCount=%d",
+		              variant == YCSB_MULTI_CF ? "multiCF" : "singleCF",
+		              storeType.toString().c_str(),
+		              static_cast<long long>(nodeCount),
+		              fieldCount);
+	}
+
+	std::string storeMetaContents() const {
+		return format("%s loadRandomOrder=%d vacuum=%d", storeLayout().c_str(), loadRandomOrder ? 1 : 0, vacuum ? 1 : 0);
+	}
+
+	void writeStoreMeta() const {
+		if (storeIsDirectory()) {
+			platform::createDirectory(fn);
+		}
+		writeFile(storeMetaPath(), storeMetaContents());
+	}
+
+	void verifyStoreMeta() const {
+		std::string const found = fileExists(storeMetaPath()) ? readFileBytes(storeMetaPath(), 4096) : "";
+		if (!found.starts_with(storeLayout() + " ")) {
+			TraceEvent(SevError, "YCSBKVStoreReusedStoreMetaMismatch")
+			    .detail("Filename", fn)
+			    .detail("Expected", storeLayout())
+			    .detail("Found", found);
+		}
+		ASSERT(found.starts_with(storeLayout() + " "));
+		TraceEvent("YCSBKVStoreReusedStoreLoad").detail("Filename", fn).detail("Loaded", found);
+	}
+
 	void deleteStoreFiles() const {
 		if (storeIsDirectory()) {
 			platform::eraseDirectoryRecursive(fn);
@@ -267,13 +301,22 @@ struct YCSBKVStoreWorkload : YCSBBase {
 			fn = filename;
 		}
 		if (!skipLoad) {
+			// A kept directory with no metadata is not a store this workload wrote, so deleting it recursively is refused
+			if (storeIsDirectory() && directoryExists(fn) && !fileExists(storeMetaPath())) {
+				TraceEvent(SevError, "YCSBKVStoreNotOwnedDirectory").detail("Filename", fn);
+				ASSERT(false);
+			}
 			// each load starts from a fresh store, even if an earlier run left one behind
 			deleteStoreFiles();
+			if (!filename.empty()) {
+				writeStoreMeta();
+			}
 		}
 		co_await openStore();
 
 		if (skipLoad) {
 			CODE_PROBE(true, "YCSBKVStore reusing previously loaded store");
+			verifyStoreMeta();
 			co_await verifyLoaded();
 			co_return;
 		}
