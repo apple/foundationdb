@@ -172,15 +172,17 @@ struct RangeReplicationOverride {
 };
 
 // API 900. Returns maximal contiguous replication overrides in key order, clipped to the requested range.
-// Gaps use the cluster default. Actual readable replica counts can differ during placement
+// Gaps use the cluster default. The targets can differ from the number of readable replicas.
 Future<std::vector<RangeReplicationOverride>> getRangeReplicationOverrides(Database cx, KeyRange range = allKeys);
 
 // API 900. Sets a positive target storage team size for [begin, end). The cluster replication policy sets the minimum.
 // Completion means the configuration is durable. A change restarts the data distributor before placement resumes.
-// Additional copies require large teams to be enabled and enough eligible storage servers
+// Additional copies require large teams to be enabled and enough eligible storage servers.
+// Repeating a request that already matches the configuration leaves the DD watch untouched.
 Future<Void> setRangeReplication(Database cx, KeyRange range, int replicas);
 
-// Removes only the replication override. The same completion and restart semantics apply as for setRangeReplication
+// API 900. Removes only the replication override, preserving team IDs. The same completion and restart
+// semantics apply as for setRangeReplication.
 Future<Void> clearRangeReplication(Database cx, KeyRange range);
 
 Future<Void> forceRecovery(Reference<IClusterConnectionRecord> clusterFile, Standalone<StringRef> dcId);
