@@ -1991,7 +1991,9 @@ class DWALPagerSnapshot;
 
 // Scatters sequential page IDs across hash buckets with a fibonacci hash multiplier.
 struct LogicalPageIDHash {
-	std::size_t operator()(LogicalPageID id) const noexcept { return static_cast<uint32_t>(id) * 2654435761u; }
+	std::size_t operator()(LogicalPageID id) const noexcept {
+		return static_cast<std::size_t>(static_cast<uint32_t>(id) * 2654435761u);
+	}
 };
 
 // An implementation of IPager2 that supports atomicUpdate() of a page without forcing a change to new page ID.
