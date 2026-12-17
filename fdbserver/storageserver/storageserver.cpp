@@ -11005,8 +11005,7 @@ Future<Void> update(StorageServer* data, bool* pReceivedUpdate) {
 					maxVersionsInMemory += data->recoveryVersionSkips[i].second;
 				}
 				while (!data->recoveryVersionSkips.empty() &&
-				       data->version.get() - maxVersionsInMemory >
-				           data->recoveryVersionSkips.front().first - data->recoveryVersionSkips.front().second) {
+				       data->version.get() - maxVersionsInMemory > data->recoveryVersionSkips.front().first) {
 					auto const& [rollbackVersion, rollbackWindow] = data->recoveryVersionSkips.front();
 					maxVersionsInMemory -= rollbackWindow;
 					debug_processRollbackInDurableVersionUpdate(
