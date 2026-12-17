@@ -7994,7 +7994,6 @@ public:
 	                                       StopWhenDone stopWhenDone,
 	                                       Reference<IBackupContainer>* pContainer = nullptr,
 	                                       UID* pUID = nullptr) {
-		std::string backTrace;
 		KeyBackedTag tag = makeBackupTag(tagName);
 
 		while (true) {
