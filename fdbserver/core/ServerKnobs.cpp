@@ -1233,9 +1233,10 @@ void ServerKnobs::initialize(Randomize randomize, ClientKnobs* clientKnobs, IsSi
 	init( AUDIT_TASK_MAX_BYTES,                                128e6 ); if( randomize && buggify() ) AUDIT_TASK_MAX_BYTES = deterministicRandom()->coinflip() ? 0 : 1e6;
 	init( AUDIT_PROGRESS_PERSIST_BYTES_INTERVAL,           100000000 ); // 100MB - only persist progress after this many bytes
 	init( ENABLE_AUDIT_VERBOSE_TRACE,                          false );
-	// Disabled in simulation: audit_storage locationmetadata already runs at controlled times in sim,
+	// Seconds between periodic location metadata audits; 0 disables them (audit_storage locationmetadata still
+	// works). Keep 0 in simulation: audit_storage locationmetadata already runs at controlled times in sim,
 	// and periodic triggering interferes with DD quiescence checks and the test harness audit checks.
-	init( AUDIT_LOCATION_METADATA_INTERVAL,                  3600.0 ); if ( isSimulated ) AUDIT_LOCATION_METADATA_INTERVAL = 0;
+	init( AUDIT_LOCATION_METADATA_INTERVAL,                       0 ); if ( isSimulated ) AUDIT_LOCATION_METADATA_INTERVAL = 0;
 	init( LOGGING_STORAGE_COMMIT_WHEN_IO_TIMEOUT,               true );
 	init( LOGGING_RECENT_STORAGE_COMMIT_SIZE,                     20 );
 	init( LOGGING_COMPLETE_STORAGE_COMMIT_PROBABILITY,         0.001 );

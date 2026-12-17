@@ -85,7 +85,7 @@ struct S3ClientWorkload : TestWorkload {
 	Future<Void> setup(Database const& cx) override {
 		if (!enabled)
 			return Void();
-		return _setup(this, cx);
+		return _setup(cx);
 	}
 
 	Future<bool> check(Database const& cx) override { return true; }
@@ -302,14 +302,14 @@ private:
 		}
 	}
 
-	Future<Void> _setup(S3ClientWorkload* self, Database cx) {
+	Future<Void> _setup(Database cx) {
 		// Only client 0 registers the MockS3Server to avoid unnecessary duplicate trace events
 		// Note: Both startMockS3ServerChaos() and registerSimHTTPServer() have internal duplicate detection
-		if (self->clientId == 0) {
+		if (clientId == 0) {
 			// Check if we're using a local mock server URL pattern
-			bool useMockS3 = self->s3Url.find("127.0.0.1") != std::string::npos ||
-			                 self->s3Url.find("localhost") != std::string::npos ||
-			                 self->s3Url.find("mock-s3-server") != std::string::npos;
+			bool useMockS3 = s3Url.find("127.0.0.1") != std::string::npos ||
+			                 s3Url.find("localhost") != std::string::npos ||
+			                 s3Url.find("mock-s3-server") != std::string::npos;
 
 			if (useMockS3 && g_network->isSimulated()) {
 				// Check if 127.0.0.1:8080 is already registered in simulator's httpHandlers
@@ -320,12 +320,10 @@ private:
 					TraceEvent("S3ClientWorkload")
 					    .detail("Phase", "MockS3Server Already Registered")
 					    .detail("Address", serverKey)
-					    .detail("ChaosRequested", self->enableChaos)
+					    .detail("ChaosRequested", enableChaos)
 					    .detail("Reason", "Reusing existing HTTP handler from previous test");
-				} else if (self->enableChaos) {
-					TraceEvent("S3ClientWorkload")
-					    .detail("Phase", "Starting MockS3ServerChaos")
-					    .detail("URL", self->s3Url);
+				} else if (enableChaos) {
+					TraceEvent("S3ClientWorkload").detail("Phase", "Starting MockS3ServerChaos").detail("URL", s3Url);
 
 					// Start MockS3ServerChaos - has internal duplicate detection
 					NetworkAddress listenAddress(IPAddress(0x7f000001), 8080);
@@ -335,9 +333,7 @@ private:
 					    .detail("Phase", "MockS3ServerChaos Started")
 					    .detail("Address", "127.0.0.1:8080");
 				} else {
-					TraceEvent("S3ClientWorkload")
-					    .detail("Phase", "Registering MockS3Server")
-					    .detail("URL", self->s3Url);
+					TraceEvent("S3ClientWorkload").detail("Phase", "Registering MockS3Server").detail("URL", s3Url);
 
 					// Register regular MockS3Server using the proper registration function
 					// which automatically enables persistence
@@ -352,21 +348,21 @@ private:
 
 		// Configure chaos rates for all clients if chaos is enabled
 		// This allows each test to have different chaos rates
-		if (self->enableChaos && g_network->isSimulated()) {
+		if (enableChaos && g_network->isSimulated()) {
 			auto injector = S3FaultInjector::injector();
-			injector->setErrorRate(self->errorRate);
-			injector->setThrottleRate(self->throttleRate);
-			injector->setDelayRate(self->delayRate);
-			injector->setCorruptionRate(self->corruptionRate);
-			injector->setMaxDelay(self->maxDelay);
+			injector->setErrorRate(errorRate);
+			injector->setThrottleRate(throttleRate);
+			injector->setDelayRate(delayRate);
+			injector->setCorruptionRate(corruptionRate);
+			injector->setMaxDelay(maxDelay);
 
 			TraceEvent("S3ClientWorkload")
 			    .detail("Phase", "Chaos Configured")
-			    .detail("ClientID", self->clientId)
-			    .detail("ErrorRate", self->errorRate)
-			    .detail("ThrottleRate", self->throttleRate)
-			    .detail("DelayRate", self->delayRate)
-			    .detail("CorruptionRate", self->corruptionRate);
+			    .detail("ClientID", clientId)
+			    .detail("ErrorRate", errorRate)
+			    .detail("ThrottleRate", throttleRate)
+			    .detail("DelayRate", delayRate)
+			    .detail("CorruptionRate", corruptionRate);
 		}
 	}
 };

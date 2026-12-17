@@ -1489,7 +1489,6 @@ public:
 	static Future<Void> printDebugMessages(ReadYourWritesTransaction* self,
 	                                       Optional<Future<Void>> commitFuture,
 	                                       Optional<Error> error = Optional<Error>()) {
-		std::string prefix;
 		std::string commitResult;
 		ErrorOr<Void> result;
 		std::vector<BaseTraceEvent> debugTraces = std::move(self->debugTraces);
