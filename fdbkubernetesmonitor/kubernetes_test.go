@@ -27,7 +27,6 @@ import (
 	"os"
 	"path"
 	"strconv"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -85,7 +84,7 @@ var _ = Describe("Testing FDB Pod client", func() {
 		})).To(Succeed())
 	})
 
-	It("recovers from an API outage without discovery", func() {
+	It("retries the initial resource request and patches the Pod without API discovery", func() {
 		var failedRequest atomic.Bool
 		var discoveryRequests atomic.Int32
 		patches := make(chan map[string]string, 1)
@@ -122,11 +121,9 @@ var _ = Describe("Testing FDB Pod client", func() {
 				http.Error(writer, "API unavailable", http.StatusServiceUnavailable)
 				return
 			}
-			if strings.Contains(request.Header.Get("Accept"), "as=PartialObjectMetadata") {
-				metadata.APIVersion, metadata.Kind = "meta.k8s.io/v1", "PartialObjectMetadata"
-			}
 			encoder := json.NewEncoder(writer)
 			if request.URL.Query().Get("watch") == "true" {
+				// With streaming lists, the bookmark marks the end of the initial snapshot.
 				if request.URL.Query().Get("sendInitialEvents") == "true" {
 					_ = encoder.Encode(metav1.WatchEvent{Type: "ADDED", Object: runtime.RawExtension{Object: &metadata}})
 					metadata.ObjectMeta = metav1.ObjectMeta{
