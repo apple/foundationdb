@@ -136,7 +136,8 @@ struct MoveKeysWorkload : FailureInjectionWorkload {
 	                        MoveKeysWorkload* self,
 	                        KeyRange keys,
 	                        std::vector<StorageServerInterface> destinationTeam,
-	                        MoveKeysLock lock) {
+	                        MoveKeysLock lock,
+	                        bool shardEncodeLocationMetadata) {
 		TraceInterval relocateShardInterval("RelocateShard");
 		// Cleaning up a conflicting encoded move takes a second permit while startMoveShards holds the first.
 		FlowLock fl1(2);
@@ -160,8 +161,9 @@ struct MoveKeysWorkload : FailureInjectionWorkload {
 		try {
 			Promise<Void> signal;
 			DDEnabledState ddEnabledState;
+			ddEnabledState.setShardEncodeLocationMetadata(shardEncodeLocationMetadata);
 			std::unique_ptr<MoveKeysParams> params;
-			if (SERVER_KNOBS->SHARD_ENCODE_LOCATION_METADATA) {
+			if (ddEnabledState.shardEncodeLocationMetadata()) {
 				UID dataMoveId =
 				    newDataMoveId(deterministicRandom()->randomUInt64(),
 				                  AssignEmptyRange(false),
@@ -251,6 +253,10 @@ struct MoveKeysWorkload : FailureInjectionWorkload {
 			Error err;
 			try {
 				MoveKeysLock lock = co_await takeMoveKeysLock(cx, UID());
+				// DD may have migrated the metadata before we acquired this lock.
+				const auto config = co_await getDatabaseConfiguration(cx, false);
+				const bool shardEncodeLocationMetadata =
+				    config.shardMetadataFormatIsEncoded().orDefault(SERVER_KNOBS->SHARD_ENCODE_LOCATION_METADATA);
 				std::vector<StorageServerInterface> storageServers = co_await getStorageServers(cx);
 				eliminateDuplicates(storageServers);
 
@@ -268,7 +274,8 @@ struct MoveKeysWorkload : FailureInjectionWorkload {
 					inFlight.insert(keys, team);
 					for (int r = 0; r < ranges.size(); r++) {
 						auto& rTeam = inFlight.rangeContaining(ranges[r].begin)->value();
-						inFlightActors.insert(ranges[r], self->doMoveKeys(cx, self, ranges[r], rTeam, lock));
+						inFlightActors.insert(
+						    ranges[r], self->doMoveKeys(cx, self, ranges[r], rTeam, lock, shardEncodeLocationMetadata));
 					}
 				}
 			} catch (Error& e) {
