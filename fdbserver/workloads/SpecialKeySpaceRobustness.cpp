@@ -33,16 +33,16 @@ struct SpecialKeySpaceRobustnessWorkload : TestWorkload {
 
 	explicit SpecialKeySpaceRobustnessWorkload(WorkloadContext const& wcx) : TestWorkload(wcx) {}
 
-	Future<Void> setup(Database const& cx) override { return _setup(cx, this); }
+	Future<Void> setup(Database const& cx) override { return _setup(cx); }
 	Future<bool> check(Database const& cx) override { return true; }
 	void getMetrics(std::vector<PerfMetric>& m) override {}
 
-	Future<Void> _setup(Database cx, SpecialKeySpaceRobustnessWorkload* self) { return Void(); }
+	Future<Void> _setup(Database cx) { return Void(); }
 
 	Future<Void> start(Database const& cx) override {
 		// Only use one client to avoid potential conflicts on changing cluster configuration
 		if (clientId == 0)
-			co_await managementApiCorrectnessActor(cx, this);
+			co_await managementApiCorrectnessActor(cx);
 	}
 
 	bool getRangeResultInOrder(const RangeResult& result) {
@@ -77,7 +77,7 @@ struct SpecialKeySpaceRobustnessWorkload : TestWorkload {
 		co_return versionKeyValue;
 	}
 
-	Future<Void> managementApiCorrectnessActor(Database cx, SpecialKeySpaceRobustnessWorkload* self) {
+	Future<Void> managementApiCorrectnessActor(Database cx) {
 		// Management api related tests that can run during failure injections
 		auto tx = makeReference<ReadYourWritesTransaction>(cx);
 		// test ordered option keys
@@ -96,7 +96,7 @@ struct SpecialKeySpaceRobustnessWorkload : TestWorkload {
 			    CLIENT_KNOBS->TOO_MANY);
 			ASSERT(!result.more && result.size() < CLIENT_KNOBS->TOO_MANY);
 			ASSERT(result.size() == SpecialKeySpace::getManagementApiOptionsSet().size());
-			ASSERT(self->getRangeResultInOrder(result));
+			ASSERT(getRangeResultInOrder(result));
 			tx->reset();
 		}
 		// "exclude" error message schema check
@@ -229,7 +229,7 @@ struct SpecialKeySpaceRobustnessWorkload : TestWorkload {
 				        .withPrefix(SpecialKeySpace::getModuleRange(SpecialKeySpace::MODULE::CONFIGURATION).begin),
 				    CLIENT_KNOBS->TOO_MANY);
 				ASSERT(!result.more && result.size() < CLIENT_KNOBS->TOO_MANY);
-				ASSERT(self->getRangeResultInOrder(result));
+				ASSERT(getRangeResultInOrder(result));
 				// check correctness of classType of each process
 				std::vector<ProcessData> workers = co_await getWorkers(&tx->getTransaction());
 				if (!workers.empty()) {
@@ -305,7 +305,7 @@ struct SpecialKeySpaceRobustnessWorkload : TestWorkload {
 				        .withPrefix(SpecialKeySpace::getModuleRange(SpecialKeySpace::MODULE::CONFIGURATION).begin),
 				    CLIENT_KNOBS->TOO_MANY);
 				ASSERT(!class_source_result.more && class_source_result.size() < CLIENT_KNOBS->TOO_MANY);
-				ASSERT(self->getRangeResultInOrder(class_source_result));
+				ASSERT(getRangeResultInOrder(class_source_result));
 				// check correctness of classType of each process
 				std::vector<ProcessData> workers = co_await getWorkers(&tx->getTransaction());
 				if (!workers.empty()) {

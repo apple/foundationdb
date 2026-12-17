@@ -68,7 +68,7 @@ struct CycleWorkload : TestWorkload, Arena {
 	Future<Void> start(Database const& cx) override {
 		for (int c = 0; c < actorCount; c++)
 			clients.push_back(
-			    timeout(cycleClient(cx->clone(), this, actorCount / transactionsPerSecond), testDuration, Void()));
+			    timeout(cycleClient(cx->clone(), actorCount / transactionsPerSecond), testDuration, Void()));
 		return delay(testDuration);
 	}
 	Future<bool> check(Database const& cx) override {
@@ -78,7 +78,7 @@ struct CycleWorkload : TestWorkload, Arena {
 		if (errors)
 			TraceEvent(SevError, "TestFailure").detail("Reason", "There were client errors.");
 		clients.clear();
-		return cycleCheck(cx->clone(), this, !errors);
+		return cycleCheck(cx->clone(), !errors);
 	}
 	void getMetrics(std::vector<PerfMetric>& m) override {
 		m.push_back(transactions.getMetric());
@@ -110,7 +110,7 @@ struct CycleWorkload : TestWorkload, Arena {
 		    .detailf("From", "%016llx", debug_lastLoadBalanceResultEndpointToken);
 	}
 
-	Future<Void> cycleClient(Database cx, CycleWorkload* self, double delay) {
+	Future<Void> cycleClient(Database cx, double delay) {
 		double lastTime = now();
 		TraceEvent("CycleClientStart").log();
 		try {
@@ -118,9 +118,9 @@ struct CycleWorkload : TestWorkload, Arena {
 				co_await poisson(&lastTime, delay);
 
 				double tstart = now();
-				int r = deterministicRandom()->randomInt(0, self->nodeCount);
+				int r = deterministicRandom()->randomInt(0, nodeCount);
 				Transaction tr(cx);
-				if (deterministicRandom()->random01() <= self->traceParentProbability) {
+				if (deterministicRandom()->random01() <= traceParentProbability) {
 					Span span("CycleClient"_loc);
 					TraceEvent("CycleTracingTransaction", span.context.traceID).log();
 					tr.setOption(FDBTransactionOptions::SPAN_PARENT,
@@ -130,28 +130,28 @@ struct CycleWorkload : TestWorkload, Arena {
 					Error err;
 					try {
 						// Reverse next and next^2 node
-						Optional<Value> v = co_await tr.get(self->key(r));
+						Optional<Value> v = co_await tr.get(key(r));
 						if (!v.present()) {
-							self->badRead("KeyR", r, tr);
+							badRead("KeyR", r, tr);
 						}
-						int r2 = self->fromValue(v.get());
-						Optional<Value> v2 = co_await tr.get(self->key(r2));
+						int r2 = fromValue(v.get());
+						Optional<Value> v2 = co_await tr.get(key(r2));
 						if (!v2.present())
-							self->badRead("KeyR2", r2, tr);
-						int r3 = self->fromValue(v2.get());
-						Optional<Value> v3 = co_await tr.get(self->key(r3));
+							badRead("KeyR2", r2, tr);
+						int r3 = fromValue(v2.get());
+						Optional<Value> v3 = co_await tr.get(key(r3));
 						if (!v3.present())
-							self->badRead("KeyR3", r3, tr);
-						int r4 = self->fromValue(v3.get());
+							badRead("KeyR3", r3, tr);
+						int r4 = fromValue(v3.get());
 
 						// Single key clear range op will be converted to point delete inside storage engine.
 						// Generating a larger range here to increase test coverage.
-						tr.clear(self->keyRange(r),
+						tr.clear(keyRange(r),
 						         AddConflictRange::True); //< Shouldn't have an effect, but will break with wrong
 						                                  // ordering
-						tr.set(self->key(r), self->value(r3));
-						tr.set(self->key(r2), self->value(r4));
-						tr.set(self->key(r3), self->value(r2));
+						tr.set(key(r), value(r3));
+						tr.set(key(r2), value(r4));
+						tr.set(key(r3), value(r2));
 						// TraceEvent("CyclicTest1").detail("RawKey", r).detail("RawValue", r3).detail("Key", self->key(r).toString()).detail("Value", self->value(r3).toString()).log();
 						// TraceEvent("CyclicTest2").detail("RawKey", r2).detail("RawValue", r4).detail("Key", self->key(r2).toString()).detail("Value", self->value(r4).toString()).log();
 						// TraceEvent("CyclicTest3").detail("RawKey", r3).detail("RawValue", r2).detail("Key", self->key(r3).toString()).detail("Value", self->value(r2).toString()).log();
@@ -168,14 +168,14 @@ struct CycleWorkload : TestWorkload, Arena {
 						err = e;
 					}
 					if (err.code() == error_code_transaction_too_old)
-						++self->tooOldRetries;
+						++tooOldRetries;
 					else if (err.code() == error_code_not_committed)
-						++self->commitFailedRetries;
+						++commitFailedRetries;
 					co_await tr.onError(err);
-					++self->retries;
+					++retries;
 				}
-				++self->transactions;
-				self->totalLatency += now() - tstart;
+				++transactions;
+				totalLatency += now() - tstart;
 			}
 		} catch (Error& e) {
 			TraceEvent(SevError, "CycleClient").error(e);
@@ -260,8 +260,8 @@ struct CycleWorkload : TestWorkload, Arena {
 		return true;
 	}
 
-	Future<bool> cycleCheck(Database cx, CycleWorkload* self, bool ok) {
-		if (!self->clientId) {
+	Future<bool> cycleCheck(Database cx, bool ok) {
+		if (!clientId) {
 			// One client checks the validity of the cycle
 			Transaction tr(cx);
 			int retryCount = 0;
@@ -269,10 +269,10 @@ struct CycleWorkload : TestWorkload, Arena {
 				Error err;
 				try {
 					Version v = co_await tr.getReadVersion();
-					RangeResult data = co_await tr.getRange(firstGreaterOrEqual(doubleToTestKey(0.0, self->keyPrefix)),
-					                                        firstGreaterOrEqual(doubleToTestKey(1.0, self->keyPrefix)),
-					                                        self->nodeCount + 1);
-					ok = self->cycleCheckData(data, v) && ok;
+					RangeResult data = co_await tr.getRange(firstGreaterOrEqual(doubleToTestKey(0.0, keyPrefix)),
+					                                        firstGreaterOrEqual(doubleToTestKey(1.0, keyPrefix)),
+					                                        nodeCount + 1);
+					ok = cycleCheckData(data, v) && ok;
 					break;
 				} catch (Error& e) {
 					err = e;
@@ -287,7 +287,7 @@ struct CycleWorkload : TestWorkload, Arena {
 				co_await tr.onError(err);
 			}
 		}
-		if (!self->unseedCheck) {
+		if (!unseedCheck) {
 			ASSERT(noUnseed);
 		}
 		co_return ok;
