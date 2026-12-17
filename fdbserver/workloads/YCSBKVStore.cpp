@@ -211,7 +211,9 @@ struct YCSBKVStoreWorkload : YCSBBase {
 	bool storeIsDirectory() const { return storeType == KeyValueStoreType::SSD_ROCKSDB_V1; }
 
 	// Written by the load that created a kept store, so a reuse can tell it apart from an unrelated file or directory
-	std::string storeMetaPath() const { return storeIsDirectory() ? joinPath(fn, "ycsb-store.meta") : fn + ".ycsb-meta"; }
+	std::string storeMetaPath() const {
+		return storeIsDirectory() ? joinPath(fn, "ycsb-store.meta") : fn + ".ycsb-meta";
+	}
 
 	std::string storeLayout() const {
 		return format("variant=%s storeType=%s nodeCount=%lld fieldCount=%d",
@@ -222,7 +224,8 @@ struct YCSBKVStoreWorkload : YCSBBase {
 	}
 
 	std::string storeMetaContents() const {
-		return format("%s loadRandomOrder=%d vacuum=%d", storeLayout().c_str(), loadRandomOrder ? 1 : 0, vacuum ? 1 : 0);
+		return format(
+		    "%s loadRandomOrder=%d vacuum=%d", storeLayout().c_str(), loadRandomOrder ? 1 : 0, vacuum ? 1 : 0);
 	}
 
 	void writeStoreMeta() const {
@@ -301,7 +304,8 @@ struct YCSBKVStoreWorkload : YCSBBase {
 			fn = filename;
 		}
 		if (!skipLoad) {
-			// A kept directory with no metadata is not a store this workload wrote, so deleting it recursively is refused
+			// A kept directory with no metadata is not a store this workload wrote, so deleting it recursively is
+			// refused
 			if (storeIsDirectory() && directoryExists(fn) && !fileExists(storeMetaPath())) {
 				TraceEvent(SevError, "YCSBKVStoreNotOwnedDirectory").detail("Filename", fn);
 				ASSERT(false);
