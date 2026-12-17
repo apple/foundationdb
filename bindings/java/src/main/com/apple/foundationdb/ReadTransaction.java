@@ -425,21 +425,23 @@ public interface ReadTransaction extends ReadTransactionContext {
 			int limit, boolean reverse, StreamingMode mode);
 
 	/**
-	 * WARNING: This feature is considered experimental at this time. It is only allowed when using snapshot isolation
-	 * AND disabling read-your-writes.
+	 * Scans a range and performs a mapped read for each key-value pair. This feature is experimental.
+	 *
+	 * <p>
+	 * Mapped reads require serializable isolation with read-your-writes enabled. If the initial scan or
+	 * a mapped read overlaps an earlier write in this transaction, the operation fails with error 2039
+	 * ({@code get_mapped_range_reads_your_writes}). Use ordinary reads to see pending writes.
+	 * </p>
 	 *
 	 * @see KeySelector
 	 * @see AsyncIterator
 	 *
 	 * @param begin the beginning of the range (inclusive)
 	 * @param end the end of the range (exclusive)
-	 * @param mapper defines how to map a key-value pair (one of the key-value pairs got
-	 *  from the first range query) to a GetRange (or GetValue) request.
-	 *  more details: https://github.com/apple/foundationdb/wiki/Everything-about-GetMappedRange
-	 * @param limit the maximum number of results to return. Limits results to the
-	 *  <i>first</i> keys in the range. Pass {@link #ROW_LIMIT_UNLIMITED} if this query
-	 *  should not limit the number of results. If {@code reverse} is {@code true} rows
-	 *  will be limited starting at the end of the range.
+	 * @param mapper a packed tuple ending in {@code "{...}"} that maps each key-value pair to a
+	 *  secondary prefix range. See <a href="https://github.com/apple/foundationdb/wiki/Everything-about-GetMappedRange">GetMappedRange</a>.
+	 * @param limit the maximum number of entries to return from the initial scan. This limit does
+	 *  not apply to individual secondary ranges. Pass {@link #ROW_LIMIT_UNLIMITED} for no row limit.
 	 * @param reverse return results starting at the end of the range in reverse order.
 	 *  Reading ranges in reverse is supported natively by the database and should
 	 *  have minimal extra cost.
@@ -457,6 +459,7 @@ public interface ReadTransaction extends ReadTransactionContext {
 	 *     To achieve comparable performance when iterating over an entire range without using {@link
 	 * AsyncIterable#asList()}, the same streaming mode would need to be used.
 	 * </p>
+	 * @throws UnsupportedOperationException if called on a snapshot view
 	 * @return a handle to access the results of the asynchronous call
 	 */
 	AsyncIterable<MappedKeyValue> getMappedRange(KeySelector begin, KeySelector end, byte[] mapper, int limit,
