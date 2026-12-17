@@ -5133,6 +5133,9 @@ public:
 	    m_logID(logID), m_pBoundaryVerifier(DecodeBoundaryVerifier::getVerifier(name)) {
 		m_pDecodeCacheMemory = m_pager->getPageCachePenaltySource();
 		m_lazyClearActor = 0;
+		// Reserve once for a typical commit's internal page updates, since a per-commit reserve can shrink the table
+		// after expiry and rehash again mid-commit
+		childUpdateTracker.reserve(256);
 		m_init = init_impl(this);
 		m_latestCommit = m_init;
 	}
@@ -7564,8 +7567,6 @@ private:
 		    commitState->batch.mutations->lower_bound(commitState->all.subtreeUpperBound.key);
 
 		self->expireChildUpdateTracker();
-		// Reserve for a typical commit's internal page updates to avoid a rehash stall mid-commit
-		self->childUpdateTracker.reserve(256);
 
 		co_await commitSubtree(self,
 		                       &commitState->batch,
