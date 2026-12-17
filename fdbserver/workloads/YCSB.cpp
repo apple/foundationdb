@@ -197,11 +197,11 @@ struct YCSBWorkload : YCSBBase {
 		}
 		m.push_back(operations.getMetric());
 		double const opsPerSec = operations.getValue() / testDuration;
-		m.emplace_back("Ops/sec", opsPerSec, Averaged::True);
+		m.emplace_back("Ops/sec", opsPerSec, Averaged::False);
 		// With unlimited tps there is no target to compare against
 		if (targetTps > 0) {
 			double const targetOpsPerSec = (1.0 * myThreads * targetTps) / totalThreads;
-			m.emplace_back("Expected Ops/sec", targetOpsPerSec, Averaged::True);
+			m.emplace_back("Expected Ops/sec", targetOpsPerSec, Averaged::False);
 			m.emplace_back("Rows/sec Target Diff Percent",
 			               100.0 * (opsPerSec - targetOpsPerSec) / targetOpsPerSec,
 			               Averaged::True);
