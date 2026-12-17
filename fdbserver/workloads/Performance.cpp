@@ -168,6 +168,7 @@ struct PerformanceWorkload : TestWorkload {
 					             printable(options[i][j].key) + "=" + printable(options[i][j].value));
 				}
 			}
+			start.log();
 			DistributedTestResults results;
 			try {
 				TestSpec spec("PerformanceRun"_sr, false, false);
