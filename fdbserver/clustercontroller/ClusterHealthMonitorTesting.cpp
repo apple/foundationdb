@@ -86,6 +86,8 @@ public:
 
 	Optional<RecoveryState> getRecoveryState() const override { return recoveryState; }
 
+	DatacenterLag getDatacenterLag() const override { return {}; }
+
 	bool shouldTreatStorageTeamOneReplicaLeftAsCritical() const override { return storageTeamOneReplicaLeftIsCritical; }
 
 	AsyncResult<Optional<bool>> areAllCoordinatorsReachable() const override { co_return allCoordinatorsReachable; }
@@ -524,6 +526,46 @@ TEST_CASE("/fdbserver/clustercontroller/ClusterHealthMonitor/RkThrottlingFactor"
 	provider->setLatestRatekeeperEvents("RkUpdate", LatestWorkerEvents());
 	level = co_await factor.fetchLevel(provider, TrackCodeProbes::False);
 	ASSERT_EQ(level, Level::METRICS_MISSING);
+}
+
+TEST_CASE("/fdbserver/clustercontroller/ClusterHealthMonitor/DatacenterLagFactor") {
+	DatacenterLagFactor factor;
+	auto provider = makeReference<WorkerEventProvider>();
+	const Version limit = SERVER_KNOBS->MAX_VERSION_DIFFERENCE;
+	Level level;
+
+	level = co_await factor.fetchLevel(provider, TrackCodeProbes::False);
+	ASSERT_EQ(level, Level::HEALTHY);
+
+	provider->setDatacenterLag({ true, limit - 1, now() });
+	level = co_await factor.fetchLevel(provider, TrackCodeProbes::False);
+	ASSERT_EQ(level, Level::HEALTHY);
+
+	provider->setDatacenterLag({ true, limit, now() });
+	level = co_await factor.fetchLevel(provider, TrackCodeProbes::False);
+	ASSERT_EQ(level, Level::INTERVENTION_REQUIRED);
+
+	provider->setDatacenterLag({ true, limit + 1, now() });
+	level = co_await factor.fetchLevel(provider, TrackCodeProbes::False);
+	ASSERT_EQ(level, Level::INTERVENTION_REQUIRED);
+
+	provider->setDatacenterLag({ true, 0, now() });
+	level = co_await factor.fetchLevel(provider, TrackCodeProbes::False);
+	ASSERT_EQ(level, Level::HEALTHY);
+
+	const double stale =
+	    now() - SERVER_KNOBS->VERSION_LAG_METRIC_INTERVAL - SERVER_KNOBS->CLUSTER_HEALTH_METRIC_POLL_INTERVAL - 1;
+	provider->setDatacenterLag({ true, 0, stale });
+	level = co_await factor.fetchLevel(provider, TrackCodeProbes::False);
+	ASSERT_EQ(level, Level::METRICS_MISSING);
+
+	provider->setDatacenterLag({ true, {}, 0 });
+	level = co_await factor.fetchLevel(provider, TrackCodeProbes::False);
+	ASSERT_EQ(level, Level::METRICS_MISSING);
+
+	provider->setDatacenterLag({});
+	level = co_await factor.fetchLevel(provider, TrackCodeProbes::False);
+	ASSERT_EQ(level, Level::HEALTHY);
 }
 
 } // namespace cluster_health
