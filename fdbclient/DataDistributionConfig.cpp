@@ -40,10 +40,11 @@ Future<Void> updateRangeReplication(Database cx, KeyRange range, Optional<int> r
 	if (range.empty()) {
 		co_return;
 	}
+	// NOLINTNEXTLINE(cppcoreguidelines-avoid-capturing-lambda-coroutines) runTransaction owns the closure across awaits.
 	co_await runTransaction(SystemDBWriteLockedNow(cx.getReference()), [range, replicas](auto tr) -> Future<Void> {
 		auto config = DDConfiguration().userRangeConfig();
 		auto snapshot = co_await config.getSnapshot(tr, range.begin, range.end);
-		// Rewriting an unchanged boundary would fire the DD config watch
+		// Rewriting an unchanged boundary would fire the DD config watch.
 		for (auto entry : snapshot->ranges()) {
 			if (entry.value().replicationFactor != replicas) {
 				co_await DDConfiguration::RangeConfigMap::modifyRange(
