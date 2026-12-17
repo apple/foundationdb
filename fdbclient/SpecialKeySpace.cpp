@@ -902,6 +902,29 @@ bool parseNetWorkAddrFromKeys(ReadYourWritesTransaction* ryw,
 	return true;
 }
 
+static bool matchesExcludedLocality(StatusObjectReader& locality,
+                                    const std::string& key,
+                                    const std::vector<std::string>& excludedValues) {
+	if (!locality.has(key, false) || locality.last().is_null()) {
+		return false;
+	}
+	return std::find(excludedValues.begin(), excludedValues.end(), locality.last().get_str()) != excludedValues.end();
+}
+
+TEST_CASE("/fdbclient/SpecialKeySpace/MatchesExcludedLocality") {
+	StatusObject labels;
+	labels["zoneid"] = "zone1";
+	labels["zoneid.group"] = "east";
+	labels["dcid"] = json_spirit::mValue();
+	StatusObjectReader locality(labels);
+
+	ASSERT(matchesExcludedLocality(locality, "zoneid.group", { "west", "east" }));
+	ASSERT(!matchesExcludedLocality(locality, "zoneid.group", { "west" }));
+	ASSERT(!matchesExcludedLocality(locality, "dcid", { "" }));
+	ASSERT(!matchesExcludedLocality(locality, "missing", { "" }));
+	return Void();
+}
+
 Future<bool> checkExclusion(Database db,
                             std::vector<AddressExclusion> addresses,
                             std::set<AddressExclusion> exclusions,
@@ -990,14 +1013,7 @@ Future<bool> checkExclusion(Database db,
 				if (!excluded && hasLocalities && !parsedLocalities.empty()) {
 					// Iterate over all excluded localites and check if the process is excluded based on the locality.
 					for (const auto& [localityKey, localityVec] : parsedLocalities) {
-						std::string localityValue;
-						if (!localityObj.get(localityKey, localityValue)) {
-							// If the locality doesn't exist in the locality object skip over it.
-							continue;
-						}
-
-						// When the process has a matching locality field, add it to the exclusion list.
-						if (std::find(localityVec.begin(), localityVec.end(), localityValue) != localityVec.end()) {
+						if (matchesExcludedLocality(localityObj, localityKey, localityVec)) {
 							excluded = true;
 							// If the exclusion will exclude the processes as failed, we have to store the addresses of
 							// the excluded processes in this list, as the checkSafeExclusions check will work on this
