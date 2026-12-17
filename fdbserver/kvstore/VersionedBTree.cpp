@@ -651,7 +651,8 @@ public:
 		Future<Void> write_impl(T item) {
 			ASSERT(this->mode == WRITE);
 
-			FlowMutex::Lock lock;
+			// The cursor mutex hangs on a dropped lock, so the holder releases it if an exception is thrown
+			FlowMutexLockHolder lockHolder;
 			bool mustWait = this->isBusy();
 			int bytesNeeded = Codec::bytesNeeded(item);
 			bool needNewPage =
@@ -673,7 +674,8 @@ public:
 
 			// If we have to wait for the mutex because it's busy, or we need a new page, then wait for the mutex.
 			if (mustWait || needNewPage) {
-				lock = co_await this->mutex.take();
+				FlowMutex::Lock newLock = co_await this->mutex.take();
+				lockHolder = std::move(newLock);
 
 				// If we had to wait because the mutex was busy, then update needNewPage as another writer
 				// would have changed the cursor state
@@ -739,8 +741,6 @@ public:
 					sinceYield = 0;
 					co_await delay(0);
 				}
-
-				lock.release();
 			}
 		}
 
@@ -761,13 +761,13 @@ public:
 		// The next page will be waited for if load is true.
 		// Only mutex holders will wait on the page read.
 		Future<Optional<T>> waitThenReadNext(Optional<T> inclusiveMaximum, FlowMutex::Lock* lock, bool load) {
-			FlowMutex::Lock localLock;
+			FlowMutexLockHolder lockHolder;
 
 			// Lock the mutex if it wasn't already locked, so we didn't get a lock pointer
 			if (lock == nullptr) {
 				debug_printf("FIFOQueue::Cursor(%s) waitThenReadNext locking mutex\n", this->toString().c_str());
 				FlowMutex::Lock newLock = co_await this->mutex.take();
-				localLock = newLock;
+				lockHolder = std::move(newLock);
 			}
 
 			if (load) {
@@ -776,7 +776,7 @@ public:
 				co_await this->nextPageReader;
 			}
 
-			Optional<T> result = co_await this->readNext(inclusiveMaximum, &localLock);
+			Optional<T> result = co_await this->readNext(inclusiveMaximum, lockHolder.getLock());
 
 			// If a lock was not passed in, so this actor locked the mutex above, then unlock it
 			if (lock == nullptr) {
@@ -787,9 +787,6 @@ public:
 					sinceYield = 0;
 					co_await delay(0);
 				}
-
-				debug_printf("FIFOQueue::Cursor(%s) waitThenReadNext unlocking mutex\n", this->toString().c_str());
-				localLock.release();
 			}
 
 			co_return result;
@@ -2049,6 +2046,7 @@ public:
 		Future<Reference<ArenaPage>> readFuture;
 		Future<Reference<const ArenaPage>> readOnlyFuture;
 		Future<Void> writeFuture;
+		Future<Void> durableFuture = Future<Void>(Void());
 
 		static Future<Reference<const ArenaPage>> makeReadOnlyFutureSlow(Future<Reference<ArenaPage>> future) {
 			Reference<ArenaPage> page = co_await future;
@@ -2096,16 +2094,18 @@ public:
 
 		bool writing() const { return !writeFuture.isReady(); }
 
-		bool evictable() const {
-			// Don't evict if a page is still being read or written
-			return !reading() && !writing();
-		}
+		bool pendingDurable() const { return !durableFuture.isReady(); }
 
-		// Entry is evictable when its write and read futures are ready, even if they are
-		// errors, so any buffers they hold are no longer needed by the underlying file actors
-		Future<Void> onEvictable() const { return ready(readFuture) && ready(writeFuture); }
+		// A written page must stay cached until the write is durable, otherwise a read could go to disk and see the
+		// old or a partially written page
+		bool evictable() const { return !reading() && !writing() && !pendingDurable(); }
 
-		// Read and write futures are safe to cancel so just cancel them and return
+		// Write errors are propagated (callers can ignore them if needed), read errors are not, so failed reads can be
+		// retried once the entry ages out
+		Future<Void> onEvictable() const { return ready(readFuture) && writeFuture && durableFuture; }
+
+		// Read and write futures are safe to cancel so just cancel them and return. durableFuture is owned by the
+		// pager, so it is left alone.
 		Future<Void> cancel() {
 			writeFuture.cancel();
 			readOnlyFuture.cancel();
@@ -2819,6 +2819,8 @@ public:
 			// Wait for the outstanding read to finish, then start the write
 			cacheEntry.writeFuture =
 			    writePhysicalPageAfter(this, success(cacheEntry.readFuture), reason, level, pageIDs, data);
+			// Track the delayed write now, or a commit could write a header before it is issued
+			operations.push_back(cacheEntry.writeFuture);
 		}
 
 		// If the page is being written, wait for this write before issuing the new write to ensure the
@@ -2827,9 +2829,14 @@ public:
 			// This is very unlikely, maybe impossible in the current pager use cases
 			// Wait for the previous write to finish, then start new write
 			cacheEntry.writeFuture = writePhysicalPageAfter(this, cacheEntry.writeFuture, reason, level, pageIDs, data);
+			operations.push_back(cacheEntry.writeFuture);
 		} else {
 			cacheEntry.writeFuture = detach(writePhysicalPage(reason, level, pageIDs, data));
 		}
+
+		// The page may already be readable (e.g. a remap cleanup that isn't committed yet), and until the next sync
+		// this entry is the only copy of the new contents, so pin it until then
+		cacheEntry.durableFuture = nextPageFileSync.getFuture();
 
 		// Always update the page contents immediately regardless of what happened above.
 		cacheEntry.setReadFuture(data);
@@ -3748,7 +3755,7 @@ public:
 		// For a newly created file, we do not want the file to be seen on the filesystem until after the first Sync 2,
 		// so skip Sync 1 for uninitialized files.
 		if (!self->memoryOnly && self->fileInitialized) {
-			co_await self->pageFile->sync();
+			co_await self->syncPageFile();
 			debug_printf("DWALPager(%s) commit version %" PRId64 " sync 1\n",
 			             self->filename.c_str(),
 			             self->header.committedVersion);
@@ -3763,8 +3770,8 @@ public:
 
 		// Update the primary header page and sync again to make the new commit durable.  If this fails on a new file
 		// the file will not exist, if it fails on an existing file the file will recover to the previous commit.
+		co_await self->syncPageFile();
 		if (!self->memoryOnly) {
-			co_await self->pageFile->sync();
 			debug_printf("DWALPager(%s) commit version %" PRId64 " sync 2\n",
 			             self->filename.c_str(),
 			             self->header.committedVersion);
@@ -3790,6 +3797,17 @@ public:
 
 		// If there are prioritized evictions queued, flush them to the regular eviction order.
 		self->pageCache.flushPrioritizedEvictions();
+	}
+
+	// Also unpins the cache entries written before the sync (see updatePage). Memory-only mode has nothing to sync but
+	// still unpins.
+	Future<Void> syncPageFile() {
+		if (!memoryOnly) {
+			co_await pageFile->sync();
+		}
+		Promise<Void> synced;
+		synced.swap(nextPageFileSync);
+		synced.send(Void());
 	}
 
 	Future<Void> commit(Version v, Value commitRecord) override {
@@ -4095,6 +4113,7 @@ private:
 	bool remapCleanupStop;
 
 	Reference<IAsyncFile> pageFile;
+	Promise<Void> nextPageFileSync;
 
 	LogicalPageQueueT freeList;
 
@@ -11830,7 +11849,10 @@ Future<Void> prefixClusteredInsert(IKeyValueStore* kvs,
 	int64_t kvBytesTotal = 0;
 	int records = 0;
 	Future<Void> commit = Void();
-	std::string value = deterministicRandom()->randomAlphaNumeric(1e6);
+	{
+		// Preserve the benchmark's random sequence and release the string before suspension.
+		[[maybe_unused]] const auto value = deterministicRandom()->randomAlphaNumeric(1e6);
+	}
 
 	co_await kvs->init();
 
@@ -11913,7 +11935,10 @@ Future<Void> sequentialInsert(IKeyValueStore* kvs, int prefixLen, int valueSize,
 	int64_t kvBytesTotal = 0;
 	int records = 0;
 	Future<Void> commit = Void();
-	std::string value = deterministicRandom()->randomAlphaNumeric(1e6);
+	{
+		// Preserve the benchmark's random sequence and release the string before suspension.
+		[[maybe_unused]] const auto value = deterministicRandom()->randomAlphaNumeric(1e6);
+	}
 
 	co_await kvs->init();
 
@@ -12117,7 +12142,7 @@ TEST_CASE(":/redwood/performance/histograms") {
 	std::vector<Reference<Histogram>> histograms;
 	for (int i = 0; i < 33; i++) {
 		std::string levelString = "L" + std::to_string(i);
-		histograms.push_back(Histogram::getHistogram("histogramTest"_sr, "levelString"_sr, Histogram::Unit::bytes));
+		histograms.push_back(Histogram::getHistogram("histogramTest"_sr, levelString, Histogram::Unit::bytes));
 	}
 	for (int i = 0; i < 33; i++) {
 		for (int j = 0; j < 32; j++) {
