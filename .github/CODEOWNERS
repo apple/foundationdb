@@ -5,3 +5,63 @@
 
 # 7.4 release manager is added to any PRs that change file(s) in 7.4 branch
 * @spraza
+
+# FDB storage: also notify the FDB storage reviewer group on storage, data distribution and backup/restore changes.
+# Last matching pattern wins, so these lines keep the 7.4 release manager as an owner too.
+
+/fdbserver/KeyValueStore*                            @spraza @apple/fdb-storage-reviewers
+/fdbserver/IKeyValueStore*                           @spraza @apple/fdb-storage-reviewers
+/fdbserver/include/fdbserver/IKeyValueStore*         @spraza @apple/fdb-storage-reviewers
+/fdbserver/RemoteIKeyValueStore*                     @spraza @apple/fdb-storage-reviewers
+/fdbserver/include/fdbserver/RemoteIKeyValueStore*   @spraza @apple/fdb-storage-reviewers
+/fdbserver/VersionedBTree*                           @spraza @apple/fdb-storage-reviewers
+/fdbserver/include/fdbserver/VersionedBTree*         @spraza @apple/fdb-storage-reviewers
+/fdbserver/RocksDB*                                  @spraza @apple/fdb-storage-reviewers
+/fdbserver/include/fdbserver/RocksDB*                @spraza @apple/fdb-storage-reviewers
+/fdbserver/storageserver*                            @spraza @apple/fdb-storage-reviewers
+/fdbserver/StorageServerUtils*                       @spraza @apple/fdb-storage-reviewers
+/fdbserver/include/fdbserver/StorageServerUtils*     @spraza @apple/fdb-storage-reviewers
+/fdbserver/StorageMetrics*                           @spraza @apple/fdb-storage-reviewers
+/fdbserver/include/fdbserver/StorageMetrics*         @spraza @apple/fdb-storage-reviewers
+/fdbserver/ServerCheckpoint*                         @spraza @apple/fdb-storage-reviewers
+/fdbserver/include/fdbserver/ServerCheckpoint*       @spraza @apple/fdb-storage-reviewers
+/contrib/sqlite/                                     @spraza @apple/fdb-storage-reviewers
+
+/fdbserver/DD*                                       @spraza @apple/fdb-storage-reviewers
+/fdbserver/include/fdbserver/DD*                     @spraza @apple/fdb-storage-reviewers
+/fdbserver/DataDistribution*                         @spraza @apple/fdb-storage-reviewers
+/fdbserver/include/fdbserver/DataDistribution*       @spraza @apple/fdb-storage-reviewers
+/fdbserver/include/fdbserver/DataDistributorInterface* @spraza @apple/fdb-storage-reviewers
+/fdbserver/include/fdbserver/MockDataDistributor*    @spraza @apple/fdb-storage-reviewers
+/fdbserver/MoveKeys*                                 @spraza @apple/fdb-storage-reviewers
+/fdbserver/include/fdbserver/MoveKeys*               @spraza @apple/fdb-storage-reviewers
+/fdbserver/ShardsAffectedByTeamFailure*              @spraza @apple/fdb-storage-reviewers
+/fdbserver/include/fdbserver/ShardsAffectedByTeamFailure* @spraza @apple/fdb-storage-reviewers
+/fdbclient/**/DataDistributionConfig*                @spraza @apple/fdb-storage-reviewers
+/fdbcli/DataDistributionCommand*                     @spraza @apple/fdb-storage-reviewers
+/fdbcli/LocationMetadataCommand*                     @spraza @apple/fdb-storage-reviewers
+/fdbcli/TriggerDDTeamInfoLogCommand*                 @spraza @apple/fdb-storage-reviewers
+
+/fdbserver/BackupWorker*                             @spraza @apple/fdb-storage-reviewers
+/fdbserver/BackupProgress*                           @spraza @apple/fdb-storage-reviewers
+/fdbserver/include/fdbserver/BackupProgress*         @spraza @apple/fdb-storage-reviewers
+/fdbserver/include/fdbserver/BackupInterface*        @spraza @apple/fdb-storage-reviewers
+/fdbserver/Restore*                                  @spraza @apple/fdb-storage-reviewers
+/fdbserver/include/fdbserver/Restore*                @spraza @apple/fdb-storage-reviewers
+/fdbserver/BlobRestoreController*                    @spraza @apple/fdb-storage-reviewers
+/fdbserver/BulkLoadUtil*                             @spraza @apple/fdb-storage-reviewers
+/fdbserver/include/fdbserver/BulkLoadUtil*           @spraza @apple/fdb-storage-reviewers
+/fdbserver/BulkDumpUtil*                             @spraza @apple/fdb-storage-reviewers
+/fdbserver/include/fdbserver/BulkDumpUtil*           @spraza @apple/fdb-storage-reviewers
+/fdbserver/AccumulativeChecksumUtil*                 @spraza @apple/fdb-storage-reviewers
+/fdbserver/include/fdbserver/AccumulativeChecksumUtil* @spraza @apple/fdb-storage-reviewers
+/fdbbackup/                                          @spraza @apple/fdb-storage-reviewers
+/fdbclient/azure_backup/                             @spraza @apple/fdb-storage-reviewers
+/fdbclient/**/*Backup*                               @spraza @apple/fdb-storage-reviewers
+/fdbclient/**/*Restore*                              @spraza @apple/fdb-storage-reviewers
+/fdbclient/**/*BulkLoad*                             @spraza @apple/fdb-storage-reviewers
+/fdbclient/**/*BulkDump*                             @spraza @apple/fdb-storage-reviewers
+/fdbclient/**/*BlobStore*                            @spraza @apple/fdb-storage-reviewers
+/fdbclient/**/S3*                                    @spraza @apple/fdb-storage-reviewers
+/fdbclient/**/*Audit*                                @spraza @apple/fdb-storage-reviewers
+/fdbclient/**/AccumulativeChecksum*                  @spraza @apple/fdb-storage-reviewers
