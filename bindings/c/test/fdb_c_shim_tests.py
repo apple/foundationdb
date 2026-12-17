@@ -308,7 +308,8 @@ class FdbCShimTests:
             )
 
             if self.test_prev_versions:
-                for version in LEGACY_PRIMARY_VERSIONS:
+                # Previous release clients also load this build as an external client
+                for version in LEGACY_PRIMARY_VERSIONS + (PREV_RELEASE_VERSION,):
                     self.run_c_shim_lib_tester(
                         version,
                         test_env,
