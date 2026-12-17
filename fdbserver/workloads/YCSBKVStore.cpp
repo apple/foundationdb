@@ -228,11 +228,11 @@ struct YCSBKVStoreWorkload : YCSBBase {
 		    "%s loadRandomOrder=%d vacuum=%d", storeLayout().c_str(), loadRandomOrder ? 1 : 0, vacuum ? 1 : 0);
 	}
 
-	void writeStoreMeta() const {
+	void writeStoreMeta(std::string const& contents) const {
 		if (storeIsDirectory()) {
 			platform::createDirectory(fn);
 		}
-		writeFile(storeMetaPath(), storeMetaContents());
+		writeFile(storeMetaPath(), contents);
 	}
 
 	void verifyStoreMeta() const {
@@ -313,7 +313,8 @@ struct YCSBKVStoreWorkload : YCSBBase {
 			// each load starts from a fresh store, even if an earlier run left one behind
 			deleteStoreFiles();
 			if (!filename.empty()) {
-				writeStoreMeta();
+				// Claims the directory before the load, but only a completed load records the layout a reuse checks
+				writeStoreMeta("loading");
 			}
 		}
 		co_await openStore();
@@ -328,6 +329,9 @@ struct YCSBKVStoreWorkload : YCSBBase {
 		co_await load();
 		if (vacuum) {
 			co_await vacuumStore();
+		}
+		if (!filename.empty()) {
+			writeStoreMeta(storeMetaContents());
 		}
 
 		StorageBytes const sb = kvs->getStorageBytes();
