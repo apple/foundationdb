@@ -11004,8 +11004,14 @@ Future<Void> update(StorageServer* data, bool* pReceivedUpdate) {
 				for (int i = 0; i < data->recoveryVersionSkips.size(); i++) {
 					maxVersionsInMemory += data->recoveryVersionSkips[i].second;
 				}
+				// The oldest version is proposed from the newest version this SS knows of, which can be past its
+				// own, so a rollback is only cleared once that is
+				Version latestVersion = std::max(data->version.get(), cursor->getMinKnownCommittedVersion());
+				if (data->primaryLocality == tagLocalitySpecial || data->tag.locality == data->primaryLocality) {
+					latestVersion = std::max(latestVersion, data->lastTLogVersion);
+				}
 				while (!data->recoveryVersionSkips.empty() &&
-				       data->version.get() - maxVersionsInMemory > data->recoveryVersionSkips.front().first) {
+				       latestVersion - maxVersionsInMemory > data->recoveryVersionSkips.front().first) {
 					auto const& [rollbackVersion, rollbackWindow] = data->recoveryVersionSkips.front();
 					maxVersionsInMemory -= rollbackWindow;
 					debug_processRollbackInDurableVersionUpdate(
