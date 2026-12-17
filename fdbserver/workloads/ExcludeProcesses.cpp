@@ -59,6 +59,11 @@ struct ExcludeProcessesWorkload : TestWorkload {
 		// Choosing after the delay lets processes restarted by an earlier test re-register first
 		co_await delay(excludeDelay);
 		std::vector<AddressExclusion> exclusions = co_await chooseExclusions(cx);
+		// Inclusion later only undoes this workload's exclusions, so an operator's existing exclusion is left alone
+		std::vector<AddressExclusion> const alreadyExcluded = co_await getAllExcludedServers(cx);
+		std::erase_if(exclusions, [&](AddressExclusion const& e) {
+			return std::find(alreadyExcluded.begin(), alreadyExcluded.end(), e) != alreadyExcluded.end();
+		});
 
 		if (g_network->isSimulated() && !canExcludeSafely(exclusions)) {
 			CODE_PROBE(true, "ExcludeProcesses skipped an unsafe exclusion");
