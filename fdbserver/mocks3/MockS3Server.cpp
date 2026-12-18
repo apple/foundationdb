@@ -107,8 +107,7 @@ struct MockS3GlobalStorage {
 		return objectIter != bucketIter->second.end() && objectIter->second.content != content;
 	}
 
-	// S3 conditional writes: "If-None-Match: *" fails with 412 if the object exists, and "If-Match: <etag>" fails with
-	// 412 if the ETag differs or with 404 if the object does not exist. Returns 0 when the write may proceed.
+	// Returns the HTTP status S3 gives a failed If-None-Match or If-Match condition, or 0 when the write may proceed.
 	int checkWritePreconditions(const std::string& bucket,
 	                            const std::string& object,
 	                            const HTTP::Headers& headers) const {
@@ -964,7 +963,20 @@ public:
 		            !combinedContent.empty() ? combinedContent.substr(0, std::min((size_t)20, combinedContent.size()))
 		                                     : "EMPTY");
 
-		// Create final object. A rejected completion leaves the upload in place.
+		// Create final object. A rejected completion leaves the upload in place. No co_await between the
+		// preconditions check and the store, so the compare-and-swap is atomic.
+		int precondition = getGlobalStorage().checkWritePreconditions(bucket, object, req->data.headers);
+		if (precondition == HTTP::HTTP_STATUS_CODE_NOT_FOUND) {
+			self->sendError(response, HTTP::HTTP_STATUS_CODE_NOT_FOUND, "NoSuchKey", "Object not found");
+			co_return;
+		}
+		if (precondition != 0) {
+			self->sendError(response,
+			                HTTP::HTTP_STATUS_CODE_PRECONDITION_FAILED,
+			                "PreconditionFailed",
+			                "At least one of the pre-conditions you specified did not hold");
+			co_return;
+		}
 		if (getGlobalStorage().wouldRejectOverwrite(bucket, object, combinedContent)) {
 			self->sendError(response,
 			                HTTP::HTTP_STATUS_CODE_PRECONDITION_FAILED,
@@ -1807,8 +1819,12 @@ static Future<int> deleteObjectForTest(MockS3ServerImpl* server, std::string obj
 	co_return response->code;
 }
 
-static Future<int> completeMultipartForTest(MockS3ServerImpl* server, std::string object, std::string uploadId) {
+static Future<int> completeMultipartForTest(MockS3ServerImpl* server,
+                                            std::string object,
+                                            std::string uploadId,
+                                            HTTP::Headers headers = HTTP::Headers()) {
 	auto request = makeReference<HTTP::IncomingRequest>();
+	request->data.headers = headers;
 	UnsentPacketQueue body;
 	auto response = makeReference<HTTP::OutgoingResponse>();
 	response->data.content = &body;
@@ -1853,15 +1869,25 @@ TEST_CASE("/MockS3Server/conditionalPut") {
 	ASSERT_EQ(code, 404);
 	ASSERT(!storage.buckets.at("bucket").contains("missing"));
 
-	// Two writers holding the same ETag: the first wins, and the second then holds a stale one.
+	// CompleteMultipartUpload honors the same preconditions, and a rejected completion leaves the upload in place.
 	std::string etagC = storage.buckets.at("bucket").at("object").etag;
-	Future<int> first = putObjectForTest(&server, "object", "first", HTTP::Headers{ { "If-Match", etagC } });
-	Future<int> second = putObjectForTest(&server, "object", "second", HTTP::Headers{ { "If-Match", etagC } });
-	int firstCode = co_await first;
-	int secondCode = co_await second;
-	ASSERT_EQ(firstCode, 200);
-	ASSERT_EQ(secondCode, 412);
-	ASSERT_EQ(storage.buckets.at("bucket").at("object").content, "first");
+	storage.multipartUploads["upload1"].parts[1] = { "etag", "multipart" };
+	code = co_await completeMultipartForTest(&server, "object", "upload1", ifNoneMatch);
+	ASSERT_EQ(code, 412);
+	code = co_await completeMultipartForTest(&server, "object", "upload1", HTTP::Headers{ { "If-Match", etagA } });
+	ASSERT_EQ(code, 412);
+	code = co_await completeMultipartForTest(&server, "missing", "upload1", HTTP::Headers{ { "If-Match", etagC } });
+	ASSERT_EQ(code, 404);
+	ASSERT_EQ(storage.buckets.at("bucket").at("object").content, "c");
+	ASSERT(storage.multipartUploads.contains("upload1"));
+	code = co_await completeMultipartForTest(&server, "object", "upload1", HTTP::Headers{ { "If-Match", etagC } });
+	ASSERT_EQ(code, 200);
+	ASSERT_EQ(storage.buckets.at("bucket").at("object").content, "multipart");
+	ASSERT(!storage.multipartUploads.contains("upload1"));
+	storage.multipartUploads["upload2"].parts[1] = { "etag", "created" };
+	code = co_await completeMultipartForTest(&server, "fresh", "upload2", ifNoneMatch);
+	ASSERT_EQ(code, 200);
+	ASSERT_EQ(storage.buckets.at("bucket").at("fresh").content, "created");
 
 	// Unconditional writes are unaffected.
 	code = co_await putObjectForTest(&server, "object", "d");
