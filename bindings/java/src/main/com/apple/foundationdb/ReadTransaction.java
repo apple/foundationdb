@@ -425,9 +425,10 @@ public interface ReadTransaction extends ReadTransactionContext {
 			int limit, boolean reverse, StreamingMode mode);
 
 	/**
-	 * Scans a range and performs a mapped read for each key-value pair. This feature is experimental.
+	 * WARNING: This feature is experimental.
 	 *
 	 * <p>
+	 * Scans a range and performs a mapped read for each key-value pair.
 	 * Mapped reads require serializable isolation with read-your-writes enabled. If the initial scan or
 	 * a mapped read overlaps an earlier write in this transaction, the operation fails with error 2039
 	 * ({@code get_mapped_range_reads_your_writes}). Use ordinary reads to see pending writes.
@@ -438,10 +439,13 @@ public interface ReadTransaction extends ReadTransactionContext {
 	 *
 	 * @param begin the beginning of the range (inclusive)
 	 * @param end the end of the range (exclusive)
-	 * @param mapper a packed tuple ending in {@code "{...}"} that maps each key-value pair to a
-	 *  secondary prefix range. See <a href="https://github.com/apple/foundationdb/wiki/Everything-about-GetMappedRange">GetMappedRange</a>.
-	 * @param limit the maximum number of entries to return from the initial scan. This limit does
-	 *  not apply to individual secondary ranges. Pass {@link #ROW_LIMIT_UNLIMITED} for no row limit.
+	 * @param mapper a packed tuple that maps each key-value pair to a secondary lookup. A trailing
+	 *  {@code "{...}"} requests a prefix range. Without it, the server performs a point lookup.
+	 *  The Java binding only supports range results. See
+	 *  <a href="https://github.com/apple/foundationdb/wiki/Everything-about-GetMappedRange">GetMappedRange</a>.
+	 * @param limit the maximum number of entries to return from the initial scan, or
+	 *  {@link #ROW_LIMIT_UNLIMITED} for no row limit on that scan. The server can apply separate
+	 *  row and byte limits to each secondary range.
 	 * @param reverse return results starting at the end of the range in reverse order.
 	 *  Reading ranges in reverse is supported natively by the database and should
 	 *  have minimal extra cost.
