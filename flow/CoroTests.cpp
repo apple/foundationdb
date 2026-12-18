@@ -2289,6 +2289,31 @@ Future<Void> noThrowOnCancelDropSelfWhileRunningTest(Future<Void>* self,
 	co_await Future<Void>(Never());
 }
 
+// Holds the only reference to its stream, so resuming it with an error releases the stream's queue.
+Future<Void> noThrowOnCancelStreamErrorTest(FutureStream<int> stream,
+                                            bool* frameDestroyed,
+                                            bool* ranAfterFrameDestroyed,
+                                            NoThrowOnCancel = {}) {
+	ScopeExit onDestroy([frameDestroyed]() { *frameDestroyed = true; });
+	try {
+		co_await std::move(stream);
+	} catch (Error& e) {
+		ASSERT(e.code() == error_code_broken_promise);
+	}
+	if (*frameDestroyed) {
+		*ranAfterFrameDestroyed = true;
+	}
+	co_await Future<Void>(Never());
+}
+
+Future<Void> dropFutureOnError(Future<Void> signal, Future<Void>* target) {
+	try {
+		co_await signal;
+	} catch (Error&) {
+	}
+	*target = Future<Void>();
+}
+
 Future<int> noThrowOnCancelValueTest(NoThrowOnCancelRecorder& recorder, Future<Void> signal, NoThrowOnCancel = {}) {
 	recorder.record(NoThrowOnCancelEvent::Start);
 
@@ -3006,6 +3031,26 @@ TEST_CASE("/flow/coro/noThrowOnCancel/dropLastFutureWhileRunning") {
 
 	signal.send(Void());
 	// The frame may only go away once the coroutine is suspended again, never under the code that dropped it.
+	ASSERT(!ranAfterFrameDestroyed);
+	ASSERT(frameDestroyed);
+	return Void();
+}
+
+// Same as above, but the Future is dropped while the coroutine's stream callback is being removed: removing it
+// destroys the stream's queue, and the queue's onError promise wakes a waiter that drops the coroutine's Future.
+TEST_CASE("/flow/coro/noThrowOnCancel/dropLastFutureDuringCallbackRemoval") {
+	// One promise and one future reference, as a ReplyPromiseStream that a caller is waiting on onError() for.
+	auto* queue = new NotifiedQueue<int>(1, 1);
+	queue->onError = Promise<Void>();
+	Future<Void> result;
+	Future<Void> dropper = dropFutureOnError(queue->onError.getFuture(), &result);
+	bool frameDestroyed = false;
+	bool ranAfterFrameDestroyed = false;
+	result = noThrowOnCancelStreamErrorTest(FutureStream<int>(queue), &frameDestroyed, &ranAfterFrameDestroyed);
+
+	// Sends broken_promise to the coroutine but not to onError.
+	queue->delPromiseRef();
+	ASSERT(dropper.isReady());
 	ASSERT(!ranAfterFrameDestroyed);
 	ASSERT(frameDestroyed);
 	return Void();
