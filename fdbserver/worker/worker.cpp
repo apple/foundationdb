@@ -1703,9 +1703,10 @@ Future<Void> storageServerRollbackRebooter(std::set<std::pair<UID, KeyValueStore
 		DUMPTOKEN(recruited.changeFeedVersionUpdate);
 
 		Future<ErrorOr<Void>> storeError = errorOr(store->getError());
+		Future<Void> storeClosed = store->onClosed();
 		prevStorageServer =
 		    storageServer(store, recruited, db, folder, Promise<Void>(), Reference<IClusterConnectionRecord>(nullptr));
-		prevStorageServer = handleIOErrors(prevStorageServer, storeError, id, store->onClosed());
+		prevStorageServer = handleIOErrors(prevStorageServer, storeError, id, storeClosed);
 	}
 }
 
@@ -3116,6 +3117,7 @@ Future<Void> workerServer(Reference<IClusterConnectionRecord> connRecord,
 
 	Error e;
 	try {
+		clearWorkerBulkLoadFolder(folder, interf.id());
 		std::vector<DiskStore> stores = getDiskStores(folder, tLogSpillFolder);
 		// Recovery validation remains process-wide: the datadir sentinel covers both disk queues
 		// and tlog spill KV stores, even when the spill files live on a separate volume.
