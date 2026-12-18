@@ -190,6 +190,40 @@ ACTOR Future<bool> anyPartitionedBackupRunning(Reference<ReadYourWritesTransacti
 	return false;
 }
 
+ACTOR Future<Optional<std::string>> FileBackupAgent::findRunningBackupAtLocation(
+    Reference<ReadYourWritesTransaction> tr,
+    Reference<IBackupContainer> bc,
+    std::string excludeTag) {
+	tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+	tr->setOption(FDBTransactionOptions::LOCK_AWARE);
+	state std::vector<KeyBackedTag> tags = wait(getAllBackupTags(tr));
+
+	state std::vector<Future<Optional<UidAndAbortedFlagT>>> futures;
+	futures.reserve(tags.size());
+	for (const auto& tag : tags) {
+		futures.push_back(tag.get(tr));
+	}
+
+	wait(waitForAll(futures));
+	state std::string location = bc->getLocation();
+	state int i = 0;
+	for (i = 0; i < futures.size(); i++) {
+		if (!futures[i].get().present() || tags[i].tagName == excludeTag) {
+			continue;
+		}
+		state BackupConfig config(futures[i].get().get().first);
+		EBackupState eState = wait(config.stateEnum().getD(tr, Snapshot::False, EBackupState::STATE_NEVERRAN));
+		if (!FileBackupAgent::isRunnable(eState)) {
+			continue;
+		}
+		Optional<Reference<IBackupContainer>> other = wait(config.backupContainer().get(tr));
+		if (other.present() && other.get() && other.get()->getLocation() == location) {
+			return tags[i].tagName;
+		}
+	}
+	return Optional<std::string>();
+}
+
 class RestoreConfig : public KeyBackedTaskConfig {
 public:
 	RestoreConfig(UID uid = UID()) : KeyBackedTaskConfig(fileRestorePrefixRange.begin, uid) {}
@@ -6925,6 +6959,22 @@ public:
 
 		state Reference<IBackupContainer> bc =
 		    IBackupContainer::openContainer(backupContainer, proxy, encryptionKeyFileName, encryptionBlockSize);
+
+		// Two backups writing the same files would corrupt each other. The tagName of the backup we are
+		// starting is skipped. It's okay to skip because if it were already running, backup_duplicate
+		// would have been thrown above.
+		Optional<std::string> conflictingTag = wait(FileBackupAgent::findRunningBackupAtLocation(tr, bc, tagName));
+		if (conflictingTag.present()) {
+			TraceEvent(SevWarnAlways, "FBA_SubmitBackupLocationInUse")
+			    .detail("TagName", tagName)
+			    .detail("ConflictingTag", conflictingTag.get())
+			    .detail("Location", bc->getLocation());
+			fprintf(stderr,
+			        "ERROR: The backup location is already in use by the running backup on tag `%s'.\n",
+			        printable(StringRef(conflictingTag.get())).c_str());
+			throw backup_error();
+		}
+
 		try {
 			wait(timeoutError(bc->create(), 30));
 		} catch (Error& e) {

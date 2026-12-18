@@ -22,6 +22,10 @@
 #include "fdbclient/BackupContainerS3BlobStore.h"
 #include "fdbrpc/AsyncFileEncrypted.h"
 #include "fdbrpc/AsyncFileReadAhead.actor.h"
+#include "flow/UnitTest.h"
+
+#include <boost/algorithm/string/case_conv.hpp>
+
 #include "flow/actorcompiler.h" // This must be the last #include.
 
 class BackupContainerS3BlobStoreImpl {
@@ -131,7 +135,7 @@ public:
 const std::string BackupContainerS3BlobStoreImpl::DATAFOLDER = "data";
 const std::string BackupContainerS3BlobStoreImpl::INDEXFOLDER = "backups";
 
-std::string BackupContainerS3BlobStore::dataPath(const std::string& path) {
+std::string BackupContainerS3BlobStore::dataPath(const std::string& path) const {
 	// if backup, include the backup data prefix.
 	// if m_name ends in a trailing slash, don't add another
 	std::string dataPath = "";
@@ -245,4 +249,59 @@ Future<Void> BackupContainerS3BlobStore::deleteContainer(int* pNumDeleted) {
 
 std::string BackupContainerS3BlobStore::getBucket() const {
 	return m_bucket;
+}
+
+std::string BackupContainerS3BlobStore::getLocation() const {
+	// Spell the service as a port, so a URL without one matches the same URL with the default port.
+	std::string service = m_bstore->service.empty() ? m_bstore->defaultService() : m_bstore->service;
+	if (service == "https") {
+		service = "443";
+	} else if (service == "http") {
+		service = "80";
+	}
+	// Bucket names cannot contain '/', so the data path that follows keeps the location unambiguous.
+	return format("blobstore://%s:%s/%s/%s",
+	              boost::algorithm::to_lower_copy(m_bstore->host).c_str(),
+	              service.c_str(),
+	              m_bucket.c_str(),
+	              dataPath("").c_str());
+}
+
+TEST_CASE("/backup/containers/location") {
+	// Non-AWS hosts need an explicit region to parse.
+	auto location = [](const std::string& url) {
+		return IBackupContainer::openContainer(url, {}, {}, 0)->getLocation();
+	};
+	const std::string base = location("blobstore://ak:sk@host.example.com:8080/name?bucket=bkt&region=r1");
+
+	// Credentials, parameter order, other parameters and host case are ignored.
+	for (auto same : { "blobstore://other:creds@host.example.com:8080/name?bucket=bkt&region=r1",
+	                   "blobstore://host.example.com:8080/name?region=r1&bucket=bkt",
+	                   "blobstore://ak:sk@HOST.example.com:8080/name?bucket=bkt&sc=0&region=r2",
+	                   "blobstore://ak:sk@host.example.com:8080/name?bucket=bkt&region=r1&header=x-a:b&cu=1",
+	                   // A trailing slash on the name does not change the data path.
+	                   "blobstore://ak:sk@host.example.com:8080/name/?bucket=bkt&region=r1" }) {
+		ASSERT_EQ(location(same), base);
+	}
+	ASSERT_EQ(location("blobstore://h:80/n?region=r1"), location("blobstore://h:80/n?bucket=FDB_BACKUPS_V2&region=r1"));
+	// A missing port is the default port for the connection type.
+	ASSERT_EQ(location("blobstore://h/n?region=r1"), location("blobstore://h:443/n?region=r1"));
+	ASSERT_EQ(location("blobstore://h/n?region=r1"), location("blobstore://h:https/n?region=r1"));
+	ASSERT_EQ(location("blobstore://h/n?region=r1&sc=0"), location("blobstore://h:80/n?region=r1&sc=0"));
+	ASSERT_NE(location("blobstore://h/n?region=r1"), location("blobstore://h:80/n?region=r1"));
+	ASSERT_NE(location("blobstore://h/n?region=r1&sc=0"), location("blobstore://h:443/n?region=r1&sc=0"));
+
+	for (auto different : { "blobstore://ak:sk@other.example.com:8080/name?bucket=bkt&region=r1",
+	                        "blobstore://ak:sk@host.example.com:8081/name?bucket=bkt&region=r1",
+	                        "blobstore://ak:sk@host.example.com:8080/name?bucket=bkt2&region=r1",
+	                        "blobstore://ak:sk@host.example.com:8080/name2?bucket=bkt&region=r1",
+	                        "blobstore://ak:sk@host.example.com:8080/name/sub?bucket=bkt&region=r1",
+	                        "blobstore://ak:sk@host.example.com:8080//name?bucket=bkt&region=r1",
+	                        "file:///data/name" }) {
+		ASSERT_NE(location(different), base);
+	}
+
+	ASSERT_EQ(location("file:///backups/a"), location("file:///backups/a/"));
+	ASSERT_NE(location("file:///backups/a"), location("file:///backups/b"));
+	return Void();
 }
