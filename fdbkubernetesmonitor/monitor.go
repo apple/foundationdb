@@ -840,26 +840,30 @@ func (monitor *monitor) run(ctx context.Context) {
 	}(watcher)
 	go func() { monitor.watchConfiguration(ctx, watcher) }()
 
-	// The cluster file will be created and managed by the fdbserver processes, so we have to wait until the fdbserver
-	// processes have been started. Except for the initial cluster creation this file should be present as soon as the
-	// monitor starts the processes.
-	for {
-		_, err = os.Stat(fdbClusterFilePath)
-		if errors.Is(err, os.ErrNotExist) {
-			monitor.logger.Info("waiting for file to be created", "path", fdbClusterFilePath)
-			time.Sleep(5 * time.Second)
-			continue
-		}
-
-		monitor.logger.Info("adding watch for file", "path", fdbClusterFilePath)
-		err = watcher.Add(fdbClusterFilePath)
-		if err != nil {
-			panic(err)
-		}
-		break
+	if !monitor.waitForClusterFile(fdbClusterFilePath, done) {
+		return
 	}
-
+	monitor.logger.Info("adding watch for file", "path", fdbClusterFilePath)
+	if err := watcher.Add(fdbClusterFilePath); err != nil {
+		panic(err)
+	}
 	<-done
+}
+
+// During initial cluster creation, fdbserver may shut down before it writes the cluster file.
+// Wait for shutdown completion rather than context cancellation to honor the Pod's shutdown delay.
+func (monitor *monitor) waitForClusterFile(clusterFile string, done <-chan bool) bool {
+	for {
+		if _, err := os.Stat(clusterFile); !errors.Is(err, os.ErrNotExist) {
+			return true
+		}
+		monitor.logger.Info("waiting for file to be created", "path", clusterFile)
+		select {
+		case <-done:
+			return false
+		case <-time.After(5 * time.Second):
+		}
+	}
 }
 
 // watchPodTimestamps watches the timestamp feed to reload the configuration.
