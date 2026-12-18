@@ -94,7 +94,8 @@ func setupCacheWithConfig(config *rest.Config, namespace string, podName string,
 		return nil, nil, err
 	}
 
-	// These core resources have fixed scopes; discovery would bypass informer retries during startup
+	// Discovery can fail before the informers start retrying. Register each new resource
+	// used by the cache or write client here with its Kubernetes scope.
 	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{corev1.SchemeGroupVersion})
 	mapper.Add(corev1.SchemeGroupVersion.WithKind("Pod"), meta.RESTScopeNamespace)
 	mapper.Add(corev1.SchemeGroupVersion.WithKind("Node"), meta.RESTScopeRoot)
@@ -312,16 +313,16 @@ func (podClient *kubernetesClient) updateAnnotationsOnPod(ctx context.Context, a
 	podClient.annotationMutex.Lock()
 	defer podClient.annotationMutex.Unlock()
 
-	meta, err := podClient.getPodMetadata(ctx)
+	podMetadata, err := podClient.getPodMetadata(ctx)
 	if err != nil {
 		return err
 	}
 
-	if meta == nil {
+	if podMetadata == nil {
 		return fmt.Errorf("pod client has no metadata present")
 	}
 
-	if !meta.DeletionTimestamp.IsZero() {
+	if !podMetadata.DeletionTimestamp.IsZero() {
 		return fmt.Errorf("pod is marked for deletion, cannot update annotations")
 	}
 
@@ -329,7 +330,7 @@ func (podClient *kubernetesClient) updateAnnotationsOnPod(ctx context.Context, a
 	return retry.OnError(retry.DefaultRetry, func(err error) bool {
 		podClient.Logger.Error(err, "could not update annotations of pod")
 		// If the pod is marked for deletion, we don't have to retry the patch.
-		if !meta.DeletionTimestamp.IsZero() {
+		if !podMetadata.DeletionTimestamp.IsZero() {
 			return false
 		}
 
@@ -340,7 +341,7 @@ func (podClient *kubernetesClient) updateAnnotationsOnPod(ctx context.Context, a
 
 		return true
 	}, func() error {
-		currentAnnotations := meta.Annotations
+		currentAnnotations := podMetadata.Annotations
 		if len(currentAnnotations) == 0 {
 			currentAnnotations = map[string]string{}
 		}
@@ -366,8 +367,8 @@ func (podClient *kubernetesClient) updateAnnotationsOnPod(ctx context.Context, a
 				APIVersion: "v1",
 			},
 			ObjectMeta: metav1.ObjectMeta{
-				Namespace:   meta.Namespace,
-				Name:        meta.Name,
+				Namespace:   podMetadata.Namespace,
+				Name:        podMetadata.Name,
 				Annotations: currentAnnotations,
 			},
 		})
