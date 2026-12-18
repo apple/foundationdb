@@ -18,6 +18,8 @@
  * limitations under the License.
  */
 
+#include <charconv>
+
 #include "fdbcli/fdbcli.h"
 
 #include "fdbclient/IClientApi.h"
@@ -66,9 +68,10 @@ Future<bool> throttleCommandActor(Reference<IDatabase> db, std::vector<StringRef
 
 		int throttleListLimit = defaultThrottleListLimit;
 		if (tokens.size() >= 4) {
-			char* end;
-			throttleListLimit = std::strtol((const char*)tokens[3].begin(), &end, 10);
-			if ((tokens.size() > 4 && !std::isspace(*end)) || (tokens.size() == 4 && *end != '\0')) {
+			const char* first = reinterpret_cast<const char*>(tokens[3].begin());
+			const char* last = first + tokens[3].size();
+			const auto result = std::from_chars(first, last, throttleListLimit);
+			if (result.ec != std::errc() || result.ptr != last) {
 				fprintf(stderr, "ERROR: failed to parse limit `%s'.\n", printable(tokens[3]).c_str());
 				co_return false;
 			}
