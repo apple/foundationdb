@@ -369,6 +369,7 @@ if(WITH_PYTHON)
 
   add_fdb_test(TEST_FILES rare/CheckRelocation.toml)
   add_fdb_test(TEST_FILES rare/ClogTlog.toml)
+  add_fdb_test(TEST_FILES rare/ClogTlogAutomatic.toml)
   add_fdb_test(TEST_FILES rare/ClogUnclog.toml)
   add_fdb_test(TEST_FILES rare/CloggedCycleWithKills.toml)
   add_fdb_test(TEST_FILES rare/ConflictRangeCheck.toml)
