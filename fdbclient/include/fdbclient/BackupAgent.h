@@ -375,6 +375,7 @@ public:
 	                                            Key tagName,
 	                                            Snapshot = Snapshot::False);
 	void setLastRestorable(Reference<ReadYourWritesTransaction> tr, Key tagName, Version version);
+	void clearLastRestorable(Reference<ReadYourWritesTransaction> tr, Key tagName);
 
 	// stopWhenDone will return when the backup is stopped, if enabled. Otherwise, it
 	// will return when the backup directory is restorable.

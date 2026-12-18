@@ -136,6 +136,7 @@ enum {
 	OPT_MIN_CLEANUP_SECONDS,
 	OPT_MUTATION_LOG_TYPE,
 	OPT_MODE,
+	OPT_REMOVE,
 
 	// Backup and Restore constants
 	OPT_PROXY,
@@ -519,8 +520,15 @@ CSimpleOpt::SOption g_rgBackupTagsOptions[] = {
 	{ OPT_PARENTPID, "--parentpid", SO_REQ_SEP },
 #endif
 	BACKUP_CLUSTER_FILE_OPTIONS,
+	BACKUP_TAG_OPTIONS,
+	{ OPT_REMOVE, "--remove", SO_NONE },
+	{ OPT_FORCE, "-f", SO_NONE },
+	{ OPT_FORCE, "--force", SO_NONE },
+	{ OPT_BLOB_CREDENTIALS, "--blob-credentials", SO_REQ_SEP },
+	{ OPT_KNOB, "--knob-", SO_REQ_SEP },
 	BACKUP_LOG_OPTIONS,
 	BACKUP_QUIET_OPTIONS,
+	BACKUP_HELP_OPTIONS,
 	TLS_OPTION_FLAGS,
 	SO_END_OF_OPTIONS
 };
@@ -865,7 +873,7 @@ static void printBackupUsage(bool devhelp) {
 	    "                 For start, modify, status, abort, wait, and discontinue operations, the tag of the backup to "
 	    "act on.\n"
 	    "                 Backups on different tags run independently.  Defaults to `default'.  Use `tags' to list all "
-	    "tags.\n");
+	    "tags, or `tags --remove -t TAGNAME' to remove one.\n");
 	printf("  -d, --destcontainer URL\n"
 	       "                 The Backup container URL for start, modify, describe, query, expire, and delete "
 	       "operations.\n");
@@ -916,8 +924,16 @@ static void printBackupUsage(bool devhelp) {
 	printf("  --version-timestamps\n");
 	printf("                 For describe operations, lookup versions in the database to obtain timestamps.  A cluster "
 	       "file is required.\n");
-	printf(
-	    "  -f, --force    For expire operations, force expiration even if minimum restorability would be violated.\n");
+	printf("  -f, --force    For expire operations, force expiration even if minimum restorability would be violated.\n"
+	       "                 For `tags --remove', remove the tag even if the checks refuse it; they are still "
+	       "reported.\n");
+	printf("  --remove       For tags operations, remove the backup tag given with -t (required; this does not apply "
+	       "to all tags),\n"
+	       "                 along with its backup configuration and last restorable version.  Refuses unless the "
+	       "backup is not runnable,\n"
+	       "                 no mutation log data remains in the cluster, and its container holds no backup data.  "
+	       "Use --force to skip\n"
+	       "                 these checks.  Never deletes mutation logs or container files.\n");
 	printf("  -s, --snapshot-interval DURATION\n"
 	       "                 For start or modify operations, specifies the backup's default target snapshot interval "
 	       "as DURATION seconds.  Defaults to %d for start operations.\n",
@@ -2892,6 +2908,167 @@ Future<Void> listBackupTags(Database cx) {
 	}
 }
 
+// Removes the backup tag `tagName` and its backup configuration, unless a check finds it still in use. With
+// `forceAction` the checks are evaluated and reported, but do not stop the removal.
+Future<Void> removeBackupTag(Database db, std::string tagName, ForceAction forceAction) {
+	try {
+		KeyBackedTag tag = makeBackupTag(tagName);
+		FileBackupAgent backupAgent;
+		auto tr = makeReference<ReadYourWritesTransaction>(db);
+
+		// The container check can take longer than a transaction may live, so a retried attempt must not repeat it.
+		// This remembers the backup it was done for.
+		Optional<UID> checkedUid;
+		while (true) {
+			Error err;
+			try {
+				tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+				tr->setOption(FDBTransactionOptions::LOCK_AWARE);
+
+				Optional<UidAndAbortedFlagT> uidAndAborted = co_await tag.get(tr);
+				if (!uidAndAborted.present()) {
+					if (checkedUid.present()) {
+						// The tag existed when it was checked, so it has been removed since, possibly by a commit of
+						// ours whose outcome was not reported.
+						printf("Tag `%s' has been removed.\n", tagName.c_str());
+					} else {
+						printf("No backup tag `%s' was found.\n", tagName.c_str());
+					}
+					// Its last restorable version may have been left behind.
+					backupAgent.clearLastRestorable(tr, StringRef(tagName));
+					co_await tr->commit();
+					printf("Cleared the last restorable version of `%s', if there was one.\n", tagName.c_str());
+					co_return;
+				}
+
+				UID uid = uidAndAborted.get().first;
+				if (checkedUid.present() && checkedUid.get() != uid) {
+					// With --force, double check with the operator in case they wanted to
+					// forcefully remove the tag for a backup that may not exist now.
+					if (forceAction) {
+						fprintf(stderr,
+						        "ERROR: The tag `%s' changed while it was being checked; nothing was removed.\n",
+						        tagName.c_str());
+						throw backup_error();
+					}
+					// A different backup has the tag now, so check it from the start.
+					checkedUid = Optional<UID>();
+				}
+				bool firstLook = !checkedUid.present();
+
+				// Reasons the tag must not be removed. The cluster checks are repeated in every attempt, so they are
+				// evaluated in the transaction that clears the keys.
+				std::vector<std::string> refusals;
+				BackupConfig config(uid);
+				EBackupState state =
+				    co_await config.stateEnum().getD(tr, Snapshot::False, EBackupState::STATE_NEVERRAN);
+				if (FileBackupAgent::isRunnable(state)) {
+					refusals.push_back(format("the backup is runnable (state: %s); abort or discontinue it first",
+					                          BackupAgentBase::getStateText(state)));
+				}
+
+				// eraseLogData removes a backup's registration when it stops, so a registration that is still there
+				// means the cleanup of its mutation log never finished.
+				Optional<Key> destUid = co_await config.destUidValue().get(tr);
+				if (destUid.present() && !destUid.get().empty()) {
+					Key registrationKey =
+					    config.getUidAsKey().withPrefix(destUid.get()).withPrefix(backupLatestVersionsPrefix);
+					Optional<Value> registration = co_await tr->get(registrationKey);
+					if (registration.present()) {
+						refusals.push_back("the backup is still registered as a consumer of its mutation log");
+					}
+				}
+
+				if (firstLook && (refusals.empty() || forceAction)) {
+					// The container check is the slowest and needs network access, so skip it when the cluster state
+					// already says the tag must stay, unless the checks are only being reported.
+					Optional<Value> encodedContainer = co_await tr->get(config.backupContainer().key);
+					Reference<IBackupContainer> container;
+					if (encodedContainer.present()) {
+						try {
+							container = TupleCodec<Reference<IBackupContainer>>::unpack(encodedContainer.get());
+						} catch (Error& e) {
+							if (e.code() == error_code_actor_cancelled)
+								throw;
+							refusals.push_back(format("the container could not be opened: %s", e.what()));
+						}
+					}
+
+					if (container.isValid() && container->getURL().rfind("file://", 0) == 0) {
+						// A local directory may exist on another host, so an empty answer here proves nothing.
+						refusals.push_back(
+						    "the container is a local directory (file://), which cannot be checked from this host");
+					} else if (container.isValid()) {
+						try {
+							// A deep scan derives the log bounds from the log files and ignores the cached ones in
+							// properties/. A container that does not answer in time is a reason to refuse.
+							constexpr double CONTAINER_CHECK_TIMEOUT_SECONDS = 60;
+							BackupDescription desc =
+							    co_await timeoutError(container->describeBackup(true), CONTAINER_CHECK_TIMEOUT_SECONDS);
+
+							// TODO: describeBackup does not see range-partitioned (v3) logs under rlogs/, so they are
+							// not considered here. Cover them once describeBackup supports them.
+							bool hasRestorableSnapshot = std::any_of(
+							    desc.snapshots.begin(), desc.snapshots.end(), [](const KeyspaceSnapshotFile& s) {
+								    return s.restorable.orDefault(false);
+							    });
+							if (hasRestorableSnapshot) {
+								refusals.push_back("the container still has a restorable snapshot");
+							}
+							if (desc.minLogBegin.present() && desc.maxLogEnd.present() &&
+							    desc.maxLogEnd.get() > desc.minLogBegin.get()) {
+								refusals.push_back("the container still has mutation logs");
+							}
+						} catch (Error& e) {
+							if (e.code() == error_code_actor_cancelled)
+								throw;
+							// The container is gone, as after `fdbbackup delete`, so there is nothing left to keep.
+							if (e.code() != error_code_backup_does_not_exist) {
+								refusals.push_back(format("the container could not be inspected: %s", e.what()));
+							}
+						}
+					}
+					// If this transaction outlives its limit, the commit below fails and the retry skips this check.
+					checkedUid = uid;
+				}
+
+				if (!refusals.empty()) {
+					if (!forceAction) {
+						fprintf(stderr, "Refusing to remove tag `%s':\n", tagName.c_str());
+						for (const auto& reason : refusals) {
+							fprintf(stderr, "  - %s\n", reason.c_str());
+						}
+						throw backup_error();
+					}
+					// A retried attempt has reported them already.
+					if (firstLook) {
+						for (const auto& reason : refusals) {
+							fprintf(stderr, "Skipped (--force): %s\n", reason.c_str());
+						}
+					}
+				}
+
+				config.clear(tr);
+				tag.clear(tr);
+				backupAgent.clearLastRestorable(tr, StringRef(tagName));
+				co_await tr->commit();
+				printf("Removed tag `%s' and its backup configuration.\n", tagName.c_str());
+				co_return;
+			} catch (Error& e) {
+				err = e;
+			}
+			co_await tr->onError(err);
+		}
+	} catch (Error& e) {
+		if (e.code() == error_code_actor_cancelled)
+			throw;
+		// A refusal has already been reported, with its reasons.
+		if (e.code() != error_code_backup_error)
+			fprintf(stderr, "ERROR: %s\n", e.what());
+		throw;
+	}
+}
+
 struct BackupModifyOptions {
 	Optional<std::string> verifyUID;
 	Optional<std::string> destURL;
@@ -3575,6 +3752,7 @@ int main(int argc, char* argv[]) {
 		OnlyApplyMutationLogs onlyApplyMutationLogs{ false };
 		InconsistentSnapshotOnly inconsistentSnapshotOnly{ false };
 		ForceAction forceAction{ false };
+		bool removeAction = false;
 		bool trace = false;
 		bool quietDisplay = false;
 		bool dryRun = false;
@@ -3694,6 +3872,9 @@ int main(int argc, char* argv[]) {
 				break;
 			case OPT_FORCE:
 				forceAction.set(true);
+				break;
+			case OPT_REMOVE:
+				removeAction = true;
 				break;
 			case OPT_TRACE:
 				trace = true;
@@ -4414,6 +4595,25 @@ int main(int argc, char* argv[]) {
 				break;
 
 			case BackupType::TAGS:
+				// tagName defaults to "default", so tagProvided is what distinguishes an explicit -t.
+				if (removeAction) {
+					if (!tagProvided) {
+						fprintf(stderr, "ERROR: --remove requires a tag (-t <tag>); it does not apply to all tags\n");
+						return FDB_EXIT_ERROR;
+					}
+					if (!initCluster())
+						return FDB_EXIT_ERROR;
+					f = stopAfter(removeBackupTag(db, tagName, forceAction));
+					break;
+				}
+				if (tagProvided) {
+					fprintf(stderr, "ERROR: -t is only valid with --remove\n");
+					return FDB_EXIT_ERROR;
+				}
+				if (forceAction) {
+					fprintf(stderr, "ERROR: --force is only valid with --remove\n");
+					return FDB_EXIT_ERROR;
+				}
 				if (!initCluster())
 					return FDB_EXIT_ERROR;
 				f = stopAfter(listBackupTags(db));
