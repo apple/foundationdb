@@ -655,8 +655,10 @@ public:
 
 		bool wasReady = self->pt->waitState() == ACTOR_WAIT_STATE_NOT_WAITING;
 		if (actorWaitStateIsWaiting(self->pt->waitState())) {
-			self->remove();
+			// Mark the coroutine running before remove(): removing the callback can drop the last reference to a
+			// stream queue, and its destruction can synchronously cancel this coroutine.
 			self->pt->waitState() = ACTOR_WAIT_STATE_NOT_WAITING;
+			self->remove();
 		}
 		return wasReady;
 	}
