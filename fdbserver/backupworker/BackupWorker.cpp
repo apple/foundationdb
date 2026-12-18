@@ -254,13 +254,11 @@ struct BackupData {
 	CounterCollection cc;
 	Future<Void> logger;
 
-	explicit BackupData(UID id, Reference<AsyncVar<ServerDBInfo> const> db, const InitializeBackupRequest& req)
+	BackupData(UID id, Database database, const InitializeBackupRequest& req)
 	  : myId(id), tag(req.tag), totalTags(req.totalTags), startVersion(req.startVersion), endVersion(req.endVersion),
 	    recruitedEpoch(req.recruitedEpoch), backupEpoch(req.backupEpoch), minKnownCommittedVersion(invalidVersion),
-	    savedVersion(req.startVersion - 1), pulledVersion(0), paused(false),
+	    savedVersion(req.startVersion - 1), cx(std::move(database)), pulledVersion(0), paused(false),
 	    lock(new FlowLock(SERVER_KNOBS->BACKUP_WORKER_LOCK_BYTES)), cc("BackupWorker", myId.toString()) {
-		cx = openDBOnServer(db, TaskPriority::DefaultEndpoint, LockAware::True);
-
 		specialCounter(cc, "SavedVersion", [this]() { return this->savedVersion; });
 		specialCounter(cc, "MinKnownCommittedVersion", [this]() { return this->minKnownCommittedVersion; });
 		specialCounter(cc, "MsgQ", [this]() { return this->messages.size(); });
@@ -984,7 +982,14 @@ Future<Void> saveMutationsToFile(BackupData* self, Version popVersion, int numMs
 		// A newly observed backup can have an earlier start version. Finish any
 		// such recipient before the caller discards this fixed message prefix.
 		while (!self->isAllInfoReady()) {
-			co_await self->waitAllInfoReady();
+			if (startedBatch && self->stopped) {
+				throw worker_removed();
+			}
+			Future<Void> infoReady = self->waitAllInfoReady();
+			if (startedBatch) {
+				infoReady = infoReady || self->doneTrigger.onTrigger();
+			}
+			co_await infoReady;
 		}
 		auto backups = snapshotMutationLogBackups(
 		    self->backups,
@@ -1269,7 +1274,7 @@ Future<Void> monitorBackupPause(Database cx,
 Future<Void> backupWorker(BackupInterface interf,
                           InitializeBackupRequest req,
                           Reference<AsyncVar<ServerDBInfo> const> db) {
-	BackupData self(interf.id(), db, req);
+	BackupData self(interf.id(), openDBOnServer(db, TaskPriority::DefaultEndpoint, LockAware::True), req);
 	PromiseStream<Future<Void>> addActor;
 	Future<Void> error = actorCollection(addActor.getFuture());
 	Future<Void> dbInfoChange = Void();
@@ -1592,6 +1597,54 @@ TEST_CASE("/BackupWorker/MutationLogUpload/ChangingRecipients") {
 	co_await addMutation(expected, clipped, clipped.message, &blockEnd, 1024);
 	co_await expected->finish();
 	ASSERT_EQ(late->getFiles().front()->bytes(), expected->bytes());
+}
+
+TEST_CASE("/BackupWorker/MutationLogUpload/LateRecipientMetadata") {
+	using Failure = MutationLogUploadTestFile::Failure;
+	const UID firstUid(1, 1);
+	const UID lateUid(2, 2);
+	InitializeBackupRequest req;
+	req.recruitedEpoch = 2;
+	req.backupEpoch = 1;
+	req.tag = Tag(tagLocalityLogRouter, 0);
+	req.totalTags = 1;
+	req.startVersion = 100;
+	req.endVersion = 100;
+
+	for (bool cancel : { false, true }) {
+		BackupData worker(UID(9, 9), Database(), req);
+		auto first = makeReference<MutationLogUploadTestContainer>(std::vector<Failure>{ Failure::CREATE });
+		auto late = makeReference<MutationLogUploadTestContainer>(std::vector<Failure>{});
+		Promise<Optional<Reference<IBackupContainer>>> containerReady;
+		worker.messages.push_back(testMutationLogMessage(MutationRef(MutationRef::SetValue, "key"_sr, "v"_sr)));
+		worker.backups.emplace(firstUid, testMutationLogBackup(first, 100, {}));
+		Future<Void> upload = saveMutationsToFile(&worker, 100, 1);
+		ASSERT_EQ(first->getAttempts(), 1);
+		ASSERT(!upload.isReady());
+
+		worker.backups.at(firstUid).stop();
+		auto info = testMutationLogBackup(late, 100, {});
+		info.container = containerReady.getFuture();
+		worker.backups.emplace(lateUid, std::move(info));
+		worker.doneTrigger.trigger(); // Wake the old epoch's upload retry.
+		ASSERT(!worker.backups.contains(firstUid)); // The next batch reached metadata preparation.
+		worker.doneTrigger.trigger(); // Pull completion alone allows the upload to keep waiting.
+		ASSERT(!upload.isReady());
+
+		if (cancel) {
+			upload.cancel();
+		} else {
+			worker.stop();
+		}
+		ASSERT(upload.isReady() && upload.isError());
+		ASSERT_EQ(upload.getError().code(), cancel ? actor_cancelled().code() : worker_removed().code());
+		containerReady.send(Optional<Reference<IBackupContainer>>(late));
+		co_await delay(0);
+		ASSERT_EQ(late->getAttempts(), 0);
+		ASSERT_EQ(worker.backups.at(lateUid).lastSavedVersion, invalidVersion);
+		ASSERT_EQ(worker.messages.size(), 1);
+		ASSERT_EQ(worker.savedVersion, 99);
+	}
 }
 
 TEST_CASE("/BackupWorker/MutationLogUpload/PreserveFailurePolicy") {
