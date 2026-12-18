@@ -1512,6 +1512,28 @@ AsyncResult<Void> noThrowOnCancelAsyncResult(Future<Void> signal, int* cleanupCo
 	co_return;
 }
 
+// Cancels its own AsyncResult while running, as a producer can when work it does synchronously completes the
+// consumer.
+AsyncResult<Void> noThrowOnCancelAsyncResultCancelSelfWhileRunning(AsyncResult<Void>* self,
+                                                                   Future<Void> signal,
+                                                                   bool* frameDestroyed,
+                                                                   bool* ranAfterFrameDestroyed,
+                                                                   bool* caughtCancel,
+                                                                   NoThrowOnCancel = {}) {
+	ScopeExit onDestroy([frameDestroyed]() { *frameDestroyed = true; });
+	co_await signal;
+	self->cancel();
+	if (*frameDestroyed) {
+		*ranAfterFrameDestroyed = true;
+	}
+	try {
+		co_await Future<Void>(Never());
+	} catch (Error& e) {
+		*caughtCancel = e.code() == error_code_actor_cancelled;
+		throw;
+	}
+}
+
 AsyncResult<int> trackedAsyncResultInt(Future<Void> signal, int value, int* cancelledCount, int* completedCount) {
 	LifetimeTracked lifetime;
 	try {
@@ -1706,6 +1728,25 @@ TEST_CASE("/flow/coro/AsyncResult/noThrowOnCancel") {
 	ASSERT(result.isReady() && result.isError() && result.getError().code() == error_code_actor_cancelled);
 	ASSERT_EQ(cleanupCount, 1);
 	ASSERT(signal.getFutureReferenceCount() == 0);
+	return Void();
+}
+
+// A running producer can't be destroyed under itself, so it is cancelled the throwing way: its next co_await throws
+// actor_cancelled, which its catch handlers see.
+TEST_CASE("/flow/coro/AsyncResult/noThrowOnCancelWhileRunning") {
+	Promise<Void> signal;
+	bool frameDestroyed = false;
+	bool ranAfterFrameDestroyed = false;
+	bool caughtCancel = false;
+	AsyncResult<Void> result;
+	result = noThrowOnCancelAsyncResultCancelSelfWhileRunning(
+	    &result, signal.getFuture(), &frameDestroyed, &ranAfterFrameDestroyed, &caughtCancel);
+
+	signal.send(Void());
+	ASSERT(!ranAfterFrameDestroyed);
+	ASSERT(frameDestroyed);
+	ASSERT(caughtCancel);
+	ASSERT(result.isReady() && result.isError() && result.getError().code() == error_code_actor_cancelled);
 	return Void();
 }
 
