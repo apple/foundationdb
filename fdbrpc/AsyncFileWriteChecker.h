@@ -191,8 +191,8 @@ public:
 		totalCheckedSucceed = 0;
 		totalCheckedFail = 0;
 		lru = LRU(m_f->getFilename());
-		checksumWorker = AsyncFileWriteChecker::sweep(this);
-		checksumLogger = runChecksumLogger(this);
+		checksumWorker = sweep();
+		checksumLogger = runChecksumLogger();
 	}
 
 	~AsyncFileWriteChecker() override {
@@ -215,33 +215,33 @@ private:
 	static Optional<int> checksumHistoryBudget;
 	static int checksumHistoryPageSize;
 
-	Future<Void> sweep(AsyncFileWriteChecker* self) {
+	Future<Void> sweep() {
 		while (true) {
 			// for each page, read and do checksum
 			// scan from the least recently used, thus it is safe to quit if data has not been synced
-			uint32_t page = self->lru.leastRecentlyUsedPage();
-			while (self->writing.find(page) != self->writing.end() || page == 0) {
+			uint32_t page = lru.leastRecentlyUsedPage();
+			while (writing.find(page) != writing.end() || page == 0) {
 				// avoid concurrent ops
 				co_await delay(FLOW_KNOBS->ASYNC_FILE_WRITE_CHEKCER_CHECKING_DELAY);
 				continue;
 			}
-			int64_t offset = page * checksumHistoryPageSize;
+			int64_t offset = static_cast<int64_t>(page) * checksumHistoryPageSize;
 			// perform a read to verify checksum, it will remove the entry upon success
-			co_await self->read(self->pageBuffer, checksumHistoryPageSize, offset);
+			co_await read(pageBuffer, checksumHistoryPageSize, offset);
 		}
 	}
 
-	Future<Void> runChecksumLogger(AsyncFileWriteChecker* self) {
+	Future<Void> runChecksumLogger() {
 		double delayDuration = FLOW_KNOBS->ASYNC_FILE_WRITE_CHEKCER_LOGGING_INTERVAL;
 		while (true) {
 			co_await delay(delayDuration);
 			// TODO: add more stats, such as total checked, current entries, budget
 			TraceEvent("AsyncFileWriteChecker")
 			    .detail("Delay", delayDuration)
-			    .detail("Filename", self->getFilename())
-			    .detail("TotalCheckedSucceed", self->totalCheckedSucceed)
-			    .detail("TotalCheckedFail", self->totalCheckedFail)
-			    .detail("CurrentSize", self->lru.size());
+			    .detail("Filename", getFilename())
+			    .detail("TotalCheckedSucceed", totalCheckedSucceed)
+			    .detail("TotalCheckedFail", totalCheckedFail)
+			    .detail("CurrentSize", lru.size());
 		}
 	}
 
