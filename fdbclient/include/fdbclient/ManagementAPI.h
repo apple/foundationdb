@@ -307,8 +307,10 @@ struct BulkLoadStalledTask {
 	    restartCount(restartCount), lastError(lastError) {}
 };
 
-// Aggregated progress for a BulkDump job. There is no byte total: a range's size is known only once its dump task
-// completes and records a manifest.
+// Aggregated progress for a BulkDump job. A range's exact size is known only once its dump batch completes and records
+// a manifest, so the byte total is a sampled estimate of the job range's size (-1 when unavailable).
+// The "tasks" counters count entries of the bulkdump range map: one per completed storage-server batch plus one per
+// contiguous not-yet-dumped range. They are not DD tasks and have no fixed total, so they must not drive a percentage.
 struct BulkDumpProgress {
 	UID jobId;
 	KeyRange jobRange;
@@ -317,16 +319,28 @@ struct BulkDumpProgress {
 	int runningTasks;
 	int errorTasks;
 	int64_t completedBytes;
+	int64_t estimatedTotalBytes;
 	double elapsedSeconds;
 	double startTime; // For computing current throughput
 
 	BulkDumpProgress()
-	  : totalTasks(0), completeTasks(0), runningTasks(0), errorTasks(0), completedBytes(0), elapsedSeconds(0),
-	    startTime(0) {}
+	  : totalTasks(0), completeTasks(0), runningTasks(0), errorTasks(0), completedBytes(0), estimatedTotalBytes(-1),
+	    elapsedSeconds(0), startTime(0) {}
 
-	double progressPercent() const { return totalTasks > 0 ? 100.0 * completeTasks / totalTasks : 0; }
+	// Byte-based and approximate; 0 when there is no estimate.
+	double progressPercent() const {
+		return estimatedTotalBytes > 0 ? std::min(100.0, 100.0 * completedBytes / estimatedTotalBytes) : 0;
+	}
 
 	double avgBytesPerSecond() const { return elapsedSeconds > 0 ? completedBytes / elapsedSeconds : 0; }
+
+	Optional<double> etaSeconds() const {
+		double rate = avgBytesPerSecond();
+		if (rate > 0 && estimatedTotalBytes > completedBytes) {
+			return (estimatedTotalBytes - completedBytes) / rate;
+		}
+		return {};
+	}
 };
 
 // Aggregated progress for a BulkLoad job

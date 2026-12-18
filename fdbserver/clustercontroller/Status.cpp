@@ -28,6 +28,7 @@
 #include "flow/ITrace.h"
 #include "flow/ProtocolVersion.h"
 #include "flow/Trace.h"
+#include "fdbclient/ManagementAPI.h"
 #include "fdbclient/NativeAPI.h"
 #include "fdbclient/SystemData.h"
 #include "fdbclient/ReadYourWrites.h"
@@ -2912,6 +2913,58 @@ AsyncResult<JsonBuilderObject> storageWigglerStatsFetcher(Optional<DataDistribut
 }
 
 // constructs the cluster section of the json status output
+static JsonBuilderObject bulkJobCommonStatus(UID jobId,
+                                             KeyRangeRef range,
+                                             int64_t completedBytes,
+                                             double elapsedSeconds,
+                                             double bytesPerSecond,
+                                             Optional<double> etaSeconds) {
+	JsonBuilderObject o;
+	o["job_id"] = jobId.toString();
+	o["range_begin"] = printable(range.begin);
+	o["range_end"] = printable(range.end);
+	o["bytes_completed"] = completedBytes;
+	o["elapsed_seconds"] = elapsedSeconds;
+	o["bytes_per_second"] = bytesPerSecond;
+	if (etaSeconds.present()) {
+		o["eta_seconds"] = etaSeconds.get();
+	}
+	return o;
+}
+
+// The counters are entries of the dump range map, not DD tasks; see BulkDumpProgress.
+static JsonBuilderObject bulkDumpProgressStatus(const BulkDumpProgress& p) {
+	JsonBuilderObject o = bulkJobCommonStatus(
+	    p.jobId, p.jobRange, p.completedBytes, p.elapsedSeconds, p.avgBytesPerSecond(), p.etaSeconds());
+	o["batches_complete"] = p.completeTasks;
+	o["ranges_pending"] = p.runningTasks;
+	o["batches_error"] = p.errorTasks;
+	if (p.estimatedTotalBytes >= 0) {
+		o["bytes_estimated_total"] = p.estimatedTotalBytes;
+		o["percent_complete_estimated"] = p.progressPercent();
+	}
+	return o;
+}
+
+static JsonBuilderObject bulkLoadProgressStatus(const BulkLoadProgress& p) {
+	JsonBuilderObject o = bulkJobCommonStatus(
+	    p.jobId, p.jobRange, p.completedBytes, p.elapsedSeconds, p.avgBytesPerSecond(), p.etaSeconds());
+	o["tasks_submitted"] = p.submittedTasks;
+	o["tasks_triggered"] = p.triggeredTasks;
+	o["tasks_running"] = p.runningTasks;
+	o["tasks_complete"] = p.completeTasks;
+	o["tasks_error"] = p.errorTasks;
+	o["bytes_total"] = p.totalBytes;
+	o["percent_complete"] = p.progressPercent();
+	double longestStalled = 0;
+	for (const auto& t : p.stalledTasks) {
+		longestStalled = std::max(longestStalled, t.stalledSeconds);
+	}
+	o["tasks_stalled"] = (int)p.stalledTasks.size();
+	o["longest_stalled_seconds"] = longestStalled;
+	return o;
+}
+
 static AsyncResult<Void> clusterGetStatusImpl(Reference<ClusterGetStatusState> statusState,
                                               Reference<AsyncVar<ServerDBInfo>> db,
                                               Database cx,
@@ -3412,6 +3465,28 @@ static AsyncResult<Void> clusterGetStatusImpl(Reference<ClusterGetStatusState> s
 				throw;
 			messages.push_back(JsonString::makeMessage("fetch_consistency_scan_status_timeout",
 			                                           "Fetching consistency scan state timed out."));
+		}
+
+		// Fetch BulkDump / BulkLoad progress. Absent when no job is running.
+		try {
+			Optional<BulkDumpProgress> dump;
+			Optional<BulkLoadProgress> load;
+			co_await timeoutError(store(dump, getBulkDumpProgress(cx)) && store(load, getBulkLoadProgress(cx)), 2.0);
+			JsonBuilderObject bulk;
+			if (dump.present()) {
+				bulk["dump"] = bulkDumpProgressStatus(dump.get());
+			}
+			if (load.present()) {
+				bulk["load"] = bulkLoadProgressStatus(load.get());
+			}
+			if (!bulk.empty()) {
+				statusObj["bulk_operations"] = bulk;
+			}
+		} catch (Error& e) {
+			if (e.code() == error_code_actor_cancelled)
+				throw;
+			messages.push_back(JsonString::makeMessage("fetch_bulk_operations_status_timeout",
+			                                           "Fetching bulk dump/load progress timed out."));
 		}
 
 		int64_t clusterTime = g_network->timer();

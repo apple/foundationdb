@@ -112,3 +112,8 @@ timeout = 3600
     # Validation: Compare BulkLoad-restored vs traditional-restored using audit_storage validate_restore
     # Compares BulkLoad-restored (normalKeys) vs traditional-restored (prefix)
     performValidation = true
+
+    [[test.workload]]
+    testName = 'Status'
+    testDuration = 1500.0
+    requestsPerSecond = 2.0
