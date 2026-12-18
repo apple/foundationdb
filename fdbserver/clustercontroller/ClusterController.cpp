@@ -936,6 +936,56 @@ Future<Void> clusterOpenDatabase(ClusterControllerData::DBInfo* db, OpenDatabase
 	req.reply.send(db->clientInfo->get());
 }
 
+// A partitioned log can still answer the controller. During an old-data pull it may be
+// the only worker running peer checks, so treating its destinations as faulty can leave
+// the same log on every retry. Require independent evidence from this initialization.
+void ClusterControllerData::noteStalledTLog(const std::vector<WorkerInterface>& logs,
+                                            const std::vector<Future<TLogInterface>>& replies,
+                                            double started) {
+	if (logs.size() < 3 || replies.size() != logs.size()) {
+		return;
+	}
+	const WorkerInterface* pending = nullptr;
+	for (int i = 0; i < replies.size(); ++i) {
+		if (!replies[i].isReady()) {
+			if (pending) {
+				return;
+			}
+			pending = &logs[i];
+		} else if (replies[i].isError()) {
+			return;
+		}
+	}
+	if (!pending) {
+		return;
+	}
+	auto reporter = workerHealth.find(pending->address());
+	if (reporter == workerHealth.end()) {
+		return;
+	}
+	const double cutoff = std::max(started, now() - SERVER_KNOBS->CC_DEGRADED_LINK_EXPIRATION_INTERVAL);
+	// Dual-address peers must not count as independent destinations.
+	std::set<IPAddress> peers;
+	for (const auto& [peer, times] : reporter->second.disconnectedPeers) {
+		if (times.lastRefreshTime >= cutoff && peer.ip != pending->address().ip) {
+			peers.insert(peer.ip);
+		}
+	}
+	if (peers.size() < 2 ||
+	    static_cast<int>(excludedDegradedServers.size()) >= SERVER_KNOBS->CC_MAX_EXCLUSION_DUE_TO_HEALTH) {
+		return;
+	}
+	stalledTLog = StalledTLog{ pending->locality.processId(),
+		                       pending->id(),
+		                       pending->address(),
+		                       now() + SERVER_KNOBS->CC_DEGRADED_LINK_EXPIRATION_INTERVAL };
+	TraceEvent("StalledTLogAvoided", id)
+	    .detail("WorkerID", pending->id())
+	    .detail("Address", pending->address())
+	    .detail("PeerCount", peers.size())
+	    .detail("Until", stalledTLog.get().expires);
+}
+
 void checkOutstandingRecruitmentRequests(ClusterControllerData* self) {
 	for (int i = 0; i < self->outstandingRecruitmentRequests.size(); i++) {
 		Reference<RecruitWorkersInfo> info = self->outstandingRecruitmentRequests[i];
@@ -1499,6 +1549,7 @@ void clusterRegisterMaster(ClusterControllerData* self, RegisterMasterRequest co
 		}
 		ASSERT_WE_THINK(req.logSystemConfig.oldTLogs.empty());
 		self->db.unfinishedRecoveries = 0;
+		self->db.initializationTimeouts = 0;
 	}
 
 	db->masterRegistrationCount = req.registrationCount;
@@ -5342,6 +5393,106 @@ static ClusterControllerData makeRecruitmentTestData(Key const& dcId) {
 	    locality,
 	    ServerCoordinators(makeReference<ClusterConnectionMemoryRecord>(ClusterConnectionString())),
 	    makeReference<AsyncVar<Optional<UID>>>());
+}
+
+TEST_CASE("/fdbserver/clustercontroller/stalledTLogEvidence") {
+	const Key dcId = "dc1"_sr;
+	auto data = makeRecruitmentTestData(dcId);
+	auto logs = addRecruitmentTestWorkers(data, dcId, ProcessClass::TransactionClass, "log"_sr, 3);
+	const auto& victim = logs[0];
+	const NetworkAddress peer1(IPAddress(0x02020202), 1);
+	const NetworkAddress peer2(IPAddress(0x03030303), 1);
+	const double start = now();
+	auto& peers = data.workerHealth[victim.address()].disconnectedPeers;
+	peers[peer1] = { start, start };
+	peers[peer2] = { start - 1, start - 1 };
+	std::vector<Future<TLogInterface>> replies = { Never(), TLogInterface(), TLogInterface() };
+	data.noteStalledTLog(logs, replies, start);
+	ASSERT(!data.stalledTLog.present());
+
+	peers[peer2] = { start, start };
+	replies[1] = Never();
+	data.noteStalledTLog(logs, replies, start);
+	ASSERT(!data.stalledTLog.present());
+	replies[1] = cluster_recovery_failed();
+	data.noteStalledTLog(logs, replies, start);
+	ASSERT(!data.stalledTLog.present());
+
+	replies[1] = TLogInterface();
+	for (int i = 0; i < SERVER_KNOBS->CC_MAX_HEALTH_RECOVERY_COUNT; ++i) {
+		data.recentHealthTriggeredRecoveryTime.push(start);
+	}
+	auto trigger = data.db.forceMasterFailure.onTrigger();
+	data.noteStalledTLog(logs, replies, start);
+	ASSERT(!trigger.isReady());
+	ASSERT_EQ(data.recentRecoveryCountDueToHealth(), SERVER_KNOBS->CC_MAX_HEALTH_RECOVERY_COUNT);
+	ASSERT_EQ(peers.size(), 2);
+	for (auto role : { recruitment::TLog,
+	                   recruitment::Master,
+	                   recruitment::CommitProxy,
+	                   recruitment::GrvProxy,
+	                   recruitment::Resolver }) {
+		ASSERT(data.avoidForRecovery(victim, role));
+		ASSERT(!data.avoidForRecovery(logs[1], role));
+	}
+	ASSERT(!data.avoidForRecovery(victim, recruitment::Storage));
+	for (int i = 0; i < SERVER_KNOBS->CC_MAX_EXCLUSION_DUE_TO_HEALTH; ++i) {
+		data.excludedDegradedServers[NetworkAddress(IPAddress(0x04040404), 1 + i)] = start;
+	}
+	ASSERT(!data.avoidForRecovery(victim, recruitment::TLog));
+	data.excludedDegradedServers.clear();
+	data.stalledTLog.get().expires = now();
+	ASSERT(!data.avoidForRecovery(victim, recruitment::TLog));
+
+	data.stalledTLog.get().expires = now() + 60;
+	peers[peer1].startTime = now() - SERVER_KNOBS->CC_MIN_DEGRADATION_INTERVAL - 1;
+	ASSERT(data.getDegradationInfo().disconnectedServers.empty());
+	WorkerInterface replacement(victim.locality);
+	replacement.initEndpoints();
+	ASSERT(replacement.address() == victim.address());
+	data.id_worker[victim.locality.processId()].details.interf = replacement;
+	ASSERT(!data.avoidForRecovery(replacement, recruitment::TLog));
+	ASSERT(data.getDegradationInfo().disconnectedServers.contains(peer1));
+	return Void();
+}
+
+TEST_CASE("/fdbserver/clustercontroller/stalledTLogPlacement") {
+	const Key dcId = "dc1"_sr;
+	auto data = makeRecruitmentTestData(dcId);
+	data.goodRecruitmentTime = Void();
+	auto workers = addRecruitmentTestWorkers(data, dcId, ProcessClass::TransactionClass, "tx"_sr, 4);
+	data.masterProcessId = workers[1].locality.processId();
+	data.clusterControllerProcessId = workers[2].locality.processId();
+
+	DatabaseConfiguration config;
+	config.initialized = true;
+	config.usableRegions = 1;
+	RegionInfo region;
+	region.dcId = dcId;
+	config.regions.push_back(region);
+	config.tLogReplicationFactor = 3;
+	config.desiredTLogCount = 4;
+	config.commitProxyCount = config.grvProxyCount = config.resolverCount = 4;
+	config.tLogPolicy = makeReference<PolicyAcross>(3, "zoneid", makeReference<PolicyOne>());
+	data.db.config = data.db.fullyRecoveredConfig = config;
+	RecruitFromConfigurationRequest req(config, false, 0);
+	data.stalledTLog = ClusterControllerData::StalledTLog{
+		workers[0].locality.processId(), workers[0].id(), workers[0].address(), now() + 60
+	};
+	auto result = data.findWorkersForConfiguration(req);
+	ASSERT_EQ(result.tLogs.size(), 3);
+	for (const auto* team : { &result.tLogs, &result.commitProxies, &result.grvProxies, &result.resolvers }) {
+		ASSERT(!team->empty());
+		for (const auto& worker : *team) {
+			ASSERT(worker.id() != workers[0].id());
+		}
+	}
+	// Losing the spare must still allow a three-zone team.
+	data.id_worker.erase(workers.back().locality.processId());
+	result = data.findWorkersForConfiguration(req);
+	ASSERT(!data.stalledTLog.present());
+	ASSERT_EQ(result.tLogs.size(), 3);
+	return Void();
 }
 
 // Regression test for the original bug: in a small cluster where the desired commit-proxy
