@@ -49,8 +49,15 @@
 #include "flow/UnitTest.h"
 #include "fmt/format.h"
 
+#include <boost/container/flat_map.hpp>
+#include <boost/container/small_vector.hpp>
 #include <boost/intrusive/list.hpp>
+#include <boost/unordered/unordered_flat_map.hpp>
+#include <boost/unordered/unordered_flat_set.hpp>
+#include <boost/unordered/unordered_node_map.hpp>
+#include <array>
 #include <cinttypes>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <map>
@@ -183,7 +190,25 @@ std::string toString(const std::map<K, V>& m) {
 }
 
 template <typename K, typename V>
-std::string toString(const std::unordered_map<K, V>& u) {
+std::string toString(const boost::container::flat_map<K, V>& m) {
+	std::string r = "{";
+	bool comma = false;
+	for (const auto& [key, value] : m) {
+		if (comma) {
+			r += ", ";
+		} else {
+			comma = true;
+		}
+		r += toString(value);
+		r += " ";
+		r += toString(key);
+	}
+	r += "}\n";
+	return r;
+}
+
+template <typename K, typename V, typename H>
+std::string toString(const boost::unordered_flat_map<K, V, H>& u) {
 	std::string r = "{";
 	bool comma = false;
 	for (const auto& n : u) {
@@ -1631,10 +1656,11 @@ Future<Void> redwoodMetricsLogger() {
 //   // Ready when object destruction is safe
 //   // Should cancel pending async operations that are safe to cancel when cache is being destroyed
 //   Future<Void> cancel() const;
-template <class IndexType, class ObjectType>
+template <class IndexType, class ObjectType, class Hash = boost::hash<IndexType>>
 class ObjectCache : NonCopyable {
 	struct Entry;
-	using CacheT = std::unordered_map<IndexType, Entry>;
+	// Entries must have stable addresses because the evictor's intrusive lists and callers hold references to them
+	using CacheT = boost::unordered_node_map<IndexType, Entry, Hash>;
 
 	struct Entry : public boost::intrusive::list_base_hook<> {
 		Entry() : hits(0), size(0) {}
@@ -1960,6 +1986,13 @@ constexpr int initialVersion = invalidVersion;
 
 class DWALPagerSnapshot;
 
+// Scatters sequential page IDs across hash buckets with a fibonacci hash multiplier.
+struct LogicalPageIDHash {
+	std::size_t operator()(LogicalPageID id) const noexcept {
+		return static_cast<std::size_t>(static_cast<uint32_t>(id) * 2654435761u);
+	}
+};
+
 // An implementation of IPager2 that supports atomicUpdate() of a page without forcing a change to new page ID.
 // It does this internally mapping the original page ID to alternate page IDs by write version.
 // The page id remaps are kept in memory and also logged to a "remap queue" which must be reloaded on cold start.
@@ -1972,8 +2005,10 @@ class DWALPagerSnapshot;
 class DWALPager final : public IPager2 {
 public:
 	using LogicalPageQueueT = FIFOQueue<LogicalPageID>;
-	using VersionToPageMapT = std::map<Version, LogicalPageID>;
-	using PageToVersionedMapT = std::unordered_map<LogicalPageID, VersionToPageMapT>;
+	// Flat maps are small and cache friendly and lookups are far more common than remap changes, but modifying either
+	// map invalidates iterators and references into it so callers must re-find them after any wait.
+	using VersionToPageMapT = boost::container::flat_map<Version, LogicalPageID>;
+	using PageToVersionedMapT = boost::unordered_flat_map<LogicalPageID, VersionToPageMapT, LogicalPageIDHash>;
 	struct PageCacheEntry {
 		template <bool ReadOnly>
 		using PageFuture =
@@ -2049,7 +2084,7 @@ public:
 			return Void();
 		}
 	};
-	using PageCacheT = ObjectCache<LogicalPageID, PageCacheEntry>;
+	using PageCacheT = ObjectCache<LogicalPageID, PageCacheEntry, LogicalPageIDHash>;
 
 	int64_t* getPageCachePenaltySource() override { return &pageCache.evictor().reservedSize; }
 
@@ -2158,6 +2193,14 @@ public:
 		int blocks = 1 + ((logicalPageSize - 1) / smallestPhysicalBlock);
 		physicalPageSize = blocks * smallestPhysicalBlock;
 		header.pageSize = logicalPageSize;
+	}
+
+	void preSizePageCache() {
+		int64_t const cacheLimit = pageCache.evictor().sizeLimit;
+		if (cacheLimit > 0 && physicalPageSize > 0) {
+			// 1.5x nominal capacity so write bursts or hash imbalance don't trigger a large rehash
+			pageCache.reserveCount(cacheLimit * 3 / 2 / physicalPageSize + 1);
+		}
 	}
 
 	void setExtentSize(int size) {
@@ -2448,6 +2491,9 @@ public:
 
 			self->remapCleanupFuture = Void();
 		}
+
+		// physicalPageSize is final for this recovery, so size the cache map now to avoid rehash stalls later
+		self->preSizePageCache();
 
 		if (!self->memoryOnly) {
 			fileSize = co_await self->pageFile->size();
@@ -2822,6 +2868,14 @@ public:
 		if (SERVER_KNOBS->REDWOOD_EVICT_UPDATED_PAGES) {
 			pageCache.prioritizeEviction(pageID);
 		}
+	}
+
+	Version getRemapPoppedVersion() const override { return remapPoppedVersion; }
+
+	bool isPageRemapped(LogicalPageID pageID) const override {
+		auto i = remappedPages.find(pageID);
+		return i != remappedPages.end() && !i->second.empty() &&
+		       RemappedPage::getTypeOf(i->second.rbegin()->second) == RemappedPage::REMAP;
 	}
 
 	LogicalPageID detachRemappedPage(LogicalPageID pageID, Version v) override {
@@ -3461,6 +3515,13 @@ public:
 			Reference<ArenaPage> data = co_await self->readPage(
 			    PagerEventReasons::MetaData, nonBtreeLevel, p.newPageID, ioLeafPriority, false, true);
 
+			// Entries can be added to remappedPages and to the version map for originalPageID during the read above.
+			// Insertion invalidates flat map iterators, so re-find both before using them below.
+			iPageMapPair = self->remappedPages.find(p.originalPageID);
+			ASSERT(iPageMapPair != self->remappedPages.end());
+			iVersionPagePair = iPageMapPair->second.find(p.version);
+			ASSERT(iVersionPagePair != iPageMapPair->second.end());
+
 			// Write the data to the original page so it can be read using its original pageID
 			self->updatePage(
 			    PagerEventReasons::MetaData, nonBtreeLevel, VectorRef<LogicalPageID>(&p.originalPageID, 1), data);
@@ -3570,6 +3631,10 @@ public:
 			int64_t remainingEntries = self->remapQueue.numEntries;
 			if (remainingEntries <= minRemapEntries ||
 			    (self->remapCleanupStop && remainingEntries <= maxRemapEntries)) {
+				if (remainingEntries == 0) {
+					CODE_PROBE(true, "DWALPager remapCleanup emptied the remap queue");
+					self->remapPoppedVersion = std::max(self->remapPoppedVersion, cutoff.version + 1);
+				}
 				debug_printf("DWALPager(%s) remapCleanup finished remainingEntries=%" PRId64 " minRemapEntries=%" PRId64
 				             " maxRemapEntries=%" PRId64,
 				             self->filename.c_str(),
@@ -3586,11 +3651,20 @@ public:
 
 			// Stop if we have reached the cutoff version, which is the start of the cleanup coalescing window
 			if (!p.present()) {
+				// Remaps are pushed in version order, so none at or below the cutoff are left
+				self->remapPoppedVersion = std::max(self->remapPoppedVersion, cutoff.version + 1);
 				debug_printf("DWALPager(%s) remapCleanup pop failed cutoffVer=%" PRId64 " items=%" PRId64 "\n",
 				             self->filename.c_str(),
 				             cutoff.version,
 				             self->remapQueue.numEntries);
 				break;
+			}
+
+			// Only remaps are pushed in version order, frees can be queued at older versions by lazy clear
+			if (p.get().getType() == RemappedPage::REMAP) {
+				// Copy the version since RemappedPage is packed and std::max would bind a misaligned reference
+				Version const poppedVersion = p.get().version;
+				self->remapPoppedVersion = std::max(self->remapPoppedVersion, poppedVersion);
 			}
 
 			Future<Void> task = removeRemapEntry(self, p.get(), oldestRetainedVersion);
@@ -4052,11 +4126,13 @@ private:
 	DelayedFreePageQueueT delayedFreeList;
 
 	RemapQueueT remapQueue;
+	// Remap cleanup has popped every remap at a version below this
+	Version remapPoppedVersion = 0;
 	LogicalPageQueueT extentFreeList;
 	ExtentUsedListQueueT extentUsedList;
 	uint64_t remapCleanupWindowBytes;
 	Reference<FlowLock> concurrentExtentReads;
-	std::unordered_set<PhysicalPageID> remapDestinationsSimOnly;
+	boost::unordered_flat_set<PhysicalPageID> remapDestinationsSimOnly;
 
 	struct SnapshotEntry {
 		Version version;
@@ -4974,33 +5050,16 @@ public:
 
 	using LazyClearQueueT = FIFOQueue<LazyClearQueueEntry>;
 
-	struct ParentInfo {
-		ParentInfo() {
-			count = 0;
-			bits = 0;
-		}
-		void clear() {
-			count = 0;
-			bits = 0;
-		}
-
-		static uint32_t mask(LogicalPageID id) { return 1 << (id & 31); }
-
-		void pageUpdated(LogicalPageID child) {
-			auto m = mask(child);
-			if ((bits & m) == 0) {
-				bits |= m;
-				++count;
-			}
-		}
-
-		bool maybeUpdated(LogicalPageID child) const { return (mask(child) & bits) != 0; }
-
-		uint32_t bits;
-		int count;
+	// Children of an internal page that were updated in place in earlier commits and may still be remapped. A parent
+	// carries at most 2, since a third detaches them.
+	struct TrackedChildren {
+		std::array<LogicalPageID, 2> ids{};
+		uint8_t count{ 0 };
+		// Commit that last set ids, which remapped at least one of them
+		Version version{ invalidVersion };
 	};
 
-	using ParentInfoMapT = std::unordered_map<LogicalPageID, ParentInfo>;
+	using ChildUpdateTrackerT = boost::unordered_flat_map<LogicalPageID, TrackedChildren, LogicalPageIDHash>;
 
 	struct BTreeCommitHeader {
 		constexpr static FileIdentifier file_identifier = 10847329;
@@ -5087,6 +5146,8 @@ public:
 
 	Version getOldestReadableVersion() const { return m_pager->getOldestReadableVersion(); }
 
+	size_t getChildUpdateTrackerSize() const { return childUpdateTracker.size(); }
+
 	Version getLastCommittedVersion() const { return m_pager->getLastCommittedVersion(); }
 
 	// VersionedBTree takes ownership of pager
@@ -5095,6 +5156,9 @@ public:
 	    m_logID(logID), m_pBoundaryVerifier(DecodeBoundaryVerifier::getVerifier(name)) {
 		m_pDecodeCacheMemory = m_pager->getPageCachePenaltySource();
 		m_lazyClearActor = 0;
+		// Reserve once for a typical commit's internal page updates, since a per-commit reserve can shrink the table
+		// after expiry and rehash again mid-commit
+		childUpdateTracker.reserve(256);
 		m_init = init_impl(this);
 		m_latestCommit = m_init;
 	}
@@ -5323,6 +5387,41 @@ public:
 		// Replace latest commit with a new one which waits on the old one
 		m_latestCommit = commit_impl(this, v, m_latestCommit);
 		return m_latestCommit;
+	}
+
+	// Commits until the lazy clear queue and the pager's remap queue are both empty, so space freed by earlier clears
+	// and overwrites is reusable and no cleanup is left for later commits. Must be called with no uncommitted
+	// mutations. Each commit advances the version by one.
+	Future<Void> vacuum() {
+		m_latestCommit = vacuum_impl(this, m_latestCommit);
+		return m_latestCommit;
+	}
+
+	static Future<Void> vacuum_impl(VersionedBTree* self, Future<Void> previousCommit) {
+		co_await previousCommit;
+
+		int freedPages = 0;
+		do {
+			ASSERT_EQ(self->m_mutationCount, 0);
+			self->m_newOldestVersion = self->getLastCommittedVersion();
+			co_await commit_impl(self, self->getLastCommittedVersion() + 1, Void());
+			// Let the lazy clear started by the commit run to its batch limit instead of being stopped by the next
+			// commit
+			freedPages = co_await self->m_lazyClearActor;
+			CODE_PROBE(freedPages > 0, "Redwood vacuum processed lazy clear queue");
+		} while (freedPages != 0);
+		ASSERT_EQ(self->m_lazyClearQueue.numEntries, 0);
+
+		// clearRemapQueue commits internally, and getLastCommittedVersion() below picks up the versions it advanced to
+		co_await self->m_pager->clearRemapQueue();
+
+		ASSERT_EQ(self->m_mutationCount, 0);
+		self->m_newOldestVersion = self->getLastCommittedVersion();
+		co_await commit_impl(self, self->getLastCommittedVersion() + 1, Void());
+
+		TraceEvent e("RedwoodVacuum");
+		self->m_pager->toTraceEvent(e);
+		e.log();
 	}
 
 	// Clear all btree data, allow pager remap to fully process its queue, and verify final
@@ -5684,7 +5783,10 @@ private:
 	std::string m_name;
 	UID m_logID;
 	int m_blockSize;
-	ParentInfoMapT childUpdateTracker;
+	ChildUpdateTrackerT childUpdateTracker;
+	// (version, parent) for every tracker entry write, in version order. Once remap cleanup pops past an entry's
+	// version none of its children can still be remapped by it, so this bounds the tracker by the remap queue.
+	std::deque<std::pair<Version, LogicalPageID>> childUpdateExpiry;
 
 	BTreeCommitHeader m_header;
 	LazyClearQueueT m_lazyClearQueue;
@@ -6274,6 +6376,49 @@ private:
 		}
 	}
 
+	// Detached internal pages get a new ID without going through freeBTreePage(), so carry their tracked children over
+	void moveChildUpdateTracking(int parentHeight, LogicalPageID oldID, LogicalPageID newID, Version v) {
+		// Leaves have no children to track
+		if (parentHeight <= 2) {
+			return;
+		}
+		auto it = childUpdateTracker.find(oldID);
+		if (it != childUpdateTracker.end()) {
+			CODE_PROBE(true, "Redwood childUpdateTracker moved to detached internal page");
+			TrackedChildren const children = it->second;
+			childUpdateTracker.erase(it);
+			// Restamped at v rather than its own version to keep the expiry queue in version order, so a moved entry
+			// can outlive its children's remaps by up to one remap window. The detach that moved it is in the remap
+			// queue too.
+			setTrackedChildren(newID, childUpdateTracker.insert_or_assign(newID, children).first->second, v);
+		}
+	}
+
+	void setTrackedChildren(LogicalPageID parent, TrackedChildren& children, Version v) {
+		ASSERT(childUpdateExpiry.empty() || childUpdateExpiry.back().first <= v);
+		children.version = v;
+		childUpdateExpiry.emplace_back(v, parent);
+	}
+
+	// Drops tracker entries whose children's remaps have all been popped by remap cleanup
+	void expireChildUpdateTracker() {
+		Version const remapPoppedVersion = m_pager->getRemapPoppedVersion();
+		while (!childUpdateExpiry.empty() && childUpdateExpiry.front().first < remapPoppedVersion) {
+			auto const [version, parent] = childUpdateExpiry.front();
+			childUpdateExpiry.pop_front();
+			auto it = childUpdateTracker.find(parent);
+			// The entry may have been rewritten by a later commit, or freed or detached, since this was queued
+			if (it == childUpdateTracker.end()) {
+				CODE_PROBE(true, "Redwood childUpdateTracker expiry found parent already erased");
+			} else if (it->second.version != version) {
+				CODE_PROBE(true, "Redwood childUpdateTracker expiry found parent rewritten since");
+			} else {
+				CODE_PROBE(true, "Redwood childUpdateTracker expired parent");
+				childUpdateTracker.erase(it);
+			}
+		}
+	}
+
 	// Write new version of pageID at version v using page as its data.
 	// If oldID size is 1, attempts to keep logical page ID via an atomic page update.
 	// Returns resulting BTreePageID which might be the same as the input
@@ -6488,12 +6633,8 @@ private:
 
 	struct InternalPageModifier {
 		InternalPageModifier() = default;
-		InternalPageModifier(Reference<const ArenaPage> p,
-		                     bool alreadyCloned,
-		                     bool updating,
-		                     ParentInfo* parentInfo,
-		                     int maxHeightAllowed)
-		  : updating(updating), page(p), clonedPage(alreadyCloned), changesMade(false), parentInfo(parentInfo),
+		InternalPageModifier(Reference<const ArenaPage> p, bool alreadyCloned, bool updating, int maxHeightAllowed)
+		  : updating(updating), page(p), clonedPage(alreadyCloned), changesMade(false),
 		    maxHeightAllowed(maxHeightAllowed) {}
 
 		// Whether updating the existing page is allowed
@@ -6507,7 +6648,9 @@ private:
 
 		// Whether there are any changes to the page, either made in place or staged in rebuild
 		bool changesMade;
-		ParentInfo* parentInfo;
+		// Single page children kept by this page which were updated in place, so their page IDs are unchanged but they
+		// are now remapped
+		boost::container::small_vector<LogicalPageID, 8> childrenUpdatedInPlace;
 
 		int maxHeightAllowed;
 
@@ -6629,12 +6772,13 @@ private:
 				changesMade = true;
 			} else {
 
-				// If this was an in-place update, where the child page IDs do not change, notify the
-				// parentInfo that those pages have been updated so it can possibly eliminate their
-				// second writes later.
+				// An in-place update keeps the child page IDs, so the children are now remapped and detachable, which
+				// can eliminate their second writes later.
 				if (u.inPlaceUpdate) {
-					for (auto id : u.decodeLowerBound.getChildPage()) {
-						parentInfo->pageUpdated(id);
+					BTreeNodeLinkRef const child = u.decodeLowerBound.getChildPage();
+					// Nodes larger than 1 page are never remapped.
+					if (child.size() == 1) {
+						childrenUpdatedInPlace.push_back(child.front());
 					}
 				}
 
@@ -7243,16 +7387,12 @@ private:
 			co_await waitForAll(recursions);
 			debug_printf("%s Recursions done, processing slice updates.\n", context.c_str());
 
-			// ParentInfo could be invalid after a wait and must be re-initialized.
-			// All uses below occur before waits so no reinitialization is done.
-			ParentInfo* parentInfo = &self->childUpdateTracker[rootID.front()];
-
 			// InternalPageModifier takes the results of the recursive commitSubtree() calls in order
 			// and makes changes to page as needed, copying as needed, and generating an array from
 			// which to build new page(s) if modification is not possible or not allowed.
 			// If pageCopy is already set it was initialized to page above so the modifier doesn't need
 			// to copy it
-			InternalPageModifier modifier(page, pageCopy.isValid(), tryToUpdate, parentInfo, maxHeightAllowed);
+			InternalPageModifier modifier(page, pageCopy.isValid(), tryToUpdate, maxHeightAllowed);
 
 			// Apply the possible changes for each subtree range recursed to, except the last one.
 			// For each range, the expected next record, if any, is checked against the first boundary
@@ -7277,15 +7417,75 @@ private:
 			                     modifier.changesMade || slices.back()->childrenChanged ? &update->subtreeUpperBound
 			                                                                            : &update->decodeUpperBound);
 
-			bool detachChildren = (parentInfo->count > 2);
+			// Children updated in place here and in earlier commits. This commit's were just remapped by their in-place
+			// update, but remap cleanup may have popped the earlier ones since, so those are confirmed against the
+			// pager once there are enough to detach.
+			boost::container::small_vector<LogicalPageID, 8> remappedChildren;
+			if (!modifier.childrenUpdatedInPlace.empty()) {
+				remappedChildren = std::move(modifier.childrenUpdatedInPlace);
+				if (g_network->isSimulated()) {
+					for (LogicalPageID const id : remappedChildren) {
+						ASSERT(self->m_pager->isPageRemapped(id));
+					}
+				}
+				LogicalPageID const rootPageID = rootID.front();
+				auto tracked = self->childUpdateTracker.find(rootPageID);
+				if (tracked != self->childUpdateTracker.end()) {
+					size_t const updatedHere = remappedChildren.size();
+					bool const confirm = updatedHere + tracked->second.count > 2;
+					for (int i = 0; i < tracked->second.count; ++i) {
+						LogicalPageID const id = tracked->second.ids[i];
+						if (std::find(remappedChildren.begin(), remappedChildren.begin() + updatedHere, id) !=
+						    remappedChildren.begin() + updatedHere) {
+							continue;
+						}
+						if (confirm && !self->m_pager->isPageRemapped(id)) {
+							CODE_PROBE(true, "Redwood commitSubtree tracked child remap popped before detach");
+							continue;
+						}
+						remappedChildren.push_back(id);
+					}
+				}
+
+				// More than 2 are all detached below
+				if (remappedChildren.size() > 2) {
+					if (tracked != self->childUpdateTracker.end()) {
+						self->childUpdateTracker.erase(tracked);
+					}
+				} else {
+					if (tracked == self->childUpdateTracker.end()) {
+						tracked = self->childUpdateTracker.try_emplace(rootPageID).first;
+					}
+					TrackedChildren& children = tracked->second;
+					children.count = remappedChildren.size();
+					std::copy(remappedChildren.begin(), remappedChildren.end(), children.ids.begin());
+					self->setTrackedChildren(rootPageID, children, batch->writeVersion);
+				}
+			}
+
+			bool detachChildren = (remappedChildren.size() > 2);
+			// A commit can update most children in place, so don't search many candidates linearly for each child
+			// below. Few candidates is the common case, where binary search mispredicts more than a linear search
+			// costs.
+			bool const sortedCandidates = remappedChildren.size() > 16;
+			if (sortedCandidates) {
+				CODE_PROBE(true, "Redwood commitSubtree sorted many detach candidates");
+				std::sort(remappedChildren.begin(), remappedChildren.end());
+			}
+			auto const isDetachCandidate = [&](LogicalPageID id) {
+				return sortedCandidates
+				           ? std::binary_search(remappedChildren.begin(), remappedChildren.end(), id)
+				           : std::find(remappedChildren.begin(), remappedChildren.end(), id) != remappedChildren.end();
+			};
+			CODE_PROBE(detachChildren, "Redwood commitSubtree found remapped children to detach");
 			bool forceUpdate = false;
 
 			// If no changes were made, but we should rewrite it to point directly to remapped child pages
 			if (!modifier.changesMade && detachChildren) {
 				debug_printf(
-				    "%s Internal page forced rewrite because at least %d children have been updated in-place.\n",
+				    "%s Internal page forced rewrite because at least %zu children have been updated in-place.\n",
 				    context.c_str(),
-				    parentInfo->count);
+				    remappedChildren.size());
 
 				forceUpdate = true;
 				modifier.updating = true;
@@ -7324,18 +7524,22 @@ private:
 
 						if (detachChildren) {
 							int detached = 0;
+							// Stop walking the children once every candidate has been found
+							size_t matched = 0;
 							cursor.moveFirst();
 							auto& stats = g_redwoodMetrics.level(height);
-							while (cursor.valid()) {
+							while (cursor.valid() && matched < remappedChildren.size()) {
 								if (cursor.get().value.present()) {
 									BTreeNodeLinkRef child = cursor.get().getChildPage();
 									// Nodes larger than 1 page are never remapped.
 									if (child.size() == 1) {
 										LogicalPageID& p = child.front();
-										if (parentInfo->maybeUpdated(p)) {
+										if (isDetachCandidate(p)) {
+											++matched;
 											PhysicalPageID newID =
 											    self->m_pager->detachRemappedPage(p, batch->writeVersion);
 											if (newID != invalidPhysicalPageID) {
+												self->moveChildUpdateTracking(height, p, newID, batch->writeVersion);
 												debug_printf("%s Detach updated %u -> %u\n", context.c_str(), p, newID);
 												if (self->m_pBoundaryVerifier != nullptr) {
 													self->m_pBoundaryVerifier->updatePageId(
@@ -7350,7 +7554,9 @@ private:
 								}
 								cursor.moveNext();
 							}
-							parentInfo->clear();
+							CODE_PROBE(cursor.valid(),
+							           "Redwood commitSubtree in-place detach found every candidate early");
+							CODE_PROBE(detached > 0, "Redwood commitSubtree detached children during in-place update");
 							if (forceUpdate && detached == 0) {
 								debug_printf("%s No children detached during forced update, returning slice:\n",
 								             context.c_str());
@@ -7388,18 +7594,27 @@ private:
 						             context.c_str());
 
 						if (detachChildren) {
+							// Stop walking the children once every candidate has been found
+							size_t matched = 0;
 							auto& stats = g_redwoodMetrics.level(height);
 							for (auto& rec : modifier.rebuild) {
+								if (matched == remappedChildren.size()) {
+									CODE_PROBE(true,
+									           "Redwood commitSubtree rebuild detach found every candidate early");
+									break;
+								}
 								if (rec.value.present()) {
 									BTreeNodeLinkRef oldPages = rec.getChildPage();
 
 									// Nodes larger than 1 page are never remapped.
 									if (oldPages.size() == 1) {
 										LogicalPageID p = oldPages.front();
-										if (parentInfo->maybeUpdated(p)) {
+										if (isDetachCandidate(p)) {
+											++matched;
 											PhysicalPageID newID =
 											    self->m_pager->detachRemappedPage(p, batch->writeVersion);
 											if (newID != invalidPhysicalPageID) {
+												self->moveChildUpdateTracking(height, p, newID, batch->writeVersion);
 												// Records in the rebuild vector reference original page memory so make
 												// a new child link in the rebuild arena
 												BTreeNodeLinkRef newPages = BTreeNodeLinkRef(
@@ -7416,7 +7631,6 @@ private:
 									}
 								}
 							}
-							parentInfo->clear();
 						}
 						Standalone<VectorRef<RedwoodRecordRef>> newChildEntries =
 						    co_await writePages(self,
@@ -7501,6 +7715,8 @@ private:
 		--mBegin;
 		MutationBuffer::const_iterator mEnd =
 		    commitState->batch.mutations->lower_bound(commitState->all.subtreeUpperBound.key);
+
+		self->expireChildUpdateTracker();
 
 		co_await commitSubtree(self,
 		                       &commitState->batch,
@@ -8066,11 +8282,29 @@ public:
 	Future<Void> onClosed() const override { return m_closed.getFuture(); }
 
 	Future<Void> commit(bool sequential = false) override {
+		ASSERT(!m_vacuuming);
 		m_lastCommit = catchError(m_tree->commit(m_nextCommitVersion));
 		// Currently not keeping history
 		m_tree->setOldestReadableVersion(m_nextCommitVersion);
 		++m_nextCommitVersion;
 		return m_lastCommit;
+	}
+
+	Future<Void> vacuum() override {
+		ASSERT(!m_vacuuming);
+		m_vacuuming = true;
+		m_lastCommit = catchError(vacuum_impl(this));
+		return m_lastCommit;
+	}
+
+	static Future<Void> vacuum_impl(KeyValueStoreRedwood* self) {
+		// Unlike commit, versions only advance once vacuum completes since it may commit several times. This is safe
+		// because commits and other vacuums are blocked until then. On error m_vacuuming stays set so nothing commits
+		// a stale version.
+		co_await self->m_tree->vacuum();
+		self->m_tree->setOldestReadableVersion(self->m_tree->getLastCommittedVersion());
+		self->m_nextCommitVersion = self->m_tree->getLastCommittedVersion() + 1;
+		self->m_vacuuming = false;
 	}
 
 	KeyValueStoreType getType() const override { return KeyValueStoreType::SSD_REDWOOD_V1; }
@@ -8289,6 +8523,7 @@ private:
 	bool prefetch;
 	Version m_nextCommitVersion;
 	Future<Void> m_lastCommit = Void();
+	bool m_vacuuming = false;
 
 	template <typename T>
 	inline Future<T> catchError(Future<T> f) {
@@ -10233,6 +10468,171 @@ TEST_CASE("/redwood/correctness/unit/readOnlyPageFuture") {
 	return Void();
 }
 
+// Churns in-place updates across a tree of height >= 3 with a remap cleanup window of windowPages pages, so parents
+// accumulate remapped children across commits and detach them. Freed parents drop their tracked children and detached
+// ones move them, so the tracker stays within the live internal pages (~85 here) whatever the window is.
+static Future<Void> runChildUpdateTrackerTest(int64_t windowPages) {
+	constexpr int pageSize = 512; // small pages so the tree is tall
+	// The metrics logger resets the metrics every interval, which would clear the counts the test checks below
+	g_redwoodMetricsActor = Void();
+	g_redwoodMetrics.clear();
+	std::string const file = "unittest_child_update_tracker.redwood-v1";
+	deleteFile(file);
+
+	auto* btree = new VersionedBTree(new DWALPager(pageSize,
+	                                               SERVER_KNOBS->REDWOOD_DEFAULT_EXTENT_SIZE,
+	                                               file,
+	                                               FLOW_KNOBS->PAGE_CACHE_4K,
+	                                               windowPages * pageSize,
+	                                               SERVER_KNOBS->REDWOOD_EXTENT_CONCURRENT_READS,
+	                                               false),
+	                                 file,
+	                                 UID(),
+	                                 {});
+	co_await btree->init();
+
+	constexpr int numKeys = 50000;
+	auto key = [](int i) { return Standalone<StringRef>(format("k%08d", i)); };
+	auto value = [](int i) { return Standalone<StringRef>(format("v%08d", i)); };
+
+	Version v = btree->getLastCommittedVersion();
+	auto commit = [&]() {
+		btree->setOldestReadableVersion(v);
+		return btree->commit(++v);
+	};
+
+	for (int i = 0; i < numKeys; ++i) {
+		btree->set(KeyValueRef(key(i), value(i)));
+		if (i % 1000 == 999) {
+			co_await commit();
+		}
+	}
+
+	g_redwoodMetrics.clear();
+	size_t maxTrackerSize = 0;
+	for (int c = 0; c < 200; ++c) {
+		for (int i = 0; i < 50; ++i) {
+			int const k = deterministicRandom()->randomInt(0, numKeys);
+			btree->set(KeyValueRef(key(k), value(deterministicRandom()->randomInt(0, numKeys))));
+		}
+		co_await commit();
+		maxTrackerSize = std::max(maxTrackerSize, btree->getChildUpdateTrackerSize());
+	}
+
+	int64_t detached = 0;
+	for (unsigned int level = 2; level <= RedwoodMetrics::btreeLevels; ++level) {
+		detached += g_redwoodMetrics.level(level).metrics.detachChild;
+	}
+	printf("childUpdateTracker windowPages=%" PRId64 " maxSize=%zu detached=%" PRId64 "\n",
+	       windowPages,
+	       maxTrackerSize,
+	       detached);
+	ASSERT_GT(maxTrackerSize, 0);
+	ASSERT_LE(maxTrackerSize, 100);
+	if (windowPages > 0) {
+		// Leaf remaps outlive enough commits for their parents to collect more than 2
+		ASSERT_GT(detached, 0);
+	}
+
+	Future<Void> closedFuture = btree->onClosed();
+	btree->dispose();
+	co_await closedFuture;
+	deleteFile(file);
+}
+
+TEST_CASE("/redwood/correctness/unit/childUpdateTrackerBoundedByInternalPages") {
+	// Zero window: every remap below the oldest version is popped. Large window: nothing is popped.
+	for (int64_t const windowPages : { 0, 16, 4000 }) {
+		co_await runChildUpdateTrackerTest(windowPages);
+	}
+}
+
+// Parents only need tracking while one of their tracked children's remaps is still in the remap queue. This churns a
+// few in-place updates per commit across a tree with several times more internal pages than the remap window holds
+// remaps, so parents whose child remaps were popped would pile up toward the internal page count if they weren't
+// expired. Then it drains the remap queue with vacuum(), after which no tracked child can still be detached.
+static Future<Void> runChildUpdateTrackerExpiryTest(int64_t windowPages) {
+	constexpr int pageSize = 512; // small pages so the tree has many internal pages
+	g_redwoodMetricsActor = Void();
+	g_redwoodMetrics.clear();
+	std::string const file = "unittest_child_update_tracker_expiry.redwood-v1";
+	deleteFile(file);
+
+	IPager2* pager = new DWALPager(pageSize,
+	                               SERVER_KNOBS->REDWOOD_DEFAULT_EXTENT_SIZE,
+	                               file,
+	                               FLOW_KNOBS->PAGE_CACHE_4K,
+	                               windowPages * pageSize,
+	                               SERVER_KNOBS->REDWOOD_EXTENT_CONCURRENT_READS,
+	                               false);
+	auto* btree = new VersionedBTree(pager, file, UID(), {});
+	co_await btree->init();
+
+	constexpr int numKeys = 200000;
+	constexpr int updatesPerCommit = 10;
+	auto key = [](int i) { return Standalone<StringRef>(format("k%08d", i)); };
+	auto value = [](int i) { return Standalone<StringRef>(format("v%08d", i)); };
+
+	Version v = btree->getLastCommittedVersion();
+	auto commit = [&]() {
+		btree->setOldestReadableVersion(v);
+		return btree->commit(++v);
+	};
+
+	for (int i = 0; i < numKeys; ++i) {
+		btree->set(KeyValueRef(key(i), value(i)));
+		if (i % 1000 == 999) {
+			co_await commit();
+		}
+	}
+
+	auto const remapQueueEntries = [&]() { return pager->getStorageBytes().temp / pager->getPhysicalPageSize(); };
+	size_t maxTrackerSize = 0;
+	int64_t maxRemapQueueEntries = 0;
+	int64_t maxExcess = std::numeric_limits<int64_t>::min();
+	for (int c = 0; c < 3000; ++c) {
+		for (int i = 0; i < updatesPerCommit; ++i) {
+			int const k = deterministicRandom()->randomInt(0, numKeys);
+			btree->set(KeyValueRef(key(k), value(deterministicRandom()->randomInt(0, numKeys))));
+		}
+		co_await commit();
+		size_t const trackerSize = btree->getChildUpdateTrackerSize();
+		int64_t const queued = remapQueueEntries();
+		maxTrackerSize = std::max(maxTrackerSize, trackerSize);
+		maxRemapQueueEntries = std::max(maxRemapQueueEntries, queued);
+		maxExcess = std::max(maxExcess, static_cast<int64_t>(trackerSize) - queued);
+	}
+
+	co_await btree->vacuum();
+	size_t const drainedTrackerSize = btree->getChildUpdateTrackerSize();
+	int64_t const drainedRemapQueueEntries = remapQueueEntries();
+
+	printf("childUpdateTrackerExpiry windowPages=%" PRId64 " maxSize=%zu maxRemapQueue=%" PRId64 " maxExcess=%" PRId64
+	       " drainedSize=%zu drainedRemapQueue=%" PRId64 "\n",
+	       windowPages,
+	       maxTrackerSize,
+	       maxRemapQueueEntries,
+	       maxExcess,
+	       drainedTrackerSize,
+	       drainedRemapQueueEntries);
+	ASSERT_GT(maxTrackerSize, 0);
+	// Cleanup pops the remaps of the commit before the latest only after it is measured, so allow their parents
+	ASSERT_LE(maxExcess, 4 * updatesPerCommit);
+	ASSERT_EQ(drainedRemapQueueEntries, 0);
+	ASSERT_EQ(drainedTrackerSize, 0);
+
+	Future<Void> closedFuture = btree->onClosed();
+	btree->dispose();
+	co_await closedFuture;
+	deleteFile(file);
+}
+
+TEST_CASE("/redwood/correctness/unit/childUpdateTrackerBoundedByRemapQueue") {
+	for (int64_t const windowPages : { 0, 16, 200 }) {
+		co_await runChildUpdateTrackerExpiryTest(windowPages);
+	}
+}
+
 TEST_CASE("/redwood/correctness/btreeCloseWithQueuedCommits") {
 	g_redwoodMetricsActor = Void();
 	g_redwoodMetrics.clear();
@@ -10483,6 +10883,49 @@ TEST_CASE("Lredwood/correctness/seekExactKey") {
 	co_await reopenedClosed;
 
 	co_return;
+}
+
+TEST_CASE("Lredwood/correctness/vacuum") {
+	g_redwoodMetricsActor = Void();
+	g_redwoodMetrics.clear();
+
+	std::string file = "unittest_kvstore-vacuum.redwood-v1";
+	deleteFile(file);
+	IKeyValueStore* kvStore = keyValueStoreRedwoodV1(file, UID(), {}, FLOW_KNOBS->PAGE_CACHE_4K);
+	co_await kvStore->init();
+
+	auto key = [](int i) { return format("key-%06d", i); };
+	auto value = [](int i, char c) { return format("value-%06d-%s", i, std::string(512, c).c_str()); };
+	int const count = 2000;
+	for (int i = 0; i < count; ++i) {
+		kvStore->set(KeyValueRef(StringRef(key(i)), StringRef(value(i, 'a'))));
+	}
+	co_await kvStore->commit();
+
+	// Overwrites leave old page versions in the remap queue and the range clear leaves subtrees in the lazy clear
+	// queue, so vacuum has both to do
+	for (int i = 0; i < count; i += 2) {
+		kvStore->set(KeyValueRef(StringRef(key(i)), StringRef(value(i, 'b'))));
+	}
+	kvStore->clear(KeyRangeRef(StringRef(key(count / 2)), StringRef(key(count))));
+	co_await kvStore->commit();
+
+	co_await kvStore->vacuum();
+	ASSERT_EQ(kvStore->getStorageBytes().temp, 0);
+
+	co_await checkExactKVStoreKey(kvStore, key(0), value(0, 'b'));
+	co_await checkExactKVStoreKey(kvStore, key(1), value(1, 'a'));
+	co_await checkExactKVStoreKey(kvStore, key(count / 2), Optional<std::string>());
+	co_await checkExactKVStoreKey(kvStore, key(count - 1), Optional<std::string>());
+
+	// Commits pick up after the versions vacuum advanced through
+	kvStore->set(KeyValueRef(StringRef(key(count)), "after-vacuum"_sr));
+	co_await kvStore->commit();
+	co_await checkExactKVStoreKey(kvStore, key(count), std::string("after-vacuum"));
+
+	Future<Void> closed = kvStore->onClosed();
+	kvStore->dispose();
+	co_await closed;
 }
 
 TEST_CASE("Lredwood/correctness/btree") {
