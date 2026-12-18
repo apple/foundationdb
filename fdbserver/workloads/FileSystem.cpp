@@ -61,7 +61,7 @@ struct FileSystemWorkload : TestWorkload {
 		loggingQueries = getOption(options, "loggingQueries"_sr, false);
 	}
 
-	Future<Void> setup(Database const& cx) override { return nodeSetup(cx, this); }
+	Future<Void> setup(Database const& cx) override { return nodeSetup(cx); }
 
 	Future<bool> check(Database const& cx) override {
 		clients.clear();
@@ -82,23 +82,23 @@ struct FileSystemWorkload : TestWorkload {
 
 	Key keyForFileID(uint64_t id) { return StringRef(format("/files/id/%016llx", id)); }
 
-	void initializeFile(Transaction* tr, FileSystemWorkload* self, uint64_t id) {
-		Key key = self->keyForFileID(id);
+	void initializeFile(Transaction* tr, uint64_t id) {
+		Key key = keyForFileID(id);
 
-		int pathLen = self->pathMinChars + deterministicRandom()->randomInt(0, self->pathCharRange);
+		int pathLen = pathMinChars + deterministicRandom()->randomInt(0, pathCharRange);
 		std::string path = "";
 		for (int i = 0; i < pathLen; i += 4)
 			path +=
 			    format(format("%%0%dx", std::min(pathLen - i, 4)).c_str(), deterministicRandom()->randomInt(0, 0xFFFF));
-		uint64_t userID = deterministicRandom()->randomInt(0, self->userIDCount);
-		int serverID = deterministicRandom()->randomInt(0, self->serverCount);
-		bool deleted = deterministicRandom()->random01() < self->deletedFilesRatio;
+		uint64_t userID = deterministicRandom()->randomInt(0, userIDCount);
+		int serverID = deterministicRandom()->randomInt(0, serverCount);
+		bool deleted = deterministicRandom()->random01() < deletedFilesRatio;
 		double time = now();
 
 		tr->set(key, path);
 		std::string keyStr(key.toString());
 		tr->set(keyStr + "/size", format("%d", deterministicRandom()->randomInt(0, std::numeric_limits<int>::max())));
-		tr->set(keyStr + "/server", format("%d", deterministicRandom()->randomInt(0, self->serverCount)));
+		tr->set(keyStr + "/server", format("%d", deterministicRandom()->randomInt(0, serverCount)));
 		tr->set(keyStr + "/deleted", deleted ? "1"_sr : "0"_sr);
 		tr->set(keyStr + "/server", format("%d", serverID));
 		tr->set(keyStr + "/created", doubleToTestKey(time));
@@ -113,17 +113,17 @@ struct FileSystemWorkload : TestWorkload {
 		tr->set("/files/path/" + path, format("%016llx", id));
 	}
 
-	Future<Void> setupRange(Database cx, FileSystemWorkload* self, int begin, int end) {
+	Future<Void> setupRange(Database cx, int begin, int end) {
 		Transaction tr(cx);
 		while (true) {
 			Error err;
 			try {
-				Optional<Value> f = co_await tr.get(self->keyForFileID(begin));
+				Optional<Value> f = co_await tr.get(keyForFileID(begin));
 				if (f.present())
 					break; // The transaction already completed!
 
 				for (int n = begin; n < end; n++)
-					self->initializeFile(&tr, self, n);
+					initializeFile(&tr, n);
 				co_await tr.commit();
 				break;
 			} catch (Error& e) {
@@ -133,11 +133,11 @@ struct FileSystemWorkload : TestWorkload {
 		}
 	}
 
-	Future<Void> nodeSetup(Database cx, FileSystemWorkload* self) {
+	Future<Void> nodeSetup(Database cx) {
 		int i{ 0 };
 		std::vector<int> order;
-		int nodesToSetUp = self->fileCount / self->clientCount + 1;
-		int startingNode = nodesToSetUp * self->clientId;
+		int nodesToSetUp = fileCount / clientCount + 1;
+		int startingNode = nodesToSetUp * clientId;
 		int batchCount = 5;
 		for (int o = 0; o <= nodesToSetUp / batchCount; o++)
 			order.push_back(o * batchCount);
@@ -145,18 +145,16 @@ struct FileSystemWorkload : TestWorkload {
 		for (i = 0; i < order.size();) {
 			std::vector<Future<Void>> fs;
 			for (int j = 0; j < 100 && i < order.size(); j++) {
-				fs.push_back(self->setupRange(
-				    cx,
-				    self,
-				    startingNode + order[i],
-				    std::min(startingNode + order[i] + batchCount, nodesToSetUp * (self->clientId + 1))));
+				fs.push_back(setupRange(cx,
+				                        startingNode + order[i],
+				                        std::min(startingNode + order[i] + batchCount, nodesToSetUp * (clientId + 1))));
 				i++;
 			}
 			co_await waitForAll(fs);
 		}
 		TraceEvent("FileSetupOK")
-		    .detail("ClientIdx", self->clientId)
-		    .detail("ClientCount", self->clientCount)
+		    .detail("ClientIdx", clientId)
+		    .detail("ClientCount", clientCount)
 		    .detail("StartingFile", startingNode)
 		    .detail("FilesToSetUp", nodesToSetUp);
 	}
@@ -167,18 +165,18 @@ struct FileSystemWorkload : TestWorkload {
 			operation = new ServerDeletionCountQuery();
 		else
 			operation = new RecentModificationQuery();
-		co_await timeout(operationClient(cx, this, operation, 0.01), 1.0, Void());
+		co_await timeout(operationClient(cx, operation, 0.01), 1.0, Void());
 		queries.clear();
 		writes.clear();
 
 		if (performingWrites) {
 			for (int c = 0; c < writeActorCount; c++) {
-				clients.push_back(timeout(writeClient(cx, this), testDuration, Void()));
+				clients.push_back(timeout(writeClient(cx), testDuration, Void()));
 			}
 		}
 		for (int c = 0; c < actorCount; c++) {
-			clients.push_back(timeout(
-			    operationClient(cx, this, operation, actorCount / transactionsPerSecond), testDuration, Void()));
+			clients.push_back(
+			    timeout(operationClient(cx, operation, actorCount / transactionsPerSecond), testDuration, Void()));
 		}
 		co_await waitForAll(clients);
 
@@ -192,7 +190,7 @@ struct FileSystemWorkload : TestWorkload {
 		       (n > (clientBegin + testDuration * 0.125) && n < (clientBegin + testDuration * 0.875));
 	}
 
-	Future<Void> operationClient(Database cx, FileSystemWorkload* self, FileSystemOp* operation, double delay) {
+	Future<Void> operationClient(Database cx, FileSystemOp* operation, double delay) {
 		double clientBegin = now();
 		double lastTime = now();
 		while (true) {
@@ -202,7 +200,7 @@ struct FileSystemWorkload : TestWorkload {
 			while (true) {
 				Error err;
 				try {
-					Optional<Version> ver = co_await operation->run(self, &tr);
+					Optional<Version> ver = co_await operation->run(this, &tr);
 					if (ver.present())
 						break;
 				} catch (Error& e) {
@@ -210,10 +208,10 @@ struct FileSystemWorkload : TestWorkload {
 				}
 				co_await tr.onError(err);
 			}
-			if (self->shouldRecord(clientBegin)) {
-				++self->queries;
+			if (shouldRecord(clientBegin)) {
+				++queries;
 				double latency = now() - tstart;
-				self->latencies.addSample(latency);
+				latencies.addSample(latency);
 			}
 		}
 	}
@@ -224,13 +222,13 @@ struct FileSystemWorkload : TestWorkload {
 		return x;
 	}
 
-	Future<Void> writeClient(Database cx, FileSystemWorkload* self) {
+	Future<Void> writeClient(Database cx) {
 		double clientBegin = now();
 		while (true) {
-			int fileID = deterministicRandom()->randomInt(0, self->fileCount);
+			int fileID = deterministicRandom()->randomInt(0, fileCount);
 			bool isDeleting = deterministicRandom()->random01() < 0.25;
 			int size = isDeleting ? 0 : deterministicRandom()->randomInt(0, std::numeric_limits<int>::max());
-			std::string keyStr = self->keyForFileID(fileID).toString();
+			std::string keyStr = keyForFileID(fileID).toString();
 			double tstart = now();
 			Transaction tr(cx);
 			while (true) {
@@ -262,23 +260,23 @@ struct FileSystemWorkload : TestWorkload {
 				}
 				co_await tr.onError(err);
 			}
-			if (self->shouldRecord(clientBegin)) {
-				++self->writes;
-				self->writeLatencies.addSample(now() - tstart);
+			if (shouldRecord(clientBegin)) {
+				++writes;
+				writeLatencies.addSample(now() - tstart);
 			}
 		}
 	}
 
-	Future<Optional<Version>> modificationQuery(FileSystemWorkload* self, Transaction* tr) {
-		uint64_t userID = deterministicRandom()->randomInt(0, self->userIDCount);
+	Future<Optional<Version>> modificationQuery(Transaction* tr) {
+		uint64_t userID = deterministicRandom()->randomInt(0, userIDCount);
 		std::string base = format("/files/user/%016llx", userID);
-		if (self->loggingQueries)
+		if (loggingQueries)
 			TraceEvent("UserQuery").detail("UserID", userID).detail("PathBase", base);
 		Key keyEnd(base + "/updated0");
 		RangeResult val = co_await tr->getRange(firstGreaterOrEqual(keyEnd) - 10, firstGreaterOrEqual(keyEnd), 10);
 		Key keyBegin(base + "/updated/");
 		for (int i = val.size() - 1; i >= 0; i--) {
-			if (val[i].key.startsWith(keyBegin) && self->loggingQueries) {
+			if (val[i].key.startsWith(keyBegin) && loggingQueries) {
 				TraceEvent("UserQueryResults")
 				    .detail("UserID", userID)
 				    .detail("PathBase", base)
@@ -289,10 +287,10 @@ struct FileSystemWorkload : TestWorkload {
 		co_return Optional<Version>(Version(0));
 	}
 
-	Future<Optional<Version>> deletionQuery(FileSystemWorkload* self, Transaction* tr) {
-		uint64_t serverID = deterministicRandom()->randomInt(0, self->serverCount);
+	Future<Optional<Version>> deletionQuery(Transaction* tr) {
+		uint64_t serverID = deterministicRandom()->randomInt(0, serverCount);
 		std::string base = format("/files/server/%08x/deleted", serverID);
-		if (self->loggingQueries)
+		if (loggingQueries)
 			TraceEvent("DeletionQuery").detail("ServerID", serverID).detail("PathBase", base);
 		Key keyBegin(base + "/");
 		Key keyEnd(base + "0");
@@ -307,7 +305,7 @@ struct FileSystemWorkload : TestWorkload {
 			deletedFiles += transferred;
 			begin = begin + transferred;
 		}
-		if (self->loggingQueries) {
+		if (loggingQueries) {
 			TraceEvent("DeletionQueryResults")
 			    .detail("ServerID", serverID)
 			    .detail("PathBase", base)
@@ -318,14 +316,14 @@ struct FileSystemWorkload : TestWorkload {
 
 	class RecentModificationQuery : public FileSystemOp {
 		Future<Optional<Version>> run(FileSystemWorkload* self, Transaction* tr) override {
-			return self->modificationQuery(self, tr);
+			return self->modificationQuery(tr);
 		}
 		const char* name() override { return "RecentUserModifications"; }
 	};
 
 	class ServerDeletionCountQuery : public FileSystemOp {
 		Future<Optional<Version>> run(FileSystemWorkload* self, Transaction* tr) override {
-			return self->deletionQuery(self, tr);
+			return self->deletionQuery(tr);
 		}
 		const char* name() override { return "ServerDeletions"; }
 	};

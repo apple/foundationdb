@@ -48,7 +48,7 @@ struct BulkLoadWorkload : TestWorkload {
 
 	Future<Void> start(Database const& cx) override {
 		for (int c = 0; c < actorCount; c++)
-			clients.push_back(timeout(bulkLoadClient(cx, this, clientId, c), testDuration, Void()));
+			clients.push_back(timeout(bulkLoadClient(cx, clientId, c), testDuration, Void()));
 		return waitForAll(clients);
 	}
 
@@ -74,7 +74,7 @@ struct BulkLoadWorkload : TestWorkload {
 		m.emplace_back("98% Latency (ms, averaged)", 1000 * latencies.percentile(0.98), Averaged::True);
 	}
 
-	Future<Void> bulkLoadClient(Database cx, BulkLoadWorkload* self, int clientId, int actorId) {
+	Future<Void> bulkLoadClient(Database cx, int clientId, int actorId) {
 		uint64_t totalBytes = 0;
 		int idx = 0;
 		while (true) {
@@ -84,14 +84,14 @@ struct BulkLoadWorkload : TestWorkload {
 				uint64_t txnBytes = 0;
 				Error err;
 				try {
-					for (int i = 0; i < self->writesPerTransaction; i++) {
+					for (int i = 0; i < writesPerTransaction; i++) {
 						std::string key = format("%s/bulkload/%04x/%04x/%08x",
-						                         self->keyPrefix.toString().c_str(),
-						                         self->clientId,
+						                         keyPrefix.toString().c_str(),
+						                         this->clientId,
 						                         actorId,
 						                         idx + i);
-						tr.set(key, self->value);
-						txnBytes += key.size() + self->value.size();
+						tr.set(key, value);
+						txnBytes += key.size() + value.size();
 					}
 					tr.makeSelfConflicting();
 					co_await tr.getReadVersion();
@@ -102,12 +102,12 @@ struct BulkLoadWorkload : TestWorkload {
 					err = e;
 				}
 				co_await tr.onError(err);
-				++self->retries;
+				++retries;
 			}
-			self->latencies.addSample(now() - tstart);
-			++self->transactions;
-			idx += self->writesPerTransaction;
-			if (totalBytes > self->targetBytes / self->clientCount / self->actorCount)
+			latencies.addSample(now() - tstart);
+			++transactions;
+			idx += writesPerTransaction;
+			if (totalBytes > targetBytes / clientCount / actorCount)
 				co_return;
 		}
 	}

@@ -132,10 +132,20 @@ ClusterControllerData::ClusterControllerData(ClusterControllerFullInterface cons
 
 	specialCounter(clusterControllerMetrics, "ClientCount", [this]() { return db.clientCount; });
 	clusterHealthWorkerEventProvider->setCoordinators(coordinators);
-	updateClusterHealthMonitorInputs();
+	clusterHealthWorkerEventProvider->setInputRefresher([this]() {
+		if (clusterHealthMonitorInputsStale) {
+			rebuildClusterHealthMonitorInputs();
+		}
+	});
 }
 
 void ClusterControllerData::updateClusterHealthMonitorInputs() {
+	// Must stay O(1): a newly elected cluster controller can handle all its queued worker registrations in one task.
+	clusterHealthMonitorInputsStale = true;
+}
+
+void ClusterControllerData::rebuildClusterHealthMonitorInputs() {
+	clusterHealthMonitorInputsStale = false;
 	std::vector<WorkerDetails> workers;
 	workers.reserve(id_worker.size());
 	for (auto const& [processId, workerInfo] : id_worker) {
@@ -2662,10 +2672,13 @@ Future<Void> updatedChangedDatacenters(ClusterControllerData* self) {
 
 Future<Void> updateDatacenterVersionDifference(ClusterControllerData* self) {
 	double lastLogTime = 0;
+	Optional<std::tuple<DBRecoveryCount, UID, UID, UID>> lagSources;
 	while (true) {
 		self->versionDifferenceUpdated = false;
 		if (self->db.serverInfo->get().recoveryState >= RecoveryState::ACCEPTING_COMMITS &&
 		    self->db.config.usableRegions == 1) {
+			lagSources = {};
+			self->clusterHealthWorkerEventProvider->setDatacenterLag({});
 			bool oldDifferenceTooLarge = !self->versionDifferenceUpdated ||
 			                             self->datacenterVersionDifference >= SERVER_KNOBS->MAX_VERSION_DIFFERENCE;
 			self->versionDifferenceUpdated = true;
@@ -2705,12 +2718,27 @@ Future<Void> updateDatacenterVersionDifference(ClusterControllerData* self) {
 		}
 
 		if (!primaryLog.present() || !remoteLog.present() || !self->db.serverInfo->get().ratekeeper.present()) {
+			lagSources = {};
+			const bool lagExpected = self->db.config.usableRegions > 1 &&
+			                         self->db.serverInfo->get().recoveryState >= RecoveryState::ALL_LOGS_RECRUITED;
+			self->clusterHealthWorkerEventProvider->setDatacenterLag({ lagExpected, {}, 0 });
 			co_await self->db.serverInfo->onChange();
 			continue;
 		}
 
+		// Unrelated ServerDBInfo changes restart sampling. Keep a fresh reading from the same sources.
+		const auto sources = std::make_tuple(self->db.serverInfo->get().recoveryCount,
+		                                     primaryLog.get().id(),
+		                                     remoteLog.get().id(),
+		                                     self->db.serverInfo->get().ratekeeper.get().id());
+		if (!lagSources.present() || lagSources.get() != sources) {
+			lagSources = sources;
+			self->clusterHealthWorkerEventProvider->setDatacenterLag({ true, {}, 0 });
+		}
+
 		Future<Void> onChange = self->db.serverInfo->onChange();
 		while (true) {
+			const double sampleTime = now();
 			Future<TLogQueuingMetricsReply> primaryMetrics =
 			    brokenPromiseToNever(primaryLog.get().getQueuingMetrics.getReply(TLogQueuingMetricsRequest()));
 			Future<TLogQueuingMetricsReply> remoteMetrics =
@@ -2734,6 +2762,8 @@ Future<Void> updateDatacenterVersionDifference(ClusterControllerData* self) {
 				        : 0;
 				self->datacenterVersionDifference =
 				    std::max(self->dcLogServerVersionDifference, self->dcStorageServerVersionDifference);
+				self->clusterHealthWorkerEventProvider->setDatacenterLag(
+				    { true, self->datacenterVersionDifference, sampleTime });
 
 				TraceEvent("VersionDifferenceOldLarge").detail("OldDifference", oldDifferenceTooLarge);
 
@@ -2748,6 +2778,8 @@ Future<Void> updateDatacenterVersionDifference(ClusterControllerData* self) {
 					    .detail("LogServerVersionDifference", self->dcLogServerVersionDifference)
 					    .detail("StorageServerVersionDifference", self->dcStorageServerVersionDifference);
 				}
+			} else {
+				self->clusterHealthWorkerEventProvider->setDatacenterLag({ true, {}, 0 });
 			}
 
 			co_await (delay(SERVER_KNOBS->VERSION_LAG_METRIC_INTERVAL) || onChange);
@@ -4029,6 +4061,54 @@ TEST_CASE("/fdbserver/clustercontroller/ratekeeperReplacementRefreshesMonitors")
 	monitor.cancel();
 }
 
+void registerHealthInputTestWorkers(ClusterControllerData& data, std::vector<WorkerInterface>& workers, int count) {
+	for (int i = 0; i < count; ++i) {
+		LocalityData locality;
+		locality.set(LocalityData::keyProcessId, Standalone<StringRef>(format("worker-%d", int(workers.size()))));
+		WorkerInterface worker(locality);
+		worker.initEndpoints();
+		worker.storage.getEndpoint(TaskPriority::Worker);
+		RegisterWorkerRequest request;
+		request.wi = worker;
+		request.initialClass = ProcessClass(ProcessClass::StorageClass, ProcessClass::CommandLineSource);
+		request.processClass = request.initialClass;
+		request.recoveredDiskFiles = true;
+		registerWorker(request, &data);
+		workers.push_back(worker);
+	}
+}
+
+// Checks that a health monitor read sends an event request to every worker.
+Future<Void> checkHealthMonitorReadReachesWorkers(ClusterControllerData* data, std::vector<WorkerInterface> workers) {
+	auto latestEvents = data->clusterHealthWorkerEventProvider->getLatestEvents("TestEvent");
+	for (auto& worker : workers) {
+		auto requestOrTimeout = co_await race(worker.eventLogRequest.getFuture(), delay(2.0));
+		ASSERT_EQ(requestOrTimeout.index(), 0);
+		std::get<0>(std::move(requestOrTimeout)).reply.send(TraceEventFields());
+	}
+	auto events = co_await latestEvents;
+	ASSERT(events.present());
+	ASSERT(events.get().second.empty());
+}
+
+TEST_CASE("/fdbserver/clustercontroller/healthMonitorInputsAfterRegistrationBurst") {
+	ClusterControllerData data(ClusterControllerFullInterface(),
+	                           LocalityData(),
+	                           ServerCoordinators(Reference<IClusterConnectionRecord>(
+	                               new ClusterConnectionMemoryRecord(ClusterConnectionString()))),
+	                           makeReference<AsyncVar<Optional<UID>>>());
+	std::vector<WorkerInterface> workers;
+	registerHealthInputTestWorkers(data, workers, 4);
+	co_await checkHealthMonitorReadReachesWorkers(&data, workers);
+	ASSERT(!data.clusterHealthMonitorInputsStale);
+
+	// Registrations only mark the inputs stale; the next read rebuilds them.
+	registerHealthInputTestWorkers(data, workers, 4);
+	ASSERT(data.clusterHealthMonitorInputsStale);
+	co_await checkHealthMonitorReadReachesWorkers(&data, workers);
+	ASSERT(!data.clusterHealthMonitorInputsStale);
+}
+
 TEST_CASE("/fdbserver/clustercontroller/deferCrossDatacenterSingletonHaltsUntilRecovery") {
 	LocalityData controllerLocality;
 	controllerLocality.set(LocalityData::keyDcId, "new-primary"_sr);
@@ -4918,6 +4998,13 @@ TEST_CASE("/fdbserver/clustercontroller/shouldTriggerRecoveryDueToDegradedServer
 	// Trigger recovery when master is degraded.
 	data.degradationInfo.degradedServers.insert(master);
 	ASSERT(data.shouldTriggerRecoveryDueToDegradedServers());
+	data.degradationInfo.disconnectedServers = { master, tlog };
+	ASSERT_EQ(data.shouldTriggerRecoveryDueToDegradedServers(), SERVER_KNOBS->CC_MAX_EXCLUSION_DUE_TO_HEALTH >= 2);
+	data.degradationInfo.disconnectedServers.insert(resolver);
+	ASSERT_EQ(data.shouldTriggerRecoveryDueToDegradedServers(), SERVER_KNOBS->CC_MAX_EXCLUSION_DUE_TO_HEALTH >= 3);
+	data.degradationInfo.disconnectedServers.erase(master);
+	ASSERT_EQ(data.shouldTriggerRecoveryDueToDegradedServers(), SERVER_KNOBS->CC_MAX_EXCLUSION_DUE_TO_HEALTH >= 3);
+	data.degradationInfo.disconnectedServers.clear();
 	data.degradationInfo.degradedServers.clear();
 	data.degradationInfo.disconnectedServers.insert(master);
 	ASSERT(data.shouldTriggerRecoveryDueToDegradedServers());
@@ -5082,6 +5169,12 @@ TEST_CASE("/fdbserver/clustercontroller/shouldTriggerFailoverDueToDegradedServer
 	data.degradationInfo.degradedServers.insert(tlog);
 	data.degradationInfo.degradedServers.insert(proxy);
 	data.degradationInfo.degradedServers.insert(proxy2);
+	const bool failoverBeforeDuplicateReport = data.shouldTriggerFailoverDueToDegradedServers();
+	data.degradationInfo.disconnectedServers.insert(master);
+	ASSERT_EQ(data.shouldTriggerFailoverDueToDegradedServers(), failoverBeforeDuplicateReport);
+	data.degradationInfo.disconnectedServers = { resolver };
+	ASSERT(data.shouldTriggerFailoverDueToDegradedServers());
+	data.degradationInfo.disconnectedServers.clear();
 	data.degradationInfo.degradedServers.insert(resolver);
 	ASSERT(data.shouldTriggerFailoverDueToDegradedServers());
 	data.degradationInfo.degradedServers.clear();
@@ -5483,6 +5576,66 @@ TEST_CASE("/fdbserver/clustercontroller/proxyColocationOnStateless") {
 	assertDistinctStateless(result.grvProxies);
 	assertDistinctStateless(result.resolvers);
 	return Void();
+}
+
+TEST_CASE("/fdbserver/clustercontroller/ClusterHealthMonitor/DatacenterLagSampleLifetime") {
+	using cluster_health::Level;
+	ClusterControllerData data = makeRecruitmentTestData("primary"_sr);
+	data.db.config.usableRegions = 2;
+	TLogInterface primary{ LocalityData() };
+	TLogInterface remote{ LocalityData() };
+	RatekeeperInterface ratekeeper(LocalityData(), UID(1, 1));
+	RatekeeperInterface replacement(LocalityData(), UID(1, 2));
+	auto info = data.db.serverInfo->get();
+	info.id = UID(2, 1);
+	info.recoveryState = RecoveryState::FULLY_RECOVERED;
+	info.ratekeeper = ratekeeper;
+	auto& logs = info.logSystemConfig.tLogs;
+	logs.resize(2);
+	logs[0].tLogs.emplace_back(primary);
+	logs[1].isLocal = false;
+	logs[1].tLogs.emplace_back(remote);
+	data.db.serverInfo->set(info);
+
+	// Keep both logs caught up and hold the last reply so the sample cannot complete yet.
+	auto pendingLagRequest = [&](const RatekeeperInterface& source) {
+		TLogQueuingMetricsReply metrics{};
+		metrics.v = 1;
+		for (const auto* log : { &primary, &remote }) {
+			auto requests = log->getQueuingMetrics.getFuture();
+			ASSERT(requests.isReady());
+			requests.pop().reply.send(metrics);
+		}
+		auto requests = source.getSSVersionLag.getFuture();
+		ASSERT(requests.isReady());
+		return requests.pop();
+	};
+
+	cluster_health::DatacenterLagFactor factor;
+	auto fetchLevel = [&] {
+		return factor.fetchLevel(data.clusterHealthWorkerEventProvider, cluster_health::TrackCodeProbes::False);
+	};
+	Future<Void> sampler = updateDatacenterVersionDifference(&data);
+	const Version limit = SERVER_KNOBS->MAX_VERSION_DIFFERENCE;
+	pendingLagRequest(ratekeeper).reply.send(GetSSVersionLagReply{ limit + 1, 1 });
+	ASSERT_EQ(co_await fetchLevel(), Level::INTERVENTION_REQUIRED);
+
+	data.db.setDistributor(DataDistributorInterface(LocalityData(), UID(3, 1)));
+	auto oldRequest = pendingLagRequest(ratekeeper);
+	ASSERT_EQ(co_await fetchLevel(), Level::INTERVENTION_REQUIRED);
+	ASSERT_EQ(data.clusterHealthWorkerEventProvider->getDatacenterLag().versions.get(), limit);
+
+	data.db.setRatekeeper(replacement);
+	auto newRequest = pendingLagRequest(replacement);
+	ASSERT_EQ(co_await fetchLevel(), Level::METRICS_MISSING);
+
+	// A late reply from the previous ratekeeper cannot supply the replacement's sample.
+	oldRequest.reply.send(GetSSVersionLagReply{ 1, 1 });
+	ASSERT_EQ(co_await fetchLevel(), Level::METRICS_MISSING);
+	newRequest.reply.send(GetSSVersionLagReply{ limit + 2, 1 });
+	ASSERT_EQ(co_await fetchLevel(), Level::INTERVENTION_REQUIRED);
+	ASSERT_EQ(data.clusterHealthWorkerEventProvider->getDatacenterLag().versions.get(), limit + 1);
+	sampler.cancel();
 }
 
 } // namespace

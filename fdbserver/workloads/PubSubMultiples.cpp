@@ -38,9 +38,9 @@ struct PubSubMultiplesWorkload : TestWorkload {
 		inboxesPerActor = getOption(options, "inboxesPerActor"_sr, 20);
 	}
 
-	Future<Void> setup(Database const& cx) override { return createNodes(this, cx); }
+	Future<Void> setup(Database const& cx) override { return createNodes(cx); }
 	Future<Void> start(Database const& cx) override {
-		Future<Void> _ = startTests(this, cx);
+		Future<Void> _ = startTests(cx);
 		return delay(testDuration);
 	}
 	Future<bool> check(Database const& cx) override { return true; }
@@ -51,11 +51,11 @@ struct PubSubMultiplesWorkload : TestWorkload {
 	Key keyForInbox(int i) { return StringRef(format("/PSM/inbox/%d", i)); }
 	Value valueForUInt(uint64_t i) { return StringRef(format("%llx", i)); }
 
-	Future<Void> createNodeSwath(PubSubMultiplesWorkload* self, int actor, Database cx) {
+	Future<Void> createNodeSwath(int actor, Database cx) {
 		PubSub ps(cx);
 		std::vector<uint64_t> feeds;
 		std::vector<uint64_t> inboxes;
-		for (int idx = 0; idx < self->inboxesPerActor; idx++) {
+		for (int idx = 0; idx < inboxesPerActor; idx++) {
 			uint64_t feedIdx = co_await ps.createFeed(StringRef());
 			feeds.push_back(feedIdx);
 			uint64_t inboxIdx = co_await ps.createInbox(StringRef());
@@ -65,11 +65,11 @@ struct PubSubMultiplesWorkload : TestWorkload {
 		while (true) {
 			Error err;
 			try {
-				for (int idx = 0; idx < self->inboxesPerActor; idx++) {
-					int offset = (self->clientId * self->clientCount * self->actorCount * self->inboxesPerActor) +
-					             (actor * self->actorCount * self->inboxesPerActor) + idx;
-					tr.set(self->keyForFeed(offset), self->valueForUInt(feeds[idx]));
-					tr.set(self->keyForInbox(offset), self->valueForUInt(inboxes[idx]));
+				for (int idx = 0; idx < inboxesPerActor; idx++) {
+					int offset = (clientId * clientCount * actorCount * inboxesPerActor) +
+					             (actor * actorCount * inboxesPerActor) + idx;
+					tr.set(keyForFeed(offset), valueForUInt(feeds[idx]));
+					tr.set(keyForInbox(offset), valueForUInt(inboxes[idx]));
 				}
 				co_await tr.commit();
 				break;
@@ -80,34 +80,34 @@ struct PubSubMultiplesWorkload : TestWorkload {
 		}
 	}
 
-	Future<Void> createNodes(PubSubMultiplesWorkload* self, Database cx) {
+	Future<Void> createNodes(Database cx) {
 		PubSub ps(cx);
 		std::vector<Future<Void>> actors;
-		actors.reserve(self->actorCount);
-		for (int i = 0; i < self->actorCount; i++)
-			actors.push_back(self->createNodeSwath(self, i, cx->clone()));
+		actors.reserve(actorCount);
+		for (int i = 0; i < actorCount; i++)
+			actors.push_back(createNodeSwath(i, cx->clone()));
 		co_await waitForAll(actors);
-		TraceEvent("PSMNodesCreated").detail("ClientIdx", self->clientId);
+		TraceEvent("PSMNodesCreated").detail("ClientIdx", clientId);
 	}
 
-	Future<Void> createSubscriptions(PubSubMultiplesWorkload* self, int actor, Database cx) {
+	Future<Void> createSubscriptions(int actor, Database cx) {
 		// create the "multiples" subscriptions for each owned inbox
 		return Void();
 	}
 
-	Future<Void> messageSender(PubSubMultiplesWorkload* self, Database cx) {
+	Future<Void> messageSender(Database cx) {
 		// use a possion loop and post messages to feeds
 		return Void();
 	}
 
-	Future<Void> startTests(PubSubMultiplesWorkload* self, Database cx) {
+	Future<Void> startTests(Database cx) {
 		std::vector<Future<Void>> subscribers;
-		subscribers.reserve(self->actorCount);
-		for (int i = 0; i < self->actorCount; i++)
-			subscribers.push_back(self->createSubscriptions(self, i, cx));
+		subscribers.reserve(actorCount);
+		for (int i = 0; i < actorCount; i++)
+			subscribers.push_back(createSubscriptions(i, cx));
 		co_await waitForAll(subscribers);
 
-		Future<Void> sender = self->messageSender(self, cx);
+		Future<Void> sender = messageSender(cx);
 	}
 };
 

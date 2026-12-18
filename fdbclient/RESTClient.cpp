@@ -245,6 +245,7 @@ Future<Reference<HTTP::IncomingResponse>> doRequest_impl(Reference<RESTClient> c
 
 			// Log the delay then wait.
 			event.detail("RetryDelay", delay);
+			event.log();
 			co_await ::delay(delay);
 		} else {
 			// We can't retry, so throw something.

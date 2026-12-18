@@ -1233,9 +1233,10 @@ void ServerKnobs::initialize(Randomize randomize, ClientKnobs* clientKnobs, IsSi
 	init( AUDIT_TASK_MAX_BYTES,                                128e6 ); if( randomize && buggify() ) AUDIT_TASK_MAX_BYTES = deterministicRandom()->coinflip() ? 0 : 1e6;
 	init( AUDIT_PROGRESS_PERSIST_BYTES_INTERVAL,           100000000 ); // 100MB - only persist progress after this many bytes
 	init( ENABLE_AUDIT_VERBOSE_TRACE,                          false );
-	// Disabled in simulation: audit_storage locationmetadata already runs at controlled times in sim,
+	// Seconds between periodic location metadata audits; 0 disables them (audit_storage locationmetadata still
+	// works). Keep 0 in simulation: audit_storage locationmetadata already runs at controlled times in sim,
 	// and periodic triggering interferes with DD quiescence checks and the test harness audit checks.
-	init( AUDIT_LOCATION_METADATA_INTERVAL,                  3600.0 ); if ( isSimulated ) AUDIT_LOCATION_METADATA_INTERVAL = 0;
+	init( AUDIT_LOCATION_METADATA_INTERVAL,                       0 ); if ( isSimulated ) AUDIT_LOCATION_METADATA_INTERVAL = 0;
 	init( LOGGING_STORAGE_COMMIT_WHEN_IO_TIMEOUT,               true );
 	init( LOGGING_RECENT_STORAGE_COMMIT_SIZE,                     20 );
 	init( LOGGING_COMPLETE_STORAGE_COMMIT_PROBABILITY,         0.001 );
@@ -1397,12 +1398,15 @@ void ServerKnobs::initialize(Randomize randomize, ClientKnobs* clientKnobs, IsSi
 	init( REDWOOD_LAZY_CLEAR_BATCH_SIZE_PAGES,                    10 );
 	init( REDWOOD_LAZY_CLEAR_MIN_PAGES,                            0 );
 	init( REDWOOD_LAZY_CLEAR_MAX_PAGES,                          1e6 );
+	init( REDWOOD_LAZY_CLEAR_YIELD_INTERVAL,                       0 ); if( randomize && buggify() ) REDWOOD_LAZY_CLEAR_YIELD_INTERVAL = deterministicRandom()->randomInt(0, 32);
 	init( REDWOOD_REMAP_CLEANUP_WINDOW_BYTES, 4LL * 1024 * 1024 * 1024 );
 	init( REDWOOD_REMAP_CLEANUP_TOLERANCE_RATIO,                0.05 );
 	init( REDWOOD_PAGEFILE_GROWTH_SIZE_PAGES,                  20000 ); if( randomize && buggify() ) { REDWOOD_PAGEFILE_GROWTH_SIZE_PAGES = deterministicRandom()->randomInt(200, 1000); }
 	init( REDWOOD_METRICS_INTERVAL,                              5.0 );
 	init( REDWOOD_HISTOGRAM_INTERVAL,                           30.0 );
 	init( REDWOOD_EVICT_UPDATED_PAGES,                          true ); if( randomize && buggify() ) { REDWOOD_EVICT_UPDATED_PAGES = false; }
+	init( REDWOOD_COMMIT_SUBTREE_RECORD_OPS_PER_YIELD,          1000 ); if( randomize && buggify() ) { REDWOOD_COMMIT_SUBTREE_RECORD_OPS_PER_YIELD = deterministicRandom()->randomSkewedUInt32(1, 10000); }
+	init( REDWOOD_COMMIT_SUBTREE_PAGE_OPS_PER_YIELD,              10 ); if( randomize && buggify() ) { REDWOOD_COMMIT_SUBTREE_PAGE_OPS_PER_YIELD = deterministicRandom()->coinflip() ? 1 : 0; }
 	init( REDWOOD_DECODECACHE_REUSE_MIN_HEIGHT,                    2 ); if( randomize && buggify() ) { REDWOOD_DECODECACHE_REUSE_MIN_HEIGHT = deterministicRandom()->randomInt(1, 7); }
 	init( REDWOOD_NODE_MAX_UNBALANCE,                              2 );
 	init( REDWOOD_IO_PRIORITIES,                       "32,32,32,32" );

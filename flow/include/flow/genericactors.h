@@ -745,7 +745,7 @@ Future<Void> forward(Reference<AsyncVar<T> const> from, AsyncTrigger* to) {
 
 class Debouncer : NonCopyable {
 public:
-	explicit Debouncer(double delay) { worker = debounceWorker(this, delay); }
+	explicit Debouncer(double delay) { worker = debounceWorker(delay); }
 	Debouncer(Debouncer&& at) = default;
 	Debouncer& operator=(Debouncer&& at) = default;
 	Future<Void> onTrigger() { return output.onChange(); }
@@ -756,16 +756,16 @@ private:
 	AsyncVar<Void> output;
 	Future<Void> worker;
 
-	Future<Void> debounceWorker(Debouncer* self, double bounceTime) {
+	Future<Void> debounceWorker(double bounceTime) {
 		while (true) {
-			co_await self->input.onChange();
+			co_await input.onChange();
 			while (true) {
-				auto res = co_await race(self->input.onChange(), delay(bounceTime));
+				auto res = co_await race(input.onChange(), delay(bounceTime));
 				if (res.index() == 1) {
 					break;
 				}
 			}
-			self->output.setUnconditional(Void());
+			output.setUnconditional(Void());
 		}
 	}
 };
@@ -2004,6 +2004,31 @@ struct FlowMutex {
 private:
 	bool hangOnDroppedMutex;
 	Promise<Void> lastPromise;
+};
+
+// Owns a FlowMutex::Lock and releases it when destroyed, so an exception can't leave the mutex held. It doesn't take
+// the lock itself since a constructor can't be a coroutine: `FlowMutexLockHolder holder = co_await mutex.take();`
+struct FlowMutexLockHolder {
+	FlowMutexLockHolder() = default;
+	FlowMutexLockHolder(FlowMutexLockHolder const&) = delete;
+	FlowMutexLockHolder& operator=(FlowMutexLockHolder const&) = delete;
+	FlowMutexLockHolder(FlowMutexLockHolder&&) = delete;
+	FlowMutexLockHolder& operator=(FlowMutexLockHolder&&) = delete;
+	explicit(false) FlowMutexLockHolder(FlowMutex::Lock const&) = delete;
+	explicit(false) FlowMutexLockHolder(FlowMutex::Lock const&& l) : lock(l) {}
+	FlowMutexLockHolder& operator=(FlowMutex::Lock const&& l) {
+		lock = l;
+		return *this;
+	}
+	~FlowMutexLockHolder() {
+		if (lock.promise.canBeSet()) {
+			lock.release();
+		}
+	}
+	FlowMutex::Lock* getLock() { return &lock; }
+
+private:
+	FlowMutex::Lock lock;
 };
 
 template <class T, class V>
