@@ -66,9 +66,8 @@ Future<bool> throttleCommandActor(Reference<IDatabase> db, std::vector<StringRef
 
 		int throttleListLimit = defaultThrottleListLimit;
 		if (tokens.size() >= 4) {
-			char* end;
-			throttleListLimit = std::strtol((const char*)tokens[3].begin(), &end, 10);
-			if ((tokens.size() > 4 && !std::isspace(*end)) || (tokens.size() == 4 && *end != '\0')) {
+			int n = 0;
+			if (sscanf(tokens[3].toString().c_str(), "%d%n", &throttleListLimit, &n) != 1 || n != tokens[3].size()) {
 				fprintf(stderr, "ERROR: failed to parse limit `%s'.\n", printable(tokens[3]).c_str());
 				co_return false;
 			}
