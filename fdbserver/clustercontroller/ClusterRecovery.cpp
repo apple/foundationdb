@@ -1129,17 +1129,37 @@ Future<Standalone<CommitTransactionRef>> provisionalMaster(Reference<ClusterReco
 	co_return co_await master.run(activate);
 }
 
-// Monitors the initialization of transaction system roles (commit proxies, GRV proxies, resolvers, TLogs, LogRouters)
-// during cluster recovery and enforces a timeout if they take too long to initialize.
-//
-// The timeout uses exponential backoff based on the number of previous failed recovery attempts:
-// - By default: base timeout (30s) doubles with each unfinished recovery: 30s, 60s, 120s, 240s, up to max (300s)
-// - This prevents rapid recovery retry loops while allowing quick initial attempts
-// - All timeout values are configurable via SERVER_KNOBS
+// Initialization timeouts back off until full recovery. A failed recovery commit tells us
+// nothing about initialization latency, but still counts towards the overall retry limit.
+static Optional<double> initializationTimeout(const ClusterControllerData::DBInfo& db) {
+	if (db.unfinishedRecoveries >= SERVER_KNOBS->CC_RECOVERY_INIT_REQ_MAX_UNFINISHED_RECOVERIES) {
+		return {};
+	}
+	const double factor = std::pow(SERVER_KNOBS->CC_RECOVERY_INIT_REQ_GROWTH_FACTOR, db.initializationTimeouts);
+	return std::min(SERVER_KNOBS->CC_RECOVERY_INIT_REQ_TIMEOUT * factor,
+	                SERVER_KNOBS->CC_RECOVERY_INIT_REQ_MAX_TIMEOUT);
+}
+
+TEST_CASE("/fdbserver/clustercontroller/initializationTimeoutBackoff") {
+	ClusterControllerData::DBInfo db;
+	db.unfinishedRecoveries = 4;
+	const double base = SERVER_KNOBS->CC_RECOVERY_INIT_REQ_TIMEOUT;
+	const double cap = SERVER_KNOBS->CC_RECOVERY_INIT_REQ_MAX_TIMEOUT;
+	ASSERT_EQ(initializationTimeout(db).get(), std::min(base, cap));
+
+	++db.unfinishedRecoveries;
+	++db.initializationTimeouts;
+	ASSERT_EQ(initializationTimeout(db).get(), std::min(base * SERVER_KNOBS->CC_RECOVERY_INIT_REQ_GROWTH_FACTOR, cap));
+	db.unfinishedRecoveries = SERVER_KNOBS->CC_RECOVERY_INIT_REQ_MAX_UNFINISHED_RECOVERIES;
+	ASSERT(!initializationTimeout(db).present());
+	return Void();
+}
+
 Future<Void> monitorInitializingTxnSystem(Reference<ClusterRecoveryData> self,
                                           const std::vector<Future<TLogInterface>>& primaryTLogReplies) {
-	const int unfinishedRecoveries = self->controllerData->db.unfinishedRecoveries;
 	const double started = now();
+	auto& db = self->controllerData->db;
+	const int unfinishedRecoveries = db.unfinishedRecoveries;
 	// Validate parameters to prevent overflow and ensure exponential backoff works correctly
 	// With growth factor <= 10 and unfinishedRecoveries <= 100, max scaling factor is 10^100
 	const bool validParameters = unfinishedRecoveries >= 1 && SERVER_KNOBS->CC_RECOVERY_INIT_REQ_TIMEOUT > 0 &&
@@ -1159,9 +1179,8 @@ Future<Void> monitorInitializingTxnSystem(Reference<ClusterRecoveryData> self,
 		co_await Future<Void>(Never());
 	}
 
-	const bool tooManyUnfinishedRecoveries =
-	    unfinishedRecoveries >= SERVER_KNOBS->CC_RECOVERY_INIT_REQ_MAX_UNFINISHED_RECOVERIES;
-	if (tooManyUnfinishedRecoveries) {
+	const auto timeout = initializationTimeout(db);
+	if (!timeout.present()) {
 		TraceEvent(SevWarnAlways, "InitializingTxnSystemTimeoutTooMany")
 		    .detail("BaseTimeout", SERVER_KNOBS->CC_RECOVERY_INIT_REQ_TIMEOUT)
 		    .detail("GrowthFactor", SERVER_KNOBS->CC_RECOVERY_INIT_REQ_GROWTH_FACTOR)
@@ -1173,21 +1192,18 @@ Future<Void> monitorInitializingTxnSystem(Reference<ClusterRecoveryData> self,
 		                                // this timeout monitor. Triggering more timeouts can make the situation worse.
 	}
 
-	// The current attempt is still in progress; only preceding attempts contribute to the backoff.
-	const double scalingFactor = std::pow(SERVER_KNOBS->CC_RECOVERY_INIT_REQ_GROWTH_FACTOR, unfinishedRecoveries - 1);
-	const double scaledTimeout = std::min(SERVER_KNOBS->CC_RECOVERY_INIT_REQ_TIMEOUT * scalingFactor,
-	                                      SERVER_KNOBS->CC_RECOVERY_INIT_REQ_MAX_TIMEOUT);
-
 	TraceEvent("InitializingTxnSystemTimeout")
 	    .detail("BaseTimeout", SERVER_KNOBS->CC_RECOVERY_INIT_REQ_TIMEOUT)
 	    .detail("GrowthFactor", SERVER_KNOBS->CC_RECOVERY_INIT_REQ_GROWTH_FACTOR)
 	    .detail("MaxTimeout", SERVER_KNOBS->CC_RECOVERY_INIT_REQ_MAX_TIMEOUT)
 	    .detail("UnfinishedRecoveries", unfinishedRecoveries)
-	    .detail("ScalingFactor", scalingFactor)
-	    .detail("ScaledTimeout", scaledTimeout);
+	    .detail("PriorInitializationTimeouts", db.initializationTimeouts)
+	    .detail("ScalingFactor", timeout.get() / SERVER_KNOBS->CC_RECOVERY_INIT_REQ_TIMEOUT)
+	    .detail("ScaledTimeout", timeout.get());
 
-	co_await delay(scaledTimeout);
+	co_await delay(timeout.get());
 
+	++db.initializationTimeouts;
 	TraceEvent("InitializingTxnSystemTimeoutTriggered");
 	if (SERVER_KNOBS->CC_ENABLE_WORKER_HEALTH_MONITOR && SERVER_KNOBS->CC_HEALTH_TRIGGER_RECOVERY &&
 	    SERVER_KNOBS->GRAY_FAILURE_ENABLE_TLOG_RECOVERY_MONITORING) {

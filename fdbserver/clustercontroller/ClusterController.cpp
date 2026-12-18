@@ -1547,6 +1547,7 @@ void clusterRegisterMaster(ClusterControllerData* self, RegisterMasterRequest co
 		}
 		ASSERT_WE_THINK(req.logSystemConfig.oldTLogs.empty());
 		self->db.unfinishedRecoveries = 0;
+		self->db.initializationTimeouts = 0;
 	}
 
 	db->masterRegistrationCount = req.registrationCount;

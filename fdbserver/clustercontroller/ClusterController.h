@@ -167,6 +167,9 @@ public:
 		int unfinishedRecoveries; // Counter tracking incomplete recovery attempts. Incremented when a new
 		                          // sequencer/master is recruited, reset to 0 when recovery reaches fully_recovered.
 		                          // A high value indicates multiple recovery attempts that failed to complete.
+		// Only timeouts in this phase increase its backoff. Attempts that got as far as the
+		// recovery transaction still count towards the limit on unfinished recoveries.
+		int initializationTimeouts = 0;
 		bool cachePopulated;
 		std::map<NetworkAddress, std::pair<double, OpenDatabaseRequest>> clientStatus;
 		Future<Void> clientCounter;
