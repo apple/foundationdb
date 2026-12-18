@@ -32,6 +32,8 @@ def run(old, candidate):
             raise RuntimeError(
                 "7.4.3 did not establish a restorable backup before restart"
             )
+        # Only the candidate's traces are checked: the old binary's are not under test.
+        old_traces = set(Path(directory).glob("trace*.xml"))
         subprocess.run(
             [
                 candidate,
@@ -47,7 +49,7 @@ def run(old, candidate):
         )
         passed = set()
         checked = []
-        for trace in Path(directory).glob("trace*.xml"):
+        for trace in set(Path(directory).glob("trace*.xml")) - old_traces:
             for _, event in ET.iterparse(trace):
                 if event.get("Severity") == "40":
                     raise RuntimeError(event.attrib)

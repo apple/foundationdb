@@ -73,14 +73,16 @@ Future<Void> checkStatus(Database cx, UID uid, Version before) {
 	Version point = invalidVersion;
 	ASSERT(doc.get("UID", id) && id == uid.toString());
 	ASSERT(doc.get("LatestRestorablePoint.Version", point));
-	std::string type;
-	if (doc.get("MutationLogType", type)) {
-		ASSERT(type == mutationLogTypeToString(MutationLogType::PARTITIONED_LOG));
-	}
 	auto tr = makeReference<ReadYourWritesTransaction>(cx);
 	tr->setOption(FDBTransactionOptions::READ_SYSTEM_KEYS);
-	auto after = co_await BackupConfig(uid).latestBackupWorkerSavedVersion().get(tr);
-	TraceEvent("PartitionedUpgradeStatus").detail("UID", id).detail("Point", point).detail("LogType", type);
+	BackupConfig config(uid);
+	auto type = co_await config.getMutationLogType(tr);
+	auto after = co_await config.latestBackupWorkerSavedVersion().get(tr);
+	TraceEvent("PartitionedUpgradeStatus")
+	    .detail("UID", id)
+	    .detail("Point", point)
+	    .detail("LogType", mutationLogTypeToString(type));
+	ASSERT(type == MutationLogType::PARTITIONED_LOG);
 	ASSERT(after.present() && before - 1 <= point && point < after.get());
 }
 
