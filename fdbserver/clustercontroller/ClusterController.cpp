@@ -975,8 +975,10 @@ void ClusterControllerData::noteStalledTLog(const std::vector<WorkerInterface>& 
 	    static_cast<int>(excludedDegradedServers.size()) >= SERVER_KNOBS->CC_MAX_EXCLUSION_DUE_TO_HEALTH) {
 		return;
 	}
-	stalledTLog =
-	    StalledTLog{ pending->id(), pending->address(), now() + SERVER_KNOBS->CC_DEGRADED_LINK_EXPIRATION_INTERVAL };
+	stalledTLog = StalledTLog{ pending->locality.processId(),
+		                       pending->id(),
+		                       pending->address(),
+		                       now() + SERVER_KNOBS->CC_DEGRADED_LINK_EXPIRATION_INTERVAL };
 	TraceEvent("StalledTLogAvoided", id)
 	    .detail("WorkerID", pending->id())
 	    .detail("Address", pending->address())
@@ -5441,6 +5443,16 @@ TEST_CASE("/fdbserver/clustercontroller/stalledTLogEvidence") {
 	data.excludedDegradedServers.clear();
 	data.stalledTLog.get().expires = now();
 	ASSERT(!data.avoidForRecovery(victim, recruitment::TLog));
+
+	data.stalledTLog.get().expires = now() + 60;
+	peers[peer1].startTime = now() - SERVER_KNOBS->CC_MIN_DEGRADATION_INTERVAL - 1;
+	ASSERT(data.getDegradationInfo().disconnectedServers.empty());
+	WorkerInterface replacement(victim.locality);
+	replacement.initEndpoints();
+	ASSERT(replacement.address() == victim.address());
+	data.id_worker[victim.locality.processId()].details.interf = replacement;
+	ASSERT(!data.avoidForRecovery(replacement, recruitment::TLog));
+	ASSERT(data.getDegradationInfo().disconnectedServers.contains(peer1));
 	return Void();
 }
 
@@ -5464,7 +5476,9 @@ TEST_CASE("/fdbserver/clustercontroller/stalledTLogPlacement") {
 	config.tLogPolicy = makeReference<PolicyAcross>(3, "zoneid", makeReference<PolicyOne>());
 	data.db.config = data.db.fullyRecoveredConfig = config;
 	RecruitFromConfigurationRequest req(config, false, 0);
-	data.stalledTLog = ClusterControllerData::StalledTLog{ workers[0].id(), workers[0].address(), now() + 60 };
+	data.stalledTLog = ClusterControllerData::StalledTLog{
+		workers[0].locality.processId(), workers[0].id(), workers[0].address(), now() + 60
+	};
 	auto result = data.findWorkersForConfiguration(req);
 	ASSERT_EQ(result.tLogs.size(), 3);
 	for (const auto* team : { &result.tLogs, &result.commitProxies, &result.grvProxies, &result.resolvers }) {

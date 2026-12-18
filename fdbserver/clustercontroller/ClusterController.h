@@ -3315,7 +3315,7 @@ public:
 				degradedLinkDst2Src[degradedPeer].insert(server);
 			}
 			// While avoiding this reporter, do not also count its disconnects against the peers.
-			if (hasStalledTLog() && stalledTLog.get().address == server) {
+			if (stalledTLog.present() && stalledTLog.get().address == server && hasStalledTLog()) {
 				continue;
 			}
 			for (const auto& [disconnectedPeer, times] : health.disconnectedPeers) {
@@ -3589,12 +3589,17 @@ public:
 	                     double started);
 
 	bool hasStalledTLog() const {
-		return stalledTLog.present() && now() < stalledTLog.get().expires &&
-		       static_cast<int>(excludedDegradedServers.size()) < SERVER_KNOBS->CC_MAX_EXCLUSION_DUE_TO_HEALTH;
+		if (!stalledTLog.present() || now() >= stalledTLog.get().expires ||
+		    static_cast<int>(excludedDegradedServers.size()) >= SERVER_KNOBS->CC_MAX_EXCLUSION_DUE_TO_HEALTH) {
+			return false;
+		}
+		// Reports are keyed by address. A replacement at that address must be heard immediately.
+		auto it = id_worker.find(stalledTLog.get().processId);
+		return it != id_worker.end() && it->second.details.interf.id() == stalledTLog.get().worker;
 	}
 
 	bool avoidForRecovery(const WorkerInterface& worker, recruitment::ClusterRole role) const {
-		return hasStalledTLog() && worker.id() == stalledTLog.get().worker &&
+		return stalledTLog.present() && worker.id() == stalledTLog.get().worker && hasStalledTLog() &&
 		       (role == recruitment::TLog || role == recruitment::Master || role == recruitment::CommitProxy ||
 		        role == recruitment::GrvProxy || role == recruitment::Resolver);
 	}
@@ -3686,6 +3691,7 @@ public:
 	    excludedDegradedServers;
 	// Local to this controller and worker incarnation. Never persisted as a configuration exclusion.
 	struct StalledTLog {
+		Optional<Key> processId;
 		UID worker;
 		NetworkAddress address;
 		double expires;
