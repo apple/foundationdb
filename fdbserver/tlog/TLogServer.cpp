@@ -468,6 +468,35 @@ struct TLogData : NonCopyable {
 	}
 };
 
+class LogRetirement {
+public:
+	bool request() {
+		if (requested()) {
+			return false;
+		}
+		phase = Phase::Requested;
+		return true;
+	}
+
+	void start() {
+		ASSERT(pending());
+		phase = Phase::InProgress;
+	}
+
+	void finish() {
+		ASSERT(phase == Phase::InProgress);
+		phase = Phase::Complete;
+	}
+
+	bool requested() const { return phase != Phase::None; }
+	bool pending() const { return phase == Phase::Requested; }
+	bool complete() const { return phase == Phase::Complete; }
+
+private:
+	enum class Phase { None, Requested, InProgress, Complete };
+	Phase phase = Phase::None;
+};
+
 struct LogData : NonCopyable, public ReferenceCounted<LogData> {
 	struct TagData : NonCopyable, public ReferenceCounted<TagData> {
 		std::deque<std::pair<Version, LengthPrefixedStringRef>> versionMessages;
@@ -572,9 +601,7 @@ struct LogData : NonCopyable, public ReferenceCounted<LogData> {
 	AsyncTrigger stopCommit;
 	AsyncTrigger persistentDataUpdated;
 	bool initialized;
-	bool retirementRequested = false;
-	bool retirementStarted = false;
-	bool retired = false;
+	LogRetirement retirement;
 	Promise<Void> stoppedPromise;
 	DBRecoveryCount recoveryCount;
 
@@ -1326,7 +1353,8 @@ void advanceRetiredLogQueues(TLogData* self) {
 			self->popOrder.pop_front();
 			continue;
 		}
-		if (!log->second->retired || log->second->persistentDataDurableVersion != log->second->version.get()) {
+		if (!log->second->retirement.complete() ||
+		    log->second->persistentDataDurableVersion != log->second->version.get()) {
 			break;
 		}
 
@@ -1408,7 +1436,7 @@ Future<Void> retireRecoveredLog(TLogData* self, Reference<LogData> logData) {
 	}
 	co_await ioTimeoutError(self->persistentData->commit(), tLogMaxCreateDuration, "TLogRetireCommit");
 
-	logData->retired = true;
+	logData->retirement.finish();
 	advanceRetiredLogQueues(self);
 }
 
@@ -1416,15 +1444,13 @@ Reference<LogData> getNextRecoveredLogToRetire(TLogData* self) {
 	// updateStorage owns spillOrder removals; changing its front here can skip the following generation.
 	if (!self->spillOrder.empty()) {
 		auto log = self->id_data.find(self->spillOrder.front());
-		if (log != self->id_data.end() && log->second->retirementRequested && !log->second->retirementStarted &&
-		    !log->second->retired) {
+		if (log != self->id_data.end() && log->second->retirement.pending()) {
 			return log->second;
 		}
 	}
 	for (const auto& entry : self->id_data) {
 		const auto& logData = entry.second;
-		if (logData->retirementRequested && !logData->retirementStarted && !logData->retired &&
-		    logData->persistentDataDurableVersion == logData->version.get()) {
+		if (logData->retirement.pending() && logData->persistentDataDurableVersion == logData->version.get()) {
 			return logData;
 		}
 	}
@@ -1433,7 +1459,7 @@ Reference<LogData> getNextRecoveredLogToRetire(TLogData* self) {
 
 Future<Void> retireRecoveredLogs(TLogData* self) {
 	while (Reference<LogData> logData = getNextRecoveredLogToRetire(self)) {
-		logData->retirementStarted = true;
+		logData->retirement.start();
 		co_await retireRecoveredLog(self, logData);
 	}
 	self->retireRecoveredLogsRunning = false;
@@ -1461,8 +1487,7 @@ Future<Void> monitorRetainedOldLogs(TLogData* self) {
 						break;
 					}
 				}
-				if (!currentLog && dbInfo.logSystemConfig.hasTLog(logData->logId) && !logData->retirementRequested) {
-					logData->retirementRequested = true;
+				if (!currentLog && dbInfo.logSystemConfig.hasTLog(logData->logId) && logData->retirement.request()) {
 					retirementRequested = true;
 				}
 			}
@@ -1648,7 +1673,7 @@ Future<Void> updateStorage(TLogData* self) {
 	FlowLock::Releaser commitLockReleaser;
 
 	if (logData->stopped()) {
-		if (self->bytesInput - self->bytesDurable >= self->targetVolatileBytes || logData->retirementRequested) {
+		if (self->bytesInput - self->bytesDurable >= self->targetVolatileBytes || logData->retirement.requested()) {
 			while (logData->persistentDataDurableVersion != logData->version.get()) {
 				totalSize = 0;
 				Map<Version, std::pair<int, int>>::iterator sizeItr = logData->version_sizes.begin();
@@ -1687,7 +1712,7 @@ Future<Void> updateStorage(TLogData* self) {
 
 			if (logData->persistentDataDurableVersion == logData->version.get()) {
 				self->spillOrder.pop_front();
-				if (logData->retirementRequested) {
+				if (logData->retirement.requested()) {
 					startRetiringRecoveredLogs(self);
 				}
 			}
