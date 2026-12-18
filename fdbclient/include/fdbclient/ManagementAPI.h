@@ -207,6 +207,10 @@ Future<UID> cancelAuditStorage(Reference<IClusterConnectionRecord> clusterFile,
 // When the mode is on, DD will periodically check if there is any bulkload task to do by scaning the metadata.
 Future<int> setBulkLoadMode(Database cx, int mode);
 
+// Stage the mode change and DD restart in the caller's transaction, returning the previous mode.
+// The caller sets lock awareness and system-key access and owns commit and retry.
+Future<int> setBulkLoadMode(Transaction* tr, int mode);
+
 // Get bulk load mode value.
 Future<int> getBulkLoadMode(Database cx);
 
@@ -247,11 +251,15 @@ Future<Void> acknowledgeAllErrorBulkLoadTasks(Database cx, UID jobId, KeyRange j
 
 // Submit a BulkLoad job: loading data from a remote folder using bulkloading mechanism.
 // There is at most one BulkLoad or one BulkDump job at a time.
-// If there is any existing BulkLoad or BulkDump job, reject the new job.
+// A live BulkLoad job with the same ID makes submission a no-op. Any other live job rejects the submission.
 // Bulkload commits no mutations, so a backup or DR would never record the loaded data: if one is running, submitted, or
 // covers the range, reject with bulkload_range_under_backup.
 // Set lockAware=true when submitting during database restore (when database is locked).
 Future<Void> submitBulkLoadJob(Database cx, BulkLoadJobState jobState, bool lockAware = false);
+
+// Return true if the job and range lock were staged, false if the same job ID is already live.
+// Submit at most once per transaction. The caller owns commit and retry and sets LOCK_AWARE for restore.
+Future<bool> submitBulkLoadJob(Transaction* tr, BulkLoadJobState jobState);
 
 // Return the existing BulkLoad job metadata (if any)
 Future<Optional<BulkLoadJobState>> getSubmittedBulkLoadJob(Transaction* tr);
@@ -275,6 +283,7 @@ Future<Void> cancelBulkDumpJob(Database cx, UID jobId);
 Future<Void> submitBulkDumpJob(Database cx, BulkDumpState bulkDumpJob);
 
 // Return the existing job metadata
+// The caller retries the entire transaction so reads preceding the dump-job scan still guard its writes.
 Future<Optional<BulkDumpState>> getSubmittedBulkDumpJob(Transaction* tr);
 
 // Count the completed and the failed tasks within the input range
