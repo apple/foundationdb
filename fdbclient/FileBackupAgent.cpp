@@ -3801,7 +3801,7 @@ struct BackupSnapshotManifest : BackupTaskFuncBase {
 			co_await runRYWTransaction(cx, [&](Reference<ReadYourWritesTransaction> tr) -> Future<Void> {
 				tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
 				tr->setOption(FDBTransactionOptions::LOCK_AWARE);
-				return store(logType, config.mutationLogType().getD(tr, Snapshot::False, MutationLogType::DEFAULT));
+				return store(logType, config.getMutationLogType(tr));
 			});
 			// describeBackup can't read range-partitioned logs, so we don't check in that case.
 			// This is fine considering range-partitioned log is v3, experimental.
