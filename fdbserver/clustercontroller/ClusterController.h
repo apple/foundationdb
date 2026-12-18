@@ -639,7 +639,9 @@ public:
 				                     dcIds);
 				continue;
 			}
-			if (isExcludedDegradedServer(worker_details.interf.addresses())) {
+			if (isExcludedDegradedServer(worker_details.interf.addresses()) ||
+			    ((dcIds.empty() || dcIds.contains(clusterControllerDcId)) &&
+			     avoidForRecovery(worker_details.interf, recruitment::TLog))) {
 				logWorkerUnavailable(SevInfo,
 				                     id,
 				                     "complex",
@@ -914,7 +916,9 @@ public:
 				                     dcIds);
 				continue;
 			}
-			if (isExcludedDegradedServer(worker_details.interf.addresses())) {
+			if (isExcludedDegradedServer(worker_details.interf.addresses()) ||
+			    ((dcIds.empty() || dcIds.contains(clusterControllerDcId)) &&
+			     avoidForRecovery(worker_details.interf, recruitment::TLog))) {
 				logWorkerUnavailable(SevInfo,
 				                     id,
 				                     "simple",
@@ -1082,7 +1086,9 @@ public:
 				                     dcIds);
 				continue;
 			}
-			if (isExcludedDegradedServer(worker_details.interf.addresses())) {
+			if (isExcludedDegradedServer(worker_details.interf.addresses()) ||
+			    ((dcIds.empty() || dcIds.contains(clusterControllerDcId)) &&
+			     avoidForRecovery(worker_details.interf, recruitment::TLog))) {
 				logWorkerUnavailable(SevInfo,
 				                     id,
 				                     "deprecated",
@@ -1552,7 +1558,8 @@ public:
 		for (auto& it : id_worker) {
 			auto fitness = recruitment::machineClassFitness(it.second.details.processClass, role);
 			if (conf.isExcludedServer(it.second.details.interf.addresses(), it.second.details.interf.locality) ||
-			    isExcludedDegradedServer(it.second.details.interf.addresses())) {
+			    isExcludedDegradedServer(it.second.details.interf.addresses()) ||
+			    avoidForRecovery(it.second.details.interf, role)) {
 				fitness = std::max(fitness, recruitment::ExcludeFit);
 			}
 			if (workerAvailable(it.second, checkStable) && fitness < unacceptableFitness &&
@@ -1621,7 +1628,7 @@ public:
 			if (workerAvailable(it.second, checkStable) &&
 			    !conf.isExcludedServer(it.second.details.interf.addresses(), it.second.details.interf.locality) &&
 			    !isExcludedDegradedServer(it.second.details.interf.addresses()) &&
-			    it.second.details.interf.locality.dcId() == dcId &&
+			    !avoidForRecovery(it.second.details.interf, role) && it.second.details.interf.locality.dcId() == dcId &&
 			    (!minWorker.present() || (it.second.details.interf.id() != minWorker.get().worker.interf.id() &&
 			                              fitness <= minWorker.get().fitness))) {
 				auto sharing = preferredSharing.find(it.first);
@@ -2058,6 +2065,10 @@ public:
 					throw operation_failed();
 				}
 
+				// Retry locally without the placement preference before considering a region switch.
+				if (hasStalledTLog() && regions[0].dcId == clusterControllerDcId.get()) {
+					throw;
+				}
 				if (e.code() != error_code_no_more_servers || regions[1].priority < 0) {
 					throw;
 				}
@@ -2363,6 +2374,22 @@ public:
 	}
 
 	RecruitFromConfigurationReply findWorkersForConfiguration(RecruitFromConfigurationRequest const& req) {
+		if (hasStalledTLog()) {
+			try {
+				return recruitTransactionSystem(req);
+			} catch (Error& e) {
+				if (e.code() != error_code_no_more_servers && e.code() != error_code_operation_failed) {
+					throw;
+				}
+				// The hint must never prevent a valid placement or relax the replication policy.
+				TraceEvent("StalledTLogFallback", id).detail("WorkerID", stalledTLog.get().worker);
+				stalledTLog.reset();
+			}
+		}
+		return recruitTransactionSystem(req);
+	}
+
+	RecruitFromConfigurationReply recruitTransactionSystem(RecruitFromConfigurationRequest const& req) {
 		// The determinism check below re-runs recruitment and compares the result against the first
 		// pass. Recruitment deliberately randomizes (randomShuffle/randomChoice among equal candidates),
 		// so both passes must start from the same RNG state or they would trivially disagree. Seed the
@@ -3284,6 +3311,10 @@ public:
 				}
 				degradedLinkDst2Src[degradedPeer].insert(server);
 			}
+			// While avoiding this reporter, do not also count its disconnects against the peers.
+			if (hasStalledTLog() && stalledTLog.get().address == server) {
+				continue;
+			}
 			for (const auto& [disconnectedPeer, times] : health.disconnectedPeers) {
 				if (currentTime - times.startTime < SERVER_KNOBS->CC_MIN_DEGRADATION_INTERVAL) {
 					// This degraded link is not long enough to be considered as degraded.
@@ -3550,6 +3581,21 @@ public:
 		return recentHealthTriggeredRecoveryTime.size();
 	}
 
+	void noteStalledTLog(const std::vector<WorkerInterface>& logs,
+	                     const std::vector<Future<TLogInterface>>& replies,
+	                     double started);
+
+	bool hasStalledTLog() const {
+		return stalledTLog.present() && now() < stalledTLog.get().expires &&
+		       static_cast<int>(excludedDegradedServers.size()) < SERVER_KNOBS->CC_MAX_EXCLUSION_DUE_TO_HEALTH;
+	}
+
+	bool avoidForRecovery(const WorkerInterface& worker, recruitment::ClusterRole role) const {
+		return hasStalledTLog() && worker.id() == stalledTLog.get().worker &&
+		       (role == recruitment::TLog || role == recruitment::Master || role == recruitment::CommitProxy ||
+		        role == recruitment::GrvProxy || role == recruitment::Resolver);
+	}
+
 	bool isExcludedDegradedServer(const NetworkAddressList& a) const {
 		for (const auto& server : excludedDegradedServers) {
 			if (a.contains(server.first))
@@ -3635,6 +3681,13 @@ public:
 	std::unordered_map<NetworkAddress /* degraded servers to be excluded when assigning workers to roles */,
 	                   double /* latest time at which address was excluded */>
 	    excludedDegradedServers;
+	// Local to this controller and worker incarnation. Never persisted as a configuration exclusion.
+	struct StalledTLog {
+		UID worker;
+		NetworkAddress address;
+		double expires;
+	};
+	Optional<StalledTLog> stalledTLog;
 	std::queue<double> recentHealthTriggeredRecoveryTime;
 
 	// Legacy comment:

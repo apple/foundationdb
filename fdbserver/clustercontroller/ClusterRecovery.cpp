@@ -326,7 +326,8 @@ Future<Void> newResolvers(Reference<ClusterRecoveryData> self, RecruitFromConfig
 Future<Void> newTLogServers(Reference<ClusterRecoveryData> self,
                             RecruitFromConfigurationReply recr,
                             Reference<LogSystem> oldLogSystem,
-                            std::vector<Standalone<CommitTransactionRef>>* initialConfChanges) {
+                            std::vector<Standalone<CommitTransactionRef>>* initialConfChanges,
+                            std::vector<Future<TLogInterface>>& primaryTLogReplies) {
 	TraceEvent("NewTLogServersStarted", self->dbgid).detail("UsableRegions", self->configuration.usableRegions);
 	if (self->configuration.usableRegions > 1) {
 		Optional<Key> remoteDcId = !self->remoteDcIds.empty() ? self->remoteDcIds[0] : Optional<Key>();
@@ -380,7 +381,8 @@ Future<Void> newTLogServers(Reference<ClusterRecoveryData> self,
 		                                                                    self->primaryLocality,
 		                                                                    self->dcId_locality[remoteDcId],
 		                                                                    self->allTags,
-		                                                                    self->recruitmentStalled);
+		                                                                    self->recruitmentStalled,
+		                                                                    primaryTLogReplies);
 		self->logSystem = newLogSystem;
 	} else {
 		self->primaryLocality = tagLocalitySpecial;
@@ -393,7 +395,8 @@ Future<Void> newTLogServers(Reference<ClusterRecoveryData> self,
 		                                                                    self->primaryLocality,
 		                                                                    tagLocalitySpecial,
 		                                                                    self->allTags,
-		                                                                    self->recruitmentStalled);
+		                                                                    self->recruitmentStalled,
+		                                                                    primaryTLogReplies);
 		self->logSystem = newLogSystem;
 	}
 	TraceEvent("NewTLogServersFinished", self->dbgid);
@@ -1133,7 +1136,10 @@ Future<Standalone<CommitTransactionRef>> provisionalMaster(Reference<ClusterReco
 // - By default: base timeout (30s) doubles with each unfinished recovery: 30s, 60s, 120s, 240s, up to max (300s)
 // - This prevents rapid recovery retry loops while allowing quick initial attempts
 // - All timeout values are configurable via SERVER_KNOBS
-Future<Void> monitorInitializingTxnSystem(int unfinishedRecoveries) {
+Future<Void> monitorInitializingTxnSystem(Reference<ClusterRecoveryData> self,
+                                          const std::vector<Future<TLogInterface>>& primaryTLogReplies) {
+	const int unfinishedRecoveries = self->controllerData->db.unfinishedRecoveries;
+	const double started = now();
 	// Validate parameters to prevent overflow and ensure exponential backoff works correctly
 	// With growth factor <= 10 and unfinishedRecoveries <= 100, max scaling factor is 10^100
 	const bool validParameters = unfinishedRecoveries >= 1 && SERVER_KNOBS->CC_RECOVERY_INIT_REQ_TIMEOUT > 0 &&
@@ -1183,6 +1189,10 @@ Future<Void> monitorInitializingTxnSystem(int unfinishedRecoveries) {
 	co_await delay(scaledTimeout);
 
 	TraceEvent("InitializingTxnSystemTimeoutTriggered");
+	if (SERVER_KNOBS->CC_ENABLE_WORKER_HEALTH_MONITOR && SERVER_KNOBS->CC_HEALTH_TRIGGER_RECOVERY &&
+	    SERVER_KNOBS->GRAY_FAILURE_ENABLE_TLOG_RECOVERY_MONITORING) {
+		self->controllerData->noteStalledTLog(self->primaryRecruitment.tLogs, primaryTLogReplies, started);
+	}
 	throw cluster_recovery_failed();
 }
 
@@ -1287,13 +1297,16 @@ Future<std::vector<Standalone<CommitTransactionRef>>> recruitEverything(
 	co_await newSeedServers(self, recruits, seedServers);
 
 	std::vector<Standalone<CommitTransactionRef>> confChanges;
+	// The timeout inspects the outstanding replies before cancelling this attempt.
+	std::vector<Future<TLogInterface>> primaryTLogReplies;
 	Future<Void> txnSystemInitialized =
 	    traceAfter(newCommitProxies(self, recruits), "CommitProxiesInitialized") &&
 	    traceAfter(newGrvProxies(self, recruits), "GRVProxiesInitialized") &&
 	    traceAfter(ensureCDCProxies(self, recruits), "CDCProxiesAvailable") &&
 	    traceAfter(newResolvers(self, recruits), "ResolversInitialized") &&
-	    traceAfter(newTLogServers(self, recruits, oldLogSystem, &confChanges), "TLogServersInitialized");
-	co_await (txnSystemInitialized || monitorInitializingTxnSystem(self->controllerData->db.unfinishedRecoveries));
+	    traceAfter(newTLogServers(self, recruits, oldLogSystem, &confChanges, primaryTLogReplies),
+	               "TLogServersInitialized");
+	co_await (txnSystemInitialized || monitorInitializingTxnSystem(self, primaryTLogReplies));
 
 	// Update recovery related information to the newly elected sequencer (master) process.
 	co_await brokenPromiseToNever(
