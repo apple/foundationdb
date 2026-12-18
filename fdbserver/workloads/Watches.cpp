@@ -75,7 +75,7 @@ struct WatchesWorkload : TestWorkload {
 
 	Future<Void> start(Database const& cx) override {
 		if (clientId == 0)
-			return watchesWorker(cx, this);
+			return watchesWorker(cx);
 		return Void();
 	}
 
@@ -236,9 +236,9 @@ struct WatchesWorkload : TestWorkload {
 		*firstAttempt = false;
 	}
 
-	Future<Void> watchesWorker(Database cx, WatchesWorkload* self) {
-		Key startKey = self->keyForIndex(self->nodeOrder[0]);
-		Key endKey = self->keyForIndex(self->nodeOrder[self->nodes]);
+	Future<Void> watchesWorker(Database cx) {
+		Key startKey = keyForIndex(nodeOrder[0]);
+		Key endKey = keyForIndex(nodeOrder[nodes]);
 		Optional<Value> expectedValue;
 		Optional<Value> startValue;
 		double startTime = now();
@@ -259,13 +259,13 @@ struct WatchesWorkload : TestWorkload {
 					return waitForWatchValue(tr, endKey, startValue, expectedValue, &firstAttempt, &finished);
 				});
 			}
-			self->cycleLatencies.addSample(now() - chainStartTime);
-			++self->cycles;
+			cycleLatencies.addSample(now() - chainStartTime);
+			++cycles;
 
 			if (g_network->isSimulated())
 				co_await delay(deterministicRandom()->random01() < 0.5 ? 0 : deterministicRandom()->random01() * 60);
 
-			if (now() - startTime > self->testDuration)
+			if (now() - startTime > testDuration)
 				break;
 		}
 	}

@@ -47,10 +47,15 @@ set(TEST_LOG_FORMAT "xml" CACHE STRING "Format for test trace files (xml, json)"
 set(TEST_INCLUDE ".*" CACHE STRING "Include only tests that match the given regex")
 set(TEST_EXCLUDE ".^" CACHE STRING "Exclude all tests matching the given regex")
 
-# For the restart test, prefer an installed fdbserver from an older stable release
-# to exercise upgrade paths from existing on-disk state. If it is unavailable,
-# the current build is used instead.
 if(WITH_PYTHON)
+  add_test(NAME testrunner/restart_test_policy
+    COMMAND $<TARGET_FILE:Python3::Interpreter>
+      ${PROJECT_SOURCE_DIR}/tests/TestRunner/tests/test_restart_test_policy.py)
+  set_tests_properties(testrunner/restart_test_policy PROPERTIES LABELS "unit;testrunner" TIMEOUT 30)
+
+  # For the restart test, prefer an installed fdbserver from an older stable release
+  # to exercise upgrade paths from existing on-disk state. If it is unavailable,
+  # the current build is used instead.
   find_program(OLD_FDBSERVER_BINARY
     fdbserver-7.1.69 fdbserver fdbserver.exe
     HINTS /opt/foundationdb/old/7.1.69/bin/ /opt/foundationdb/old /usr/sbin /usr/libexec /usr/local/sbin /usr/local/libexec)
@@ -142,8 +147,10 @@ if(WITH_PYTHON)
 
   if(NOT USE_UBSAN) # TODO re-enable in UBSAN after https://github.com/apple/foundationdb/issues/2410 is resolved
     add_fdb_test(TEST_FILES SimpleExternalTest.txt)
+    add_fdb_test(TEST_FILES ExternalWorkloadDatabaseLifetime.txt)
   else()
     add_fdb_test(TEST_FILES SimpleExternalTest.txt IGNORE)
+    add_fdb_test(TEST_FILES ExternalWorkloadDatabaseLifetime.txt IGNORE)
   endif()
 
   add_fdb_test(TEST_FILES noSim/SlowTask.txt IGNORE)
@@ -177,26 +184,33 @@ if(WITH_PYTHON)
   add_fdb_test(TEST_FILES fast/AutomaticIdempotency.toml)
   add_fdb_test(TEST_FILES fast/BackupAzureBlobCorrectness.toml IGNORE)
   add_fdb_test(TEST_FILES fast/BackupS3BlobCorrectness.toml)
+  add_fdb_test(TEST_FILES fast/BackupS3BlobCorrectnessRejectOverwrites.toml)
+  add_fdb_test(TEST_FILES fast/S3OverwriteRejection.toml)
   add_fdb_test(TEST_FILES slow/BackupS3BlobCorrectnessHeavyChaos.toml)
   add_fdb_test(TEST_FILES fast/BackupCorrectness.toml)
   add_fdb_test(TEST_FILES fast/BackupCorrectnessClean.toml)
+  add_fdb_test(TEST_FILES fast/BackupLogGap.toml)
   add_fdb_test(TEST_FILES fast/BackupRestoreRangeOptions.toml)
+  add_fdb_test(TEST_FILES fast/BackupRestoreVersionOption.toml)
   add_fdb_test(TEST_FILES fast/MultiBackupCorrectness.toml)
   add_fdb_test(TEST_FILES fast/MultiBackupS3BlobCorrectness.toml)
   add_fdb_test(TEST_FILES fast/BackupToDBCorrectness.toml)
   add_fdb_test(TEST_FILES fast/BackupToDBCorrectnessClean.toml)
   add_fdb_test(TEST_FILES fast/RestoreValidation.toml)
   add_fdb_test(TEST_FILES fast/RangeDigestValidation.toml)
+  add_fdb_test(TEST_FILES fast/RangeDigestProgressRows.toml)
 
   add_fdb_test(TEST_FILES fast/BulkDumping.toml)
   add_fdb_test(TEST_FILES slow/BulkDumpingS3.toml)
   add_fdb_test(TEST_FILES slow/BulkDumpingS3WithChaos.toml)
   add_fdb_test(TEST_FILES slow/BackupS3BlobBulkLoadRestore.toml)
+  add_fdb_test(TEST_FILES slow/BackupRestoreVersionOptionBulkLoad.toml)
   add_fdb_test(TEST_FILES slow/BackupS3BlobBulkLoadRestoreWithChaos.toml)
   add_fdb_test(TEST_FILES slow/BackupS3BlobBulkLoadRestoreKeyRange.toml)
   add_fdb_test(TEST_FILES slow/BackupS3BlobBulkLoadIncrementalRejected.toml)
   add_fdb_test(TEST_FILES slow/BackupS3BlobBulkLoadPartitionedLog.toml)
   add_fdb_test(TEST_FILES slow/BackupS3BlobBulkLoadRestoreJobIncomplete.toml)
+  add_fdb_test(TEST_FILES slow/BackupS3BlobBulkLoadRestoreDatasetIncomplete.toml)
   add_fdb_test(TEST_FILES fast/BulkLoading.toml)
   add_fdb_test(TEST_FILES fast/BulkLoadingDestTeamFailure.toml)
   add_fdb_test(TEST_FILES fast/BulkLoadingDestTeamFailureExhausted.toml)
@@ -239,6 +253,7 @@ if(WITH_PYTHON)
   add_fdb_test(TEST_FILES fast/GetEstimatedRangeSize.toml)
   add_fdb_test(TEST_FILES fast/GetEstimatedRangeSizePaged.toml)
   add_fdb_test(TEST_FILES fast/GetMappedRange.toml)
+  add_fdb_test(TEST_FILES fast/GetRangeStreamSelectorConflicts.toml)
 
   add_fdb_test(TEST_FILES fast/PerpetualWiggleStats.toml)
   add_fdb_test(TEST_FILES fast/PrivateEndpoints.toml)
@@ -281,6 +296,7 @@ if(WITH_PYTHON)
   add_fdb_test(TEST_FILES fast/RestoreDispatchRecovery.toml)
   add_fdb_test(TEST_FILES fast/RestoreWriterRecovery.toml)
   add_fdb_test(TEST_FILES fast/SelectorCorrectness.toml)
+  add_fdb_test(TEST_FILES fast/SelectorCorrectnessExtremeOffsets.toml)
   add_fdb_test(TEST_FILES fast/ShardedRocksNondeterministicTest.toml)
   add_fdb_test(TEST_FILES fast/StaleCoordinatorProtocolMonitor.toml)
   add_fdb_test(TEST_FILES fast/StalePeerTest.toml)
@@ -444,6 +460,21 @@ if(WITH_PYTHON)
       TEST_FILES restarting/from_7.4.0/SnapTestRestart-1.toml
       restarting/from_7.4.0/SnapTestRestart-2.toml)
     add_fdb_test(
+      TEST_FILES restarting/from_8.0.0/ConfigureTestRestart-1.toml
+      restarting/from_8.0.0/ConfigureTestRestart-2.toml)
+    add_fdb_test(
+      TEST_FILES restarting/from_8.0.0/ConfigureStorageMigrationTestRestart-1.toml
+      restarting/from_8.0.0/ConfigureStorageMigrationTestRestart-2.toml)
+    add_fdb_test(
+      TEST_FILES restarting/from_8.0.0/DrUpgradeRestart-1.toml
+      restarting/from_8.0.0/DrUpgradeRestart-2.toml)
+    add_fdb_test(
+      TEST_FILES restarting/from_8.0.0/UpgradeAndBackupRestore-1.toml
+      restarting/from_8.0.0/UpgradeAndBackupRestore-2.toml)
+    add_fdb_test(
+      TEST_FILES restarting/from_8.0.0/StorefrontTestRestart-1.toml
+      restarting/from_8.0.0/StorefrontTestRestart-2.toml)
+    add_fdb_test(
       TEST_FILES restarting/from_7.3.49/ClientMetricRestart-1.toml
       restarting/from_7.3.49/ClientMetricRestart-2.toml)
     add_fdb_test(
@@ -462,17 +493,17 @@ if(WITH_PYTHON)
       TEST_FILES restarting/from_7.3.0/StorefrontTestRestart-1.toml
       restarting/from_7.3.0/StorefrontTestRestart-2.toml)
     add_fdb_test(
-      TEST_FILES restarting/to_7.4.5/ConfigureStorageMigrationTestRestart-1.toml
-      restarting/to_7.4.5/ConfigureStorageMigrationTestRestart-2.toml)
+      TEST_FILES restarting/to_8.0.1/ConfigureStorageMigrationTestRestart-1.toml
+      restarting/to_8.0.1/ConfigureStorageMigrationTestRestart-2.toml)
     add_fdb_test(
-      TEST_FILES restarting/to_7.4.5/CycleTestRestart-1.toml
-      restarting/to_7.4.5/CycleTestRestart-2.toml)
+      TEST_FILES restarting/to_8.0.1/CycleTestRestart-1.toml
+      restarting/to_8.0.1/CycleTestRestart-2.toml)
     add_fdb_test(
-      TEST_FILES restarting/to_8.0.0/ConfigureStorageMigrationTestRestart-1.toml
-      restarting/to_8.0.0/ConfigureStorageMigrationTestRestart-2.toml)
+      TEST_FILES restarting/to_9.0.0/ConfigureStorageMigrationTestRestart-1.toml
+      restarting/to_9.0.0/ConfigureStorageMigrationTestRestart-2.toml)
     add_fdb_test(
-      TEST_FILES restarting/to_8.0.0/CycleTestRestart-1.toml
-      restarting/to_8.0.0/CycleTestRestart-2.toml)
+      TEST_FILES restarting/to_9.0.0/CycleTestRestart-1.toml
+      restarting/to_9.0.0/CycleTestRestart-2.toml)
   endif()
 
   add_fdb_test(TEST_FILES slow/ApiCorrectness.toml)
@@ -482,6 +513,7 @@ if(WITH_PYTHON)
   add_fdb_test(TEST_FILES slow/BackupAndRestore.toml)
 
   add_fdb_test(TEST_FILES slow/BackupCorrectnessPartitioned.toml)
+  add_fdb_test(TEST_FILES slow/BackupLogGapPartitioned.toml)
   add_fdb_test(TEST_FILES slow/BackupNewAndOldRestore.toml)
   add_fdb_test(TEST_FILES slow/BackupOldAndNewRestore.toml)
   add_fdb_test(TEST_FILES slow/ClogWithRollbacks.toml)

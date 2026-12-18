@@ -211,16 +211,16 @@ struct BackupAndRestoreCorrectnessWorkload : TestWorkload {
 			return Void();
 		}
 
-		return _setup(cx, this);
+		return _setup(cx);
 	}
 
-	Future<Void> _setup(Database cx, BackupAndRestoreCorrectnessWorkload* self) {
+	Future<Void> _setup(Database cx) {
 		if (buggify()) {
 			for (auto r : getSystemBackupRanges()) {
-				self->backupRanges.push_back_deep(self->backupRanges.arena(), r);
+				backupRanges.push_back_deep(backupRanges.arena(), r);
 			}
 			for (auto r : getSystemBackupRanges()) {
-				self->restoreRanges.push_back_deep(self->restoreRanges.arena(), r);
+				restoreRanges.push_back_deep(restoreRanges.arena(), r);
 			}
 		}
 
@@ -441,12 +441,11 @@ struct BackupAndRestoreCorrectnessWorkload : TestWorkload {
 		}
 	}
 
-	static Future<Void> clearAndRestoreSystemKeys(Database cx,
-	                                              BackupAndRestoreCorrectnessWorkload* self,
-	                                              FileBackupAgent* backupAgent,
-	                                              Version targetVersion,
-	                                              Reference<IBackupContainer> lastBackupContainer,
-	                                              Standalone<VectorRef<KeyRangeRef>> systemRestoreRanges) {
+	Future<Void> clearAndRestoreSystemKeys(Database cx,
+	                                       FileBackupAgent* backupAgent,
+	                                       Version targetVersion,
+	                                       Reference<IBackupContainer> lastBackupContainer,
+	                                       Standalone<VectorRef<KeyRangeRef>> systemRestoreRanges) {
 		// restore system keys before restoring any other ranges
 		co_await runRYWTransaction(cx, [=](Reference<ReadYourWritesTransaction> tr) -> Future<Void> {
 			tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
@@ -454,7 +453,7 @@ struct BackupAndRestoreCorrectnessWorkload : TestWorkload {
 				tr->clear(range);
 			return Void();
 		});
-		Standalone<StringRef> restoreTag(self->backupTag.toString() + "_system");
+		Standalone<StringRef> restoreTag(backupTag.toString() + "_system");
 		printf("BackupCorrectness, backupAgent.restore is called for tag:%s\n", restoreTag.toString().c_str());
 		co_await backupAgent->restore(cx,
 		                              cx,
@@ -467,7 +466,7 @@ struct BackupAndRestoreCorrectnessWorkload : TestWorkload {
 		                              Verbose::True,
 		                              Key(),
 		                              Key(),
-		                              self->locked,
+		                              locked,
 		                              UnlockDB::True,
 		                              OnlyApplyMutationLogs::False,
 		                              InconsistentSnapshotOnly::False,
@@ -662,7 +661,7 @@ struct BackupAndRestoreCorrectnessWorkload : TestWorkload {
 					// We are able to restore system keys first since we restore an entire cluster at once rather than
 					// partial key ranges.
 					co_await clearAndRestoreSystemKeys(
-					    cx, this, &backupAgent, targetVersion, lastBackupContainer, systemRestoreRanges);
+					    cx, &backupAgent, targetVersion, lastBackupContainer, systemRestoreRanges);
 				}
 				if (deterministicRandom()->random01() < 0.5) {
 					for (restoreIndex = 0; restoreIndex < restoreRanges.size(); restoreIndex++) {

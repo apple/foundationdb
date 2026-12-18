@@ -49,10 +49,10 @@ struct LogMetricsWorkload : TestWorkload {
 		return _start(cx);
 	}
 
-	Future<Void> setSystemRate(LogMetricsWorkload* self, Database cx, uint32_t rate) {
+	Future<Void> setSystemRate(Database cx, uint32_t rate) {
 		// set worker interval and ss interval
 		BinaryWriter br(Unversioned());
-		std::vector<WorkerDetails> workers = co_await getWorkers(self->dbInfo);
+		std::vector<WorkerDetails> workers = co_await getWorkers(dbInfo);
 		// std::vector<Future<Void>> replies;
 		TraceEvent("RateChangeTrigger").log();
 		SetMetricsLogRateRequest req(rate);
@@ -81,11 +81,11 @@ struct LogMetricsWorkload : TestWorkload {
 	Future<Void> _start(Database cx) {
 		co_await delay(logAt);
 
-		co_await setSystemRate(this, cx, logsPerSecond);
+		co_await setSystemRate(cx, logsPerSecond);
 		co_await timeout(recurring(&systemMonitor, 1.0 / logsPerSecond), logDuration, Void());
 
 		// We're done, set everything back
-		co_await setSystemRate(this, cx, 1.0);
+		co_await setSystemRate(cx, 1.0);
 	}
 
 	Future<bool> check(Database const& cx) override { return true; }

@@ -135,37 +135,36 @@ struct ConsistencyCheckWorkload : TestWorkload {
 		bytesReadInPreviousRound = 0;
 	}
 
-	Future<Void> setup(Database const& cx) override { return _setup(cx, this); }
+	Future<Void> setup(Database const& cx) override { return _setup(cx); }
 
-	Future<Void> _setup(Database cx, ConsistencyCheckWorkload* self) {
+	Future<Void> _setup(Database cx) {
 		// If performing quiescent checks, wait for the database to go quiet
-		if (self->firstClient && self->performQuiescentChecks) {
+		if (firstClient && performQuiescentChecks) {
 			if (g_network->isSimulated()) {
 				co_await timeKeeperSetDisable(cx);
 			}
 
 			try {
 				co_await timeoutError(
-				    quietDatabase(
-				        cx, self->dbInfo, "ConsistencyCheckStart", 0, 1e5, 0, 0, 30e6, 1e6, self->maxDDRunTime),
-				    self->maxDDRunTime); // FIXME: should be zero?
+				    quietDatabase(cx, dbInfo, "ConsistencyCheckStart", 0, 1e5, 0, 0, 30e6, 1e6, maxDDRunTime),
+				    maxDDRunTime); // FIXME: should be zero?
 				if (g_network->isSimulated()) {
 					fdbSimulationPolicyState().quiesced = true;
 					TraceEvent("ConsistencyCheckQuiesced").detail("Quiesced", fdbSimulationPolicyState().quiesced);
 				}
 			} catch (Error& e) {
 				TraceEvent("ConsistencyCheck_QuietDatabaseError").error(e);
-				self->testFailure("Unable to achieve a quiet database");
-				self->performQuiescentChecks = false;
+				testFailure("Unable to achieve a quiet database");
+				performQuiescentChecks = false;
 			}
 		}
 
-		self->monitorConsistencyCheckSettingsActor = self->monitorConsistencyCheckSettings(cx, self);
+		monitorConsistencyCheckSettingsActor = monitorConsistencyCheckSettings(cx);
 	}
 
 	Future<Void> start(Database const& cx) override {
 		TraceEvent("ConsistencyCheck").log();
-		return _start(cx, this);
+		return _start(cx);
 	}
 
 	Future<bool> check(Database const& cx) override { return success; }
@@ -184,7 +183,7 @@ struct ConsistencyCheckWorkload : TestWorkload {
 		failEvent.detail("Reason", "Consistency check: " + message);
 	}
 
-	Future<Void> monitorConsistencyCheckSettings(Database cx, ConsistencyCheckWorkload* self) {
+	Future<Void> monitorConsistencyCheckSettings(Database cx) {
 		while (true) {
 			ReadYourWritesTransaction tr(cx);
 			{
@@ -197,7 +196,7 @@ struct ConsistencyCheckWorkload : TestWorkload {
 					bool ccSuspend = ccSuspendVal.present()
 					                     ? BinaryReader::fromStringRef<bool>(ccSuspendVal.get(), Unversioned())
 					                     : false;
-					self->suspendConsistencyCheck.set(ccSuspend);
+					suspendConsistencyCheck.set(ccSuspend);
 					Future<Void> watchCCSuspendFuture = tr.watch(fdbShouldConsistencyCheckBeSuspended);
 					co_await tr.commit();
 					co_await watchCCSuspendFuture;
@@ -209,36 +208,36 @@ struct ConsistencyCheckWorkload : TestWorkload {
 		}
 	}
 
-	Future<Void> _start(Database cx, ConsistencyCheckWorkload* self) {
+	Future<Void> _start(Database cx) {
 		while (true) {
-			while (self->suspendConsistencyCheck.get()) {
+			while (suspendConsistencyCheck.get()) {
 				TraceEvent("ConsistencyCheck_Suspended").log();
-				co_await self->suspendConsistencyCheck.onChange();
+				co_await suspendConsistencyCheck.onChange();
 			}
 			TraceEvent("ConsistencyCheck_StartingOrResuming").log();
-			auto choice = co_await race(self->runCheck(cx, self), self->suspendConsistencyCheck.onChange());
+			auto choice = co_await race(runCheck(cx), suspendConsistencyCheck.onChange());
 			if (choice.index() == 0) {
-				if (!self->indefinite)
+				if (!indefinite)
 					break;
-				self->repetitions++;
+				repetitions++;
 				co_await delay(5.0);
 			} else if (choice.index() == 1) {
 			} else {
 				UNREACHABLE();
 			}
 		}
-		if (self->firstClient && g_network->isSimulated() && self->performQuiescentChecks) {
+		if (firstClient && g_network->isSimulated() && performQuiescentChecks) {
 			fdbSimulationPolicyState().quiesced = false;
 			TraceEvent("ConsistencyCheckQuiescedEnd").detail("Quiesced", fdbSimulationPolicyState().quiesced);
 		}
 	}
 
-	Future<Void> runCheck(Database cx, ConsistencyCheckWorkload* self) {
-		CODE_PROBE(self->performQuiescentChecks, "Quiescent consistency check");
-		CODE_PROBE(!self->performQuiescentChecks, "Non-quiescent consistency check");
+	Future<Void> runCheck(Database cx) {
+		CODE_PROBE(performQuiescentChecks, "Quiescent consistency check");
+		CODE_PROBE(!performQuiescentChecks, "Non-quiescent consistency check");
 		double consistenyCheckerBeginTime = now();
 
-		if (self->firstClient || self->distributed) {
+		if (firstClient || distributed) {
 			try {
 				DatabaseConfiguration configuration;
 				std::map<UID, StorageServerInterface> tssMapping;
@@ -248,14 +247,14 @@ struct ConsistencyCheckWorkload : TestWorkload {
 				while (true) {
 					Error err;
 					try {
-						if (self->performTSSCheck) {
+						if (performTSSCheck) {
 							tssMapping.clear();
 							co_await readTSSMapping(&tr, &tssMapping);
 						}
 						RangeResult res = co_await tr.getRange(configKeys, 1000);
 						if (res.size() == 1000) {
 							TraceEvent("ConsistencyCheck_TooManyConfigOptions").log();
-							self->testFailure("Read too many configuration options");
+							testFailure("Read too many configuration options");
 						}
 						for (int i = 0; i < res.size(); i++)
 							configuration.set(res[i].key, res[i].value);
@@ -267,50 +266,50 @@ struct ConsistencyCheckWorkload : TestWorkload {
 				}
 
 				// Perform quiescence-only checks
-				if (self->firstClient && self->performQuiescentChecks) {
+				if (firstClient && performQuiescentChecks) {
 					// Check for undesirable servers (storage servers with exact same network address or using the wrong
 					// key value store type)
-					bool hasUndesirableServers = co_await self->checkForUndesirableServers(cx, configuration, self);
+					bool hasUndesirableServers = co_await checkForUndesirableServers(cx, configuration);
 
 					// Check that nothing is in-flight or in queue in data distribution
-					int64_t inDataDistributionQueue = co_await getDataDistributionQueueSize(cx, self->dbInfo, true);
+					int64_t inDataDistributionQueue = co_await getDataDistributionQueueSize(cx, dbInfo, true);
 					if (inDataDistributionQueue > 0) {
 						TraceEvent("ConsistencyCheck_NonZeroDataDistributionQueue")
 						    .detail("QueueSize", inDataDistributionQueue);
-						self->testFailure("Non-zero data distribution queue/in-flight size");
+						testFailure("Non-zero data distribution queue/in-flight size");
 					}
 
 					// Check that the number of process (and machine) teams is no larger than
 					// the allowed maximum number of teams
-					bool teamCollectionValid = co_await getTeamCollectionValid(cx, self->dbInfo);
+					bool teamCollectionValid = co_await getTeamCollectionValid(cx, dbInfo);
 					if (!teamCollectionValid) {
 						TraceEvent(SevError, "ConsistencyCheck_TooManyTeams").log();
-						self->testFailure("The number of process or machine teams is larger than the allowed maximum "
-						                  "number of teams");
+						testFailure("The number of process or machine teams is larger than the allowed maximum "
+						            "number of teams");
 					}
 
 					// Check that nothing is in the TLog queues
-					std::pair<int64_t, int64_t> maxTLogQueueInfo = co_await getTLogQueueInfo(cx, self->dbInfo);
+					std::pair<int64_t, int64_t> maxTLogQueueInfo = co_await getTLogQueueInfo(cx, dbInfo);
 					if (maxTLogQueueInfo.first > 1e5) // FIXME: Should be zero?
 					{
 						TraceEvent("ConsistencyCheck_NonZeroTLogQueue").detail("MaxQueueSize", maxTLogQueueInfo.first);
-						self->testFailure("Non-zero tlog queue size");
+						testFailure("Non-zero tlog queue size");
 					}
 
 					if (maxTLogQueueInfo.second > 30e6) {
 						TraceEvent("ConsistencyCheck_PoppedVersionLag")
 						    .detail("PoppedVersionLag", maxTLogQueueInfo.second);
-						self->testFailure("large popped version lag");
+						testFailure("large popped version lag");
 					}
 
 					// Check that nothing is in the storage server queues
 					try {
 						int64_t maxStorageServerQueueSize =
-						    co_await getMaxStorageServerQueueSize(cx, self->dbInfo, invalidVersion);
+						    co_await getMaxStorageServerQueueSize(cx, dbInfo, invalidVersion);
 						if (maxStorageServerQueueSize > 0) {
 							TraceEvent("ConsistencyCheck_ExceedStorageServerQueueLimit")
 							    .detail("MaxQueueSize", maxStorageServerQueueSize);
-							self->testFailure("Storage server queue size exceeds limit");
+							testFailure("Storage server queue size exceeds limit");
 						}
 					} catch (Error& e) {
 						if (e.code() == error_code_attribute_not_found) {
@@ -321,55 +320,51 @@ struct ConsistencyCheckWorkload : TestWorkload {
 							// This error occurs if we have undesirable servers; in that case just report the
 							// undesirable servers error
 							if (!hasUndesirableServers)
-								self->testFailure("Could not read storage queue size");
+								testFailure("Could not read storage queue size");
 						} else {
 							throw;
 						}
 					}
 
-					co_await self->checkForStorage(cx, configuration, tssMapping, self);
-					co_await self->checkForExtraDataStores(cx, self);
-					co_await self->checkStorageMetadata(cx, self);
+					co_await checkForStorage(cx, configuration, tssMapping);
+					co_await checkForExtraDataStores(cx);
+					co_await checkStorageMetadata(cx);
 
 					// Check that each machine is operating as its desired class
-					bool usingDesiredClasses = co_await self->checkUsingDesiredClasses(cx, self);
+					bool usingDesiredClasses = co_await checkUsingDesiredClasses(cx);
 					if (!usingDesiredClasses)
-						self->testFailure("Cluster has machine(s) not using requested classes");
+						testFailure("Cluster has machine(s) not using requested classes");
 
-					bool workerListCorrect = co_await self->checkWorkerList(cx, self);
+					bool workerListCorrect = co_await checkWorkerList(cx);
 					if (!workerListCorrect)
-						self->testFailure("Worker list incorrect");
+						testFailure("Worker list incorrect");
 
-					bool coordinatorsCorrect = co_await self->checkCoordinators(cx);
+					bool coordinatorsCorrect = co_await checkCoordinators(cx);
 					if (!coordinatorsCorrect)
-						self->testFailure("Coordinators incorrect");
+						testFailure("Coordinators incorrect");
 
-					bool consistencyScanStopped = co_await self->checkConsistencyScan(cx);
+					bool consistencyScanStopped = co_await checkConsistencyScan(cx);
 					if (!consistencyScanStopped)
-						self->testFailure("Consistency scan active");
+						testFailure("Consistency scan active");
 
 					// FIXME: re-enable this check!
-					// bool singleSingletons = self->checkSingleSingletons(self, configuration);
+					// bool singleSingletons = checkSingleSingletons(configuration);
 					// if (!singleSingletons)
-					// 	self->testFailure("Cluster has multiple instances of a singleton!");
+					// 	testFailure("Cluster has multiple instances of a singleton!");
 				}
 
 				// Get a list of key servers; verify that the TLogs and master all agree about who the key servers are
 				Promise<std::vector<std::pair<KeyRange, std::vector<StorageServerInterface>>>> keyServerPromise;
-				bool keyServerResult = co_await getKeyServers(cx,
-				                                              keyServerPromise,
-				                                              keyServersKeys,
-				                                              self->performQuiescentChecks,
-				                                              self->failureIsError,
-				                                              &self->success);
+				bool keyServerResult = co_await getKeyServers(
+				    cx, keyServerPromise, keyServersKeys, performQuiescentChecks, failureIsError, &success);
 				if (keyServerResult) {
 					std::vector<std::pair<KeyRange, std::vector<StorageServerInterface>>> keyServers =
 					    keyServerPromise.getFuture().get();
 
 					// Get the locations of all the shards in the database
 					Promise<Standalone<VectorRef<KeyValueRef>>> keyLocationPromise;
-					bool keyLocationResult = co_await getKeyLocations(
-					    cx, keyServers, keyLocationPromise, self->performQuiescentChecks, &self->success);
+					bool keyLocationResult =
+					    co_await getKeyLocations(cx, keyServers, keyLocationPromise, performQuiescentChecks, &success);
 					if (keyLocationResult) {
 						Standalone<VectorRef<KeyValueRef>> keyLocations = keyLocationPromise.getFuture().get();
 
@@ -378,22 +373,22 @@ struct ConsistencyCheckWorkload : TestWorkload {
 						                              keyLocations,
 						                              configuration,
 						                              tssMapping,
-						                              self->performQuiescentChecks,
-						                              self->performTSSCheck,
-						                              self->firstClient,
-						                              self->failureIsError,
-						                              self->clientId,
-						                              self->clientCount,
-						                              self->distributed,
-						                              self->shuffleShards,
-						                              self->shardSampleFactor,
-						                              self->sharedRandomNumber,
-						                              self->repetitions,
-						                              &(self->bytesReadInPreviousRound),
+						                              performQuiescentChecks,
+						                              performTSSCheck,
+						                              firstClient,
+						                              failureIsError,
+						                              clientId,
+						                              clientCount,
+						                              distributed,
+						                              shuffleShards,
+						                              shardSampleFactor,
+						                              sharedRandomNumber,
+						                              repetitions,
+						                              &(bytesReadInPreviousRound),
 						                              true,
-						                              self->rateLimitMax,
+						                              rateLimitMax,
 						                              CLIENT_KNOBS->CONSISTENCY_CHECK_ONE_ROUND_TARGET_COMPLETION_TIME,
-						                              &self->success);
+						                              &success);
 					}
 				}
 			} catch (Error& e) {
@@ -403,13 +398,13 @@ struct ConsistencyCheckWorkload : TestWorkload {
 					TraceEvent("ConsistencyCheck_Retry")
 					    .error(e); // FIXME: consistency check does not retry in this case
 				} else {
-					self->testFailure(format("Error %d - %s", e.code(), e.name()));
+					testFailure(format("Error %d - %s", e.code(), e.name()));
 				}
 			}
 		}
 
 		TraceEvent("ConsistencyCheck_FinishedCheck")
-		    .detail("Repetitions", self->repetitions)
+		    .detail("Repetitions", repetitions)
 		    .detail("TimeSpan", now() - consistenyCheckerBeginTime);
 	}
 
@@ -421,9 +416,7 @@ struct ConsistencyCheckWorkload : TestWorkload {
 
 	// Returns true if any storage servers have the exact same network address or are not using the correct key value
 	// store type
-	Future<bool> checkForUndesirableServers(Database cx,
-	                                        DatabaseConfiguration configuration,
-	                                        ConsistencyCheckWorkload* self) {
+	Future<bool> checkForUndesirableServers(Database cx, DatabaseConfiguration configuration) {
 		int i{ 0 };
 		int j{ 0 };
 		std::vector<StorageServerInterface> storageServers = co_await getStorageServers(cx);
@@ -440,7 +433,7 @@ struct ConsistencyCheckWorkload : TestWorkload {
 
 			if (!keyValueStoreType.present()) {
 				TraceEvent("ConsistencyCheck_ServerUnavailable").detail("ServerID", storageServers[i].id());
-				self->testFailure("Storage server unavailable");
+				testFailure("Storage server unavailable");
 			} else if (configuration.perpetualStoreType.isValid()) {
 				// Perpetual storage wiggle is used to migrate storage. Check that the matched storage servers are
 				// correctly migrated.
@@ -452,7 +445,7 @@ struct ConsistencyCheckWorkload : TestWorkload {
 						    .detail("StoreType", keyValueStoreType.get().toString())
 						    .detail("DesiredType", configuration.perpetualStoreType.toString())
 						    .detail("IsPerpetualStoreType", true);
-						self->testFailure("Storage server has wrong key-value store type");
+						testFailure("Storage server has wrong key-value store type");
 						co_return true;
 					}
 				} else if ((!storageServers[i].isTss() &&
@@ -464,7 +457,7 @@ struct ConsistencyCheckWorkload : TestWorkload {
 					    .detail("StoreType", keyValueStoreType.get().toString())
 					    .detail("DesiredType", configuration.perpetualStoreType.toString())
 					    .detail("IsPerpetualStoreType", false);
-					self->testFailure("Storage server has wrong key-value store type");
+					testFailure("Storage server has wrong key-value store type");
 					co_return true;
 				}
 			} else if (((!storageServers[i].isTss() &&
@@ -478,7 +471,7 @@ struct ConsistencyCheckWorkload : TestWorkload {
 				    .detail("StoreType", keyValueStoreType.get().toString())
 				    .detail("DesiredType", configuration.storageServerStoreType.toString())
 				    .detail("IsPerpetualStoreType", false);
-				self->testFailure("Storage server has wrong key-value store type");
+				testFailure("Storage server has wrong key-value store type");
 				co_return true;
 			}
 
@@ -489,7 +482,7 @@ struct ConsistencyCheckWorkload : TestWorkload {
 					    .detail("StorageServer1", storageServers[i].id())
 					    .detail("StorageServer2", storageServers[j].id())
 					    .detail("Address", storageServers[i].address());
-					self->testFailure("Multiple storage servers have the same address");
+					testFailure("Multiple storage servers have the same address");
 					co_return true;
 				}
 			}
@@ -500,7 +493,7 @@ struct ConsistencyCheckWorkload : TestWorkload {
 
 	// Every storage server should have it metadata populated and no metadata leak when the database reach the quiescent
 	// state
-	Future<bool> checkStorageMetadata(Database cx, ConsistencyCheckWorkload* self) {
+	Future<bool> checkStorageMetadata(Database cx) {
 		KeyBackedObjectMap<UID, StorageMetadataType, decltype(IncludeVersion())> metadataMap(serverMetadataKeys.begin,
 		                                                                                     IncludeVersion());
 		std::vector<StorageServerInterface> servers;
@@ -542,9 +535,8 @@ struct ConsistencyCheckWorkload : TestWorkload {
 	// Returns false if any worker that should have a storage server does not have one
 	Future<bool> checkForStorage(Database cx,
 	                             DatabaseConfiguration configuration,
-	                             std::map<UID, StorageServerInterface> tssMapping,
-	                             ConsistencyCheckWorkload* self) {
-		std::vector<WorkerDetails> workers = co_await getWorkers(self->dbInfo);
+	                             std::map<UID, StorageServerInterface> tssMapping) {
+		std::vector<WorkerDetails> workers = co_await getWorkers(dbInfo);
 		std::vector<StorageServerInterface> storageServers = co_await getStorageServers(cx);
 		std::vector<Optional<Key>> missingStorage; // vector instead of a set to get the count
 
@@ -603,7 +595,7 @@ struct ConsistencyCheckWorkload : TestWorkload {
 			}
 
 			if (!couldExpectMissingTss || countMissing > acceptableTssMissing) {
-				self->testFailure("No storage server on worker");
+				testFailure("No storage server on worker");
 				co_return false;
 			} else {
 				TraceEvent(SevWarn, "ConsistencyCheck_TSSMissing").log();
@@ -613,11 +605,11 @@ struct ConsistencyCheckWorkload : TestWorkload {
 		co_return true;
 	}
 
-	Future<bool> checkForExtraDataStores(Database cx, ConsistencyCheckWorkload* self) {
-		std::vector<WorkerDetails> workers = co_await getWorkers(self->dbInfo);
+	Future<bool> checkForExtraDataStores(Database cx) {
+		std::vector<WorkerDetails> workers = co_await getWorkers(dbInfo);
 		std::vector<StorageServerInterface> storageServers = co_await getStorageServers(cx);
-		std::vector<WorkerInterface> coordWorkers = co_await getCoordWorkers(cx, self->dbInfo);
-		auto& db = self->dbInfo->get();
+		std::vector<WorkerInterface> coordWorkers = co_await getCoordWorkers(cx, dbInfo);
+		auto& db = dbInfo->get();
 		std::vector<TLogInterface> logs = db.logSystemConfig.allPresentLogs();
 
 		std::vector<WorkerDetails>::iterator itr;
@@ -668,7 +660,7 @@ struct ConsistencyCheckWorkload : TestWorkload {
 				TraceEvent("ConsistencyCheck_GetDataStoreFailure")
 				    .error(stores.getError())
 				    .detail("Address", itr->interf.address());
-				self->testFailure("Failed to get data stores");
+				testFailure("Failed to get data stores");
 				co_return false;
 			}
 
@@ -715,19 +707,19 @@ struct ConsistencyCheckWorkload : TestWorkload {
 		}
 
 		if (foundExtraDataStore) {
-			self->testFailure("Extra data stores present on workers");
+			testFailure("Extra data stores present on workers");
 			co_return false;
 		}
 
 		co_return true;
 	}
 
-	Future<bool> checkWorkerList(Database cx, ConsistencyCheckWorkload* self) {
+	Future<bool> checkWorkerList(Database cx) {
 		if (!fdbSimulationPolicyState().extraDatabases.empty()) {
 			co_return true;
 		}
 
-		std::vector<WorkerDetails> workers = co_await getWorkers(self->dbInfo);
+		std::vector<WorkerDetails> workers = co_await getWorkers(dbInfo);
 		std::set<NetworkAddress> workerAddresses;
 
 		for (const auto& it : workers) {
@@ -821,14 +813,14 @@ struct ConsistencyCheckWorkload : TestWorkload {
 	}
 
 	// Returns true if all machines in the cluster that specified a desired class are operating in that class
-	Future<bool> checkUsingDesiredClasses(Database cx, ConsistencyCheckWorkload* self) {
+	Future<bool> checkUsingDesiredClasses(Database cx) {
 		Optional<Key> expectedPrimaryDcId;
 		Optional<Key> expectedRemoteDcId;
 		DatabaseConfiguration config = co_await getDatabaseConfiguration(cx);
-		std::vector<WorkerDetails> allWorkers = co_await getWorkers(self->dbInfo);
+		std::vector<WorkerDetails> allWorkers = co_await getWorkers(dbInfo);
 		std::vector<WorkerDetails> nonExcludedWorkers =
-		    co_await getWorkers(self->dbInfo, GetWorkersRequest::NON_EXCLUDED_PROCESSES_ONLY);
-		auto& db = self->dbInfo->get();
+		    co_await getWorkers(dbInfo, GetWorkersRequest::NON_EXCLUDED_PROCESSES_ONLY);
+		auto& db = dbInfo->get();
 
 		std::map<NetworkAddress, WorkerDetails> allWorkerProcessMap;
 		std::map<Optional<Key>, std::vector<ProcessClass::ClassType>> dcToAllClassTypes;
@@ -1126,7 +1118,7 @@ struct ConsistencyCheckWorkload : TestWorkload {
 	}
 
 	// checks that there is only one instance of each singleton running in the cluster in simulation
-	bool checkSingleSingletons(ConsistencyCheckWorkload* self, DatabaseConfiguration config) {
+	bool checkSingleSingletons(DatabaseConfiguration config) {
 		if (!g_network->isSimulated()) {
 			return true;
 		}
@@ -1136,9 +1128,9 @@ struct ConsistencyCheckWorkload : TestWorkload {
 		bool success = true;
 		TraceEvent ev("CheckSingletons");
 
-		success &= self->checkSingleSingleton(allProcesses, ev, "Ratekeeper", 1);
-		success &= self->checkSingleSingleton(allProcesses, ev, "DataDistributor", 1);
-		success &= self->checkSingleSingleton(allProcesses, ev, "ConsistencyScan", 1);
+		success &= checkSingleSingleton(allProcesses, ev, "Ratekeeper", 1);
+		success &= checkSingleSingleton(allProcesses, ev, "DataDistributor", 1);
+		success &= checkSingleSingleton(allProcesses, ev, "ConsistencyScan", 1);
 
 		if (!success) {
 			// TODO REMOVE

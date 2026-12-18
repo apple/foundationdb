@@ -36,9 +36,11 @@ import (
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	toolscache "k8s.io/client-go/tools/cache"
@@ -82,14 +84,25 @@ func setupCache(namespace string, podName string, nodeName string) (client.WithW
 		return nil, nil, err
 	}
 
+	return setupCacheWithConfig(config, namespace, podName, nodeName)
+}
+
+func setupCacheWithConfig(config *rest.Config, namespace string, podName string, nodeName string) (client.WithWatch, cache.Cache, error) {
 	scheme := runtime.NewScheme()
-	err = clientgoscheme.AddToScheme(scheme)
+	err := clientgoscheme.AddToScheme(scheme)
 	if err != nil {
 		return nil, nil, err
 	}
 
+	// Discovery can fail before the informers start retrying. Register each new resource
+	// used by the cache or write client here with its Kubernetes scope.
+	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{corev1.SchemeGroupVersion})
+	mapper.Add(corev1.SchemeGroupVersion.WithKind("Pod"), meta.RESTScopeNamespace)
+	mapper.Add(corev1.SchemeGroupVersion.WithKind("Node"), meta.RESTScopeRoot)
+
 	internalCache, err := cache.New(config, cache.Options{
 		Scheme: scheme,
+		Mapper: mapper,
 		DefaultNamespaces: map[string]cache.Config{
 			namespace: {},
 		},
@@ -110,6 +123,7 @@ func setupCache(namespace string, podName string, nodeName string) (client.WithW
 	// Create the new client for writes. This client will also be used to setup the cache.
 	internalClient, err := client.NewWithWatch(config, client.Options{
 		Scheme: scheme,
+		Mapper: mapper,
 		Cache: &client.CacheOptions{
 			Reader:       internalCache,
 			Unstructured: false,
@@ -184,32 +198,50 @@ func createPodClient(ctx context.Context, logger logr.Logger, enableNodeWatcher 
 }
 
 // getPodMetadata returns a copy of the pod metadata.
+//
+// The Pod is read as a typed corev1.Pod and not as a metav1.PartialObjectMetadata on purpose: the event handler of the
+// kubernetesClient is registered on the typed Pod informer, while the cache serves PartialObjectMetadata reads from a
+// separate metadata informer with its own watch. A client-go informer updates its store before it notifies the event
+// handlers, so reading through the same typed informer guarantees that a reader that was triggered by an event, e.g.
+// a change of the api.IsolateProcessGroupAnnotation, sees at least the state that caused the event. Reading the
+// metadata informer could return an older state and, as no further event is sent, the change would be missed.
 func (podClient *kubernetesClient) getPodMetadata(ctx context.Context) (*metav1.PartialObjectMetadata, error) {
-	metadata := &metav1.PartialObjectMetadata{}
-	metadata.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("Pod"))
-	err := podClient.Client.Get(ctx, client.ObjectKey{Namespace: podClient.namespace, Name: podClient.podName}, metadata)
+	pod := &corev1.Pod{}
+	err := podClient.Client.Get(ctx, client.ObjectKey{Namespace: podClient.namespace, Name: podClient.podName}, pod)
 	if err != nil {
 		return nil, err
 	}
 
-	return metadata, nil
+	return &metav1.PartialObjectMetadata{
+		TypeMeta: metav1.TypeMeta{
+			Kind:       "Pod",
+			APIVersion: corev1.SchemeGroupVersion.String(),
+		},
+		ObjectMeta: pod.ObjectMeta,
+	}, nil
 }
 
-// getNodeMetadata returns a copy of the node metadata.
+// getNodeMetadata returns a copy of the node metadata. Like getPodMetadata this reads the typed Node, to use the same
+// informer that the event handler is registered on.
 func (podClient *kubernetesClient) getNodeMetadata(ctx context.Context) (*metav1.PartialObjectMetadata, error) {
 	// Only if the fdb-kubernetes-monitor is watching node events we should be returning the node metadata.
 	if podClient.nodeName == "" {
 		return nil, nil
 	}
 
-	metadata := &metav1.PartialObjectMetadata{}
-	metadata.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("Node"))
-	err := podClient.Client.Get(ctx, client.ObjectKey{Name: podClient.nodeName}, metadata)
+	node := &corev1.Node{}
+	err := podClient.Client.Get(ctx, client.ObjectKey{Name: podClient.nodeName}, node)
 	if err != nil {
 		return nil, err
 	}
 
-	return metadata, nil
+	return &metav1.PartialObjectMetadata{
+		TypeMeta: metav1.TypeMeta{
+			Kind:       "Node",
+			APIVersion: corev1.SchemeGroupVersion.String(),
+		},
+		ObjectMeta: node.ObjectMeta,
+	}, nil
 }
 
 // retrieveEnvironmentVariables extracts the environment variables we have for
@@ -281,16 +313,16 @@ func (podClient *kubernetesClient) updateAnnotationsOnPod(ctx context.Context, a
 	podClient.annotationMutex.Lock()
 	defer podClient.annotationMutex.Unlock()
 
-	meta, err := podClient.getPodMetadata(ctx)
+	podMetadata, err := podClient.getPodMetadata(ctx)
 	if err != nil {
 		return err
 	}
 
-	if meta == nil {
+	if podMetadata == nil {
 		return fmt.Errorf("pod client has no metadata present")
 	}
 
-	if !meta.DeletionTimestamp.IsZero() {
+	if !podMetadata.DeletionTimestamp.IsZero() {
 		return fmt.Errorf("pod is marked for deletion, cannot update annotations")
 	}
 
@@ -298,7 +330,7 @@ func (podClient *kubernetesClient) updateAnnotationsOnPod(ctx context.Context, a
 	return retry.OnError(retry.DefaultRetry, func(err error) bool {
 		podClient.Logger.Error(err, "could not update annotations of pod")
 		// If the pod is marked for deletion, we don't have to retry the patch.
-		if !meta.DeletionTimestamp.IsZero() {
+		if !podMetadata.DeletionTimestamp.IsZero() {
 			return false
 		}
 
@@ -309,7 +341,7 @@ func (podClient *kubernetesClient) updateAnnotationsOnPod(ctx context.Context, a
 
 		return true
 	}, func() error {
-		currentAnnotations := meta.Annotations
+		currentAnnotations := podMetadata.Annotations
 		if len(currentAnnotations) == 0 {
 			currentAnnotations = map[string]string{}
 		}
@@ -335,8 +367,8 @@ func (podClient *kubernetesClient) updateAnnotationsOnPod(ctx context.Context, a
 				APIVersion: "v1",
 			},
 			ObjectMeta: metav1.ObjectMeta{
-				Namespace:   meta.Namespace,
-				Name:        meta.Name,
+				Namespace:   podMetadata.Namespace,
+				Name:        podMetadata.Name,
 				Annotations: currentAnnotations,
 			},
 		})
