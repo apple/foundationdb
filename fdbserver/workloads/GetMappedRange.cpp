@@ -544,6 +544,44 @@ struct GetMappedRangeWorkload : ApiWorkload {
 		}
 	}
 
+	Future<Void> checkPointMapper(Database cx, int targetSplit) {
+		// Use the splits as index entries so that both the key and the nonempty
+		// value of interior rows must survive the mapping.
+		Key mapper = Tuple::makeTuple(prefix, RECORD, "{K[2]}"_sr, targetSplit).pack();
+		Transaction tr(cx);
+		while (true) {
+			Error err;
+			try {
+				int split = 0;
+				while (split < SPLIT_SIZE) {
+					auto rows = co_await tr.getMappedRange(firstGreaterOrEqual(recordKey(10, split)),
+					                                       firstGreaterOrEqual(recordKey(11, 0)),
+					                                       mapper,
+					                                       GetRangeLimits(SPLIT_SIZE),
+					                                       Snapshot::True,
+					                                       Reverse::False);
+					ASSERT(!rows.empty());
+					for (const auto& row : rows) {
+						ASSERT(row.key == recordKey(10, split));
+						ASSERT(row.value == recordValue(10, split));
+						const auto* point = std::get_if<GetValueReqAndResultRef>(&row.reqAndResult);
+						ASSERT(point && point->key == recordKey(10, targetSplit));
+						ASSERT(point->result.present() == (targetSplit < SPLIT_SIZE));
+						if (point->result.present()) {
+							ASSERT(point->result.get() == recordValue(10, targetSplit));
+						}
+						++split;
+					}
+					ASSERT(rows.more || split == SPLIT_SIZE);
+				}
+				co_return;
+			} catch (Error& e) {
+				err = e;
+			}
+			co_await tr.onError(err);
+		}
+	}
+
 	Future<Void> checkReverseMappedShardConflict(Database cx, Key mapper) {
 		Database readerCx = cx->clone();
 		for (int id = 500;; ++id) {
@@ -712,6 +750,8 @@ struct GetMappedRangeWorkload : ApiWorkload {
 
 		// TODO: Use toml to config
 		co_await fillInRecords(cx, 500);
+		co_await checkPointMapper(cx, 0);
+		co_await checkPointMapper(cx, SPLIT_SIZE);
 		co_await checkReverseMappedShardConflict(cx, getMapper(false));
 
 		if (transactionType == NATIVE) {
