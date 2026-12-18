@@ -237,6 +237,14 @@ public:
 	                        Optional<UID> lockUID = Optional<UID>(),
 	                        bool useRangeFileRestore = true);
 
+	// Resolve the target and validate the file layout that a worker will use for a queued restore.
+	static Future<Optional<RestorableFileSet>> getRestoreSetForSubmission(Reference<IBackupContainer> container,
+	                                                                      Version targetVersion,
+	                                                                      Standalone<VectorRef<KeyRangeRef>> ranges,
+	                                                                      OnlyApplyMutationLogs logsOnly,
+	                                                                      Version beginVersion,
+	                                                                      Optional<MutationLogType> logType = {});
+
 	Future<Version> atomicRestore(Database cx,
 	                              Key tagName,
 	                              Standalone<VectorRef<KeyRangeRef>> ranges,
