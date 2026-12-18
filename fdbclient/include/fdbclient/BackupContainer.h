@@ -387,7 +387,10 @@ public:
 
 	static std::string lastOpenError;
 
+	// Wait for a usable key, retrying a previous disk failure.
 	virtual Future<Void> encryptionSetupComplete() const = 0;
+	// Wait for the first key load. During a retry, report the last completed result.
+	virtual Future<Void> encryptionSetupStatus() const { return encryptionSetupComplete(); }
 
 	virtual int getEncryptionBlockSize() const { return 0; }
 	virtual void setEncryptionBlockSize(int blockSize) {}
