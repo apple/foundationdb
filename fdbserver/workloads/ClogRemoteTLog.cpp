@@ -68,7 +68,7 @@ struct ClogRemoteTLog : TestWorkload {
 		if (!g_network->isSimulated() || !enabled) {
 			return Void();
 		}
-		return timeout(reportErrors(workload(this, db), "ClogRemoteTLogError"), testDuration, Void());
+		return timeout(reportErrors(workload(db), "ClogRemoteTLogError"), testDuration, Void());
 	}
 
 	Future<bool> check(const Database& db) override {
@@ -406,39 +406,37 @@ struct ClogRemoteTLog : TestWorkload {
 		return true;
 	}
 
-	Future<Void> workload(ClogRemoteTLog* self, Database db) {
+	Future<Void> workload(Database db) {
 		Future<Void> clog = clogRemoteTLog(db);
 		TestState testState = TestState::TEST_INIT;
-		self->actualStatePath.push_back(testState);
+		actualStatePath.push_back(testState);
 		bool statusCheckPassed = false;
 		while (true) {
-			co_await delay(self->lagMeasurementFrequency);
+			co_await delay(lagMeasurementFrequency);
 			Optional<double> ssLag = co_await measureMaxSSLag(db);
 			if (!ssLag.present()) {
 				continue;
 			}
 			// See if ss lag state changed
-			TestState localState = ssLag.get() < self->lagThreshold ? TestState::SS_LAG_NORMAL : TestState::SS_LAG_HIGH;
+			TestState localState = ssLag.get() < lagThreshold ? TestState::SS_LAG_NORMAL : TestState::SS_LAG_HIGH;
 			bool stateTransition = localState != testState;
 			// If ss lag state did not change, see if clogged remote tlog got excluded
 			if (!stateTransition) {
-				const bool acceptingCommits = self->dbInfo->get().recoveryState >= RecoveryState::ACCEPTING_COMMITS;
+				const bool acceptingCommits = dbInfo->get().recoveryState >= RecoveryState::ACCEPTING_COMMITS;
 				TraceEvent("ClogRemoteTLogMoreInfo")
-				    .detail("CloggedRemoteTLogPresent", self->cloggedRemoteTLog.present())
-				    .detail("Addr",
-				            self->cloggedRemoteTLog.present() ? self->cloggedRemoteTLog.get().toString() : "DidNotFind")
+				    .detail("CloggedRemoteTLogPresent", cloggedRemoteTLog.present())
+				    .detail("Addr", cloggedRemoteTLog.present() ? cloggedRemoteTLog.get().toString() : "DidNotFind")
 				    .detail("NotInDbInfo",
-				            self->cloggedRemoteTLog.present()
-				                ? remoteTLogNotInDbInfo(self->cloggedRemoteTLog.get(), self->dbInfo->get())
-				                : false)
+				            cloggedRemoteTLog.present() ? remoteTLogNotInDbInfo(cloggedRemoteTLog.get(), dbInfo->get())
+				                                        : false)
 				    .detail("AcceptingCommits", acceptingCommits)
-				    .detail("RecoveryState", self->dbInfo->get().recoveryState);
-				if (acceptingCommits && self->cloggedRemoteTLog.present() &&
-				    remoteTLogNotInDbInfo(self->cloggedRemoteTLog.get(), self->dbInfo->get())) {
+				    .detail("RecoveryState", dbInfo->get().recoveryState);
+				if (acceptingCommits && cloggedRemoteTLog.present() &&
+				    remoteTLogNotInDbInfo(cloggedRemoteTLog.get(), dbInfo->get())) {
 					localState = TestState::CLOGGED_REMOTE_TLOG_EXCLUDED;
 					if (!statusCheckPassed) {
 						const GrayFailureCheckResult result =
-						    co_await grayFailureStatusCheck(db, self->cloggedRemoteTLog.get());
+						    co_await grayFailureStatusCheck(db, cloggedRemoteTLog.get());
 						// A fully collected status that omits gray_failure is a real regression: in simulation
 						// CC_GRAY_FAILURE_STATUS_JSON is always enabled, so a complete status must include it.
 						ASSERT(result != GrayFailureCheckResult::Missing);
@@ -452,7 +450,7 @@ struct ClogRemoteTLog : TestWorkload {
 			}
 			// If there was a state transition, append new state to state path
 			if (stateTransition) {
-				self->actualStatePath.push_back(localState);
+				actualStatePath.push_back(localState);
 				testState = localState;
 			}
 		}

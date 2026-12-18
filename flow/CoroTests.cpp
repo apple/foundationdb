@@ -2233,7 +2233,7 @@ Future<Void> actor_cancel_test(std::stringstream& ss) {
 		ss << "error: " << e.what() << ". ";
 	}
 
-	std::string foo = "foo";
+	[[maybe_unused]] std::string foo = "foo";
 
 	co_await delay(1.0);
 

@@ -111,10 +111,10 @@ struct WriteTagThrottlingWorkload : KVWorkload {
 		std::vector<Future<Void>> clientActors;
 		int actorId;
 		for (actorId = 0; actorId < goodActorPerClient; ++actorId) {
-			clientActors.push_back(clientActor(false, actorId, 0, cx, this));
+			clientActors.push_back(clientActor(false, actorId, 0, cx));
 		}
 		for (actorId = 0; actorId < badActorPerClient; ++actorId) {
-			clientActors.push_back(clientActor(true, actorId, badOpRate, cx, this));
+			clientActors.push_back(clientActor(true, actorId, badOpRate, cx));
 		}
 		clientActors.push_back(throttledTagUpdater(cx));
 		co_await timeout(waitForAll(clientActors), testDuration, Void());
@@ -211,31 +211,27 @@ struct WriteTagThrottlingWorkload : KVWorkload {
 	Value generateVal() { return Value(deterministicRandom()->randomAlphaNumeric(maxValueBytes)); }
 
 	// read and write value on particular/random Key
-	static Future<Void> clientActor(bool isBadActor,
-	                                int actorId,
-	                                double badOpRate,
-	                                Database cx,
-	                                WriteTagThrottlingWorkload* self) {
-		int startIdx = (self->clientId * self->badActorPerClient + actorId) * self->rangeEachBadActor;
-		int availableRange = std::max(int(self->rangeEachBadActor * self->hotRangeRate), 1);
+	Future<Void> clientActor(bool isBadActor, int actorId, double badOpRate, Database cx) {
+		int startIdx = (clientId * badActorPerClient + actorId) * rangeEachBadActor;
+		int availableRange = std::max(int(rangeEachBadActor * hotRangeRate), 1);
 		double lastTime = now();
 		double opStart{ 0 };
 		Key key;
 		try {
 			while (true) {
-				co_await poisson(&lastTime, self->trInterval);
+				co_await poisson(&lastTime, trInterval);
 				double trStart{ 0 };
 				Transaction tr(cx);
 				int i{ 0 };
 				// give tag to client
-				if (self->writeThrottle) {
+				if (writeThrottle) {
 					ASSERT(CLIENT_KNOBS->MAX_TAGS_PER_TRANSACTION >= MIN_TAGS_PER_TRANSACTION);
 					tr.trState->options.tags.clear();
 					tr.trState->options.readTags.clear();
 					if (isBadActor) {
-						tr.setOption(FDBTransactionOptions::AUTO_THROTTLE_TAG, self->badTag);
+						tr.setOption(FDBTransactionOptions::AUTO_THROTTLE_TAG, badTag);
 					} else if (deterministicRandom()->coinflip()) {
-						tr.setOption(FDBTransactionOptions::AUTO_THROTTLE_TAG, self->goodTag);
+						tr.setOption(FDBTransactionOptions::AUTO_THROTTLE_TAG, goodTag);
 					}
 				}
 
@@ -243,51 +239,51 @@ struct WriteTagThrottlingWorkload : KVWorkload {
 				while (true) {
 					Error err;
 					try {
-						for (i = 0; i < self->numClearPerTr; ++i) {
+						for (i = 0; i < numClearPerTr; ++i) {
 							bool useClearKey = deterministicRandom()->random01() < badOpRate;
-							tr.clear(self->generateRange(useClearKey, startIdx, availableRange));
+							tr.clear(generateRange(useClearKey, startIdx, availableRange));
 						}
-						for (i = 0; i < self->numWritePerTr; ++i) {
+						for (i = 0; i < numWritePerTr; ++i) {
 							bool useReadKey = deterministicRandom()->random01() < badOpRate;
-							key = self->generateKey(useReadKey, startIdx, availableRange);
-							tr.set(key, self->generateVal());
+							key = generateKey(useReadKey, startIdx, availableRange);
+							tr.set(key, generateVal());
 						}
-						for (i = 0; i < self->numReadPerTr; ++i) {
+						for (i = 0; i < numReadPerTr; ++i) {
 							bool useReadKey = deterministicRandom()->random01() < badOpRate;
-							ASSERT(self->keyCount >= actorId);
-							key = self->generateKey(useReadKey, startIdx, availableRange);
+							ASSERT(keyCount >= actorId);
+							key = generateKey(useReadKey, startIdx, availableRange);
 							opStart = now();
 							Optional<Value> v = co_await tr.get(key);
 							double duration = now() - opStart;
-							isBadActor ? self->badActorReadLatency.addSample(duration)
-							           : self->goodActorReadLatency.addSample(duration);
+							isBadActor ? badActorReadLatency.addSample(duration)
+							           : goodActorReadLatency.addSample(duration);
 						}
 						opStart = now();
 						co_await tr.commit();
 						double duration = now() - opStart;
-						isBadActor ? self->badActorCommitLatency.addSample(duration)
-						           : self->goodActorCommitLatency.addSample(duration);
+						isBadActor ? badActorCommitLatency.addSample(duration)
+						           : goodActorCommitLatency.addSample(duration);
 						break;
 					} catch (Error& e) {
 						err = e;
 					}
 					if (err.code() == error_code_transaction_too_old) {
-						isBadActor ? ++self->badActorTooOldRetries : ++self->goodActorTooOldRetries;
+						isBadActor ? ++badActorTooOldRetries : ++goodActorTooOldRetries;
 					} else if (err.code() == error_code_not_committed) {
-						isBadActor ? ++self->badActorCommitFailedRetries : ++self->goodActorCommitFailedRetries;
+						isBadActor ? ++badActorCommitFailedRetries : ++goodActorCommitFailedRetries;
 					} else if (err.code() == error_code_tag_throttled) {
-						isBadActor ? ++self->badActorThrottleRetries : ++self->goodActorThrottleRetries;
+						isBadActor ? ++badActorThrottleRetries : ++goodActorThrottleRetries;
 					}
 					co_await tr.onError(err);
-					isBadActor ? ++self->badActorRetries : ++self->goodActorRetries;
+					isBadActor ? ++badActorRetries : ++goodActorRetries;
 				}
 				double duration = now() - trStart;
 				if (isBadActor) {
-					++self->badActorTrNum;
-					self->badActorTotalLatency += duration;
+					++badActorTrNum;
+					badActorTotalLatency += duration;
 				} else {
-					++self->goodActorTrNum;
-					self->goodActorTotalLatency += duration;
+					++goodActorTrNum;
+					goodActorTotalLatency += duration;
 				}
 			}
 		} catch (Error& e) {

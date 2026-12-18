@@ -6,6 +6,7 @@ set(SRCS
   src/fdb/subspace/subspace.go
   src/_stacktester/stacktester.go
   src/fdb/directory/directory.go
+  src/fdb/directory/directory_test.go
   src/fdb/doc.go
   src/fdb/transaction.go
   src/fdb/directory/directory_layer.go
@@ -145,7 +146,7 @@ add_dependencies(tuple_go fdb_go)
 build_go_package(LIBRARY NAME subspace_go PATH fdb/subspace)
 add_dependencies(subspace_go tuple_go)
 
-build_go_package(LIBRARY NAME directory_go PATH fdb/directory)
+build_go_package(LIBRARY NAME directory_go PATH fdb/directory INCLUDE_TEST)
 add_dependencies(directory_go tuple_go)
 
 build_go_package(EXECUTABLE NAME fdb_go_tester PATH _stacktester)

@@ -55,7 +55,7 @@ struct StorefrontWorkload : TestWorkload {
 
 	Future<Void> start(Database const& cx) override {
 		for (int c = 0; c < actorCount; c++)
-			clients.push_back(orderingClient(cx->clone(), this, actorCount / transactionsPerSecond));
+			clients.push_back(orderingClient(cx->clone(), actorCount / transactionsPerSecond));
 		/*if(isFulfilling)
 		    for(int c=0; c<actorCount; c++)
 		            clients.push_back(
@@ -72,7 +72,7 @@ struct StorefrontWorkload : TestWorkload {
 			}
 		}
 		clients.clear();
-		return inventoryCheck(cx->clone(), this, !errors);
+		return inventoryCheck(cx->clone(), !errors);
 	}
 
 	void getMetrics(std::vector<PerfMetric>& m) override {
@@ -100,8 +100,8 @@ struct StorefrontWorkload : TestWorkload {
 
 	Standalone<KeyValueRef> operator()(int n) { return KeyValueRef(itemKey(n), itemValue(0)); }
 
-	Future<Void> itemUpdater(Transaction* tr, StorefrontWorkload* self, int item, int quantity) {
-		Key iKey = self->itemKey(item);
+	Future<Void> itemUpdater(Transaction* tr, int item, int quantity) {
+		Key iKey = itemKey(item);
 		Optional<Value> val = co_await tr->get(iKey);
 		if (!val.present()) {
 			TraceEvent(SevError, "StorefrontItemMissing")
@@ -112,33 +112,33 @@ struct StorefrontWorkload : TestWorkload {
 			ASSERT(val.present());
 		}
 		int currentCount = valueToInt(val.get());
-		tr->set(iKey, self->itemValue(currentCount + quantity));
+		tr->set(iKey, itemValue(currentCount + quantity));
 	}
 
-	Future<Void> orderingClient(Database cx, StorefrontWorkload* self, double delay) {
+	Future<Void> orderingClient(Database cx, double delay) {
 		double lastTime = now();
 		try {
 			while (true) {
 				co_await poisson(&lastTime, delay);
 
 				double tstart = now();
-				int itemsToOrder = deterministicRandom()->randomInt(1, self->maxOrderSize);
+				int itemsToOrder = deterministicRandom()->randomInt(1, maxOrderSize);
 				orderID id = deterministicRandom()->randomUniqueID().hash();
-				Key orderKey = self->orderKey(id);
+				Key orderKey = this->orderKey(id);
 				Transaction tr(cx);
 				while (true) {
 					Error err;
 					try {
 						Optional<Value> order = co_await tr.get(orderKey);
 						if (order.present()) {
-							++self->spuriousCommitFailures;
+							++spuriousCommitFailures;
 							break; // the order was already committed
 						}
 
 						// pick items
 						std::map<int, int> items;
 						for (int i = 0; i < itemsToOrder; i++)
-							items[deterministicRandom()->randomInt(0, self->itemCount)]++;
+							items[deterministicRandom()->randomInt(0, itemCount)]++;
 
 						// create "value"
 						std::vector<int> itemList;
@@ -147,7 +147,7 @@ struct StorefrontWorkload : TestWorkload {
 						for (it = items.begin(); it != items.end(); it++) {
 							for (int i = 0; i < it->second; i++)
 								itemList.push_back(it->first);
-							updaters.push_back(self->itemUpdater(&tr, self, it->first, it->second));
+							updaters.push_back(itemUpdater(&tr, it->first, it->second));
 						}
 						co_await waitForAll(updaters);
 						updaters.clear();
@@ -158,16 +158,16 @@ struct StorefrontWorkload : TestWorkload {
 						tr.set(orderKey, wr.toValue());
 
 						co_await tr.commit();
-						self->orders[id] = items; // save this in a local list to test durability
+						orders[id] = items; // save this in a local list to test durability
 						break;
 					} catch (Error& e) {
 						err = e;
 					}
 					co_await tr.onError(err);
-					++self->retries;
+					++retries;
 				}
-				++self->transactions;
-				self->totalLatency += now() - tstart;
+				++transactions;
+				totalLatency += now() - tstart;
 			}
 		} catch (Error& e) {
 			TraceEvent(SevError, "OrderingClient").error(e);
@@ -175,7 +175,7 @@ struct StorefrontWorkload : TestWorkload {
 		}
 	}
 
-	Future<bool> orderChecker(Database cx, StorefrontWorkload* self, std::vector<orderID> ids) {
+	Future<bool> orderChecker(Database cx, std::vector<orderID> ids) {
 		Transaction tr(cx);
 		int idx = 0;
 		while (true) {
@@ -183,14 +183,14 @@ struct StorefrontWorkload : TestWorkload {
 			try {
 				for (; idx < ids.size(); idx++) {
 					orderID id = ids[idx];
-					Optional<Value> val = co_await tr.get(self->orderKey(id));
+					Optional<Value> val = co_await tr.get(orderKey(id));
 					if (!val.present()) {
 						TraceEvent(SevError, "TestFailure").detail("Reason", "OrderNotPresent").detail("OrderID", id);
 						co_return false;
 					}
 					std::vector<int> itemList;
 					std::map<int, int>::iterator it;
-					for (it = self->orders[id].begin(); it != self->orders[id].end(); it++) {
+					for (it = orders[id].begin(); it != orders[id].end(); it++) {
 						for (int i = 0; i < it->second; i++)
 							itemList.push_back(it->first);
 					}
@@ -211,17 +211,17 @@ struct StorefrontWorkload : TestWorkload {
 		}
 	}
 
-	Future<bool> inventoryCheck(Database cx, StorefrontWorkload* self, bool ok) {
+	Future<bool> inventoryCheck(Database cx, bool ok) {
 		std::vector<Future<bool>> checkers;
-		auto it = self->orders.begin();
-		while (it != self->orders.end()) {
-			for (int a = 0; a < self->actorCount && it != self->orders.end(); a++) {
+		auto it = orders.begin();
+		while (it != orders.end()) {
+			for (int a = 0; a < actorCount && it != orders.end(); a++) {
 				std::vector<orderID> orderIDs;
-				for (int i = 0; i < 100 && it != self->orders.end(); i++) {
+				for (int i = 0; i < 100 && it != orders.end(); i++) {
 					orderIDs.push_back(it->first);
 					it++;
 				}
-				checkers.push_back(self->orderChecker(cx->clone(), self, orderIDs));
+				checkers.push_back(orderChecker(cx->clone(), orderIDs));
 			}
 			co_await waitForAll(checkers);
 			for (int c = 0; c < checkers.size(); c++)

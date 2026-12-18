@@ -79,7 +79,7 @@ struct MoveKeysWorkload : FailureInjectionWorkload {
 
 			int oldMode = co_await setDDMode(cx, 0);
 			TraceEvent("RMKStartModeSetting").log();
-			co_await timeout(reportErrors(worker(cx, this), "MoveKeysWorkloadWorkerError"), testDuration, Void());
+			co_await timeout(reportErrors(worker(cx), "MoveKeysWorkloadWorkerError"), testDuration, Void());
 			// Always set the DD mode back, even if we die with an error
 			TraceEvent("RMKDoneMoving").log();
 			co_await setDDMode(cx, oldMode);
@@ -133,12 +133,12 @@ struct MoveKeysWorkload : FailureInjectionWorkload {
 	}
 
 	Future<Void> doMoveKeys(Database cx,
-	                        MoveKeysWorkload* self,
 	                        KeyRange keys,
 	                        std::vector<StorageServerInterface> destinationTeam,
 	                        MoveKeysLock lock) {
 		TraceInterval relocateShardInterval("RelocateShard");
-		FlowLock fl1(1);
+		// Cleaning up a conflicting encoded move takes a second permit while startMoveShards holds the first.
+		FlowLock fl1(2);
 		FlowLock fl2(1);
 		std::string desc;
 		for (int s = 0; s < destinationTeam.size(); s++)
@@ -206,7 +206,7 @@ struct MoveKeysWorkload : FailureInjectionWorkload {
 			TraceEvent(relocateShardInterval.end()).detail("Result", "Success");
 			co_return;
 		} catch (Error& e) {
-			TraceEvent(relocateShardInterval.end(), self->dbInfo->get().master.id()).errorUnsuppressed(e);
+			TraceEvent(relocateShardInterval.end(), dbInfo->get().master.id()).errorUnsuppressed(e);
 			throw;
 		}
 	}
@@ -226,23 +226,23 @@ struct MoveKeysWorkload : FailureInjectionWorkload {
 		servers.resize(o);
 	}
 
-	Future<Void> forceMasterFailure(Database cx, MoveKeysWorkload* self) {
+	Future<Void> forceMasterFailure(Database cx) {
 		ASSERT(g_network->isSimulated());
 		while (true) {
-			if (g_simulator->killZone(self->dbInfo->get().master.locality.zoneId(), ISimulator::KillType::Reboot, true))
+			if (g_simulator->killZone(dbInfo->get().master.locality.zoneId(), ISimulator::KillType::Reboot, true))
 				co_return;
 			co_await delay(1.0);
 		}
 	}
 
-	Future<Void> worker(Database cx, MoveKeysWorkload* self) {
+	Future<Void> worker(Database cx) {
 		KeyRangeMap<std::vector<StorageServerInterface>> inFlight;
 		KeyRangeActorMap inFlightActors;
 		double lastTime = now();
 
-		ASSERT(self->configuration.storageTeamSize > 0);
+		ASSERT(configuration.storageTeamSize > 0);
 
-		if (self->configuration.usableRegions > 1) { // FIXME: add support for generating random teams across DCs
+		if (configuration.usableRegions > 1) { // FIXME: add support for generating random teams across DCs
 			co_return;
 		}
 
@@ -254,11 +254,11 @@ struct MoveKeysWorkload : FailureInjectionWorkload {
 				eliminateDuplicates(storageServers);
 
 				while (true) {
-					co_await poisson(&lastTime, self->meanDelay);
+					co_await poisson(&lastTime, meanDelay);
 
-					KeyRange keys = self->getRandomKeys();
+					KeyRange keys = getRandomKeys();
 					std::vector<StorageServerInterface> team =
-					    self->getRandomTeam(storageServers, self->configuration.storageTeamSize);
+					    getRandomTeam(storageServers, configuration.storageTeamSize);
 
 					// update both inFlightActors and inFlight key range maps, cancelling deleted RelocateShards
 					std::vector<KeyRange> ranges;
@@ -267,7 +267,7 @@ struct MoveKeysWorkload : FailureInjectionWorkload {
 					inFlight.insert(keys, team);
 					for (int r = 0; r < ranges.size(); r++) {
 						auto& rTeam = inFlight.rangeContaining(ranges[r].begin)->value();
-						inFlightActors.insert(ranges[r], self->doMoveKeys(cx, self, ranges[r], rTeam, lock));
+						inFlightActors.insert(ranges[r], doMoveKeys(cx, ranges[r], rTeam, lock));
 					}
 				}
 			} catch (Error& e) {
