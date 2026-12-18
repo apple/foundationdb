@@ -51,36 +51,35 @@ struct CpuProfilerWorkload : TestWorkload {
 	Future<Void> setup(Database const& cx) override { return Void(); }
 
 	// Turns the profiler on or off
-	Future<Void> updateProfiler(bool enabled, Database cx, CpuProfilerWorkload* self) {
-		if (self->clientId == 0) {
+	Future<Void> updateProfiler(bool enabled, Database cx) {
+		if (clientId == 0) {
 			// If we are turning the profiler on, get a list of workers in the system
 			if (enabled) {
-				std::vector<WorkerDetails> _workers = co_await getWorkers(self->dbInfo);
+				std::vector<WorkerDetails> _workers = co_await getWorkers(dbInfo);
 				std::vector<WorkerInterface> workers;
 				for (int i = 0; i < _workers.size(); i++) {
-					if (self->roles.empty() ||
-					    std::find(self->roles.cbegin(), self->roles.cend(), _workers[i].processClass.toString()) !=
-					        self->roles.cend()) {
+					if (roles.empty() ||
+					    std::find(roles.cbegin(), roles.cend(), _workers[i].processClass.toString()) != roles.cend()) {
 						workers.push_back(_workers[i].interf);
 					}
 				}
-				self->profilingWorkers = workers;
+				profilingWorkers = workers;
 			}
 
 			std::vector<Future<ErrorOr<Void>>> replies;
 			int i{ 0 };
 			// Send a ProfilerRequest to each worker
-			for (i = 0; i < self->profilingWorkers.size(); i++) {
+			for (i = 0; i < profilingWorkers.size(); i++) {
 				ProfilerRequest req;
 				req.type = ProfilerRequest::Type::FLOW;
 				req.action = enabled ? ProfilerRequest::Action::ENABLE : ProfilerRequest::Action::DISABLE;
 				req.duration = 0; // unused
 
 				// The profiler output name will be the ip.port.prof
-				req.outputFile = StringRef(self->profilingWorkers[i].address().ip.toString() + "." +
-				                           format("%d", self->profilingWorkers[i].address().port) + ".profile.bin");
+				req.outputFile = StringRef(profilingWorkers[i].address().ip.toString() + "." +
+				                           format("%d", profilingWorkers[i].address().port) + ".profile.bin");
 
-				replies.push_back(self->profilingWorkers[i].clientInterface.profiler.tryGetReply(req));
+				replies.push_back(profilingWorkers[i].clientInterface.profiler.tryGetReply(req));
 			}
 
 			co_await waitForAll(replies);
@@ -89,7 +88,7 @@ struct CpuProfilerWorkload : TestWorkload {
 			if (enabled) {
 				for (i = 0; i < replies.size(); i++)
 					if (!replies[i].get().present())
-						self->success = false;
+						success = false;
 			}
 
 			TraceEvent("DoneSignalingProfiler").log();
@@ -100,14 +99,14 @@ struct CpuProfilerWorkload : TestWorkload {
 		co_await delay(initialDelay);
 		if (clientId == 0)
 			TraceEvent("SignalProfilerOn").log();
-		co_await timeoutError(updateProfiler(true, cx, this), 60.0);
+		co_await timeoutError(updateProfiler(true, cx), 60.0);
 
 		// If a duration was given, let the duration elapse and then shut the profiler off
 		if (duration > 0) {
 			co_await delay(duration);
 			if (clientId == 0)
 				TraceEvent("SignalProfilerOff").log();
-			co_await timeoutError(updateProfiler(false, cx, this), 60.0);
+			co_await timeoutError(updateProfiler(false, cx), 60.0);
 		}
 	}
 
@@ -116,7 +115,7 @@ struct CpuProfilerWorkload : TestWorkload {
 		if (duration <= 0) {
 			if (clientId == 0)
 				TraceEvent("SignalProfilerOff").log();
-			co_await timeoutError(updateProfiler(false, cx, this), 60.0);
+			co_await timeoutError(updateProfiler(false, cx), 60.0);
 		}
 
 		co_return success;

@@ -343,7 +343,7 @@ void testPolicySerialization(Reference<IReplicationPolicy>& policy) {
 	Reference<IReplicationPolicy> copy;
 	serializeReplicationPolicy(reader, copy);
 
-	ASSERT(policy->info() == copy->info());
+	ASSERT(policyInfo == copy->info());
 }
 
 void testReplicationPolicy(int nTests) {

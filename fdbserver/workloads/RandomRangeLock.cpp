@@ -68,9 +68,9 @@ struct RandomRangeLockWorkload : FailureInjectionWorkload {
 		return stringBuffer;
 	}
 
-	KeyRange getRandomRange(RandomRangeLockWorkload* self) const {
-		Standalone<StringRef> keyA = self->getRandomStringRef();
-		Standalone<StringRef> keyB = self->getRandomStringRef();
+	KeyRange getRandomRange() const {
+		Standalone<StringRef> keyA = getRandomStringRef();
+		Standalone<StringRef> keyB = getRandomStringRef();
 		if (keyA < keyB) {
 			return Standalone(KeyRangeRef(keyA, keyB));
 		} else if (keyA > keyB) {
@@ -80,16 +80,16 @@ struct RandomRangeLockWorkload : FailureInjectionWorkload {
 		}
 	}
 
-	Future<Void> lockActor(Database cx, RandomRangeLockWorkload* self, std::string rangeLockOwnerNamePrefix) {
-		double testDuration = deterministicRandom()->random01() * self->maxLockDuration;
-		double testStartDelay = deterministicRandom()->random01() * self->maxStartDelay;
+	Future<Void> lockActor(Database cx, std::string rangeLockOwnerNamePrefix) {
+		double testDuration = deterministicRandom()->random01() * maxLockDuration;
+		double testStartDelay = deterministicRandom()->random01() * maxStartDelay;
 		std::string rangeLockOwnerName =
-		    rangeLockOwnerNamePrefix + "-" + std::to_string(deterministicRandom()->randomInt(0, self->lockActorCount));
+		    rangeLockOwnerNamePrefix + "-" + std::to_string(deterministicRandom()->randomInt(0, lockActorCount));
 		// Here we intentionally introduced duplicated owner name between different lockActor
-		std::string lockOwnerDescription = rangeLockOwnerName + ":" + self->getRandomStringRef().toString();
+		std::string lockOwnerDescription = rangeLockOwnerName + ":" + getRandomStringRef().toString();
 		co_await registerRangeLockOwner(cx, rangeLockOwnerName, lockOwnerDescription);
 		co_await delay(testStartDelay);
-		KeyRange range = self->getRandomRange(self);
+		KeyRange range = getRandomRange();
 		TraceEvent(SevWarnAlways, "InjectRangeLockSubmit")
 		    .detail("RangeLockOwnerName", rangeLockOwnerName)
 		    .detail("Range", range)
@@ -179,7 +179,7 @@ struct RandomRangeLockWorkload : FailureInjectionWorkload {
 			std::vector<Future<Void>> actors;
 			actors.reserve(lockActorCount);
 			for (int i = 0; i < lockActorCount; i++) {
-				actors.push_back(lockActor(cx, this, rangeLockOwnerNamePrefix));
+				actors.push_back(lockActor(cx, rangeLockOwnerNamePrefix));
 			}
 			co_await waitForAll(actors);
 

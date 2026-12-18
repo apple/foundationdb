@@ -213,39 +213,36 @@ struct HTTPKeyValueStoreWorkload : TestWorkload {
 	}
 
 	// handles retrying on timeout and reinitializing connection like other users of HTTP (S3BlobStore, RestClient)
-	Future<Reference<HTTP::IncomingResponse>> doKVRequest(HTTPKeyValueStoreWorkload* self,
-	                                                      std::string key,
-	                                                      Optional<std::string> value) {
+	Future<Reference<HTTP::IncomingResponse>> doKVRequest(std::string key, Optional<std::string> value) {
 		UnsentPacketQueue content;
-		int seqNo = self->nextSeqNo;
-		++self->nextSeqNo;
+		int seqNo = nextSeqNo;
+		++nextSeqNo;
 		while (true) {
 			Error err;
 			try {
-				while (!self->conn) {
+				while (!conn) {
 					// sometimes do resolve and connect directly, other times simulate what rest kms connector does
 					// and resolve endpoints themself and then connect to one directly
-					if (self->manualResolve) {
+					if (manualResolve) {
 						std::vector<NetworkAddress> addrs =
-						    co_await INetworkConnections::net()->resolveTCPEndpoint(self->hostname, self->service);
+						    co_await INetworkConnections::net()->resolveTCPEndpoint(hostname, service);
 						ASSERT(!addrs.empty());
 						int idx = deterministicRandom()->randomInt(0, addrs.size());
-						self->conn =
+						conn =
 						    co_await timeoutError(INetworkConnections::net()->connect(
 						                              addrs[idx].ip.toString(), std::to_string(addrs[idx].port), false),
 						                          FLOW_KNOBS->CONNECTION_MONITOR_TIMEOUT);
 
 					} else {
-						self->conn = co_await timeoutError(
-						    INetworkConnections::net()->connect(self->hostname, self->service, false),
-						    FLOW_KNOBS->CONNECTION_MONITOR_TIMEOUT);
+						conn = co_await timeoutError(INetworkConnections::net()->connect(hostname, service, false),
+						                             FLOW_KNOBS->CONNECTION_MONITOR_TIMEOUT);
 					}
-					if (self->conn.isValid()) {
-						co_await self->conn->connectHandshake();
-						++self->connectCount;
+					if (conn.isValid()) {
+						co_await conn->connectHandshake();
+						++connectCount;
 					} else {
 						co_await delay(0.1);
-						++self->failedConnectCount;
+						++failedConnectCount;
 					}
 				}
 
@@ -256,7 +253,7 @@ struct HTTPKeyValueStoreWorkload : TestWorkload {
 				req->data.contentLen = 0;
 				req->resource = "/kv";
 				req->data.headers["Key"] = key;
-				req->data.headers["ClientID"] = std::to_string(self->clientId);
+				req->data.headers["ClientID"] = std::to_string(clientId);
 				req->data.headers["UID"] = requestID.toString();
 				req->data.headers["SeqNo"] = std::to_string(seqNo);
 
@@ -274,18 +271,18 @@ struct HTTPKeyValueStoreWorkload : TestWorkload {
 				Reference<IRateControl> sendReceiveRate = makeReference<Unlimited>();
 				int64_t bytes_sent = 0;
 				Reference<HTTP::IncomingResponse> response = co_await timeoutError(
-				    HTTP::doRequest(self->conn, req, sendReceiveRate, &bytes_sent, sendReceiveRate), 5.0);
+				    HTTP::doRequest(conn, req, sendReceiveRate, &bytes_sent, sendReceiveRate), 5.0);
 
 				// sometimes randomly close connection anyway
 				if (buggify(0.1)) {
-					ASSERT(self->conn.isValid());
-					self->conn->close();
-					self->conn.clear();
+					ASSERT(conn.isValid());
+					conn->close();
+					conn.clear();
 				}
 
 				ASSERT_EQ(response->code, 200);
 				ASSERT(response->data.headers.contains("ClientID"));
-				ASSERT_EQ(response->data.headers["ClientID"], std::to_string(self->clientId));
+				ASSERT_EQ(response->data.headers["ClientID"], std::to_string(clientId));
 				ASSERT(response->data.headers.contains("Key"));
 				ASSERT_EQ(response->data.headers["Key"], key);
 				ASSERT(response->data.headers.contains("UID"));
@@ -301,9 +298,9 @@ struct HTTPKeyValueStoreWorkload : TestWorkload {
 			if (DEBUG_HTTPKV) {
 				fmt::print("REQ: ERROR: {0}\n", err.name());
 			}
-			if (self->conn) {
-				self->conn->close();
-				self->conn.clear();
+			if (conn) {
+				conn->close();
+				conn.clear();
 			}
 			if (err.code() != error_code_timed_out && err.code() != error_code_connection_failed &&
 			    err.code() != error_code_lookup_failed) {
@@ -316,61 +313,59 @@ struct HTTPKeyValueStoreWorkload : TestWorkload {
 		}
 	}
 
-	Future<Void> put(HTTPKeyValueStoreWorkload* self, std::string key, std::string value) {
+	Future<Void> put(std::string key, std::string value) {
 		// TODO do http request
 		std::pair<std::string, std::string> active = { key, value };
-		self->activePut = active;
+		activePut = active;
 
 		if (DEBUG_HTTPKV) {
-			fmt::print("CL:put {0}:{1} = {2}\n", self->clientId, key, value);
+			fmt::print("CL:put {0}:{1} = {2}\n", clientId, key, value);
 		}
 
-		Reference<HTTP::IncomingResponse> response = co_await self->doKVRequest(self, key, value);
+		Reference<HTTP::IncomingResponse> response = co_await doKVRequest(key, value);
 
 		if (DEBUG_HTTPKV) {
-			fmt::print("CL:put {0}:{1} = {2} DONE\n", self->clientId, key, value);
+			fmt::print("CL:put {0}:{1} = {2} DONE\n", clientId, key, value);
 		}
 
 		// upon success, put in map
-		self->activePut.reset();
-		self->myData[key] = value;
-		++self->putCount;
+		activePut.reset();
+		myData[key] = value;
+		++putCount;
 	}
 
-	Future<Void> get(HTTPKeyValueStoreWorkload* self, std::string key, bool checkActive) {
+	Future<Void> get(std::string key, bool checkActive) {
 
 		if (DEBUG_HTTPKV) {
-			fmt::print("CL:get {0}:{1}\n", self->clientId, key);
+			fmt::print("CL:get {0}:{1}\n", clientId, key);
 		}
 
-		Reference<HTTP::IncomingResponse> response = co_await self->doKVRequest(self, key, {});
+		Reference<HTTP::IncomingResponse> response = co_await doKVRequest(key, {});
 
 		if (DEBUG_HTTPKV) {
-			fmt::print("CL:get {0}:{1} = {2} DONE\n", self->clientId, key, response->data.content);
+			fmt::print("CL:get {0}:{1} = {2} DONE\n", clientId, key, response->data.content);
 		}
 
-		if (!checkActive || !self->activePut.present()) {
-			ASSERT_EQ(response->data.content, self->myData[key]);
+		if (!checkActive || !activePut.present()) {
+			ASSERT_EQ(response->data.content, myData[key]);
 		} else {
-			bool contentCorrect = response->data.content == self->myData[key];
-			bool inFlightCorrect =
-			    self->activePut.get().first == key && self->activePut.get().second == response->data.content;
+			bool contentCorrect = response->data.content == myData[key];
+			bool inFlightCorrect = activePut.get().first == key && activePut.get().second == response->data.content;
 			ASSERT(contentCorrect || inFlightCorrect);
 		}
-		++self->getCount;
+		++getCount;
 	}
 
-	Future<Void> setup(Database const& cx) override { return _setup(this); }
+	Future<Void> setup(Database const& cx) override { return _setup(); }
 
-	Future<Void> _setup(HTTPKeyValueStoreWorkload* self) {
+	Future<Void> _setup() {
 		ASSERT(g_network->isSimulated());
-		if (self->clientId == 0) {
+		if (clientId == 0) {
 			TraceEvent("SimHTTPKeyValueStoreRegistering");
 			if (DEBUG_HTTPKV) {
 				fmt::print("Registering sim http kv server\n");
 			}
-			co_await g_simulator->registerSimHTTPServer(
-			    self->hostname, self->service, makeReference<KeyValueRequestHandler>());
+			co_await g_simulator->registerSimHTTPServer(hostname, service, makeReference<KeyValueRequestHandler>());
 			if (DEBUG_HTTPKV) {
 				fmt::print("Registered sim http kv server\n");
 			}
@@ -379,41 +374,41 @@ struct HTTPKeyValueStoreWorkload : TestWorkload {
 
 		TraceEvent("SimHTTPKeyValueStoreLoading");
 
-		for (int i = 0; i < self->nodeCount; i++) {
-			co_await self->put(self, self->getKey(i), self->randomValue());
+		for (int i = 0; i < nodeCount; i++) {
+			co_await put(getKey(i), randomValue());
 		}
 
 		TraceEvent("SimHTTPKeyValueStoreLoaded");
 	}
 
 	Future<Void> start(Database const& cx) override {
-		client = httpKeyValueClient(this);
+		client = httpKeyValueClient();
 		return delay(testDuration);
 	}
 
 	Future<bool> check(Database const& cx) override {
 		// cancel workload client first
 		client = Future<Void>(Void());
-		return _check(this);
+		return _check();
 	}
 
-	Future<bool> _check(HTTPKeyValueStoreWorkload* self) {
+	Future<bool> _check() {
 		// reset conn since it could have been cancelled during part of initialization
-		if (self->conn) {
-			self->conn->close();
-			self->conn.clear();
+		if (conn) {
+			conn->close();
+			conn.clear();
 		}
 
 		TraceEvent("SimHTTPKeyValueStoreWorkloadChecking");
-		for (int i = 0; i < self->nodeCount; i++) {
-			co_await self->get(self, self->getKey(i), true);
+		for (int i = 0; i < nodeCount; i++) {
+			co_await get(getKey(i), true);
 		}
 
 		TraceEvent("SimHTTPKeyValueStoreWorkloadChecked");
 		// tear down connection after test
-		if (self->conn) {
-			self->conn->close();
-			self->conn.clear();
+		if (conn) {
+			conn->close();
+			conn.clear();
 		}
 
 		co_return true;
@@ -426,18 +421,18 @@ struct HTTPKeyValueStoreWorkload : TestWorkload {
 		m.push_back(failedConnectCount.getMetric());
 	}
 
-	Future<Void> httpKeyValueClient(HTTPKeyValueStoreWorkload* self) {
+	Future<Void> httpKeyValueClient() {
 		TraceEvent("SimHTTPKeyValueStoreWorkloadStarting");
 		double last = now();
 		while (true) {
-			Future<Void> waitNextOp = poisson(&last, 1.0 / self->opsPerSecond);
+			Future<Void> waitNextOp = poisson(&last, 1.0 / opsPerSecond);
 
-			int key = deterministicRandom()->randomInt(0, self->nodeCount);
+			int key = deterministicRandom()->randomInt(0, nodeCount);
 
 			if (deterministicRandom()->coinflip()) {
-				co_await self->put(self, self->getKey(key), self->randomValue());
+				co_await put(getKey(key), randomValue());
 			} else {
-				co_await self->get(self, self->getKey(key), false);
+				co_await get(getKey(key), false);
 			}
 
 			co_await waitNextOp;

@@ -35,6 +35,7 @@ Checks: >
   bugprone-undefined-memory-manipulation,
   bugprone-unhandled-self-assignment,
   bugprone-unique-ptr-array-mismatch,
+  bugprone-unused-local-non-trivial-variable,
   bugprone-unused-return-value,
   bugprone-use-after-move,
   bugprone-virtual-near-miss,

@@ -6,6 +6,7 @@ backup_rangefile_block_size = 4096
 restore_dispatch_addtask_size = 2
 restore_dispatch_tx_size = 4096
 restore_write_tx_size = 4096
+restore_partitioned_log_file_page_size = 2
 
 [configuration]
 

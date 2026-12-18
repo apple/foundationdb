@@ -86,43 +86,42 @@ struct WriteBandwidthWorkload : KVWorkload {
 
 	Future<Void> start(Database const& cx) override {
 		for (int i = 0; i < actorCount; i++) {
-			clients.push_back(writeClient(cx, this));
+			clients.push_back(writeClient(cx));
 		}
 
 		co_await timeout(waitForAll(clients), testDuration, Void());
 		clients.clear();
 	}
 
-	Future<Void> writeClient(Database cx, WriteBandwidthWorkload* self) {
+	Future<Void> writeClient(Database cx) {
 		while (true) {
 			Transaction tr(cx);
-			uint64_t startIdx = deterministicRandom()->random01() * (self->nodeCount - self->keysPerTransaction);
+			uint64_t startIdx = deterministicRandom()->random01() * (nodeCount - keysPerTransaction);
 			while (true) {
 				Error err;
 				try {
 					double start = now();
 					co_await tr.getReadVersion();
-					self->GRVLatencies.addSample(now() - start);
+					GRVLatencies.addSample(now() - start);
 
 					// Predefine a single large write conflict range over the whole key space
-					tr.addWriteConflictRange(
-					    KeyRangeRef(self->keyForIndex(startIdx, false),
-					                keyAfter(self->keyForIndex(startIdx + self->keysPerTransaction - 1, false))));
+					tr.addWriteConflictRange(KeyRangeRef(
+					    keyForIndex(startIdx, false), keyAfter(keyForIndex(startIdx + keysPerTransaction - 1, false))));
 
-					for (int i = 0; i < self->keysPerTransaction; i++)
-						tr.set(self->keyForIndex(startIdx + i, false), self->randomValue(), AddConflictRange::False);
+					for (int i = 0; i < keysPerTransaction; i++)
+						tr.set(keyForIndex(startIdx + i, false), randomValue(), AddConflictRange::False);
 
 					start = now();
 					co_await tr.commit();
-					self->commitLatencies.addSample(now() - start);
+					commitLatencies.addSample(now() - start);
 					break;
 				} catch (Error& e) {
 					err = e;
 				}
 				co_await tr.onError(err);
-				++self->retries;
+				++retries;
 			}
-			++self->transactions;
+			++transactions;
 		}
 	}
 };

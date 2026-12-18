@@ -2815,8 +2815,17 @@ Future<Void> doQueueCommit(TLogData* self,
 		logData->logSystemConsumer->get()->pop(ver, logData->remoteTag, knownCommittedVersion, logData->locality);
 	}
 
+	// Either notification can wake commitQueue and destroy self through an inline disk error.
+	// A stopped log's final version can hand the queue to a replacement with a large batch already buffered.
 	logData->queueCommittedVersion.set(ver);
+	if (logData->terminated.isReady()) {
+		throw actor_cancelled();
+	}
+
 	self->queueCommitEnd.set(commitNumber);
+	if (logData->terminated.isReady()) {
+		throw actor_cancelled();
+	}
 
 	for (auto& it : missingFinalCommit) {
 		TraceEvent("TLogCommitMissingFinalCommit", self->dbgid)
@@ -2861,6 +2870,12 @@ Future<Void> commitQueue(TLogData* self) {
 		}
 
 		while (true) {
+			// A failed commit can destroy self inside sharedActors.send(). Check termination through
+			// logData because the next race reads self->newLogData before co_await observes cancellation.
+			if (logData->terminated.isReady()) {
+				throw actor_cancelled();
+			}
+
 			// Insert enough of a delay to allow this tlog to be stopped and a new one registered
 			// before the commit is issued. These are the conditions which trigger a missingFinalCommit.
 			if (buggify(0.0001) && !g_simulator->speedUpSimulation) {
@@ -3379,16 +3394,24 @@ class ServeTLogInterface {
 		}
 	}
 
-	Future<Void> serveCommits() {
+	// Dispatch can tear down the interface inline. Own the stream so the next await can observe cancellation safely.
+	static Future<Void> serveCommits(TLogData* self,
+	                                 FutureStream<TLogCommitRequest> requests,
+	                                 Reference<LogData> logData,
+	                                 PromiseStream<Void> warningCollectorInput) {
 		while (true) {
-			TLogCommitRequest req = co_await tli.commit.getFuture();
+			TLogCommitRequest req = co_await requests;
 			//TraceEvent("TLogCommitReq", logData->logId).detail("Ver", req.version).detail("PrevVer", req.prevVersion).detail("LogVer", logData->version.get());
 			ASSERT(logData->isPrimary);
 			CODE_PROBE(logData->stopped(), "TLogCommitRequest while stopped");
 			if (logData->stopped()) {
 				req.reply.sendError(tlog_stopped());
 			} else {
-				logData->addActor.send(tLogCommit(self, req, logData, warningCollectorInput));
+				Future<Void> commit = tLogCommit(self, req, logData, warningCollectorInput);
+				if (logData->terminated.isReady()) {
+					throw actor_cancelled();
+				}
+				logData->addActor.send(std::move(commit));
 			}
 		}
 	}
@@ -3462,7 +3485,7 @@ public:
 		              servePeekStreams(),
 		              servePeeks(),
 		              servePops(),
-		              serveCommits(),
+		              serveCommits(self, tli.commit.getFuture(), logData, warningCollectorInput),
 		              serveLocks(),
 		              serveQueuingMetrics(),
 		              serveConfirmRunning(),

@@ -54,8 +54,8 @@ struct SidebandSingleWorkload : TestWorkload {
 		if (clientId != 0)
 			return Void();
 
-		clients.push_back(mutator(this, cx));
-		clients.push_back(checker(this, cx));
+		clients.push_back(mutator(cx));
+		clients.push_back(checker(cx));
 		return delay(testDuration);
 	}
 	Future<bool> check(Database const& cx) override {
@@ -79,13 +79,13 @@ struct SidebandSingleWorkload : TestWorkload {
 		m.push_back(keysUnexpectedlyPresent.getMetric());
 	}
 
-	Future<Void> mutator(SidebandSingleWorkload* self, Database cx) {
+	Future<Void> mutator(Database cx) {
 		double lastTime = now();
 		Version commitVersion{ 0 };
 		bool unknown = false;
 
 		while (true) {
-			co_await poisson(&lastTime, 1.0 / self->operationsPerSecond);
+			co_await poisson(&lastTime, 1.0 / operationsPerSecond);
 			Transaction tr0(cx);
 			Transaction tr(cx);
 			uint64_t key = deterministicRandom()->randomUniqueID().hash();
@@ -116,8 +116,8 @@ struct SidebandSingleWorkload : TestWorkload {
 				}
 				if (err.code() == error_code_commit_unknown_result) {
 					unknown = true;
-					++self->messages;
-					self->interf.send(std::pair(key, invalidVersion));
+					++messages;
+					interf.send(std::pair(key, invalidVersion));
 					break;
 				}
 				co_await tr.onError(err);
@@ -126,12 +126,12 @@ struct SidebandSingleWorkload : TestWorkload {
 				unknown = false;
 				continue;
 			}
-			++self->messages;
-			self->interf.send(std::pair(key, commitVersion));
+			++messages;
+			interf.send(std::pair(key, commitVersion));
 		}
 	}
 
-	Future<Void> checker(SidebandSingleWorkload* self, Database cx) {
+	Future<Void> checker(Database cx) {
 		// Required for GRV Cache to work in simulation.
 		// Normally, MVC would set the shared state and it is verified upon setting the
 		// transaction option for GRV Cache.
@@ -139,7 +139,7 @@ struct SidebandSingleWorkload : TestWorkload {
 		cx->initSharedState();
 		while (true) {
 			// Pair represents <Key, commitVersion>
-			std::pair<uint64_t, Version> message = co_await self->interf.getFuture();
+			std::pair<uint64_t, Version> message = co_await interf.getFuture();
 			Standalone<StringRef> messageKey(format("Sideband/Message/%llx", message.first));
 			Transaction tr(cx);
 			while (true) {
@@ -153,14 +153,14 @@ struct SidebandSingleWorkload : TestWorkload {
 						    .detail("RemoteCommitVersion", message.second)
 						    .detail("LocalReadVersion",
 						            tr.getReadVersion().get()); // will assert that ReadVersion is set
-						++self->consistencyErrors;
+						++consistencyErrors;
 					} else if (val.get() != "deadbeef"_sr) {
 						// If we read something NOT "deadbeef" and there was no commit_unknown_result,
 						// the cache somehow read a stale version of our key
 						if (message.second != invalidVersion) {
 							TraceEvent(SevError, "CausalConsistencyError2")
 							    .detail("MessageKey", messageKey.toString().c_str());
-							++self->consistencyErrors;
+							++consistencyErrors;
 							break;
 						}
 						// check again without cache, and if it's the same, that's expected
@@ -185,7 +185,7 @@ struct SidebandSingleWorkload : TestWorkload {
 							    .detail("RemoteCommitVersion", message.second)
 							    .detail("LocalReadVersion",
 							            tr.getReadVersion().get()); // will assert that ReadVersion is set
-							++self->consistencyErrors;
+							++consistencyErrors;
 						}
 					}
 					break;

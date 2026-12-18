@@ -75,18 +75,18 @@ struct DataDistributionMetricsWorkload : KVWorkload {
 		}
 	}
 
-	Future<Void> resultConsistencyCheckClient(Database cx, DataDistributionMetricsWorkload* self) {
+	Future<Void> resultConsistencyCheckClient(Database cx) {
 		auto tr = makeReference<ReadYourWritesTransaction>(cx);
 		while (true) {
 			tr->setOption(FDBTransactionOptions::RAW_ACCESS);
 			tr->setOption(FDBTransactionOptions::TIMEOUT, StringRef((uint8_t*)&transactionTimeLimit, sizeof(int64_t)));
 			Error err;
 			try {
-				co_await delay(self->delayPerLoop);
-				int startIndex = deterministicRandom()->randomInt(0, self->nodeCount - 1);
-				int endIndex = deterministicRandom()->randomInt(startIndex + 1, self->nodeCount);
-				Key startKey = self->keyForIndex(startIndex);
-				Key endKey = self->keyForIndex(endIndex);
+				co_await delay(delayPerLoop);
+				int startIndex = deterministicRandom()->randomInt(0, nodeCount - 1);
+				int endIndex = deterministicRandom()->randomInt(startIndex + 1, nodeCount);
+				Key startKey = keyForIndex(startIndex);
+				Key endKey = keyForIndex(endIndex);
 				// Find the last key <= startKey and use as the begin of the range. Since "Key()" is always the
 				// starting point, this key selector will never do cross_module_range_read. In addition, the first
 				// key in the result will be the last one <= startKey (Condition #1)
@@ -99,7 +99,7 @@ struct DataDistributionMetricsWorkload : KVWorkload {
 				// Condition #1 and #2 can be broken if multiple rpc calls happened in one getRange
 				if (result.size() > 1) {
 					if (result[0].key > begin.getKey() || result[1].key <= begin.getKey()) {
-						++self->errors;
+						++errors;
 						TraceEvent(SevError, "TestFailure")
 						    .detail("Reason", "Result mismatches the given begin selector")
 						    .detail("Size", result.size())
@@ -109,7 +109,7 @@ struct DataDistributionMetricsWorkload : KVWorkload {
 					}
 					if (!result.readThroughEnd && (result[result.size() - 1].key < end.getKey() ||
 					                               result[result.size() - 2].key >= end.getKey())) {
-						++self->errors;
+						++errors;
 						TraceEvent(SevError, "TestFailure")
 						    .detail("Reason", "Result mismatches the given end selector")
 						    .detail("Size", result.size())
@@ -198,7 +198,7 @@ struct DataDistributionMetricsWorkload : KVWorkload {
 
 	Future<Void> start(Database const& cx) override {
 		std::vector<Future<Void>> clients;
-		clients.push_back(resultConsistencyCheckClient(cx, this));
+		clients.push_back(resultConsistencyCheckClient(cx));
 		for (int i = 0; i < actorCount; ++i)
 			clients.push_back(ddRWClient(cx));
 		co_await timeout(waitForAll(clients), testDuration, Void());
