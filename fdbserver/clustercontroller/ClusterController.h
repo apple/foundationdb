@@ -3197,7 +3197,8 @@ public:
 		// Update the worker's disconnectedPeers.
 		for (const auto& peer : req.disconnectedPeers) {
 			auto it = health.disconnectedPeers.find(peer);
-			if (it == health.disconnectedPeers.end()) {
+			if (it == health.disconnectedPeers.end() ||
+			    it->second.disconnectExpired(currentTime, excludedDegradedServers.contains(peer))) {
 				health.disconnectedPeers[peer] = { currentTime, currentTime };
 				continue;
 			}
@@ -3221,7 +3222,7 @@ public:
 				}
 			}
 			for (auto it = health.disconnectedPeers.begin(); it != health.disconnectedPeers.end();) {
-				if (currentTime - it->second.lastRefreshTime > SERVER_KNOBS->CC_DEGRADED_LINK_EXPIRATION_INTERVAL) {
+				if (it->second.disconnectExpired(currentTime, excludedDegradedServers.contains(it->first))) {
 					TraceEvent("WorkerPeerHealthRecovered")
 					    .detail("Worker", workerAddress)
 					    .detail("Peer", it->first)
@@ -3285,8 +3286,9 @@ public:
 				degradedLinkDst2Src[degradedPeer].insert(server);
 			}
 			for (const auto& [disconnectedPeer, times] : health.disconnectedPeers) {
-				if (currentTime - times.startTime < SERVER_KNOBS->CC_MIN_DEGRADATION_INTERVAL) {
-					// This degraded link is not long enough to be considered as degraded.
+				// Only observations from this reporter can extend the disconnect. A silent worker
+				// may have left the transaction system and never send an explicit recovery.
+				if (times.lastRefreshTime - times.startTime < SERVER_KNOBS->CC_MIN_DEGRADATION_INTERVAL) {
 					continue;
 				}
 				disconnectedLinkDst2Src[disconnectedPeer].insert(server);
@@ -3624,6 +3626,14 @@ public:
 		struct DegradedTimes {
 			double startTime = 0;
 			double lastRefreshTime = 0;
+
+			bool disconnectExpired(double currentTime, bool excluded) const {
+				// Before exclusion, don't join bursts across a missed reporting interval. An excluded
+				// server may no longer be monitored, so keep the normal expiration for that case.
+				const double age = currentTime - lastRefreshTime;
+				return age > SERVER_KNOBS->CC_DEGRADED_LINK_EXPIRATION_INTERVAL ||
+				       (!excluded && age >= 2 * SERVER_KNOBS->WORKER_HEALTH_MONITOR_INTERVAL);
+			}
 		};
 		std::unordered_map<NetworkAddress, DegradedTimes> degradedPeers;
 		std::unordered_map<NetworkAddress, DegradedTimes> disconnectedPeers;

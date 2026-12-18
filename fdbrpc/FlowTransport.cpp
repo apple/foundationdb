@@ -816,7 +816,7 @@ Future<Void> connectionMonitor(Reference<Peer> peer) {
 				timeouts++;
 			} else if (res.index() == 1) {
 				if (peer->destination.isPublic()) {
-					peer->pingLatencies.addSample(now() - startTime);
+					peer->recordSuccessfulPing(now() - startTime);
 				}
 				break;
 			} else if (res.index() == 2) {
@@ -1010,7 +1010,7 @@ Future<Void> connectionKeeper(Reference<Peer> peer,
 						countFailure = false;
 					}
 					if (countFailure) {
-						++self->connectFailedCount;
+						self->recordConnectFailure();
 						// Track per-address cumulative connect failures + last-failure time. The map
 						// potentially has unbounded list of peers as they're having connection issues.
 						// To make the map bounded, evict based on TTL.
@@ -2780,8 +2780,8 @@ void FlowTransport::createInstance(bool isClient,
 	g_network->setGlobal(INetwork::enClientFailureMonitor, isClient ? (flowGlobalType)1 : nullptr);
 }
 
-std::unordered_set<NetworkAddress> FlowTransport::getRecentClosedPeers() {
-	return self->healthMonitor.getRecentClosedPeers();
+std::unordered_set<NetworkAddress> FlowTransport::getRecentClosedPeers(double since) {
+	return self->healthMonitor.getRecentClosedPeers(since);
 }
 
 Optional<PublicKey> FlowTransport::getPublicKeyByName(StringRef name) const {

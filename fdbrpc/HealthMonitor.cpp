@@ -19,6 +19,7 @@
  */
 
 #include "HealthMonitor.h"
+#include "flow/UnitTest.h"
 
 void HealthMonitor::reportPeerClosed(const NetworkAddress& peerAddress) {
 	purgeOutdatedHistory();
@@ -59,13 +60,27 @@ int HealthMonitor::closedConnectionsCount(const NetworkAddress& peerAddress) {
 	return peerClosedNum[peerAddress];
 }
 
-std::unordered_set<NetworkAddress> HealthMonitor::getRecentClosedPeers() {
+std::unordered_set<NetworkAddress> HealthMonitor::getRecentClosedPeers(double since) {
 	purgeOutdatedHistory();
 	std::unordered_set<NetworkAddress> closedPeers;
-	for (const auto& [peerAddr, count] : peerClosedNum) {
-		if (count > 0) {
-			closedPeers.insert(peerAddr);
-		}
+	for (auto it = peerClosedHistory.rbegin(); it != peerClosedHistory.rend() && it->first > since; ++it) {
+		closedPeers.insert(it->second);
 	}
 	return closedPeers;
+}
+
+TEST_CASE("/fdbrpc/HealthMonitor/recentClosedPeerFreshness") {
+	HealthMonitor monitor;
+	NetworkAddress peer(IPAddress(0x01010101), 1);
+	monitor.reportPeerClosed(peer);
+	const double checkedAt = now();
+	ASSERT(monitor.getRecentClosedPeers(checkedAt - 1).contains(peer));
+	ASSERT(monitor.getRecentClosedPeers(checkedAt).empty());
+	ASSERT_EQ(monitor.closedConnectionsCount(peer), 1);
+
+	co_await delay(0.01);
+	monitor.reportPeerClosed(peer);
+	ASSERT(monitor.getRecentClosedPeers(checkedAt).contains(peer));
+	ASSERT(monitor.getRecentClosedPeers(now()).empty());
+	co_return;
 }

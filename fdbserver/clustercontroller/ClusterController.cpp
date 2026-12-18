@@ -5344,6 +5344,82 @@ static ClusterControllerData makeRecruitmentTestData(Key const& dcId) {
 	    makeReference<AsyncVar<Optional<UID>>>());
 }
 
+TEST_CASE("/fdbserver/clustercontroller/primaryTLogDisconnectRecovery") {
+	const bool requireRecovery = params.getInt("requireRecovery").orDefault(0);
+	if (requireRecovery) {
+		ASSERT(g_network->isSimulated());
+		ASSERT(SERVER_KNOBS->CC_HEALTH_TRIGGER_RECOVERY);
+	}
+	auto data = makeRecruitmentTestData("primary"_sr);
+	data.goodRecruitmentTime = Void();
+	NetworkAddress reporter(IPAddress(0x01010101), 1);
+	NetworkAddress tlog(IPAddress(0x02020202), 1);
+	ServerDBInfo info;
+	info.master.getCommitVersion =
+	    RequestStream<GetCommitVersionRequest>(Endpoint({ NetworkAddress(IPAddress(0x03030303), 1) }, UID(1, 1)));
+	TLogInterface log;
+	log.peekMessages = RequestStream<TLogPeekRequest>(Endpoint({ tlog }, UID(1, 2)));
+	TLogSet local;
+	local.isLocal = true;
+	local.tLogs.emplace_back(log);
+	info.logSystemConfig.tLogs.push_back(local);
+	info.recoveryState = RecoveryState::ACCEPTING_COMMITS;
+	data.db.serverInfo->set(info);
+
+	UpdateWorkerHealthRequest report;
+	report.address = reporter;
+	report.disconnectedPeers.push_back(tlog);
+	data.updateWorkerHealth(report);
+
+	// Run one monitor pass without waiting for a production-length health check interval.
+	auto checkRecovery = [&](bool expected) {
+		auto forced = data.db.forceMasterFailure.onTrigger();
+		auto monitor = workerHealthMonitor(&data);
+		ASSERT(!monitor.isReady());
+		ASSERT_EQ(data.shouldTriggerRecoveryDueToDegradedServers(), expected);
+		ASSERT_EQ(data.excludedDegradedServers.contains(tlog), expected && SERVER_KNOBS->CC_HEALTH_TRIGGER_RECOVERY);
+		ASSERT_EQ(forced.isReady(), expected && SERVER_KNOBS->CC_HEALTH_TRIGGER_RECOVERY);
+		monitor.cancel();
+	};
+
+	const double interval = SERVER_KNOBS->CC_MIN_DEGRADATION_INTERVAL;
+	const double cadence = SERVER_KNOBS->WORKER_HEALTH_MONITOR_INTERVAL;
+	auto& times = data.workerHealth.at(reporter).disconnectedPeers.at(tlog);
+
+	// The reports stopped before the minimum interval. Even though the first report is
+	// now old enough and the last one hasn't expired, elapsed time cannot confirm a failure.
+	times = { now() - interval, now() - std::min(interval / 2, cadence) };
+	checkRecovery(false);
+
+	// A new burst before the next expiration sweep must start its own interval.
+	times = { now() - 2 * cadence - interval, now() - 2 * cadence };
+	data.updateWorkerHealth(report);
+	ASSERT_EQ(times.startTime, times.lastRefreshTime);
+	checkRecovery(false);
+
+	// The recovery-enabled simulation sends new observations on the worker cadence.
+	// Keep the standalone unit test fast even when the clock is real.
+	if (requireRecovery) {
+		co_await delay(cadence);
+		data.updateWorkerHealth(report);
+		checkRecovery(false);
+		co_await delay(cadence);
+	} else {
+		times = { now() - interval, now() - std::min(interval / 2, cadence) };
+	}
+	data.updateWorkerHealth(report);
+	checkRecovery(true);
+
+	// Once excluded, the TLog can leave the monitored set. Honor the original exclusion lifetime.
+	if (SERVER_KNOBS->CC_HEALTH_TRIGGER_RECOVERY && 2 * cadence < SERVER_KNOBS->CC_DEGRADED_LINK_EXPIRATION_INTERVAL) {
+		times = { now() - 2 * cadence - interval, now() - 2 * cadence };
+		ASSERT(data.getDegradationInfo().disconnectedServers.contains(tlog));
+		times.lastRefreshTime = now() - SERVER_KNOBS->CC_DEGRADED_LINK_EXPIRATION_INTERVAL - 1;
+		ASSERT(!data.getDegradationInfo().disconnectedServers.contains(tlog));
+	}
+	co_return;
+}
+
 // Regression test for the original bug: in a small cluster where the desired commit-proxy
 // count equals the number of stateless processes, only one proxy was recruited. The candidate
 // filter compared each candidate's usage against the first-selected worker's usage and so

@@ -1,0 +1,18 @@
+[[knobs]]
+cc_enable_worker_health_monitor = true
+cc_health_trigger_recovery = true
+cc_min_degradation_interval = 120
+cc_degraded_link_expiration_interval = 300
+worker_health_monitor_interval = 60
+
+[[test]]
+testTitle = 'TLogDisconnectRecovery'
+useDB = false
+startDelay = 0
+runSetup = false
+
+    [[test.workload]]
+    testName = 'UnitTests'
+    maxTestCases = 1
+    requireRecovery = 1
+    testsMatching = '/fdbserver/clustercontroller/primaryTLogDisconnectRecovery'
