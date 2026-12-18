@@ -123,13 +123,26 @@ Future<bool> dataDistributionCommandActor(Reference<IDatabase> db, std::vector<S
 		result = false;
 	} else {
 		if (tokencmp(tokens[1], "on")) {
-			co_await setDDMode(db, 1);
-			printf("Data distribution is turned on.\n");
+			if (tokens.size() != 2) {
+				printf(usage);
+				result = false;
+			} else {
+				co_await setDDMode(db, 1);
+				printf("Data distribution is turned on.\n");
+			}
 		} else if (tokencmp(tokens[1], "off")) {
-			co_await setDDMode(db, 0);
-			printf("Data distribution is turned off.\n");
+			if (tokens.size() != 2) {
+				printf(usage);
+				result = false;
+			} else {
+				co_await setDDMode(db, 0);
+				printf("Data distribution is turned off.\n");
+			}
 		} else if (tokencmp(tokens[1], "disable")) {
-			if (tokencmp(tokens[2], "ssfailure")) {
+			if (tokens.size() != 3) {
+				printf(usage);
+				result = false;
+			} else if (tokencmp(tokens[2], "ssfailure")) {
 				co_await (setHealthyZone(db, "IgnoreSSFailures"_sr, 0));
 				printf("Data distribution is disabled for storage server failures.\n");
 			} else if (tokencmp(tokens[2], "rebalance")) {
@@ -146,7 +159,10 @@ Future<bool> dataDistributionCommandActor(Reference<IDatabase> db, std::vector<S
 				result = false;
 			}
 		} else if (tokencmp(tokens[1], "enable")) {
-			if (tokencmp(tokens[2], "ssfailure")) {
+			if (tokens.size() != 3) {
+				printf(usage);
+				result = false;
+			} else if (tokencmp(tokens[2], "ssfailure")) {
 				co_await (clearHealthyZone(db, false, true));
 				printf("Data distribution is enabled for storage server failures.\n");
 			} else if (tokencmp(tokens[2], "rebalance")) {
