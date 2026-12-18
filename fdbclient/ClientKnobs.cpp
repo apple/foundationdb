@@ -349,6 +349,8 @@ void ClientKnobs::initialize(Randomize randomize, IsSimulated isSimulated) {
 
 	init( HTTP_REQUEST_AWS_V4_HEADER,             true );
 	init( BLOBSTORE_ENCRYPTION_TYPE,                "" );
+	init( BLOBSTORE_MS_CPK_KEY,                     "" );
+	init( BLOBSTORE_MS_ENCRYPTION_SCOPE,            "" );
 	init( BLOBSTORE_CONNECT_TRIES,                  10 );
 	init( BLOBSTORE_CONNECT_TIMEOUT,                10 );
 	init( BLOBSTORE_MAX_CONNECTION_LIFE,           120 );

@@ -121,11 +121,9 @@ AsyncResult<std::string> calculateFileChecksum(Reference<IAsyncFile> file, int64
 	}
 }
 
-// Get the endpoint for the given s3url.
-// Populates parameters and resource with parse of s3url.
-Reference<S3BlobStoreEndpoint> getEndpoint(const std::string& s3url,
-                                           std::string& resource,
-                                           S3BlobStoreEndpoint::ParametersT& parameters) {
+static Reference<IBlobStoreEndpoint> getBlobStoreEndpoint(const std::string& s3url,
+                                                          std::string& resource,
+                                                          IBlobStoreEndpoint::ParametersT& parameters) {
 	try {
 		std::string error;
 		Optional<std::string> proxy;
@@ -133,8 +131,8 @@ Reference<S3BlobStoreEndpoint> getEndpoint(const std::string& s3url,
 		if (res) {
 			proxy = *static_cast<Optional<std::string>*>(res);
 		}
-		Reference<S3BlobStoreEndpoint> endpoint =
-		    S3BlobStoreEndpoint::fromString(s3url, proxy, &resource, &error, &parameters);
+		Reference<IBlobStoreEndpoint> endpoint =
+		    IBlobStoreEndpoint::fromString(s3url, proxy, &resource, &error, &parameters);
 
 		if (!endpoint) {
 			TraceEvent(SevError, "S3ClientGetEndpointNullEndpoint").detail("URL", s3url).detail("Error", error);
@@ -171,6 +169,18 @@ Reference<S3BlobStoreEndpoint> getEndpoint(const std::string& s3url,
 		TraceEvent(SevError, "S3ClientGetEndpointFailed").error(e).detail("URL", StringRef(s3url));
 		throw;
 	}
+}
+
+Reference<S3BlobStoreEndpoint> getEndpoint(const std::string& s3url,
+                                           std::string& resource,
+                                           S3BlobStoreEndpoint::ParametersT& parameters) {
+	Reference<IBlobStoreEndpoint> endpoint = getBlobStoreEndpoint(s3url, resource, parameters);
+	S3BlobStoreEndpoint* s3 = dynamic_cast<S3BlobStoreEndpoint*>(endpoint.getPtr());
+	if (!s3) {
+		TraceEvent(SevWarn, "S3ClientGetEndpointNotS3").detail("Host", endpoint->host);
+		throw backup_invalid_url();
+	}
+	return Reference<S3BlobStoreEndpoint>::addRef(s3);
 }
 
 // Helper function to determine if an error is retryable
@@ -1051,8 +1061,8 @@ Future<Void> copyDownDirectory(std::string s3url, std::string dirpath) {
 
 Future<Void> deleteResource(std::string s3url) {
 	std::string resource;
-	S3BlobStoreEndpoint::ParametersT parameters;
-	Reference<S3BlobStoreEndpoint> endpoint = getEndpoint(s3url, resource, parameters);
+	IBlobStoreEndpoint::ParametersT parameters;
+	Reference<IBlobStoreEndpoint> endpoint = getBlobStoreEndpoint(s3url, resource, parameters);
 	std::string bucket = parameters["bucket"];
 	co_await endpoint->deleteRecursively(bucket, resource);
 }
@@ -1060,14 +1070,8 @@ Future<Void> deleteResource(std::string s3url) {
 Future<Void> listFiles(std::string s3url, int maxDepth) {
 	try {
 		std::string resource;
-		std::string error;
-		S3BlobStoreEndpoint::ParametersT parameters;
-		Reference<S3BlobStoreEndpoint> bstore = getEndpoint(s3url, resource, parameters);
-
-		if (!bstore) {
-			TraceEvent(SevError, "S3ClientListingFailed").detail("Error", error);
-			throw backup_invalid_url();
-		}
+		IBlobStoreEndpoint::ParametersT parameters;
+		Reference<IBlobStoreEndpoint> bstore = getBlobStoreEndpoint(s3url, resource, parameters);
 
 		// Get bucket directly from parameters
 		std::string bucket = parameters["bucket"];
@@ -1079,14 +1083,12 @@ Future<Void> listFiles(std::string s3url, int maxDepth) {
 			throw http_request_failed();
 		}
 
-		// Let S3BlobStoreEndpoint handle the resource path construction
 		Optional<char> delimiter;
 		if (maxDepth <= 1) {
 			delimiter = Optional<char>('/');
 		}
 
-		// Use listObjects with the resource path directly, letting S3BlobStoreEndpoint handle URL construction
-		S3BlobStoreEndpoint::ListResult result = co_await bstore->listObjects(bucket, resource, delimiter, maxDepth);
+		IBlobStoreEndpoint::ListResult result = co_await bstore->listObjects(bucket, resource, delimiter, maxDepth);
 
 		// Format and display the objects
 		std::cout << "Contents of " << s3url << ":" << std::endl;
