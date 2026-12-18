@@ -1045,6 +1045,7 @@ def throttle_list_limit_arguments():
         "throttle list all 5x",
         "throttle list all x",
         'throttle list all ""',
+        "throttle list all 4294967296",
     ]:
         result = subprocess.run(
             command_template + [command], capture_output=True, env=fdbcli_env
