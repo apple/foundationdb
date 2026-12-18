@@ -20,6 +20,7 @@ set(SRCS
   src/fdb/range.go
   src/fdb/tuple/tuple_test.go
   src/fdb/database.go
+  src/fdb/database_test.go
   src/fdb/directory/directory_subspace.go
   src/fdb/fdb_test.go
   src/fdb/snapshot.go
