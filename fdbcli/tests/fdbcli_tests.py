@@ -690,6 +690,31 @@ def consistencycheck(logger):
     assert output3 == consistency_check_on_output
 
 
+def rangeconfig_update_preserves_fields():
+    def check_ranges(outer, inner):
+        assert json.loads(run_fdbcli_command("rangeconfig show"))["ranges"] == [
+            {"begin": "a", "end": "c", "configuration": outer},
+            {"begin": "c", "end": "m", "configuration": inner},
+            {"begin": "m", "end": "z", "configuration": outer},
+        ]
+
+    team = {"teamID": 7}
+    replicas = {"replicationFactor": 4}
+    try:
+        run_fdbcli_command("rangeconfig set a z teamID 7")
+        run_fdbcli_command("rangeconfig update c m replication 4")
+        check_ranges(team, {**team, **replicas})
+
+        run_fdbcli_command("rangeconfig set c m replication 4")
+        check_ranges(team, replicas)
+
+        run_fdbcli_command("rangeconfig set a z replication 4")
+        run_fdbcli_command("rangeconfig update c m teamID 7")
+        check_ranges(replicas, {**team, **replicas})
+    finally:
+        run_fdbcli_command("rangeconfig set a z default")
+
+
 @enable_logging()
 def datadistribution(logger):
     output1 = run_fdbcli_command("datadistribution", "off")
@@ -1604,6 +1629,7 @@ if __name__ == "__main__":
     if args.process_number == 1:
         # TODO: disable for now, the change can cause the database unavailable
         # advanceversion()
+        rangeconfig_update_preserves_fields()
         consistencycheck()
         datadistribution()
         rangeconfig_coalesces_first_boundary()
