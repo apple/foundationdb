@@ -23,6 +23,7 @@
 #ifdef WITH_ROCKSDB
 #include <rocksdb/db.h>
 #include <rocksdb/env.h>
+#include <rocksdb/file_checksum.h>
 #include <rocksdb/options.h>
 #include <rocksdb/slice.h>
 #include <rocksdb/slice_transform.h>
@@ -44,6 +45,7 @@
 #include "flow/Trace.h"
 #include "flow/UnitTest.h"
 #include "flow/flow.h"
+#include "flow/xxhash.h"
 
 #ifdef WITH_ROCKSDB
 
@@ -773,10 +775,42 @@ Future<Void> RocksDBColumnFamilyReader::doClose(RocksDBColumnFamilyReader* self)
 	delete self;
 }
 
+// Hashes the file with XXH64 (seed 0) while RocksDB writes it, so the result is independent of any later read-back.
+class XXH64FileChecksumGenerator : public rocksdb::FileChecksumGenerator {
+public:
+	XXH64FileChecksumGenerator() : state(XXH64_createState()) { XXH64_reset(state, 0); }
+	~XXH64FileChecksumGenerator() override { XXH64_freeState(state); }
+
+	void Update(const char* data, size_t n) override { XXH64_update(state, data, n); }
+	void Finalize() override { checksum = format("%016llx", (unsigned long long)XXH64_digest(state)); }
+	std::string GetChecksum() const override { return checksum; }
+	const char* Name() const override { return "FileChecksumXXH64"; }
+
+private:
+	XXH64_state_t* state;
+	std::string checksum;
+};
+
+class XXH64FileChecksumGenFactory : public rocksdb::FileChecksumGenFactory {
+public:
+	std::unique_ptr<rocksdb::FileChecksumGenerator> CreateFileChecksumGenerator(
+	    const rocksdb::FileChecksumGenContext&) override {
+		return std::make_unique<XXH64FileChecksumGenerator>();
+	}
+	const char* Name() const override { return "XXH64FileChecksumGenFactory"; }
+};
+
+static rocksdb::Options sstFileWriterOptions() {
+	rocksdb::Options options;
+	options.file_checksum_gen_factory = std::make_shared<XXH64FileChecksumGenFactory>();
+	return options;
+}
+
 class RocksDBSstFileWriter : public IRocksDBSstFileWriter {
 public:
 	RocksDBSstFileWriter()
-	  : writer(std::make_unique<rocksdb::SstFileWriter>(rocksdb::EnvOptions(), rocksdb::Options())), hasData(false) {};
+	  : writer(std::make_unique<rocksdb::SstFileWriter>(rocksdb::EnvOptions(), sstFileWriterOptions())),
+	    hasData(false) {};
 
 	void open(const std::string localFile) override;
 
@@ -784,9 +818,12 @@ public:
 
 	bool finish() override;
 
+	std::string getFileChecksum() const override { return fileChecksum; }
+
 private:
 	std::unique_ptr<rocksdb::SstFileWriter> writer;
 	std::string localFile;
+	std::string fileChecksum;
 	bool hasData;
 };
 
@@ -820,13 +857,16 @@ bool RocksDBSstFileWriter::finish() {
 		// So, we have to check whether any data set to be written to sst file before writer->finish()
 		return false;
 	}
-	rocksdb::Status status = this->writer->Finish();
+	rocksdb::ExternalSstFileInfo fileInfo;
+	rocksdb::Status status = this->writer->Finish(&fileInfo);
 	if (!status.ok()) {
 		TraceEvent(SevError, "RocksDBSstFileWriterWrapperCloseError")
 		    .detail("LocalFile", this->localFile)
 		    .detail("Status", status.ToString());
 		throw failed_to_create_checkpoint_shard_metadata();
 	}
+	ASSERT(!fileInfo.file_checksum.empty());
+	this->fileChecksum = fileInfo.file_checksum;
 	return true;
 }
 
