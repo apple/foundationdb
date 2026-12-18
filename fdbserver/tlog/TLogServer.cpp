@@ -509,27 +509,26 @@ struct LogData : NonCopyable, public ReferenceCounted<LogData> {
 		}
 
 		// Erase messages not needed to update *from* versions >= before (thus, messages with toversion <= before)
-		Future<Void> eraseMessagesBefore(TagData* self,
-		                                 Version before,
+		Future<Void> eraseMessagesBefore(Version before,
 		                                 TLogData* tlogData,
 		                                 Reference<LogData> logData,
 		                                 TaskPriority taskID) {
-			while (!self->versionMessages.empty() && self->versionMessages.front().first < before) {
-				Version version = self->versionMessages.front().first;
+			while (!versionMessages.empty() && versionMessages.front().first < before) {
+				Version version = versionMessages.front().first;
 				std::pair<int, int>& sizes = logData->version_sizes[version];
 				int64_t messagesErased = 0;
 
-				while (!self->versionMessages.empty() && self->versionMessages.front().first == version) {
-					auto const& m = self->versionMessages.front();
+				while (!versionMessages.empty() && versionMessages.front().first == version) {
+					auto const& m = versionMessages.front();
 					++messagesErased;
 
-					if (self->tag.locality != tagLocalityTxs && self->tag != txsTag) {
+					if (tag.locality != tagLocalityTxs && tag != txsTag) {
 						sizes.first -= m.second.expectedSize();
 					} else {
 						sizes.second -= m.second.expectedSize();
 					}
 
-					self->versionMessages.pop_front();
+					versionMessages.pop_front();
 				}
 
 				int64_t bytesErased = messagesErased * SERVER_KNOBS->VERSION_MESSAGES_ENTRY_BYTES_WITH_OVERHEAD;
@@ -538,13 +537,6 @@ struct LogData : NonCopyable, public ReferenceCounted<LogData> {
 				tlogData->overheadBytesDurable += bytesErased;
 				co_await yield(taskID);
 			}
-		}
-
-		Future<Void> eraseMessagesBefore(Version before,
-		                                 TLogData* tlogData,
-		                                 Reference<LogData> logData,
-		                                 TaskPriority taskID) {
-			return eraseMessagesBefore(this, before, tlogData, logData, taskID);
 		}
 	};
 
