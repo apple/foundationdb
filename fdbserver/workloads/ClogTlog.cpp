@@ -32,43 +32,41 @@
 #include "flow/CodeProbe.h"
 #include "flow/NetworkAddress.h"
 #include "flow/Error.h"
+#include "flow/ScopeExit.h"
 #include "flow/Trace.h"
 #include "flow/flow.h"
 #include "flow/network.h"
 #include "flow/CoroUtils.h"
+#include "flow/genericactors.h"
 
-// This workload tests a gray failure scenario: a single TLog is network-partitioned from
-// the rest of the cluster, except the cluster controller. This will cause proxies to
-// fail to progress, and trigger a recovery. During the recovery, if this TLog is again
-// recruited, the recovery can become stuck in the initializing_transaction_servers state.
-// If that happens, the workload will start a "configure force exclude=IP:PORT" for the
-// TLog, which would unblock the recovery to reach fully_recovered state.
+// Isolate a primary TLog from its peers while keeping it reachable from the cluster controller.
+// Automatic recovery must work without the manual exclusion used by the clog stress test.
 struct ClogTlogWorkload : TestWorkload {
 	static constexpr auto NAME = "ClogTlog";
 	bool enabled;
 	double testDuration;
-	bool clogged = false;
+	bool automaticRecovery;
+	bool recovered = false;
 	bool useDisconnection = false;
 	Optional<NetworkAddress> tlog; // the tlog to be clogged with all other processes except the CC
 	std::vector<std::pair<IPAddress, IPAddress>> cloggedPairs;
 
 	explicit ClogTlogWorkload(WorkloadContext const& wcx) : TestWorkload(wcx) {
-		enabled = !clientId; // only do this on the "first" client
+		enabled = !clientId;
+		automaticRecovery = getOption(options, "automaticRecovery"_sr, false);
 		testDuration = getOption(options, "testDuration"_sr, 1000.0);
 	}
 
 	Future<Void> setup(Database const& cx) override { return Void(); }
 	Future<Void> start(Database const& cx) override {
-		if (g_network->isSimulated() && enabled)
-			return timeout(reportErrors(clogClient(cx), "ClogTlogError"), testDuration, Void());
-		else
-			return Void();
+		if (enabled && g_network->isSimulated()) {
+			return clogClient(cx);
+		}
+		return Void();
 	}
-	Future<bool> check(Database const& cx) override { return true; }
+	Future<bool> check(Database const& cx) override { return !enabled || !g_network->isSimulated() || recovered; }
 	void getMetrics(std::vector<PerfMetric>& m) override {}
 
-	// Clog a random tlog with all other processes so that this triggers a recovery
-	// and the recovery may become stuck if the clogged tlog is recruited again.
 	void clogTlog(double seconds) {
 		ASSERT(dbInfo->get().recoveryState >= RecoveryState::RECOVERY_TRANSACTION);
 
@@ -114,7 +112,7 @@ struct ClogTlogWorkload : TestWorkload {
 				cloggedPairs.emplace_back(tlog.get().ip, ip);
 			}
 		}
-		clogged = true;
+		ASSERT(!cloggedPairs.empty());
 	}
 
 	void unclogAll() {
@@ -154,58 +152,97 @@ struct ClogTlogWorkload : TestWorkload {
 		}
 	}
 
-	Future<Void> clogClient(Database cx) {
-		if (deterministicRandom()->coinflip()) {
-			useDisconnection = true;
-		}
-
-		// Let cycle workload issue some transactions.
+	Future<Void> waitForReady() {
+		// Let Cycle issue some transactions before choosing a live log.
 		co_await delay(20.0);
-
-		while (dbInfo->get().recoveryState < RecoveryState::FULLY_RECOVERED) {
+		while (dbInfo->get().recoveryState != RecoveryState::FULLY_RECOVERED) {
 			co_await dbInfo->onChange();
 		}
+	}
 
-		double startTime = now();
-		double workloadEnd = now() + testDuration - 10;
-		TraceEvent("ClogTlog").detail("StartTime", startTime).detail("EndTime", workloadEnd);
-
-		// Clog and wait for recovery to happen
-		clogTlog(workloadEnd - now());
-		while (dbInfo->get().recoveryState == RecoveryState::FULLY_RECOVERED) {
-			co_await dbInfo->onChange();
-		}
-
-		bool useGrayFailureToRecover = false;
-		if (deterministicRandom()->coinflip() && useDisconnection) {
-			// Use gray failure instead of exclusion to recover the cluster.
-			TraceEvent("ClogTLogUseGrayFailreToRecover").log();
-			useGrayFailureToRecover = true;
-		}
-
-		// start exclusion and wait for fully recovery. When using gray failure, the cluster should recover by itself
-		// eventually.
-		Future<Void> excludeLog = useGrayFailureToRecover ? Never() : excludeFailedLog(cx);
-		Future<Void> onChange = dbInfo->onChange();
+	Future<Void> probe(Database cx) {
+		// Keep the probe outside Cycle's key range. Read from a fresh transaction to verify visibility.
+		const KeyRef key = "/ClogTlog/probe"_sr;
+		const Value token = StringRef(deterministicRandom()->randomUniqueID().toString());
+		Transaction tr(cx);
 		while (true) {
-			auto choice = co_await race(onChange, delayUntil(workloadEnd));
-			if (choice.index() == 0) {
-
-				if (dbInfo->get().recoveryState == RecoveryState::FULLY_RECOVERED) {
-					TraceEvent("ClogDoneFullyRecovered").log();
-					unclogAll();
-					co_return;
-				}
-				onChange = dbInfo->onChange();
-			} else if (choice.index() == 1) {
-
-				// Expect to reach fully recovered state before workload ends
-				TraceEvent(SevError, "ClogTLogFailure").detail("RecoveryState", dbInfo->get().recoveryState);
+			Error err;
+			try {
+				tr.set(key, token);
+				co_await tr.commit();
+				const Version committed = tr.getCommittedVersion();
+				const double commitTime = now();
+				tr.reset();
+				Optional<Value> result = co_await tr.get(key);
+				ASSERT(result.present() && result.get() == token);
+				TraceEvent("ClogTlogProgress")
+				    .detail("CommitVersion", committed)
+				    .detail("CommitTime", commitTime)
+				    .detail("ReadbackTime", now())
+				    .detail("RecoveryCount", dbInfo->get().recoveryCount);
 				co_return;
-			} else {
-				UNREACHABLE();
+			} catch (Error& e) {
+				err = e;
 			}
+			co_await tr.onError(err);
 		}
+	}
+
+	Future<Void> waitForRecovery(Database cx, DBRecoveryCount before) {
+		while (dbInfo->get().recoveryState == RecoveryState::FULLY_RECOVERED && dbInfo->get().recoveryCount == before) {
+			co_await dbInfo->onChange();
+		}
+		Future<Void> excludeLog = automaticRecovery ? Never() : excludeFailedLog(cx);
+		while (true) {
+			while (dbInfo->get().recoveryState < RecoveryState::ACCEPTING_COMMITS ||
+			       dbInfo->get().recoveryCount <= before) {
+				co_await dbInfo->onChange();
+			}
+			const auto count = dbInfo->get().recoveryCount;
+			co_await probe(cx);
+			if (dbInfo->get().recoveryCount == count && dbInfo->get().recoveryState == RecoveryState::FULLY_RECOVERED) {
+				co_return;
+			}
+			co_await delay(1.0);
+		}
+	}
+
+	Future<Void> clogClient(Database cx) {
+		useDisconnection = deterministicRandom()->coinflip() || automaticRecovery;
+		co_await timeoutError(waitForReady(), testDuration);
+
+		// Bound every wait after injection, including the first recovery transition. The simulator
+		// must keep the partition active beyond the deadline even if the cluster cannot recover.
+		const auto before = dbInfo->get().recoveryCount;
+		const double start = now();
+		const double deadline = start + testDuration - 10;
+		ScopeExit cleanup([this]() { unclogAll(); });
+		clogTlog(testDuration);
+		TraceEvent("ClogTlog")
+		    .detail("StartTime", start)
+		    .detail("EndTime", start + testDuration)
+		    .detail("Deadline", deadline)
+		    .detail("TLog", tlog.get())
+		    .detail("Disconnect", useDisconnection)
+		    .detail("AutomaticRecovery", automaticRecovery)
+		    .detail("RecoveryCount", before);
+
+		try {
+			co_await timeoutError(waitForRecovery(cx, before), deadline - now());
+		} catch (Error& e) {
+			if (e.code() == error_code_timed_out) {
+				TraceEvent(SevError, "ClogTLogFailure")
+				    .detail("TLog", tlog.get())
+				    .detail("RecoveryState", dbInfo->get().recoveryState)
+				    .detail("Elapsed", now() - start);
+			}
+			throw;
+		}
+		ASSERT(now() < deadline && !g_simulator->speedUpSimulation);
+		recovered = true;
+		TraceEvent("ClogDoneFullyRecovered")
+		    .detail("Elapsed", now() - start)
+		    .detail("RecoveryCount", dbInfo->get().recoveryCount);
 	}
 };
 

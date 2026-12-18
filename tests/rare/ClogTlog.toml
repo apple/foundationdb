@@ -26,4 +26,4 @@ testTitle = 'ClogTlog'
 
     [[test.workload]]
     testName = 'ClogTlog'
-    testDuration = 250.0
+    testDuration = 240.0
