@@ -151,6 +151,10 @@ public:
 
 	bool hasSet() const { return !checksumMethod.empty() && !checksumValue.empty(); }
 
+	const std::string& getMethod() const { return checksumMethod; }
+
+	const std::string& getValue() const { return checksumValue; }
+
 	template <class Ar>
 	void serialize(Ar& ar) {
 		serializer(ar, checksumMethod, checksumValue);
@@ -249,6 +253,9 @@ public:
 	std::string getDataFileName() const { return dataFileName; }
 
 	std::string getByteSampleFileName() const { return byteSampleFileName; }
+
+	// Checksum of the data file.
+	const BulkLoadChecksum& getChecksum() const { return checksum; }
 
 	void setByteSampleFileName(const std::string& inputFileName) {
 		if (hasByteSampleFile() || inputFileName.empty()) {
