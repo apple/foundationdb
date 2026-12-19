@@ -388,9 +388,12 @@ public:
 		// This exists because writing the queue returns void, not a future
 		Future<Void> writeOperations;
 
-		FlowMutex mutex;
+		// Serializes operations that must wait for IO. It is always taken with takeNoYield(): a yielding take() leaves
+		// the lock held but idle while suspended, so concurrent callers see isBusy() and all take the slow path.
+		// Reference counted so an operation that is still unwinding after the cursor is gone can release safely.
+		Reference<FlowLock> mutex;
 
-		Cursor() : mode(NONE), mutex(true) {}
+		Cursor() : mode(NONE), mutex(makeReference<FlowLock>(1)) {}
 
 		// Initialize a cursor.
 		void init(FIFOQueue* q = nullptr,
@@ -489,14 +492,15 @@ public:
 		}
 
 		// Returns true if the mutex cannot be immediately taken.
-		bool isBusy() const { return !mutex.available(); }
+		bool isBusy() const { return mutex->available() <= 0; }
 
 		// Wait for all operations started before now to be ready, which is done by
 		// obtaining and releasing the mutex.
 		Future<Void> notBusy() {
 			if (isBusy()) {
-				FlowMutex::Lock lock = co_await mutex.take();
-				lock.release();
+				Reference<FlowLock> lock = mutex;
+				co_await lock->takeNoYield();
+				FlowLock::Releaser releaser(*lock);
 			}
 		}
 
@@ -651,8 +655,8 @@ public:
 		Future<Void> write_impl(T item) {
 			ASSERT(this->mode == WRITE);
 
-			// The cursor mutex hangs on a dropped lock, so the holder releases it if an exception is thrown
-			FlowMutexLockHolder lockHolder;
+			Reference<FlowLock> lock;
+			FlowLock::Releaser releaser;
 			bool mustWait = this->isBusy();
 			int bytesNeeded = Codec::bytesNeeded(item);
 			bool needNewPage =
@@ -674,8 +678,9 @@ public:
 
 			// If we have to wait for the mutex because it's busy, or we need a new page, then wait for the mutex.
 			if (mustWait || needNewPage) {
-				FlowMutex::Lock newLock = co_await this->mutex.take();
-				lockHolder = std::move(newLock);
+				lock = this->mutex;
+				co_await lock->takeNoYield();
+				releaser = FlowLock::Releaser(*lock);
 
 				// If we had to wait because the mutex was busy, then update needNewPage as another writer
 				// would have changed the cursor state
@@ -757,17 +762,18 @@ public:
 		// The purpose of this function is to serialize simultaneous readers on the cursor while letting the
 		// common case (>99.8% of the time) be handled with low overhead by the non-actor readNext() function.
 		//
-		// The mutex will be taken if locked is false.
+		// The mutex will be taken unless locked is true.
 		// The next page will be waited for if load is true.
 		// Only mutex holders will wait on the page read.
-		Future<Optional<T>> waitThenReadNext(Optional<T> inclusiveMaximum, FlowMutex::Lock* lock, bool load) {
-			FlowMutexLockHolder lockHolder;
+		Future<Optional<T>> waitThenReadNext(Optional<T> inclusiveMaximum, bool locked, bool load) {
+			Reference<FlowLock> lock = this->mutex;
+			FlowLock::Releaser releaser;
 
-			// Lock the mutex if it wasn't already locked, so we didn't get a lock pointer
-			if (lock == nullptr) {
+			// Lock the mutex unless the caller already owns it
+			if (!locked) {
 				debug_printf("FIFOQueue::Cursor(%s) waitThenReadNext locking mutex\n", this->toString().c_str());
-				FlowMutex::Lock newLock = co_await this->mutex.take();
-				lockHolder = std::move(newLock);
+				co_await lock->takeNoYield();
+				releaser = FlowLock::Releaser(*lock);
 			}
 
 			if (load) {
@@ -776,10 +782,10 @@ public:
 				co_await this->nextPageReader;
 			}
 
-			Optional<T> result = co_await this->readNext(inclusiveMaximum, lockHolder.getLock());
+			Optional<T> result = co_await this->readNext(inclusiveMaximum, true);
 
-			// If a lock was not passed in, so this actor locked the mutex above, then unlock it
-			if (lock == nullptr) {
+			// If the caller did not own the lock, this actor took it above and releases it when it returns
+			if (!locked) {
 				// Prevent possible stack overflow if too many waiters which require no IO are queued up
 				// Using static because multiple Cursors can be involved
 				static int sinceYield = 0;
@@ -795,17 +801,16 @@ public:
 		// Read the next item from the cursor, possibly moving to and waiting for a new page if the prior page was
 		// exhausted. If the item is <= inclusiveMaximum, then return it after advancing the cursor to the next item.
 		// Otherwise, return nothing and do not advance the cursor.
-		// If locked is true, this call owns the mutex, which would have been locked by readNext() before a recursive
-		// call. See waitThenReadNext() for more detail.
-		Future<Optional<T>> readNext(const Optional<T>& inclusiveMaximum = {}, FlowMutex::Lock* lock = nullptr) {
+		// If locked is true, the caller owns the mutex. See waitThenReadNext() for more detail.
+		Future<Optional<T>> readNext(const Optional<T>& inclusiveMaximum = {}, bool locked = false) {
 			if ((mode != POP && mode != READONLY) || pageID == invalidPhysicalPageID || pageID == endPageID) {
 				debug_printf("FIFOQueue::Cursor(%s) readNext returning nothing\n", toString().c_str());
 				return Optional<T>();
 			}
 
 			// If we don't have a lock and the mutex isn't available then acquire it
-			if (lock == nullptr && isBusy()) {
-				return waitThenReadNext(inclusiveMaximum, lock, false);
+			if (!locked && isBusy()) {
+				return waitThenReadNext(inclusiveMaximum, locked, false);
 			}
 
 			// We now know pageID is valid and should be used, but page might not point to it yet
@@ -821,7 +826,7 @@ public:
 				}
 
 				if (!nextPageReader.isReady()) {
-					return waitThenReadNext(inclusiveMaximum, lock, true);
+					return waitThenReadNext(inclusiveMaximum, locked, true);
 				}
 
 				page = nextPageReader.get();
@@ -10579,6 +10584,91 @@ TEST_CASE("/redwood/correctness/unit/readOnlyPageFuture") {
 	ASSERT_EQ(survivingRead.get()->dataAsStringRef().substr(0, expectedPageContents.size()), expectedPageContents);
 
 	return Void();
+}
+
+namespace {
+DWALPager* newFIFOQueueTestPager(const std::string& fileName) {
+	return new DWALPager(SERVER_KNOBS->REDWOOD_DEFAULT_PAGE_SIZE,
+	                     SERVER_KNOBS->REDWOOD_DEFAULT_EXTENT_SIZE,
+	                     fileName,
+	                     1000000,
+	                     1e16,
+	                     SERVER_KNOBS->REDWOOD_EXTENT_CONCURRENT_READS,
+	                     false);
+}
+
+// Closes the pager and recovers the queue from the last commit. A reopened pager starts with an empty page cache, so
+// reading the queue back has to wait for IO.
+Future<Void> reopenFIFOQueueTestPager(DWALPager** pager, FIFOQueue<LogicalPageID>* q, std::string fileName) {
+	q->cancel();
+	Future<Void> closed = (*pager)->onClosed();
+	(*pager)->close();
+	co_await closed;
+	*pager = newFIFOQueueTestPager(fileName);
+	co_await (*pager)->init();
+	q->recover(
+	    *pager,
+	    ObjectReader::fromStringRef<FIFOQueue<LogicalPageID>::QueueState>((*pager)->getCommitRecord(), Unversioned()),
+	    "q");
+}
+} // namespace
+
+// Operations on a FIFOQueue cursor that wait for IO are serialized by a lock. Cancelling the operation that holds it,
+// or one that is still queued for it, must not leave the later operations waiting forever.
+TEST_CASE("/redwood/correctness/unit/FIFOQueueCancelledPop") {
+	using QueueT = FIFOQueue<LogicalPageID>;
+	const std::string fileName = "unittest-fifoqueue-cancelled-pop.redwood-v1";
+	const int numEntries = 100000;
+	deleteFile(fileName);
+
+	DWALPager* pager = newFIFOQueueTestPager(fileName);
+	co_await pager->init();
+	QueueT q;
+	q.create(pager, pager->newLastPageID(), "CancelledPopQueue", pager->newLastQueueID(), false);
+	for (int i = 0; i < numEntries; ++i) {
+		q.pushBack(i);
+		if (i % 100 == 99) {
+			co_await yield();
+		}
+	}
+	co_await q.flush();
+	co_await pager->commit(pager->getLastCommittedVersion() + 1, ObjectWriter::toValue(q.getState(), Unversioned()));
+
+	// The first operation takes the lock and waits for the first page. Cancelling it must release the lock.
+	co_await reopenFIFOQueueTestPager(&pager, &q, fileName);
+	Future<Optional<LogicalPageID>> holder = q.pop();
+	holder.cancel();
+	Optional<LogicalPageID> x = co_await timeoutError(q.pop(), 30.0);
+	ASSERT(x.present() && x.get() == 0);
+
+	// Cancel a pop that is queued behind the lock holder. The pops queued behind it must still complete, in order.
+	co_await reopenFIFOQueueTestPager(&pager, &q, fileName);
+	Future<Optional<LogicalPageID>> first = q.pop();
+	Future<Optional<LogicalPageID>> cancelled = q.pop();
+	Future<Void> cancelledNotBusy = q.notBusy();
+	Future<Optional<LogicalPageID>> second = q.pop();
+	Future<Optional<LogicalPageID>> third = q.pop();
+	ASSERT(!first.isReady());
+	cancelled.cancel();
+	cancelledNotBusy.cancel();
+	std::vector<Future<Optional<LogicalPageID>>> pops = { first, second, third };
+	co_await timeoutError(waitForAll(pops), 30.0);
+	ASSERT(first.get().present() && first.get().get() == 0);
+	ASSERT(second.get().present() && second.get().get() == 1);
+	ASSERT(third.get().present() && third.get().get() == 2);
+
+	int remaining = 0;
+	while ((co_await timeoutError(q.pop(), 30.0)).present()) {
+		++remaining;
+	}
+	ASSERT_EQ(remaining, numEntries - 3);
+	ASSERT(!q.isBusy());
+
+	q.cancel();
+	Future<Void> closed = pager->onClosed();
+	pager->close();
+	co_await closed;
+	deleteFile(fileName);
 }
 
 TEST_CASE("Lredwood/correctness/forwardErrorCancellationReleasesInput") {
