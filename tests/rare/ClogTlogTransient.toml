@@ -13,6 +13,7 @@ cc_enable_worker_health_monitor = true
 cc_worker_health_checking_interval = 15
 cc_min_degradation_interval = 30
 cc_health_trigger_recovery = true
+cc_enable_stalled_log_push_recovery = true
 peer_latency_degradation_threshold = 1
 peek_tracker_expiration_time = 600
 

@@ -3649,8 +3649,8 @@ TEST_CASE("/fdbserver/clustercontroller/stalledPushReports") {
 bool canCheckStalledPush(ClusterControllerData* self) {
 	const auto& info = self->db.serverInfo->get();
 	const auto& sets = info.logSystemConfig.tLogs;
-	return SERVER_KNOBS->CC_HEALTH_TRIGGER_RECOVERY && SERVER_KNOBS->ENABLE_WORKER_HEALTH_MONITOR &&
-	       SERVER_KNOBS->GRAY_FAILURE_ENABLE_TLOG_RECOVERY_MONITORING &&
+	return SERVER_KNOBS->CC_ENABLE_STALLED_LOG_PUSH_RECOVERY && SERVER_KNOBS->CC_HEALTH_TRIGGER_RECOVERY &&
+	       SERVER_KNOBS->ENABLE_WORKER_HEALTH_MONITOR && SERVER_KNOBS->GRAY_FAILURE_ENABLE_TLOG_RECOVERY_MONITORING &&
 	       !SERVER_KNOBS->ENABLE_VERSION_VECTOR_TLOG_UNICAST && info.recoveryState == RecoveryState::FULLY_RECOVERED &&
 	       !self->db.forceRecovery && self->db.config.usableRegions == 1 && sets.size() == 1 && sets.front().isLocal &&
 	       sets.front().locality != tagLocalitySatellite && sets.front().tLogWriteAntiQuorum == 0 &&
