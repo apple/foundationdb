@@ -2011,124 +2011,58 @@ TEST_CASE("/flow/coro/getAllAsyncResultMoveDropCancelsProducers") {
 
 namespace {
 
-constexpr double mutexTestDelay = 0.00001;
+constexpr double lockTestDelay = 0.00001;
 
-Future<Void> mutexTest(int id, FlowMutex* mutex, int n, bool allowError, bool* verbose) {
-	while (n-- > 0) {
-		double d = deterministicRandom()->random01() * mutexTestDelay;
-		if (*verbose) {
-			printf("%d:%d wait %f while unlocked\n", id, n, d);
-		}
-		co_await delay(d);
+struct HolderCount {
+	explicit HolderCount(int* holders) : holders(holders) { ++*holders; }
+	~HolderCount() { --*holders; }
+	int* holders;
+};
 
-		if (*verbose) {
-			printf("%d:%d locking\n", id, n);
-		}
-		FlowMutex::Lock lock = co_await mutex->take();
-		if (*verbose) {
-			printf("%d:%d locked\n", id, n);
-		}
-
-		d = deterministicRandom()->random01() * mutexTestDelay;
-		if (*verbose) {
-			printf("%d:%d wait %f while locked\n", id, n, d);
-		}
-		co_await delay(d);
-
-		// On the last iteration, send an error or drop the lock if allowError is true
-		if (n == 0 && allowError) {
-			if (deterministicRandom()->coinflip()) {
-				// Send explicit error
-				if (*verbose) {
-					printf("%d:%d sending error\n", id, n);
-				}
-				lock.error(end_of_stream());
-			} else {
-				// Do nothing
-				if (*verbose) {
-					printf("%d:%d dropping promise, returning without unlock\n", id, n);
-				}
-			}
-		} else {
-			if (*verbose) {
-				printf("%d:%d unlocking\n", id, n);
-			}
-			lock.release();
-		}
-	}
-
-	if (*verbose) {
-		printf("%d Returning\n", id);
+// Repeatedly takes the lock with takeNoYield() and holds it across a short delay.
+Future<Void> lockStressActor(FlowLock* lock, int permits, int* holders, int rounds) {
+	while (rounds-- > 0) {
+		co_await delay(deterministicRandom()->random01() * lockTestDelay);
+		co_await lock->takeNoYield();
+		FlowLock::Releaser releaser(*lock);
+		HolderCount holder(holders);
+		ASSERT(*holders <= permits);
+		co_await delay(deterministicRandom()->random01() * lockTestDelay);
 	}
 }
 
 } // namespace
 
-TEST_CASE("/flow/coro/FlowMutex") {
-	int count = 100000;
-
-	// Default verboseness
-	bool verboseSetting = false;
-	// Useful for debugging, enable verbose mode for this iteration number
-	int verboseTestIteration = -1;
-
-	try {
-		bool verbose = verboseSetting || count == verboseTestIteration;
-
-		while (--count > 0) {
-			if (count % 1000 == 0) {
-				printf("%d tests left\n", count);
-			}
-
-			FlowMutex mutex;
-			std::vector<Future<Void>> tests;
-
-			bool allowErrors = deterministicRandom()->coinflip();
-			if (verbose) {
-				printf("\nTesting allowErrors=%d\n", allowErrors);
-			}
-
-			Optional<Error> error;
-
-			try {
-				for (int i = 0; i < 10; ++i) {
-					tests.push_back(mutexTest(i, &mutex, 10, allowErrors, &verbose));
-				}
-				co_await waitForAll(tests);
-
-				if (allowErrors) {
-					if (verbose) {
-						printf("Final wait in case error was injected by the last actor to finish\n");
-					}
-					co_await mutex.take();
-				}
-			} catch (Error& e) {
-				if (verbose) {
-					printf("Caught error %s\n", e.what());
-				}
-				error = e;
-			}
-			if (error.present()) {
-				// Some actors can still be running, waiting while locked or unlocked,
-				// but all should become ready, some with errors.
-				if (verbose) {
-					printf("Waiting for completions.  Future end states:\n");
-				}
-				for (int i = 0; i < tests.size(); ++i) {
-					ErrorOr<Void> f = co_await errorOr(tests[i]);
-					if (verbose) {
-						printf("  %d: %s\n", i, f.isError() ? f.getError().what() : "done");
-					}
-				}
-			}
-
-			// If an error was caused, one should have been detected.
-			// Otherwise, no errors should be detected.
-			ASSERT(error.present() == allowErrors);
+TEST_CASE("/flow/coro/FlowLockTakeNoYieldStress") {
+	for (int iteration = 0; iteration < 3000; ++iteration) {
+		int permits = deterministicRandom()->randomInt(1, 4);
+		FlowLock lock(permits);
+		int holders = 0;
+		std::vector<Future<Void>> actors;
+		std::vector<bool> cancelled;
+		for (int i = 0; i < 10; ++i) {
+			actors.push_back(lockStressActor(&lock, permits, &holders, 10));
+			cancelled.push_back(false);
 		}
-	} catch (Error& e) {
-		printf("Error at count=%d\n", count + 1);
-		ASSERT(false);
+
+		// Cancel some actors at random times, whether they are queued for the lock, holding it or neither.
+		for (int i = 0; i < actors.size(); ++i) {
+			if (deterministicRandom()->random01() < 0.4) {
+				co_await delay(deterministicRandom()->random01() * lockTestDelay * 20);
+				actors[i].cancel();
+				cancelled[i] = true;
+			}
+		}
+
+		// Every actor that was not cancelled must finish, and no permit may be left behind.
+		for (int i = 0; i < actors.size(); ++i) {
+			if (!cancelled[i]) {
+				co_await timeoutError(actors[i], 60.0);
+			}
+		}
+		ASSERT_EQ(holders, 0);
+		ASSERT_EQ(lock.activePermits(), 0);
+		ASSERT_EQ(lock.waiters(), 0);
 	}
 }
 

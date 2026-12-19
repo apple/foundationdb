@@ -57,7 +57,7 @@
 // For improved memory locality the properties mentioned above are stored as priorities[n].<property>
 // in the actual implementation.
 //
-// The interface is similar to FlowMutex except that lock holders can just drop the lock to release it.
+// Lock holders can just drop the lock to release it.
 //
 // Usage:
 //   Lock lock = wait(prioritylock.lock(priority_id));
