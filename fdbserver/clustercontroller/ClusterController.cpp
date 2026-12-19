@@ -72,6 +72,7 @@
 #include "fdbserver/core/MoveKeys.h"
 #include "flow/CoroUtils.h"
 #include "flow/Error.h"
+#include "flow/ScopeExit.h"
 #include "flow/Trace.h"
 #include "flow/UnitTest.h"
 #include "flow/Util.h"
@@ -748,6 +749,7 @@ Future<Void> clusterWatchDatabase(ClusterControllerData* cluster,
 	MasterInterface newMaster;
 	Future<Void> collection;
 	Future<Void> spinDelay;
+	std::set<UID> previousPrimaryLogs;
 
 	// SOMEDAY: If there is already a non-failed master referenced by zkMasterInfo, use that one until it fails
 	// When this someday is implemented, make sure forced failures still cause the master to be recruited again
@@ -810,6 +812,7 @@ Future<Void> clusterWatchDatabase(ClusterControllerData* cluster,
 			                                                      addActor,
 			                                                      db->forceRecovery);
 
+			db->recoveryData->previousPrimaryLogs.swap(previousPrimaryLogs);
 			collection = actorCollection(db->recoveryData->addActor.getFuture());
 			recoveryCore = clusterRecoveryCore(db->recoveryData);
 			cluster->recentHealthTriggeredRecoveryTime.push(now());
@@ -867,6 +870,16 @@ Future<Void> clusterWatchDatabase(ClusterControllerData* cluster,
 		}
 
 		TraceEvent("CCWDB", cluster->id).errorUnsuppressed(err).detail("Master", iMaster.id());
+		previousPrimaryLogs.clear();
+		const auto& serving = db->serverInfo->get();
+		if (err.code() == error_code_commit_proxy_failed && SERVER_KNOBS->CC_ENABLE_WORKER_HEALTH_MONITOR &&
+		    SERVER_KNOBS->CC_HEALTH_TRIGGER_RECOVERY && !SERVER_KNOBS->ENABLE_VERSION_VECTOR_TLOG_UNICAST &&
+		    serving.master.id() == iMaster.id() && serving.recoveryState == RecoveryState::FULLY_RECOVERED &&
+		    serving.logSystemConfig.tLogs.size() == 1) {
+			for (const auto& log : serving.logSystemConfig.allLocalLogs(false)) {
+				previousPrimaryLogs.insert(log.id());
+			}
+		}
 		if (err.code() != error_code_actor_cancelled) {
 			co_await delay(0.0);
 		}
@@ -1245,6 +1258,26 @@ static bool shouldDeferBetterMasterRecovery(Optional<Version> lastEpochEnd, HasS
 	return lastEpochEnd.present() && lastEpochEnd.get() == 0 && !hasStorageServers;
 }
 
+// Apply a successful first-retry preference only to the synchronous comparison.
+// Explicit exclusions and other reasons to replace the master still take effect.
+static bool betterMasterForCurrentRecovery(ClusterControllerData* self) {
+	const auto& recovery = self->db.recoveryData;
+	if (recovery.isValid() && recovery->primaryPreference.present() &&
+	    static_cast<int>(self->excludedDegradedServers.size()) < SERVER_KNOBS->CC_MAX_EXCLUSION_DUE_TO_HEALTH) {
+		const auto& preference = recovery->primaryPreference.get();
+		auto it = self->id_worker.find(preference.process);
+		if (now() < preference.expires && it != self->id_worker.end() &&
+		    it->second.details.interf.id() == preference.worker) {
+			auto address = it->second.details.interf.address();
+			if (self->excludedDegradedServers.emplace(address, now()).second) {
+				ScopeExit restore([&]() { self->excludedDegradedServers.erase(address); });
+				return self->betterMasterExists();
+			}
+		}
+	}
+	return self->betterMasterExists();
+}
+
 Future<Void> doCheckOutstandingRequests(ClusterControllerData* self) {
 	try {
 		co_await delay(SERVER_KNOBS->CHECK_OUTSTANDING_INTERVAL);
@@ -1268,7 +1301,7 @@ Future<Void> doCheckOutstandingRequests(ClusterControllerData* self) {
 		                                           ? Optional<Version>(self->db.recoveryData->lastEpochEnd)
 		                                           : Optional<Version>();
 		if (!shouldDeferBetterMasterRecovery(lastEpochEnd, HasStorageServers(!self->storageStatusInfos.empty())) &&
-		    self->betterMasterExists()) {
+		    betterMasterForCurrentRecovery(self)) {
 			self->db.forceMasterFailure.trigger();
 			TraceEvent("MasterRegistrationKill", self->id).detail("MasterId", self->db.serverInfo->get().master.id());
 		}
