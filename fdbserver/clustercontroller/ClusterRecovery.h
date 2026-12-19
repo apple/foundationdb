@@ -165,6 +165,9 @@ private:
 struct ClusterRecoveryData : NonCopyable, ReferenceCounted<ClusterRecoveryData> {
 	ClusterControllerData* controllerData;
 
+	// Set for the first retry of a serving generation lost to a commit proxy failure.
+	std::set<UID> previousPrimaryLogs;
+
 	UID dbgid;
 
 	AsyncTrigger registrationTrigger;

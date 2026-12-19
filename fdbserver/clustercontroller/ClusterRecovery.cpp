@@ -35,6 +35,8 @@
 #include "fdbserver/logsystem/LogSystemFactory.h"
 #include "flow/Error.h"
 #include "flow/ProtocolVersion.h"
+#include "flow/ScopeExit.h"
+#include "fdbserver/logsystem/LogSet.h"
 #include "flow/Trace.h"
 #include "flow/UnitTest.h"
 
@@ -125,7 +127,110 @@ Future<Void> recruitNewMaster(ClusterControllerData* cluster,
 	}
 }
 
-Future<Void> clusterRecruitFromConfiguration(ClusterControllerData* self, Reference<RecruitWorkersInfo> req) {
+// Broadcast pushes with zero write anti-quorum need every primary. After a proxy failure,
+// one log ending at the siblings' known commit frontier while all others accepted the same
+// longer suffix is evidence for placement only. Never wait for extra locks or alter recovery.
+static Optional<UID> laggingPrimary(const std::set<UID>& serving, const std::vector<Future<TLogLockResult>>& replies) {
+	if (serving.size() < 3 || serving.size() != replies.size()) {
+		return {};
+	}
+	std::set<UID> remaining = serving;
+	Version frontier = invalidVersion;
+	for (const auto& reply : replies) {
+		if (!reply.canGet() || !remaining.erase(reply.get().logId)) {
+			return {};
+		}
+		frontier = std::max(frontier, reply.get().end);
+	}
+	Optional<UID> suspect;
+	Version low = invalidVersion;
+	Version known = invalidVersion;
+	for (const auto& reply : replies) {
+		const auto& r = reply.get();
+		if (r.end < frontier) {
+			if (suspect.present()) {
+				return {};
+			}
+			suspect = r.logId;
+			low = r.end;
+		} else if (known != invalidVersion && r.knownCommittedVersion != known) {
+			return {};
+		} else {
+			known = r.knownCommittedVersion;
+		}
+	}
+	return low > 0 && low == known ? suspect : Optional<UID>();
+}
+
+TEST_CASE("/fdbserver/clustercontroller/laggingPrimary") {
+	auto lock = [](int i, Version end, Version known) {
+		TLogLockResult result{};
+		result.logId = UID(i, 1);
+		result.end = end;
+		result.knownCommittedVersion = known;
+		return result;
+	};
+	const std::set<UID> serving{ UID(1, 1), UID(2, 1), UID(3, 1) };
+	std::vector<Future<TLogLockResult>> replies{ lock(3, 20, 10), lock(1, 10, 8), lock(2, 20, 10) };
+	ASSERT(laggingPrimary(serving, replies).get() == UID(1, 1));
+	for (auto r : { lock(1, 20, 10), lock(1, 9, 8), lock(2, 10, 8), lock(4, 10, 8) }) {
+		replies[1] = r;
+		ASSERT(!laggingPrimary(serving, replies).present());
+	}
+	replies[1] = lock(1, 10, 8);
+	replies[2] = lock(2, 20, 9);
+	ASSERT(!laggingPrimary(serving, replies).present());
+	replies[2] = lock(2, 10, 8);
+	ASSERT(!laggingPrimary(serving, replies).present());
+	replies[2] = Never();
+	ASSERT(!laggingPrimary(serving, replies).present());
+	replies[2] = operation_failed();
+	ASSERT(!laggingPrimary(serving, replies).present());
+	return Void();
+}
+
+static Optional<NetworkAddress> firstRetryPreference(ClusterRecoveryData* self, const LogSystem& old) {
+	if (self->previousPrimaryLogs.empty() || self->forceRecovery || self->configuration.usableRegions != 1 ||
+	    old.lockResults.size() != 1 || !old.lockResults.front().isCurrent) {
+		return {};
+	}
+	const auto& lock = old.lockResults.front();
+	if (!lock.logSet->isLocal || lock.logSet->locality == tagLocalitySatellite ||
+	    lock.logSet->tLogWriteAntiQuorum != 0) {
+		return {};
+	}
+	auto suspect = laggingPrimary(self->previousPrimaryLogs, lock.replies);
+	if (suspect.present()) {
+		for (const auto& entry : lock.logSet->logServers) {
+			const auto& log = entry->get();
+			if (log.present() && log.id() == suspect.get()) {
+				return log.interf().address();
+			}
+		}
+	}
+	return {};
+}
+
+Future<Void> clusterRecruitFromConfiguration(ClusterControllerData* self,
+                                             Reference<RecruitWorkersInfo> req,
+                                             Optional<NetworkAddress> avoid) {
+	// Only the synchronous first placement sees the hint. Restore ordinary eligibility
+	// before queuing, yielding or retrying if there is no alternative placement.
+	if (avoid.present() &&
+	    static_cast<int>(self->excludedDegradedServers.size()) < SERVER_KNOBS->CC_MAX_EXCLUSION_DUE_TO_HEALTH &&
+	    self->excludedDegradedServers.emplace(avoid.get(), now()).second) {
+		ScopeExit restore([&]() { self->excludedDegradedServers.erase(avoid.get()); });
+		try {
+			req->rep = self->findWorkersForConfiguration(req->req);
+			TraceEvent("AvoidLaggingPrimaryOnRetry", self->id).detail("Address", avoid.get());
+			co_return;
+		} catch (Error& e) {
+			if (e.code() != error_code_no_more_servers && e.code() != error_code_operation_failed) {
+				throw;
+			}
+			TraceEvent("LaggingPrimaryPlacementFallback", self->id).detail("Address", avoid.get());
+		}
+	}
 	CODE_PROBE(true, "ClusterController RecruitTLogsRequest");
 	while (true) {
 		Error err;
@@ -1235,7 +1340,8 @@ Future<std::vector<Standalone<CommitTransactionRef>>> recruitEverything(
 	RecruitFromConfigurationRequest recruitReq(self->configuration, self->lastEpochEnd == 0, maxLogRouters);
 	auto recruitWorkersInfo = makeReference<RecruitWorkersInfo>(recruitReq);
 	recruitWorkersInfo->dbgId = self->dbgid;
-	co_await clusterRecruitFromConfiguration(self->controllerData, recruitWorkersInfo);
+	co_await clusterRecruitFromConfiguration(
+	    self->controllerData, recruitWorkersInfo, firstRetryPreference(self.getPtr(), *oldLogSystem));
 	RecruitFromConfigurationReply recruits = recruitWorkersInfo->rep;
 
 	std::string primaryDcIds, remoteDcIds;

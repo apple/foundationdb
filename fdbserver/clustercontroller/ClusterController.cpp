@@ -748,6 +748,7 @@ Future<Void> clusterWatchDatabase(ClusterControllerData* cluster,
 	MasterInterface newMaster;
 	Future<Void> collection;
 	Future<Void> spinDelay;
+	std::set<UID> previousPrimaryLogs;
 
 	// SOMEDAY: If there is already a non-failed master referenced by zkMasterInfo, use that one until it fails
 	// When this someday is implemented, make sure forced failures still cause the master to be recruited again
@@ -810,6 +811,7 @@ Future<Void> clusterWatchDatabase(ClusterControllerData* cluster,
 			                                                      addActor,
 			                                                      db->forceRecovery);
 
+			db->recoveryData->previousPrimaryLogs.swap(previousPrimaryLogs);
 			collection = actorCollection(db->recoveryData->addActor.getFuture());
 			recoveryCore = clusterRecoveryCore(db->recoveryData);
 			cluster->recentHealthTriggeredRecoveryTime.push(now());
@@ -867,6 +869,16 @@ Future<Void> clusterWatchDatabase(ClusterControllerData* cluster,
 		}
 
 		TraceEvent("CCWDB", cluster->id).errorUnsuppressed(err).detail("Master", iMaster.id());
+		previousPrimaryLogs.clear();
+		const auto& serving = db->serverInfo->get();
+		if (err.code() == error_code_commit_proxy_failed && SERVER_KNOBS->CC_ENABLE_WORKER_HEALTH_MONITOR &&
+		    SERVER_KNOBS->CC_HEALTH_TRIGGER_RECOVERY && !SERVER_KNOBS->ENABLE_VERSION_VECTOR_TLOG_UNICAST &&
+		    serving.master.id() == iMaster.id() && serving.recoveryState == RecoveryState::FULLY_RECOVERED &&
+		    serving.logSystemConfig.tLogs.size() == 1) {
+			for (const auto& log : serving.logSystemConfig.allLocalLogs(false)) {
+				previousPrimaryLogs.insert(log.id());
+			}
+		}
 		if (err.code() != error_code_actor_cancelled) {
 			co_await delay(0.0);
 		}
