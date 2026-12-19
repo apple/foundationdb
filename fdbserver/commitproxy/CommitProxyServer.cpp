@@ -37,6 +37,8 @@
 #include "fdbclient/SystemData.h"
 #include "fdbclient/Tracing.h"
 #include "fdbclient/TransactionLineage.h"
+#include "fdbrpc/FailureMonitor.h"
+#include "fdbrpc/FlowTransport.h"
 #include "fdbrpc/sim_validation.h"
 #include "fdbserver/core/AccumulativeChecksumUtil.h"
 #include "fdbserver/logsystem/ApplyMetadataMutation.h"
@@ -1759,6 +1761,7 @@ Future<Void> postResolution(CommitBatchContext* self) {
 				if (v.version > pProxyCommitData->committedVersion.get()) {
 					pProxyCommitData->locked = v.locked;
 					pProxyCommitData->metadataVersion = v.metadataVersion;
+					pProxyCommitData->lastLogProgress = now();
 					pProxyCommitData->committedVersion.set(v.version);
 				}
 
@@ -1823,8 +1826,12 @@ Future<Void> postResolution(CommitBatchContext* self) {
 		                                       self->commitVersion,
 		                                       pProxyCommitData->committedVersion.get(),
 		                                       pProxyCommitData->minKnownCommittedVersion };
-	self->loggingComplete =
-	    pProxyCommitData->logSystem->push(versionSet, self->toCommit, span.context, self->getDebugID(), tpcvMap);
+	self->loggingComplete = pProxyCommitData->logSystem->push(versionSet,
+	                                                          self->toCommit,
+	                                                          span.context,
+	                                                          self->getDebugID(),
+	                                                          tpcvMap,
+	                                                          pProxyCommitData->pendingLogPushes.get());
 
 	float ratio = self->toCommit.getEmptyMessageRatio();
 	pProxyCommitData->stats.commitBatchingEmptyMessageRatio.addMeasurement(ratio);
@@ -1897,7 +1904,8 @@ Future<Void> transactionLogging(CommitBatchContext* self) {
 		throw;
 	}
 
-	pProxyCommitData->lastCommitLatency = now() - self->commitStartTime;
+	pProxyCommitData->lastLogProgress = now();
+	pProxyCommitData->lastCommitLatency = pProxyCommitData->lastLogProgress - self->commitStartTime;
 	pProxyCommitData->lastCommitTime = std::max(pProxyCommitData->lastCommitTime.get(), self->commitStartTime);
 
 	co_await yield(TaskPriority::ProxyCommitYield2);
@@ -3021,6 +3029,119 @@ Future<Void> logDetailedMetrics(ProxyCommitData* commitData) {
 	}
 }
 
+namespace {
+
+// Only a broadcast push requiring every local log can identify a single blocking peer this way.
+const TLogSet* monitoredLogSet(const LogSystemConfig& config) {
+	if (config.tLogs.size() != 1) {
+		return nullptr;
+	}
+	const auto& set = config.tLogs.front();
+	if (!set.isLocal || set.locality == tagLocalitySatellite || set.tLogWriteAntiQuorum != 0 ||
+	    set.tLogReplicationFactor < 2 || set.tLogs.size() < 3) {
+		return nullptr;
+	}
+	for (const auto& log : set.tLogs) {
+		if (!log.present()) {
+			return nullptr;
+		}
+	}
+	return &set;
+}
+
+const TLogInterface* stalledLog(const TLogSet& logs,
+                                const PendingLogPushes& pending,
+                                Version committed,
+                                double lastProgress,
+                                double currentTime) {
+	constexpr double MIN_STALL = 1.0;
+	if (pending.empty() || currentTime - lastProgress < MIN_STALL) {
+		return nullptr;
+	}
+	// Later pushes can be waiting for the missing version on otherwise healthy logs.
+	const auto& push = pending.front();
+	if (push.version <= committed || currentTime - push.started < MIN_STALL ||
+	    push.replies.size() != logs.tLogs.size()) {
+		return nullptr;
+	}
+	const TLogInterface* missing = nullptr;
+	for (size_t i = 0; i < push.replies.size(); ++i) {
+		const auto& [id, reply] = push.replies[i];
+		if (id != logs.tLogs[i].id() || reply.isError()) {
+			return nullptr;
+		}
+		if (!reply.isReady()) {
+			if (missing) {
+				return nullptr;
+			}
+			missing = &logs.tLogs[i].interf();
+		}
+	}
+	return missing;
+}
+
+bool freshConnectFailure(const ConnectFailedInfo& failure, bool connected, double lastProgress, double currentTime) {
+	// A failure may precede the first blocked batch on an idle proxy. A subsequent
+	// successful push invalidates it even if the transport still retains the counter.
+	return !connected && failure.count > 0 && failure.lastFailed > lastProgress &&
+	       currentTime - failure.lastFailed <=
+	           FLOW_KNOBS->CONNECTION_MONITOR_TIMEOUT + FLOW_KNOBS->MAX_RECONNECTION_TIME;
+}
+
+TEST_CASE("/fdbserver/commitproxy/StalledLogPush/OldestBatch") {
+	const UID first(1, 1), second(2, 2), third(3, 3);
+	LogSystemConfig config;
+	auto& logs = config.tLogs.emplace_back();
+	logs.tLogReplicationFactor = 3;
+	logs.tLogs.emplace_back(TLogInterface(first, first, LocalityData()));
+	logs.tLogs.emplace_back(TLogInterface(second, second, LocalityData()));
+	logs.tLogs.emplace_back(TLogInterface(third, third, LocalityData()));
+	ASSERT(monitoredLogSet(config) == &logs);
+
+	PendingLogPushes pending;
+	Promise<TLogCommitReply> sibling, missing;
+	PendingLogPush::Replies replies{ { first, sibling.getFuture() },
+		                             { second, missing.getFuture() },
+		                             { third, TLogCommitReply(99) } };
+	PendingLogPush::Replies laterReplies{ { first, Never() }, { second, Never() }, { third, Never() } };
+	PendingLogPush later(101, laterReplies);
+	{
+		PendingLogPush oldest(100, replies);
+		pending.push_back(oldest);
+		pending.push_back(later);
+		const double start = oldest.started;
+		ASSERT(!stalledLog(logs, pending, 99, start, start + 1));
+		sibling.send(TLogCommitReply(99));
+		ASSERT(!stalledLog(logs, pending, 99, start, start + 0.99));
+		ASSERT(!stalledLog(logs, pending, 99, start + 0.9, start + 1));
+		ASSERT(!stalledLog(logs, pending, 100, start, start + 1));
+		ASSERT(stalledLog(logs, pending, 99, start, start + 1) == &logs.tLogs[1].interf());
+		missing.send(TLogCommitReply(99));
+		ASSERT(!stalledLog(logs, pending, 99, start, start + 1));
+	}
+	ASSERT(&pending.front() == &later);
+
+	logs.tLogWriteAntiQuorum = 1;
+	ASSERT(!monitoredLogSet(config));
+	logs.tLogWriteAntiQuorum = 0;
+	config.tLogs.push_back(logs);
+	ASSERT(!monitoredLogSet(config));
+	return Void();
+}
+
+TEST_CASE("/fdbserver/commitproxy/StalledLogPush/TransportEvidence") {
+	const ConnectFailedInfo failures{ 100, 1.0 };
+	ASSERT(freshConnectFailure(failures, false, 0.9, 1.1));
+	ASSERT(!freshConnectFailure(failures, true, 0.9, 1.1));
+	ASSERT(!freshConnectFailure(failures, false, 1.0, 1.1));
+	ASSERT(!freshConnectFailure(failures, false, 1.05, 1.1));
+	ASSERT(!freshConnectFailure(
+	    failures, false, 0.9, 2 + FLOW_KNOBS->CONNECTION_MONITOR_TIMEOUT + FLOW_KNOBS->MAX_RECONNECTION_TIME));
+	return Void();
+}
+
+} // namespace
+
 class CommitProxyServerCore {
 	CommitProxyInterface proxy;
 	LifetimeToken masterLifetime;
@@ -3038,6 +3159,50 @@ class CommitProxyServerCore {
 	Future<Void> onError;
 	Future<Void> dbInfoChange;
 	TransactionStateResolveContext transactionStateResolveContext;
+
+	Future<Void> monitorLogPushes() {
+		while (true) {
+			const auto& info = db->get();
+			const auto* logs = monitoredLogSet(info.logSystemConfig);
+			if (!logs || info.recoveryState != RecoveryState::FULLY_RECOVERED ||
+			    !masterLifetime.isEqual(info.masterLifetime)) {
+				co_await db->onChange();
+				continue;
+			}
+
+			const auto& failures = FlowTransport::transport().getPersistentConnectFailedCounts();
+			auto hasFailed = [&](const TLogInterface& log) {
+				auto it = failures.find(log.address());
+				const auto& peers = FlowTransport::transport().getAllPeers();
+				auto peer = peers.find(log.address());
+				return it != failures.end() && peer != peers.end() &&
+				       freshConnectFailure(it->second, peer->second->connected, commitData.lastLogProgress, now());
+			};
+			// FlowTransport notifies on both connection loss and failed reconnects.
+			// Keep timers off the healthy path and recheck the counter on each wakeup.
+			if (std::none_of(
+			        logs->tLogs.begin(), logs->tLogs.end(), [&](const auto& log) { return hasFailed(log.interf()); })) {
+				std::vector<Future<Void>> changes{ db->onChange() };
+				for (const auto& log : logs->tLogs) {
+					changes.push_back(IFailureMonitor::failureMonitor().onDisconnect(log.interf().address()));
+				}
+				co_await waitForAny(changes);
+				co_await delay(0);
+				continue;
+			}
+
+			const auto& pending = *commitData.pendingLogPushes;
+			auto* missing =
+			    stalledLog(*logs, pending, commitData.committedVersion.get(), commitData.lastLogProgress, now());
+			if (missing && hasFailed(*missing)) {
+				UpdateWorkerHealthRequest req;
+				req.address = proxy.address();
+				req.stalledPush = StalledLogPush{ proxy.id(), missing->id(), pending.front().version };
+				info.clusterInterface.updateWorkerHealth.send(req);
+			}
+			co_await delay(0.1);
+		}
+	}
 
 	Future<Void> serveDbInfoChanges() {
 		while (true) {
@@ -3223,6 +3388,13 @@ public:
 			TraceEvent(SevInfo, "CommitProxyRangeLockEnabled", commitData.dbgid);
 		}
 
+		if (SERVER_KNOBS->CC_ENABLE_STALLED_LOG_PUSH_RECOVERY && SERVER_KNOBS->ENABLE_WORKER_HEALTH_MONITOR &&
+		    SERVER_KNOBS->CC_ENABLE_WORKER_HEALTH_MONITOR && SERVER_KNOBS->CC_HEALTH_TRIGGER_RECOVERY &&
+		    SERVER_KNOBS->GRAY_FAILURE_ENABLE_TLOG_RECOVERY_MONITORING &&
+		    !SERVER_KNOBS->ENABLE_VERSION_VECTOR_TLOG_UNICAST) {
+			commitData.pendingLogPushes = std::make_unique<PendingLogPushes>();
+			addActor.send(monitorLogPushes());
+		}
 		addActor.send(monitorRemoteCommitted(&commitData));
 		addActor.send(readRequestServer(proxy, addActor, &commitData));
 		addActor.send(rejoinServer(proxy, &commitData));

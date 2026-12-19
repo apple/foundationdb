@@ -263,7 +263,14 @@ OldTLogCoreData toOldTLogCoreData(const OldLogData& oldData) {
 
 } // namespace
 
-Future<Version> minVersionWhenReady(Future<Void> f, std::vector<std::pair<UID, Future<TLogCommitReply>>> replies) {
+Future<Version> minVersionWhenReady(Future<Void> f,
+                                    PendingLogPush::Replies replies,
+                                    Version version,
+                                    PendingLogPushes* pending) {
+	PendingLogPush push(version, replies);
+	if (pending) {
+		pending->push_back(push);
+	}
 	try {
 		co_await f;
 		Version minVersion = std::numeric_limits<Version>::max();
@@ -842,7 +849,8 @@ Future<Version> LogSystem::push(const LogPushVersionSet& versionSet,
                                 LogPushData& data,
                                 SpanContext const& spanContext,
                                 Optional<UID> debugID,
-                                Optional<std::unordered_map<uint16_t, Version>> tpcvMap) {
+                                Optional<std::unordered_map<uint16_t, Version>> tpcvMap,
+                                PendingLogPushes* pending) {
 	// FIXME: Randomize request order as in LegacyLogSystem?
 	Version prevVersion = versionSet.prevVersion; // this might be updated when version vector unicast is enabled
 	Version seqPrevVersion = versionSet.prevVersion; // a copy of the prevVersion provided by the sequencer
@@ -874,7 +882,7 @@ Future<Version> LogSystem::push(const LogPushVersionSet& versionSet,
 	uint16_t location = 0;
 	uint8_t logGroupLocal = 0;
 	std::vector<Future<Void>> quorumResults;
-	std::vector<std::pair<UID, Future<TLogCommitReply>>> allReplies;
+	PendingLogPush::Replies allReplies;
 	const Span span("TPLS:push"_loc, spanContext);
 	for (auto& it : tLogs) {
 		if (!it->isLocal) {
@@ -941,7 +949,7 @@ Future<Version> LogSystem::push(const LogPushVersionSet& versionSet,
 		logGroupLocal++;
 	}
 
-	return minVersionWhenReady(waitForAll(quorumResults), allReplies);
+	return minVersionWhenReady(waitForAll(quorumResults), std::move(allReplies), versionSet.version, pending);
 }
 
 // Version vector/unicast specific: If the best server is not known to have been locked/stopped
@@ -994,9 +1002,23 @@ Future<Void> LogSystem::popFromLog(Reference<AsyncVar<OptionalInterface<TLogInte
                                    Tag tag,
                                    double delayBeforePop,
                                    bool popLogRouter) {
+	// When the primary team has lost capacity, let it shed the previous
+	// generation promptly. Preserve batching in ordinary and multi-set recoveries.
+	const bool reducedPrimary = SERVER_KNOBS->CC_ENABLE_STALLED_LOG_PUSH_RECOVERY && !popLogRouter &&
+	                            tag.locality >= 0 && !oldLogData.empty() && oldLogData.front().recoverAt > 0 &&
+	                            tLogs.size() == 1 && tLogs.front()->isLocal && oldLogData.front().tLogs.size() == 1 &&
+	                            oldLogData.front().tLogs.front()->isLocal &&
+	                            tLogs.front()->logServers.size() < oldLogData.front().tLogs.front()->logServers.size();
+	const Version frontier = reducedPrimary ? oldLogData.front().recoverAt : invalidVersion;
 	Version last = 0;
 	while (true) {
-		co_await delay(delayBeforePop, TaskPriority::TLogPop);
+		// A signal sent during an outstanding RPC must also wake this sender on
+		// its next iteration. A newly created sender must not reuse a spent signal.
+		if (last <= frontier && (last > 0 || recoveryPopReady[tag].canBeSet())) {
+			co_await (delay(delayBeforePop, TaskPriority::TLogPop) || recoveryPopReady[tag].getFuture());
+		} else {
+			co_await delay(delayBeforePop, TaskPriority::TLogPop);
+		}
 
 		// to: first is upto version, second is durableKnownComittedVersion
 		std::pair<Version, Version> to = outstandingPops[std::make_pair(log->get().id(), tag)];

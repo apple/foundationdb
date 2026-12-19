@@ -18,6 +18,8 @@
  * limitations under the License.
  */
 
+#include <set>
+
 #include "fdbclient/GenericManagementAPI.h"
 #include "fdbclient/ManagementAPI.h"
 #include "fdbclient/NativeAPI.h"
@@ -29,6 +31,8 @@
 #include "fdbserver/core/TesterInterface.h"
 #include "fdbserver/tester/workloads.h"
 #include "fdbrpc/simulator.h"
+#include "flow/ScopeExit.h"
+#include "flow/genericactors.h"
 #include "flow/CodeProbe.h"
 #include "flow/NetworkAddress.h"
 #include "flow/Error.h"
@@ -210,3 +214,109 @@ struct ClogTlogWorkload : TestWorkload {
 };
 
 WorkloadFactory<ClogTlogWorkload> ClogTlogWorkloadFactory;
+
+struct ClogTlogTransientWorkload : ClogTlogWorkload {
+	static constexpr auto NAME = "ClogTlogTransient";
+	using ClogTlogWorkload::ClogTlogWorkload;
+	bool verified = false;
+
+	Future<Void> start(Database const& cx) override {
+		if (enabled && g_network->isSimulated()) {
+			return timeoutError(runTransient(cx), testDuration);
+		}
+		return Void();
+	}
+
+	Future<bool> check(Database const& cx) override { return !enabled || !g_network->isSimulated() || verified; }
+
+	Future<Void> verifyProgress(Database cx, Value value) {
+		const KeyRef key = "/ClogTlogTransient/probe"_sr;
+		Transaction tr(cx);
+		while (true) {
+			Error err;
+			try {
+				tr.set(key, value);
+				co_await tr.commit();
+				tr.reset();
+				Optional<Value> result = co_await tr.get(key);
+				ASSERT(result.present() && result.get() == value);
+				co_return;
+			} catch (Error& e) {
+				if (e.code() == error_code_actor_cancelled) {
+					throw;
+				}
+				err = e;
+			}
+			co_await tr.onError(err);
+		}
+	}
+
+	// Watch independently so a retrying transaction cannot hide a short recovery.
+	Future<Void> watchRecovery(DBRecoveryCount generation) {
+		while (dbInfo->get().recoveryState == RecoveryState::FULLY_RECOVERED &&
+		       dbInfo->get().recoveryCount == generation) {
+			co_await dbInfo->onChange();
+		}
+		TraceEvent(SevError, "ClogTlogTransientUnexpectedRecovery")
+		    .detail("Before", generation)
+		    .detail("After", dbInfo->get().recoveryCount)
+		    .detail("State", dbInfo->get().recoveryState);
+		throw operation_failed();
+	}
+
+	Future<Void> briefDisconnect(Database cx, Value token) {
+		Future<Void> inFlight;
+		{
+			ScopeExit cleanup([this]() { unclogAll(); });
+			useDisconnection = true;
+			clogTlog(1.0);
+			ASSERT(!cloggedPairs.empty() && !g_simulator->speedUpSimulation);
+			std::set<IPAddress> witnesses;
+			for (const auto& proxy : dbInfo->get().client.commitProxies) {
+				if (proxy.address().ip != dbInfo->get().clusterInterface.address().ip &&
+				    proxy.address().ip != tlog.get().ip) {
+					witnesses.insert(proxy.address().ip);
+				}
+			}
+			TraceEvent("ClogTlogTransientStart")
+			    .detail("TLog", tlog.get())
+			    .detail("RecoveryCount", dbInfo->get().recoveryCount)
+			    .detail("ProxyHosts", witnesses.size())
+			    .detail("Attempt", token);
+			inFlight = verifyProgress(cx, token);
+			co_await delay(1.0);
+		}
+		co_await inFlight;
+		TraceEvent("ClogTlogTransientProgress").detail("Attempt", token);
+	}
+
+	Future<Void> exercisePartition(Database cx) {
+		// A successful commit between interruptions must clear the previous stall.
+		co_await briefDisconnect(cx, "first"_sr);
+		co_await delay(3.0);
+		co_await briefDisconnect(cx, "second"_sr);
+		// Keep watching past the commit proxy's normal 20-second liveness timeout.
+		co_await delay(25.0);
+		co_await verifyProgress(cx, "after"_sr);
+	}
+
+	Future<Void> runTransient(Database cx) {
+		while (true) {
+			while (dbInfo->get().recoveryState != RecoveryState::FULLY_RECOVERED) {
+				co_await dbInfo->onChange();
+			}
+			const auto generation = dbInfo->get().recoveryCount;
+			co_await delay(15.0);
+			co_await verifyProgress(cx, "before"_sr);
+			if (dbInfo->get().recoveryState == RecoveryState::FULLY_RECOVERED &&
+			    dbInfo->get().recoveryCount == generation) {
+				co_await (watchRecovery(generation) || exercisePartition(cx));
+				TraceEvent("ClogTlogTransientComplete").detail("RecoveryCount", generation);
+				verified = true;
+				co_return;
+			}
+		}
+	}
+};
+
+WorkloadFactory<ClogTlogTransientWorkload> ClogTlogTransientWorkloadFactory;
