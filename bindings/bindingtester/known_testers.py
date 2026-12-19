@@ -21,7 +21,7 @@
 import os
 import sys
 
-from bindingtester import FDB_API_VERSION, USE_INSTALLED_PYTHON
+from bindingtester import FDB_API_VERSION
 
 MAX_API_VERSION = FDB_API_VERSION
 COMMON_TYPES = [
@@ -82,11 +82,9 @@ _java_cmd = "java -ea -cp %s:%s com.apple.foundationdb.test." % (
 )
 
 _python_tester = _absolute_path("python/tests/tester.py")
-_python_cmd = (
-    [sys.executable, _python_tester]
-    if USE_INSTALLED_PYTHON
-    else "python3 " + _python_tester
-)
+# Run the Python tester with the same interpreter as the harness so it
+# sees the same (in-tree or installed) Python binding.
+_python_cmd = [sys.executable, _python_tester]
 
 # We could set min_api_version lower on some of these if the testers were updated to support them
 testers = {

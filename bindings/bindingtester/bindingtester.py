@@ -36,7 +36,6 @@ from functools import reduce
 
 from bindingtester import FDB_API_VERSION
 from bindingtester import Result
-from bindingtester import USE_INSTALLED_PYTHON
 
 from bindingtester import util
 from bindingtester.tests import Test, InstructionSet
@@ -79,16 +78,14 @@ API_VERSIONS = [
     800,
 ]
 
-if USE_INSTALLED_PYTHON:
-    if FDB_API_VERSION not in API_VERSIONS:
-        raise RuntimeError(
-            "The installed FoundationDB Python binding has API version %d, "
-            "which this binding tester does not support" % FDB_API_VERSION
-        )
-else:
-    assert (
-        API_VERSIONS[-1] == FDB_API_VERSION
-    ), "Bindingtester API version list must be updated to include all supported versions"
+# This assertion is unconditional, including when an installed Python
+# binding is used because the in-tree binding has no generated
+# fdb/apiversion.py. Main need not support an older installed binding:
+# use a binding matching this checkout's latest API version, or run the
+# binding tester from the corresponding release branch.
+assert (
+    API_VERSIONS[-1] == FDB_API_VERSION
+), "Bindingtester API version list must be updated to include all supported versions"
 
 fdb.api_version(FDB_API_VERSION)
 
