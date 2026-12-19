@@ -502,6 +502,12 @@ TEST_CASE("/LogSystem/RecoveryPop/OnlyAtStorageFrontier") {
 	auto requests = log.popMessages.getFuture();
 	consumer.pop(100, tag, 95);
 	ASSERT(!requests.isReady());
+	if (!SERVER_KNOBS->CC_ENABLE_STALLED_LOG_PUSH_RECOVERY) {
+		consumer.pop(101, tag, 96);
+		ASSERT(!requests.isReady());
+		ASSERT(system->recoveryPopReady.empty());
+		return Void();
+	}
 	ASSERT(system->recoveryPopReady.at(tag).canBeSet());
 	consumer.pop(101, tag, 96);
 	ASSERT(requests.isReady());
