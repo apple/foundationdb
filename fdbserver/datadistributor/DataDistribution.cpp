@@ -3693,13 +3693,75 @@ Future<std::map<NetworkAddress, std::pair<WorkerInterface, std::string>>> getSta
 	}
 }
 
+Future<Void> clearWriteRecoveryKey(Database cx, Standalone<StringRef> snapPayload, UID snapUID) {
+	static auto* clearRecoveryCounters = makeCounters("/dd/ddSnapClearRecovery");
+	ReadYourWritesTransaction tr(cx);
+	while (true) {
+		clearRecoveryCounters->started->increment(1);
+		Error err;
+		try {
+			tr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+			tr.setOption(FDBTransactionOptions::LOCK_AWARE);
+			TraceEvent("SnapDataDistributor_ClearFlagAttempt")
+			    .detail("SnapPayload", snapPayload)
+			    .detail("SnapUID", snapUID);
+			// Order against any in-flight set/clear of writeRecoveryKey from a cancelled or timed-out attempt
+			tr.addReadConflictRange(singleKeyRange(writeRecoveryKey));
+			tr.clear(writeRecoveryKey);
+			co_await tr.commit();
+			clearRecoveryCounters->committed->increment(1);
+			co_return;
+		} catch (Error& e) {
+			clearRecoveryCounters->aborted->increment(1);
+			err = e;
+		}
+		TraceEvent("SnapDataDistributor_ClearFlagError").error(err);
+		co_await tr.onError(err);
+	}
+}
+
+Future<Void> cleanupFailedSnapCreate(Database cx,
+                                     Standalone<StringRef> snapPayload,
+                                     UID snapUID,
+                                     std::vector<TLogInterface> disabledTLogs) {
+	// Bound cleanup independently of SNAP_CREATE_MAX_TIMEOUT so short snapshot timeouts do not starve clearing
+	// the flag while unreachable clusters do not keep DD disabled indefinitely
+	constexpr double cleanupTimeoutSeconds = 30.0;
+	Future<Void> clearFlag = clearWriteRecoveryKey(cx, snapPayload, snapUID);
+	std::vector<Future<Void>> cleanupTasks;
+	cleanupTasks.reserve(disabledTLogs.size() + 1);
+	cleanupTasks.push_back(clearFlag);
+	for (const auto& tlog : disabledTLogs) {
+		cleanupTasks.push_back(success(tlog.enablePopRequest.tryGetReply(TLogEnablePopRequest(snapUID))));
+	}
+	try {
+		co_await timeoutError(waitForAllReady(cleanupTasks), cleanupTimeoutSeconds);
+	} catch (Error& error) {
+		if (error.code() == error_code_actor_cancelled) {
+			throw;
+		}
+		TraceEvent(SevWarnAlways, "SnapDataDistributor_CleanupTimedOut")
+		    .error(error)
+		    .detail("SnapPayload", snapPayload)
+		    .detail("SnapUID", snapUID);
+	}
+	if (!clearFlag.isReady() || clearFlag.isError()) {
+		Error err = clearFlag.isReady() ? clearFlag.getError() : timed_out();
+		TraceEvent(SevWarnAlways, "SnapDataDistributor_ClearFlagCleanupFailed")
+		    .error(err)
+		    .detail("SnapPayload", snapPayload)
+		    .detail("SnapUID", snapUID);
+	}
+}
+
 // Coordinates the data-distributor side of snapshot creation by preventing
 // recovery, pausing TLog pops, snapshotting stateful workers, and resuming
 // TLog pops before reporting completion.
-Future<Void> ddSnapCreateCore(DistributorSnapRequest snapReq, Reference<AsyncVar<ServerDBInfo> const> db) {
-	Database cx = openDBOnServer(db, TaskPriority::DefaultDelay, LockAware::True);
+Future<Void> ddSnapCreateCore(DistributorSnapRequest snapReq,
+                              Database cx,
+                              Reference<AsyncVar<ServerDBInfo> const> db,
+                              std::vector<TLogInterface>* disabledTLogs) {
 	static auto* setRecoveryCounters = makeCounters("/dd/ddSnapSetRecovery");
-	static auto* clearRecoveryCounters = makeCounters("/dd/ddSnapClearRecovery");
 
 	ReadYourWritesTransaction tr(cx);
 	while (true) {
@@ -3711,6 +3773,8 @@ Future<Void> ddSnapCreateCore(DistributorSnapRequest snapReq, Reference<AsyncVar
 			TraceEvent("SnapDataDistributor_WriteFlagAttempt")
 			    .detail("SnapPayload", snapReq.snapPayload)
 			    .detail("SnapUID", snapReq.snapUID);
+			// Order against a cleanup clear if this commit is still in flight when cancelled
+			tr.addReadConflictRange(singleKeyRange(writeRecoveryKey));
 			tr.set(writeRecoveryKey, writeRecoveryKeyTrue);
 			co_await tr.commit();
 			setRecoveryCounters->committed->increment(1);
@@ -3725,10 +3789,9 @@ Future<Void> ddSnapCreateCore(DistributorSnapRequest snapReq, Reference<AsyncVar
 	TraceEvent("SnapDataDistributor_SnapReqEnter")
 	    .detail("SnapPayload", snapReq.snapPayload)
 	    .detail("SnapUID", snapReq.snapUID);
-	Error caughtErr;
-	bool hasCaughtErr = false;
 	try {
 		std::vector<TLogInterface> tlogs = db->get().logSystemConfig.allLocalLogs(false);
+		*disabledTLogs = tlogs;
 		std::vector<Future<Void>> disablePops;
 		disablePops.reserve(tlogs.size());
 		for (const auto& tlog : tlogs) {
@@ -3785,6 +3848,7 @@ Future<Void> ddSnapCreateCore(DistributorSnapRequest snapReq, Reference<AsyncVar
 			    tlog.enablePopRequest, TLogEnablePopRequest{ snapReq.snapUID }, snap_enable_tlog_pop_failed()));
 		}
 		co_await waitForAll(enablePops);
+		disabledTLogs->clear();
 
 		TraceEvent("SnapDataDistributor_AfterEnableTLogPops")
 		    .detail("SnapPayload", snapReq.snapPayload)
@@ -3807,58 +3871,13 @@ Future<Void> ddSnapCreateCore(DistributorSnapRequest snapReq, Reference<AsyncVar
 		TraceEvent("SnapDataDistributor_AfterSnapCoords")
 		    .detail("SnapPayload", snapReq.snapPayload)
 		    .detail("SnapUID", snapReq.snapUID);
-		tr.reset();
-		while (true) {
-			clearRecoveryCounters->started->increment(1);
-			Error err;
-			try {
-				tr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-				tr.setOption(FDBTransactionOptions::LOCK_AWARE);
-				TraceEvent("SnapDataDistributor_ClearFlagAttempt")
-				    .detail("SnapPayload", snapReq.snapPayload)
-				    .detail("SnapUID", snapReq.snapUID);
-				tr.clear(writeRecoveryKey);
-				co_await tr.commit();
-				clearRecoveryCounters->committed->increment(1);
-				break;
-			} catch (Error& e) {
-				clearRecoveryCounters->aborted->increment(1);
-				err = e;
-			}
-			TraceEvent("SnapDataDistributor_ClearFlagError").error(err);
-			co_await tr.onError(err);
-		}
+		co_await clearWriteRecoveryKey(cx, snapReq.snapPayload, snapReq.snapUID);
 	} catch (Error& err) {
-		caughtErr = err;
-		hasCaughtErr = true;
-	}
-	if (hasCaughtErr) {
-		Error e = caughtErr;
 		TraceEvent("SnapDataDistributor_SnapReqExit")
-		    .errorUnsuppressed(e)
+		    .errorUnsuppressed(err)
 		    .detail("SnapPayload", snapReq.snapPayload)
 		    .detail("SnapUID", snapReq.snapUID);
-		if (e.code() == error_code_snap_storage_failed || e.code() == error_code_snap_tlog_failed ||
-		    e.code() == error_code_operation_cancelled || e.code() == error_code_snap_disable_tlog_pop_failed) {
-			// enable tlog pop on local tlog nodes
-			std::vector<TLogInterface> tlogs = db->get().logSystemConfig.allLocalLogs(false);
-			try {
-				std::vector<Future<Void>> enablePops;
-				enablePops.reserve(tlogs.size());
-				for (const auto& tlog : tlogs) {
-					enablePops.push_back(transformErrors(
-					    throwErrorOr(tlog.enablePopRequest.tryGetReply(TLogEnablePopRequest(snapReq.snapUID))),
-					    snap_enable_tlog_pop_failed()));
-				}
-				co_await waitForAll(enablePops);
-			} catch (Error& error) {
-				if (error.code() == error_code_actor_cancelled) {
-					throw;
-				}
-				TraceEvent(SevDebug, "IgnoreEnableTLogPopFailure").log();
-			}
-		}
-		throw e;
+		throw;
 	}
 }
 
@@ -3879,45 +3898,55 @@ Future<Void> ddSnapCreate(
 		(*ddSnapResultMap)[snapReq.snapUID] = ErrorOr<Void>(operation_failed());
 		co_return;
 	}
+	Database cx = openDBOnServer(db, TaskPriority::DefaultDelay, LockAware::True);
+	std::vector<TLogInterface> disabledTLogs;
+	Optional<Error> snapErr;
 	try {
-		auto res =
-		    co_await race(dbInfoChange, ddSnapCreateCore(snapReq, db), delay(SERVER_KNOBS->SNAP_CREATE_MAX_TIMEOUT));
+		auto res = co_await race(dbInfoChange,
+		                         ddSnapCreateCore(snapReq, cx, db, &disabledTLogs),
+		                         delay(SERVER_KNOBS->SNAP_CREATE_MAX_TIMEOUT));
 		if (res.index() == 0) {
 			TraceEvent("SnapDDCreateDBInfoChanged")
 			    .detail("SnapPayload", snapReq.snapPayload)
 			    .detail("SnapUID", snapReq.snapUID);
-			ddSnapMap->at(snapReq.snapUID).reply.sendError(snap_with_recovery_unsupported());
-			ddSnapMap->erase(snapReq.snapUID);
-			(*ddSnapResultMap)[snapReq.snapUID] = ErrorOr<Void>(snap_with_recovery_unsupported());
+			snapErr = snap_with_recovery_unsupported();
 		} else if (res.index() == 1) {
 			TraceEvent("SnapDDCreateSuccess")
 			    .detail("SnapPayload", snapReq.snapPayload)
 			    .detail("SnapUID", snapReq.snapUID);
-			ddSnapMap->at(snapReq.snapUID).reply.send(Void());
-			ddSnapMap->erase(snapReq.snapUID);
-			(*ddSnapResultMap)[snapReq.snapUID] = ErrorOr<Void>(Void());
 		} else if (res.index() == 2) {
 			TraceEvent("SnapDDCreateTimedOut")
 			    .detail("SnapPayload", snapReq.snapPayload)
 			    .detail("SnapUID", snapReq.snapUID);
-			ddSnapMap->at(snapReq.snapUID).reply.sendError(timed_out());
-			ddSnapMap->erase(snapReq.snapUID);
-			(*ddSnapResultMap)[snapReq.snapUID] = ErrorOr<Void>(timed_out());
+			snapErr = timed_out();
 		}
 	} catch (Error& e) {
 		TraceEvent("SnapDDCreateError")
 		    .errorUnsuppressed(e)
 		    .detail("SnapPayload", snapReq.snapPayload)
 		    .detail("SnapUID", snapReq.snapUID);
-		if (e.code() != error_code_operation_cancelled) {
-			ddSnapMap->at(snapReq.snapUID).reply.sendError(e);
-			ddSnapMap->erase(snapReq.snapUID);
-			(*ddSnapResultMap)[snapReq.snapUID] = ErrorOr<Void>(e);
-		} else {
+		if (e.code() == error_code_actor_cancelled) {
 			bool success = ddEnabledState->trySetEnabled(snapReq.snapUID);
 			ASSERT(success);
 			throw e;
 		}
+		snapErr = e;
+	}
+	if (snapErr.present()) {
+		try {
+			co_await cleanupFailedSnapCreate(cx, snapReq.snapPayload, snapReq.snapUID, std::move(disabledTLogs));
+		} catch (Error& e) {
+			bool success = ddEnabledState->trySetEnabled(snapReq.snapUID);
+			ASSERT(success);
+			throw e;
+		}
+		ddSnapMap->at(snapReq.snapUID).reply.sendError(snapErr.get());
+		ddSnapMap->erase(snapReq.snapUID);
+		(*ddSnapResultMap)[snapReq.snapUID] = ErrorOr<Void>(snapErr.get());
+	} else {
+		ddSnapMap->at(snapReq.snapUID).reply.send(Void());
+		ddSnapMap->erase(snapReq.snapUID);
+		(*ddSnapResultMap)[snapReq.snapUID] = ErrorOr<Void>(Void());
 	}
 	bool success = ddEnabledState->trySetEnabled(snapReq.snapUID);
 	ASSERT(success);

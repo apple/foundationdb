@@ -1,0 +1,20 @@
+[configuration]
+# Simulated snapshot only supports a single-region source cluster.
+generateFearless=false
+datacenters=1
+config='double logs=2'
+storageEngineExcludeTypes=[3,4,5]
+logAntiQuorum=0
+tenantModes = ['disabled']
+encryptModes = ['disabled']
+
+[[knobs]]
+enable_read_lock_on_range = false
+
+[[test]]
+testTitle="SnapCreateFailureCleanup"
+
+    [[test.workload]]
+    testName="SnapTest"
+    numSnaps=1
+    testID=5
