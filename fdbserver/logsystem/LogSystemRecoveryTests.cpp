@@ -525,6 +525,40 @@ TEST_CASE("/LogSystem/RecoveryPop/OnlyAtStorageFrontier") {
 	return Void();
 }
 
+TEST_CASE("/LogSystem/RecoveryPop/CrossingDuringRPC") {
+	LocalityData locality;
+	TLogInterface log(locality);
+	log.popMessages.getEndpoint(TaskPriority::TLogPop);
+	auto system = makeReference<LogSystem>(UID(), locality, LogEpoch(2));
+	auto logs = makeSingleLogSet({ log });
+	logs->locality = tagLocalitySpecial;
+	system->tLogs.push_back(logs);
+	auto& old = system->oldLogData.emplace_back();
+	old.recoverAt = 100;
+	old.tLogs.push_back(makeSingleLogSet({ log, TLogInterface(locality) }));
+	LogSystemConsumer consumer(system);
+	const Tag tag(0, 1);
+	auto requests = log.popMessages.getFuture();
+	system->outstandingPops[{ log.id(), tag }] = { 100, 95 };
+	Future<Void> sender = system->popFromLog(logs->logServers.front(), tag, 0.1, false);
+	co_await delay(0.2);
+	ASSERT(requests.isReady());
+	auto before = requests.pop();
+	ASSERT(before.to == 100 && before.durableKnownCommittedVersion == 95);
+	consumer.pop(101, tag, 96);
+	ASSERT(!requests.isReady());
+	before.reply.send(Void());
+	ASSERT(requests.isReady() == SERVER_KNOBS->CC_ENABLE_STALLED_LOG_PUSH_RECOVERY);
+	if (!requests.isReady()) {
+		co_await delay(0.2);
+	}
+	ASSERT(requests.isReady());
+	auto after = requests.pop();
+	ASSERT(after.to == 101 && after.durableKnownCommittedVersion == 96);
+	after.reply.send(Void());
+	co_await sender;
+}
+
 TEST_CASE("/LogSystem/PopLogRouter/CurrentGenerationAcceptsPredecessor") {
 	constexpr Version generationStart = 100;
 	constexpr int8_t remoteTLogLocality = 1;

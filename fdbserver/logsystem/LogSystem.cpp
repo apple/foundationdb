@@ -1009,9 +1009,12 @@ Future<Void> LogSystem::popFromLog(Reference<AsyncVar<OptionalInterface<TLogInte
 	                            tLogs.size() == 1 && tLogs.front()->isLocal && oldLogData.front().tLogs.size() == 1 &&
 	                            oldLogData.front().tLogs.front()->isLocal &&
 	                            tLogs.front()->logServers.size() < oldLogData.front().tLogs.front()->logServers.size();
+	const Version frontier = reducedPrimary ? oldLogData.front().recoverAt : invalidVersion;
 	Version last = 0;
 	while (true) {
-		if (reducedPrimary && recoveryPopReady[tag].canBeSet()) {
+		// A signal sent during an outstanding RPC must also wake this sender on
+		// its next iteration. A newly created sender must not reuse a spent signal.
+		if (last <= frontier && (last > 0 || recoveryPopReady[tag].canBeSet())) {
 			co_await (delay(delayBeforePop, TaskPriority::TLogPop) || recoveryPopReady[tag].getFuture());
 		} else {
 			co_await delay(delayBeforePop, TaskPriority::TLogPop);
