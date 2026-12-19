@@ -3700,8 +3700,14 @@ Future<Void> confirmStalledPush(ClusterControllerData* self,
 	if (!address.present() || address.get().ip == cc->second.details.interf.address().ip) {
 		co_return;
 	}
+	const auto worker = std::find_if(self->id_worker.begin(), self->id_worker.end(), [&](const auto& entry) {
+		return entry.second.details.interf.addresses().contains(address.get());
+	});
+	if (worker == self->id_worker.end()) {
+		co_return;
+	}
 	reports->triggeredMaster = master.id();
-	self->stalledLog = address;
+	self->stalledLogWorker = worker->second.details.interf.id();
 	self->stalledLogUntil = now() + SERVER_KNOBS->CC_RECOVERY_INIT_REQ_TIMEOUT;
 	TraceEvent("RecoverForStalledLogPush", self->id)
 	    .detail("Master", master.id())
@@ -4517,6 +4523,26 @@ TEST_CASE("/fdbserver/clustercontroller/staleWatcherCannotRemoveReplacement") {
 	ASSERT(data.id_worker.contains(processId));
 	ASSERT(data.id_worker[processId].details.interf.id() == newWorker.id());
 	ASSERT(data.id_worker[processId].verified);
+}
+
+TEST_CASE("/fdbserver/clustercontroller/stalledLogWorkerPlacement") {
+	ClusterControllerData data(ClusterControllerFullInterface(),
+	                           LocalityData(),
+	                           ServerCoordinators(Reference<IClusterConnectionRecord>(
+	                               new ClusterConnectionMemoryRecord(ClusterConnectionString()))),
+	                           makeReference<AsyncVar<Optional<UID>>>());
+	WorkerInterface log{ LocalityData() }, replacement{ LocalityData() };
+	log.initEndpoints();
+	replacement.initEndpoints();
+	data.stalledLogWorker = log.id();
+	data.stalledLogUntil = now() + 1;
+	ASSERT(data.avoidStalledLog(log, recruitment::TLog));
+	ASSERT(data.avoidStalledLog(log, recruitment::Master));
+	ASSERT(!data.avoidStalledLog(log, recruitment::Storage));
+	ASSERT(!data.avoidStalledLog(replacement, recruitment::TLog));
+	data.stalledLogUntil = now();
+	ASSERT(!data.avoidStalledLog(log, recruitment::TLog));
+	return Void();
 }
 
 TEST_CASE("/fdbserver/clustercontroller/unverifiedMasterCannotWinSingletonRecruitment") {

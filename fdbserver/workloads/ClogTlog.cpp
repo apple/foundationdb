@@ -26,6 +26,7 @@
 #include "fdbserver/core/FDBSimulatorProcessInfo.h"
 #include "fdbserver/core/RecoveryState.h"
 #include "fdbserver/core/ServerDBInfo.h"
+#include <set>
 #include "fdbserver/core/TesterInterface.h"
 #include "fdbserver/tester/workloads.h"
 #include "fdbrpc/simulator.h"
@@ -269,9 +270,17 @@ struct ClogTlogTransientWorkload : ClogTlogWorkload {
 			useDisconnection = true;
 			clogTlog(1.0);
 			ASSERT(!cloggedPairs.empty() && !g_simulator->speedUpSimulation);
+			std::set<IPAddress> witnesses;
+			for (const auto& proxy : dbInfo->get().client.commitProxies) {
+				if (proxy.address().ip != dbInfo->get().clusterInterface.address().ip &&
+				    proxy.address().ip != tlog.get().ip) {
+					witnesses.insert(proxy.address().ip);
+				}
+			}
 			TraceEvent("ClogTlogTransientStart")
 			    .detail("TLog", tlog.get())
 			    .detail("RecoveryCount", dbInfo->get().recoveryCount)
+			    .detail("ProxyHosts", witnesses.size())
 			    .detail("Attempt", token);
 			inFlight = verifyProgress(cx, token);
 			co_await delay(1.0);

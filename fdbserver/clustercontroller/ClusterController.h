@@ -639,7 +639,8 @@ public:
 				                     dcIds);
 				continue;
 			}
-			if (isExcludedDegradedServer(worker_details.interf.addresses())) {
+			if (isExcludedDegradedServer(worker_details.interf.addresses()) ||
+			    avoidStalledLog(worker_details.interf, recruitment::TLog)) {
 				logWorkerUnavailable(SevInfo,
 				                     id,
 				                     "complex",
@@ -914,7 +915,8 @@ public:
 				                     dcIds);
 				continue;
 			}
-			if (isExcludedDegradedServer(worker_details.interf.addresses())) {
+			if (isExcludedDegradedServer(worker_details.interf.addresses()) ||
+			    avoidStalledLog(worker_details.interf, recruitment::TLog)) {
 				logWorkerUnavailable(SevInfo,
 				                     id,
 				                     "simple",
@@ -1082,7 +1084,8 @@ public:
 				                     dcIds);
 				continue;
 			}
-			if (isExcludedDegradedServer(worker_details.interf.addresses())) {
+			if (isExcludedDegradedServer(worker_details.interf.addresses()) ||
+			    avoidStalledLog(worker_details.interf, recruitment::TLog)) {
 				logWorkerUnavailable(SevInfo,
 				                     id,
 				                     "deprecated",
@@ -1552,7 +1555,8 @@ public:
 		for (auto& it : id_worker) {
 			auto fitness = recruitment::machineClassFitness(it.second.details.processClass, role);
 			if (conf.isExcludedServer(it.second.details.interf.addresses(), it.second.details.interf.locality) ||
-			    isExcludedDegradedServer(it.second.details.interf.addresses())) {
+			    isExcludedDegradedServer(it.second.details.interf.addresses()) ||
+			    avoidStalledLog(it.second.details.interf, role)) {
 				fitness = std::max(fitness, recruitment::ExcludeFit);
 			}
 			if (workerAvailable(it.second, checkStable) && fitness < unacceptableFitness &&
@@ -1620,6 +1624,7 @@ public:
 			// ordering on `used` in the fill loop below.
 			if (workerAvailable(it.second, checkStable) &&
 			    !conf.isExcludedServer(it.second.details.interf.addresses(), it.second.details.interf.locality) &&
+			    !avoidStalledLog(it.second.details.interf, role) &&
 			    !isExcludedDegradedServer(it.second.details.interf.addresses()) &&
 			    it.second.details.interf.locality.dcId() == dcId &&
 			    (!minWorker.present() || (it.second.details.interf.id() != minWorker.get().worker.interf.id() &&
@@ -3550,14 +3555,19 @@ public:
 		return recentHealthTriggeredRecoveryTime.size();
 	}
 
-	// A one-shot placement preference for the next master and its transaction system.
-	Optional<NetworkAddress> stalledLog;
+	// Keep the preference through the better-master check after accepting commits.
+	// An unrelated worker reusing the address is eligible immediately.
+	Optional<UID> stalledLogWorker;
 	double stalledLogUntil = 0;
 
+	bool avoidStalledLog(const WorkerInterface& worker, recruitment::ClusterRole role) const {
+		return stalledLogWorker.present() && now() < stalledLogUntil && worker.id() == stalledLogWorker.get() &&
+		       static_cast<int>(excludedDegradedServers.size()) < SERVER_KNOBS->CC_MAX_EXCLUSION_DUE_TO_HEALTH &&
+		       (role == recruitment::TLog || role == recruitment::Master || role == recruitment::CommitProxy ||
+		        role == recruitment::GrvProxy || role == recruitment::Resolver);
+	}
+
 	bool isExcludedDegradedServer(const NetworkAddressList& a) const {
-		if (stalledLog.present() && now() < stalledLogUntil && a.contains(stalledLog.get())) {
-			return true;
-		}
 		for (const auto& server : excludedDegradedServers) {
 			if (a.contains(server.first))
 				return true;

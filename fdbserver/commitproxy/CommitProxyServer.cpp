@@ -3054,7 +3054,7 @@ const TLogInterface* stalledLog(const TLogSet& logs,
                                 Version committed,
                                 double lastProgress,
                                 double currentTime) {
-	constexpr double MIN_STALL = 0.5;
+	constexpr double MIN_STALL = 1.0;
 	if (pending.empty() || currentTime - lastProgress < MIN_STALL) {
 		return nullptr;
 	}
@@ -3080,10 +3080,10 @@ const TLogInterface* stalledLog(const TLogSet& logs,
 	return missing;
 }
 
-bool freshConnectFailure(const ConnectFailedInfo& failure, double lastProgress, double currentTime) {
+bool freshConnectFailure(const ConnectFailedInfo& failure, bool connected, double lastProgress, double currentTime) {
 	// A failure may precede the first blocked batch on an idle proxy. A subsequent
 	// successful push invalidates it even if the transport still retains the counter.
-	return failure.count > 0 && failure.lastFailed > lastProgress &&
+	return !connected && failure.count > 0 && failure.lastFailed > lastProgress &&
 	       currentTime - failure.lastFailed <=
 	           FLOW_KNOBS->CONNECTION_MONITOR_TIMEOUT + FLOW_KNOBS->MAX_RECONNECTION_TIME;
 }
@@ -3112,7 +3112,7 @@ TEST_CASE("/fdbserver/commitproxy/StalledLogPush/OldestBatch") {
 		const double start = oldest.started;
 		ASSERT(!stalledLog(logs, pending, 99, start, start + 1));
 		sibling.send(TLogCommitReply(99));
-		ASSERT(!stalledLog(logs, pending, 99, start, start + 0.4));
+		ASSERT(!stalledLog(logs, pending, 99, start, start + 0.99));
 		ASSERT(!stalledLog(logs, pending, 99, start + 0.9, start + 1));
 		ASSERT(!stalledLog(logs, pending, 100, start, start + 1));
 		ASSERT(stalledLog(logs, pending, 99, start, start + 1) == &logs.tLogs[1].interf());
@@ -3131,11 +3131,12 @@ TEST_CASE("/fdbserver/commitproxy/StalledLogPush/OldestBatch") {
 
 TEST_CASE("/fdbserver/commitproxy/StalledLogPush/TransportEvidence") {
 	const ConnectFailedInfo failures{ 100, 1.0 };
-	ASSERT(freshConnectFailure(failures, 0.9, 1.1));
-	ASSERT(!freshConnectFailure(failures, 1.0, 1.1));
-	ASSERT(!freshConnectFailure(failures, 1.05, 1.1));
+	ASSERT(freshConnectFailure(failures, false, 0.9, 1.1));
+	ASSERT(!freshConnectFailure(failures, true, 0.9, 1.1));
+	ASSERT(!freshConnectFailure(failures, false, 1.0, 1.1));
+	ASSERT(!freshConnectFailure(failures, false, 1.05, 1.1));
 	ASSERT(!freshConnectFailure(
-	    failures, 0.9, 2 + FLOW_KNOBS->CONNECTION_MONITOR_TIMEOUT + FLOW_KNOBS->MAX_RECONNECTION_TIME));
+	    failures, false, 0.9, 2 + FLOW_KNOBS->CONNECTION_MONITOR_TIMEOUT + FLOW_KNOBS->MAX_RECONNECTION_TIME));
 	return Void();
 }
 
@@ -3172,7 +3173,10 @@ class CommitProxyServerCore {
 			const auto& failures = FlowTransport::transport().getPersistentConnectFailedCounts();
 			auto hasFailed = [&](const TLogInterface& log) {
 				auto it = failures.find(log.address());
-				return it != failures.end() && freshConnectFailure(it->second, commitData.lastLogProgress, now());
+				const auto& peers = FlowTransport::transport().getAllPeers();
+				auto peer = peers.find(log.address());
+				return it != failures.end() && peer != peers.end() &&
+				       freshConnectFailure(it->second, peer->second->connected, commitData.lastLogProgress, now());
 			};
 			// FlowTransport notifies on both connection loss and failed reconnects.
 			// Keep timers off the healthy path and recheck the counter on each wakeup.

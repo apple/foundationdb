@@ -131,16 +131,15 @@ Future<Void> clusterRecruitFromConfiguration(ClusterControllerData* self, Refere
 		Error err;
 		try {
 			req->rep = self->findWorkersForConfiguration(req->req);
-			self->stalledLog.reset();
 			co_return;
 		} catch (Error& e) {
 			err = e;
 		}
 
 		// Lack of spare capacity must not make the preference a hard exclusion.
-		if (self->stalledLog.present() &&
+		if (self->stalledLogWorker.present() &&
 		    (err.code() == error_code_no_more_servers || err.code() == error_code_operation_failed)) {
-			self->stalledLog.reset();
+			self->stalledLogWorker.reset();
 			continue;
 		}
 		if (err.code() == error_code_no_more_servers && self->goodRecruitmentTime.isReady()) {
