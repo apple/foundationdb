@@ -1002,10 +1002,15 @@ Future<Void> LogSystem::popFromLog(Reference<AsyncVar<OptionalInterface<TLogInte
                                    Tag tag,
                                    double delayBeforePop,
                                    bool popLogRouter) {
+	// When the primary team has lost capacity, let it shed the previous
+	// generation promptly. Preserve batching in ordinary and multi-set recoveries.
+	const bool reducedPrimary = !popLogRouter && tag.locality >= 0 && !oldLogData.empty() &&
+	                            oldLogData.front().recoverAt > 0 && tLogs.size() == 1 && tLogs.front()->isLocal &&
+	                            oldLogData.front().tLogs.size() == 1 && oldLogData.front().tLogs.front()->isLocal &&
+	                            tLogs.front()->logServers.size() < oldLogData.front().tLogs.front()->logServers.size();
 	Version last = 0;
 	while (true) {
-		if (!popLogRouter && tag.locality >= 0 && !oldLogData.empty() && oldLogData.front().recoverAt > 0 &&
-		    recoveryPopReady[tag].canBeSet()) {
+		if (reducedPrimary && recoveryPopReady[tag].canBeSet()) {
 			co_await (delay(delayBeforePop, TaskPriority::TLogPop) || recoveryPopReady[tag].getFuture());
 		} else {
 			co_await delay(delayBeforePop, TaskPriority::TLogPop);

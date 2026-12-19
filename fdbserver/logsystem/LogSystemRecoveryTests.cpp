@@ -494,7 +494,9 @@ TEST_CASE("/LogSystem/RecoveryPop/OnlyAtStorageFrontier") {
 	auto logs = makeSingleLogSet({ log });
 	logs->locality = tagLocalitySpecial;
 	system->tLogs.push_back(logs);
-	system->oldLogData.emplace_back().recoverAt = 100;
+	auto& old = system->oldLogData.emplace_back();
+	old.recoverAt = 100;
+	old.tLogs.push_back(makeSingleLogSet({ log, TLogInterface(locality) }));
 	LogSystemConsumer consumer(system);
 	const Tag tag(0, 1);
 	auto requests = log.popMessages.getFuture();
@@ -509,6 +511,11 @@ TEST_CASE("/LogSystem/RecoveryPop/OnlyAtStorageFrontier") {
 	consumer.pop(105, tag, 99);
 	ASSERT(!requests.isReady());
 	ASSERT(!system->recoveryPopReady.at(tag).canBeSet());
+
+	old.tLogs = { logs };
+	consumer.pop(101, Tag(0, 2), 96);
+	ASSERT(!requests.isReady());
+	ASSERT(!system->recoveryPopReady.contains(Tag(0, 2)));
 	return Void();
 }
 
