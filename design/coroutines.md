@@ -291,6 +291,12 @@ Coroutine locals follow normal C++ scoping rules. A local remains alive across s
 For objects such as lock releasers, make sure that this is the intended lifetime: retaining a lock across a wait
 can block other work, while leaving a scope releases it.
 
+The same applies to `TraceEvent`, which is written when it is destroyed. A named event that is still in scope at
+a `co_await` is written only after the wait, and stamped with that later time. In a Flow actor, a non-`state`
+local was destroyed at the `wait()`, so converting an actor can change when its events are written without any
+visible change to the code. Call `log()` once the event's details are added, or end its scope before the
+`co_await`, unless the event is meant to cover the wait.
+
 The same rule applies to futures. A future declared inside an `if` or `try` block is destroyed at that block's end.
 If it is the last reference to pending cancellable work, that work is cancelled. Declare the future in the scope
 that must retain it, or add it to an `ActorCollection`; observe its result as well as retaining it.

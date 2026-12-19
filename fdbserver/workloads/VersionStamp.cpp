@@ -445,6 +445,7 @@ struct VersionStampWorkload : TestWorkload {
 						event.error(err.get());
 					}
 					event.detail("Key", printable(key)).detail("VsKey", printable(versionStampKey));
+					event.log();
 					if (err.present()) {
 						co_await tr.onError(err.get());
 					} else {
