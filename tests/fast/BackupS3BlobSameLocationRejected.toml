@@ -1,0 +1,58 @@
+# A second tag must not start a backup at the blobstore URL a running backup uses
+#
+# Same as BackupS3BlobCorrectness.toml, plus the workload's expectSameLocationRejection probe:
+# while the backup runs, submitBackup on another tag with the same URL must fail with backup_error.
+# Kept separate so the probe cannot disturb BackupS3BlobCorrectness.toml.
+
+testClass = "Backup"
+
+[configuration]
+# The rejection writes its message to stderr, and the harness scores stderr at severity 40 by
+# default -- which fails the run for the very output this test exists to provoke.
+StderrSeverity = 30
+buggify = false
+faultInjection = false
+
+[[test]]
+testTitle = 'BackupS3BlobCorrectness'
+clearAfterTest = false
+simBackupAgents = 'BackupToFile'
+waitForQuiescenceEnd = false
+runConsistencyCheck = false
+# Disable connection failures after 90s to match RandomClogging/Rollback duration.
+# This ensures backup completes under full chaos (10s-90s) while avoiding extreme
+# queue buildup during restore (90s-170s) that causes simulator slowdown.
+connectionFailuresDisableDuration = 90
+
+    [[test.workload]]
+    testName = 'Cycle'
+    nodeCount = 10000
+    transactionsPerSecond = 1000.0
+    # Cycle runs continuously. During clear+restore, the database is locked,
+    # so Cycle gets database_locked errors (retriable) instead of missing keys.
+    # After restore unlocks, Cycle continues normally on restored data.
+    testDuration = 30.0
+
+    [[test.workload]]
+    testName = 'BackupS3BlobCorrectness'
+    backupAfter = 10.0
+    restoreAfter = 80.0
+    abortAndRestartAfter = 0.0
+    stopDifferentialAfter = 0.0
+    performRestore = true
+    backupRangesCount = -1
+    # Database locking prevents Cycle from seeing cleared keys during restore.
+    # The workload locks the database before clearing, and restore unlocks when done.
+    skipDirtyRestore = false
+    backupURL = 'blobstore://mocks3:mocksecret:mocktoken@127.0.0.1:8080/backup_container?bucket=backup_bucket&region=us-east-1&secure_connection=0&cwpf=1&cu=1'
+    # Assert that submitBackup refuses a second tag on this URL while the backup is running.
+    expectSameLocationRejection = true
+
+    # [[test.workload]]
+    # testName = 'RandomClogging'
+    # testDuration = 90.0
+
+    # [[test.workload]]
+    # testName = 'Rollback'
+    # meanDelay = 60.0
+    # testDuration = 90.0
