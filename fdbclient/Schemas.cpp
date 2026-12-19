@@ -720,7 +720,8 @@ const KeyRef JSONSchemas::statusSchema = R"statusSchema(
                   "primary_dc_missing",
                   "fetch_primary_dc_timeout",
                   "fetch_storage_wiggler_stats_timeout",
-                  "fetch_consistency_scan_status_timeout"
+                  "fetch_consistency_scan_status_timeout",
+                  "fetch_bulk_operations_status_timeout"
                ]
             },
             "issues":[
@@ -1019,6 +1020,48 @@ const KeyRef JSONSchemas::statusSchema = R"statusSchema(
              "enabled",
              "disabled"
          ]}
+      },
+      "bulk_operations" : {
+         "dump" : {
+            "job_id" : "00000000000000000000000000000000",
+            "range_begin" : "",
+            "range_end" : "",
+            "batches_complete" : 0,
+            "ranges_pending" : 0,
+            "batches_error" : 0,
+            "bytes_completed" : 0,
+            "bytes_estimated_total" : 0,
+            "percent_complete_estimated" : 0.0,
+            "elapsed_seconds" : 0.0,
+            "bytes_per_second" : 0.0,
+            "eta_seconds" : 0.0
+         },
+         "load" : {
+            "job_id" : "00000000000000000000000000000000",
+            "range_begin" : "",
+            "range_end" : "",
+            "tasks_submitted" : 0,
+            "tasks_triggered" : 0,
+            "tasks_running" : 0,
+            "tasks_complete" : 0,
+            "tasks_error" : 0,
+            "tasks_stalled" : 0,
+            "longest_stalled_seconds" : 0.0,
+            "error_tasks" : [
+               {
+                  "task_id" : "00000000000000000000000000000000",
+                  "range_begin" : "",
+                  "range_end" : "",
+                  "restart_count" : 0
+               }
+            ],
+            "bytes_completed" : 0,
+            "bytes_total" : 0,
+            "percent_complete" : 0.0,
+            "elapsed_seconds" : 0.0,
+            "bytes_per_second" : 0.0,
+            "eta_seconds" : 0.0
+         }
       },
       "consistency_scan" : {
          "configuration" : {
@@ -1509,7 +1552,8 @@ const KeyRef JSONSchemas::faultToleranceStatusSchema = R"statusSchema(
                   "primary_dc_missing",
                   "fetch_primary_dc_timeout",
                   "fetch_storage_wiggler_stats_timeout",
-                  "fetch_consistency_scan_status_timeout"
+                  "fetch_consistency_scan_status_timeout",
+                  "fetch_bulk_operations_status_timeout"
                ]
             },
             "issues":[

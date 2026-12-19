@@ -263,6 +263,8 @@ function test_bulkload_restore_abort {
       return 1
     fi
     sleep "${delay}"
+    local inflight_status
+    inflight_status=$("${fdbcli}" -C "${cluster_file}" --exec "bulkload status" 2>&1) || true
     if ! "${local_build_dir}"/bin/fdbrestore abort -t "${abort_tag}" --dest-cluster-file "${cluster_file}" \
       --log --logdir="${local_scratch_dir}"; then
       err "fdbrestore abort failed"
@@ -279,6 +281,12 @@ function test_bulkload_restore_abort {
 
     if output_contains "${locks}" "Total 0 locked ranges" && output_contains "${status}" "No bulk loading job is running"; then
       if (( cancelled_after > cancelled_before )); then
+        # The restore holds the database locked; status has to work then.
+        if ! output_contains "${inflight_status}" "is in progress"; then
+          err "bulkload status did not report the running restore job"
+          log "bulkload status: ${inflight_status}"
+          return 1
+        fi
         if [[ "${mode_after}" != "${mode_before}" ]]; then
           err "Abort left the bulkload mode as '${mode_after}', it was '${mode_before}' before the restore"
           return 1
@@ -420,6 +428,10 @@ function test_bulkdump_bulkload {
     fi
   fi
 
+  if ! test_bulk_progress_visibility "${local_build_dir}" "${local_scratch_dir}"; then
+    return 1
+  fi
+
   # Cleanup test data.
   if ! s3_cleanup_url "${local_build_dir}" "${local_scratch_dir}" "${edited_url}" "${credentials}"; then
     return 1
@@ -429,6 +441,62 @@ function test_bulkdump_bulkload {
     err "Found Severity=40 errors in logs"
     return 1
   fi
+}
+
+# A running bulkdump job has to be visible in `bulkdump status` and in `status json`, and nothing may be reported
+# once it is gone. The job is parked by turning bulkdump mode off right after submitting it.
+function test_bulk_progress_visibility {
+  local local_build_dir="${1}"
+  local local_scratch_dir="${2}"
+
+  local fdbcli="${local_build_dir}/bin/fdbcli"
+  local cluster_file="${local_scratch_dir}/loopback_cluster/fdb.cluster"
+  local dump_dir="${local_scratch_dir}/bulk_progress_dump"
+  mkdir -p "${dump_dir}"
+
+  local status_json
+  status_json=$("${fdbcli}" -C "${cluster_file}" --exec "status json" 2>&1)
+  if output_contains "${status_json}" '"bulk_operations"'; then
+    err "status json reports bulk_operations while no bulk job exists"
+    return 1
+  fi
+
+  "${fdbcli}" -C "${cluster_file}" --exec "bulkdump mode on" >/dev/null 2>&1
+  "${fdbcli}" -C "${cluster_file}" --exec "bulkdump dump \"\" \\xff ${dump_dir}" >/dev/null 2>&1
+  "${fdbcli}" -C "${cluster_file}" --exec "bulkdump mode off" >/dev/null 2>&1
+
+  local status job_id
+  status=$("${fdbcli}" -C "${cluster_file}" --exec "bulkdump status" 2>&1)
+  if ! output_contains "${status}" "Running bulk dumping job:"; then
+    err "Parked bulkdump job is not visible in bulkdump status"
+    echo "${status}"
+    return 1
+  fi
+  job_id=$(sed -n 's/^Running bulk dumping job: *//p' <<<"${status}" | head -1)
+  if ! output_contains "${status}" "Batches:" || output_contains "${status}" "Tasks:"; then
+    err "bulkdump status does not report batches"
+    echo "${status}"
+    return 1
+  fi
+  if ! output_contains "${status}" "Bytes:"; then
+    err "bulkdump status reports no bytes"
+    echo "${status}"
+    return 1
+  fi
+
+  status_json=$("${fdbcli}" -C "${cluster_file}" --exec "status json" 2>&1)
+  if ! output_contains "${status_json}" '"bulk_operations"' || ! output_contains "${status_json}" "${job_id}"; then
+    err "status json does not report the running bulkdump job ${job_id}"
+    return 1
+  fi
+
+  "${fdbcli}" -C "${cluster_file}" --exec "bulkdump cancel ${job_id}" >/dev/null 2>&1
+  status_json=$("${fdbcli}" -C "${cluster_file}" --exec "status json" 2>&1)
+  if output_contains "${status_json}" '"bulk_operations"'; then
+    err "status json still reports bulk_operations after the job was cancelled"
+    return 1
+  fi
+  log "bulkdump progress is visible in bulkdump status and status json"
 }
 
 # describe and query on a container that holds only bulkdump snapshots. describe has to say what the snapshots

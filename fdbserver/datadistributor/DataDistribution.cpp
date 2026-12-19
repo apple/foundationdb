@@ -1907,9 +1907,13 @@ Future<Void> bulkLoadJobWaitUntilTaskCompleteOrError(Reference<DataDistributor> 
 	Database cx = self->txnProcessor->context();
 	Transaction tr(cx);
 	BulkLoadTaskState currentTask;
+	double lastStallWarning = 0;
 	while (true) {
 		Error err;
 		bool hasErr = false;
+		// Re-read at a fresh version each poll. A reused transaction keeps its read version, so every other poll
+		// failed with transaction_too_old and completion was noticed up to a monitor period late.
+		tr.reset();
 		try {
 			currentTask = co_await getBulkLoadTask(&tr,
 			                                       bulkLoadTask.getRange(),
@@ -1933,6 +1937,28 @@ Future<Void> bulkLoadJobWaitUntilTaskCompleteOrError(Reference<DataDistributor> 
 			}
 			if (currentTask.phase == BulkLoadPhase::Complete || currentTask.phase == BulkLoadPhase::Acknowledged) {
 				co_return;
+			}
+			double phaseStart = 0;
+			if (currentTask.phase == BulkLoadPhase::Submitted) {
+				phaseStart = currentTask.submitTime;
+			} else if (currentTask.phase == BulkLoadPhase::Triggered) {
+				phaseStart = currentTask.triggerTime;
+			} else if (currentTask.phase == BulkLoadPhase::Running) {
+				phaseStart = currentTask.startTime;
+			}
+			// A task that sits in one phase for too long is not making progress. Tasks persisted before submitTime
+			// was recorded have no phase start and are not checked.
+			if (phaseStart > 0 && now() - phaseStart > SERVER_KNOBS->DD_BULKLOAD_TASK_STALL_WARN_SEC &&
+			    now() - lastStallWarning > SERVER_KNOBS->DD_BULKLOAD_TASK_STALL_WARN_SEC) {
+				CODE_PROBE(true, "Bulkload task made no phase progress for the stall warning period");
+				TraceEvent(SevWarnAlways, "DDBulkLoadJobExecutorTaskStalled", self->ddId)
+				    .detail("JobID", jobId)
+				    .detail("TaskID", currentTask.getTaskId())
+				    .detail("TaskRange", currentTask.getRange())
+				    .detail("Phase", static_cast<int>(currentTask.phase))
+				    .detail("StalledSeconds", now() - phaseStart)
+				    .detail("RestartCount", currentTask.restartCount);
+				lastStallWarning = now();
 			}
 		} catch (Error& e) {
 			err = e;
