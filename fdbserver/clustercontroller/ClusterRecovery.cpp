@@ -214,14 +214,24 @@ static Optional<NetworkAddress> firstRetryPreference(ClusterRecoveryData* self, 
 Future<Void> clusterRecruitFromConfiguration(ClusterControllerData* self,
                                              Reference<RecruitWorkersInfo> req,
                                              Optional<NetworkAddress> avoid) {
-	// Only the synchronous first placement sees the hint. Restore ordinary eligibility
-	// before queuing, yielding or retrying if there is no alternative placement.
+	// Restore ordinary eligibility before queuing, yielding or retrying if there
+	// is no alternative placement. Never overwrite an existing health exclusion.
 	if (avoid.present() &&
 	    static_cast<int>(self->excludedDegradedServers.size()) < SERVER_KNOBS->CC_MAX_EXCLUSION_DUE_TO_HEALTH &&
 	    self->excludedDegradedServers.emplace(avoid.get(), now()).second) {
 		ScopeExit restore([&]() { self->excludedDegradedServers.erase(avoid.get()); });
 		try {
 			req->rep = self->findWorkersForConfiguration(req->req);
+			// A better-master comparison immediately after ACCEPTING_COMMITS would
+			// otherwise recruit this worker again just to increase the log count.
+			for (const auto& [process, worker] : self->id_worker) {
+				if (worker.details.interf.addresses().contains(avoid.get())) {
+					self->db.recoveryData->primaryPreference = ClusterRecoveryData::PrimaryPreference{
+						process, worker.details.interf.id(), now() + SERVER_KNOBS->CC_RECOVERY_INIT_REQ_TIMEOUT
+					};
+					break;
+				}
+			}
 			TraceEvent("AvoidLaggingPrimaryOnRetry", self->id).detail("Address", avoid.get());
 			co_return;
 		} catch (Error& e) {

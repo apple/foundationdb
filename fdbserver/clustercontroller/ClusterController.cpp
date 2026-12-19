@@ -72,6 +72,7 @@
 #include "fdbserver/core/MoveKeys.h"
 #include "flow/CoroUtils.h"
 #include "flow/Error.h"
+#include "flow/ScopeExit.h"
 #include "flow/Trace.h"
 #include "flow/UnitTest.h"
 #include "flow/Util.h"
@@ -1257,6 +1258,26 @@ static bool shouldDeferBetterMasterRecovery(Optional<Version> lastEpochEnd, HasS
 	return lastEpochEnd.present() && lastEpochEnd.get() == 0 && !hasStorageServers;
 }
 
+// Apply a successful first-retry preference only to the synchronous comparison.
+// Explicit exclusions and other reasons to replace the master still take effect.
+static bool betterMasterForCurrentRecovery(ClusterControllerData* self) {
+	const auto& recovery = self->db.recoveryData;
+	if (recovery.isValid() && recovery->primaryPreference.present() &&
+	    static_cast<int>(self->excludedDegradedServers.size()) < SERVER_KNOBS->CC_MAX_EXCLUSION_DUE_TO_HEALTH) {
+		const auto& preference = recovery->primaryPreference.get();
+		auto it = self->id_worker.find(preference.process);
+		if (now() < preference.expires && it != self->id_worker.end() &&
+		    it->second.details.interf.id() == preference.worker) {
+			auto address = it->second.details.interf.address();
+			if (self->excludedDegradedServers.emplace(address, now()).second) {
+				ScopeExit restore([&]() { self->excludedDegradedServers.erase(address); });
+				return self->betterMasterExists();
+			}
+		}
+	}
+	return self->betterMasterExists();
+}
+
 Future<Void> doCheckOutstandingRequests(ClusterControllerData* self) {
 	try {
 		co_await delay(SERVER_KNOBS->CHECK_OUTSTANDING_INTERVAL);
@@ -1280,7 +1301,7 @@ Future<Void> doCheckOutstandingRequests(ClusterControllerData* self) {
 		                                           ? Optional<Version>(self->db.recoveryData->lastEpochEnd)
 		                                           : Optional<Version>();
 		if (!shouldDeferBetterMasterRecovery(lastEpochEnd, HasStorageServers(!self->storageStatusInfos.empty())) &&
-		    self->betterMasterExists()) {
+		    betterMasterForCurrentRecovery(self)) {
 			self->db.forceMasterFailure.trigger();
 			TraceEvent("MasterRegistrationKill", self->id).detail("MasterId", self->db.serverInfo->get().master.id());
 		}
