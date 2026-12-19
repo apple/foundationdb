@@ -24,6 +24,7 @@
 #pragma once
 
 #include <algorithm>
+#include <boost/intrusive/list.hpp>
 #include <cstdint>
 #include <set>
 #include <unordered_set>
@@ -88,6 +89,18 @@ struct IReplayPeekCursor : IPeekCursor {
 	virtual Reference<IReplayPeekCursor> cloneNoMore() = 0;
 	virtual void advanceTo(LogMessageVersion n) = 0;
 };
+
+// Each outstanding push links its own coroutine frame. Observers can inspect the oldest
+// batch without retaining any RPC futures or extending their lifetime on cancellation.
+struct PendingLogPush : boost::intrusive::list_base_hook<boost::intrusive::link_mode<boost::intrusive::auto_unlink>> {
+	using Replies = std::vector<std::pair<UID, Future<TLogCommitReply>>>;
+	Version version;
+	double started;
+	const Replies& replies;
+
+	PendingLogPush(Version version, const Replies& replies) : version(version), started(now()), replies(replies) {}
+};
+using PendingLogPushes = boost::intrusive::list<PendingLogPush, boost::intrusive::constant_time_size<false>>;
 
 struct LogPushVersionSet {
 	Version prevVersion;
@@ -400,7 +413,8 @@ struct LogSystem : ReferenceCounted<LogSystem> {
 	                     LogPushData& data,
 	                     SpanContext const& spanContext,
 	                     Optional<UID> debugID,
-	                     Optional<std::unordered_map<uint16_t, Version>> tpcvMap);
+	                     Optional<std::unordered_map<uint16_t, Version>> tpcvMap,
+	                     PendingLogPushes* pending = nullptr);
 
 	Reference<LogSystemConsumer> makeConsumer();
 

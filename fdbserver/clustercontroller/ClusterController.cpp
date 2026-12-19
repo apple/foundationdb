@@ -3573,12 +3573,185 @@ Future<Void> sendCoordinationPings(ClusterControllerData* self, Future<Void> coo
 	}
 }
 
+namespace {
+// Keep this evidence out of the worker-health graph. A stalled push is specific to a
+// proxy, a log incarnation and a particular commit, and must be refreshed throughout
+// the controller's progress check. Different proxies naturally push different versions.
+struct StalledPushReports {
+	struct Report {
+		UID proxy;
+		Version version;
+		double first;
+		double last;
+	};
+	static constexpr double maxGap = 0.25;
+	UID master;
+	UID log;
+	std::map<IPAddress, Report> reporters;
+	Optional<UID> triggeredMaster;
+
+	void record(UID epoch, IPAddress ip, const StalledLogPush& push, double time) {
+		if (epoch != master || push.logId != log) {
+			reporters.clear();
+			master = epoch;
+			log = push.logId;
+		}
+		auto it = reporters.find(ip);
+		if (it == reporters.end() || it->second.proxy != push.proxyId || it->second.version != push.version ||
+		    time - it->second.last > maxGap) {
+			reporters[ip] = { push.proxyId, push.version, time, time };
+		} else {
+			it->second.last = time;
+		}
+	}
+
+	bool corroborated(UID epoch, UID target, Version committed, double since, double time) const {
+		if (epoch != master || target != log || triggeredMaster == epoch) {
+			return false;
+		}
+		int count = 0;
+		for (const auto& [ip, report] : reporters) {
+			if (report.first <= since && time - report.last <= maxGap && report.version > committed) {
+				++count;
+			}
+		}
+		return count >= 2;
+	}
+};
+
+TEST_CASE("/fdbserver/clustercontroller/stalledPushReports") {
+	StalledPushReports reports;
+	const UID epoch(1, 1), target(2, 2);
+	const IPAddress a(1), b(2);
+	const StalledLogPush first{ UID(3, 3), target, 11 }, second{ UID(4, 4), target, 12 };
+	reports.record(epoch, a, first, 0);
+	reports.record(epoch, a, second, 0);
+	ASSERT(!reports.corroborated(epoch, target, 10, 0, 0)); // same host
+	reports.record(epoch, a, first, 0);
+	reports.record(epoch, b, second, 0);
+	reports.record(epoch, a, first, 0.2);
+	ASSERT(!reports.corroborated(epoch, target, 10, 0, 0.3)); // transient second reporter
+	reports.record(epoch, b, second, 0.3);
+	ASSERT(!reports.corroborated(epoch, target, 10, 0, 0.3)); // gap resets continuity
+	reports.record(epoch, a, first, 0.4);
+	reports.record(epoch, b, second, 0.5);
+	ASSERT(reports.corroborated(epoch, target, 10, 0.3, 0.6));
+	ASSERT(!reports.corroborated(epoch, target, 11, 0.3, 0.6)); // progress
+	reports.record(epoch, a, { first.proxyId, target, 13 }, 0.6);
+	ASSERT(!reports.corroborated(epoch, target, 10, 0.3, 0.6));
+	reports.record(epoch, a, { first.proxyId, UID(5, 5), 13 }, 0.7);
+	ASSERT(!reports.corroborated(epoch, target, 10, 0.7, 0.7));
+	reports.record(UID(6, 6), b, second, 0.7);
+	ASSERT(!reports.corroborated(UID(6, 6), target, 10, 0.7, 0.7));
+	return Void();
+}
+
+bool canCheckStalledPush(ClusterControllerData* self) {
+	const auto& info = self->db.serverInfo->get();
+	const auto& sets = info.logSystemConfig.tLogs;
+	return SERVER_KNOBS->CC_HEALTH_TRIGGER_RECOVERY && SERVER_KNOBS->ENABLE_WORKER_HEALTH_MONITOR &&
+	       SERVER_KNOBS->GRAY_FAILURE_ENABLE_TLOG_RECOVERY_MONITORING &&
+	       !SERVER_KNOBS->ENABLE_VERSION_VECTOR_TLOG_UNICAST && info.recoveryState == RecoveryState::FULLY_RECOVERED &&
+	       !self->db.forceRecovery && self->db.config.usableRegions == 1 && sets.size() == 1 && sets.front().isLocal &&
+	       sets.front().locality != tagLocalitySatellite && sets.front().tLogWriteAntiQuorum == 0 &&
+	       sets.front().tLogReplicationFactor > 1 && sets.front().tLogs.size() >= 3;
+}
+
+// A failed or slow master query is inconclusive. The usual timeouts still apply.
+Future<Version> readCommittedVersion(MasterInterface master) {
+	auto result = co_await timeout(master.getLiveCommittedVersion.tryGetReply(GetRawCommittedVersionRequest()), 0.25);
+	co_return result.present() && result.get().present() ? result.get().get().version : invalidVersion;
+}
+
+Future<Void> confirmStalledPush(ClusterControllerData* self,
+                                StalledPushReports* reports,
+                                MasterInterface master,
+                                UID target) {
+	const double start = now();
+	const Version before = co_await readCommittedVersion(master);
+	if (before <= 0 || !reports->corroborated(master.id(), target, before, start, now())) {
+		co_return;
+	}
+	// Require fresh observations from both hosts after the first version sample.
+	co_await delay(0.4);
+	const Version after = co_await readCommittedVersion(master);
+	if (before != after || !canCheckStalledPush(self) ||
+	    !reports->corroborated(master.id(), target, after, start, now())) {
+		co_return;
+	}
+	const auto& info = self->db.serverInfo->get();
+	auto cc = self->id_worker.find(self->clusterControllerProcessId);
+	if (info.master.id() != master.id() || cc == self->id_worker.end() || cc->second.priorityInfo.isExcluded ||
+	    self->recentRecoveryCountDueToHealth() >= SERVER_KNOBS->CC_MAX_HEALTH_RECOVERY_COUNT ||
+	    self->degradationInfo.unhealthyServerCount() >= SERVER_KNOBS->CC_MAX_EXCLUSION_DUE_TO_HEALTH ||
+	    static_cast<int>(self->excludedDegradedServers.size()) >= SERVER_KNOBS->CC_MAX_EXCLUSION_DUE_TO_HEALTH) {
+		co_return;
+	}
+	const auto& set = info.logSystemConfig.tLogs.front();
+	Optional<NetworkAddress> address;
+	for (const auto& log : set.tLogs) {
+		if (!log.present()) {
+			co_return;
+		}
+		if (log.id() == target) {
+			address = log.interf().address();
+		}
+	}
+	if (!address.present() || address.get().ip == cc->second.details.interf.address().ip) {
+		co_return;
+	}
+	reports->triggeredMaster = master.id();
+	self->stalledLog = address;
+	self->stalledLogUntil = now() + SERVER_KNOBS->CC_RECOVERY_INIT_REQ_TIMEOUT;
+	TraceEvent("RecoverForStalledLogPush", self->id)
+	    .detail("Master", master.id())
+	    .detail("Log", target)
+	    .detail("Address", address.get())
+	    .detail("Committed", after);
+	self->db.forceMasterFailure.trigger();
+}
+
+void checkStalledPush(ClusterControllerData* self,
+                      StalledPushReports& reports,
+                      Future<Void>& check,
+                      const UpdateWorkerHealthRequest& req) {
+	if (!canCheckStalledPush(self)) {
+		return;
+	}
+	const auto& info = self->db.serverInfo->get();
+	const auto& push = req.stalledPush.get();
+	const auto& proxies = info.client.commitProxies;
+	const auto& logs = info.logSystemConfig.tLogs.front().tLogs;
+	if (push.version <= 0 ||
+	    !std::any_of(
+	        proxies.begin(),
+	        proxies.end(),
+	        [&](const auto& p) { return !p.provisional && p.id() == push.proxyId && p.address() == req.address; }) ||
+	    !std::any_of(logs.begin(), logs.end(), [&](const auto& log) {
+		    return log.present() && log.id() == push.logId && log.interf().address().ip != req.address.ip;
+	    })) {
+		return;
+	}
+	reports.record(info.master.id(), req.address.ip, push, now());
+	if (check.isReady() && reports.corroborated(info.master.id(), push.logId, invalidVersion, now(), now())) {
+		TraceEvent("CheckStalledLogPush", self->id).detail("Log", push.logId).detail("Version", push.version);
+		check = confirmStalledPush(self, &reports, info.master, push.logId);
+	}
+}
+} // namespace
+
 Future<Void> handleUpdateWorkerHealthRequests(ClusterControllerData* self,
                                               FutureStream<UpdateWorkerHealthRequest> requests) {
+	StalledPushReports reports;
+	Future<Void> check = Void();
 	while (true) {
 		UpdateWorkerHealthRequest req = co_await requests;
 		if (SERVER_KNOBS->CC_ENABLE_WORKER_HEALTH_MONITOR) {
-			self->updateWorkerHealth(req);
+			if (req.stalledPush.present()) {
+				checkStalledPush(self, reports, check, req);
+			} else {
+				self->updateWorkerHealth(req);
+			}
 		}
 	}
 }

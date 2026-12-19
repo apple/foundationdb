@@ -263,7 +263,14 @@ OldTLogCoreData toOldTLogCoreData(const OldLogData& oldData) {
 
 } // namespace
 
-Future<Version> minVersionWhenReady(Future<Void> f, std::vector<std::pair<UID, Future<TLogCommitReply>>> replies) {
+Future<Version> minVersionWhenReady(Future<Void> f,
+                                    PendingLogPush::Replies replies,
+                                    Version version,
+                                    PendingLogPushes* pending) {
+	PendingLogPush push(version, replies);
+	if (pending) {
+		pending->push_back(push);
+	}
 	try {
 		co_await f;
 		Version minVersion = std::numeric_limits<Version>::max();
@@ -842,7 +849,8 @@ Future<Version> LogSystem::push(const LogPushVersionSet& versionSet,
                                 LogPushData& data,
                                 SpanContext const& spanContext,
                                 Optional<UID> debugID,
-                                Optional<std::unordered_map<uint16_t, Version>> tpcvMap) {
+                                Optional<std::unordered_map<uint16_t, Version>> tpcvMap,
+                                PendingLogPushes* pending) {
 	// FIXME: Randomize request order as in LegacyLogSystem?
 	Version prevVersion = versionSet.prevVersion; // this might be updated when version vector unicast is enabled
 	Version seqPrevVersion = versionSet.prevVersion; // a copy of the prevVersion provided by the sequencer
@@ -874,7 +882,7 @@ Future<Version> LogSystem::push(const LogPushVersionSet& versionSet,
 	uint16_t location = 0;
 	uint8_t logGroupLocal = 0;
 	std::vector<Future<Void>> quorumResults;
-	std::vector<std::pair<UID, Future<TLogCommitReply>>> allReplies;
+	PendingLogPush::Replies allReplies;
 	const Span span("TPLS:push"_loc, spanContext);
 	for (auto& it : tLogs) {
 		if (!it->isLocal) {
@@ -941,7 +949,7 @@ Future<Version> LogSystem::push(const LogPushVersionSet& versionSet,
 		logGroupLocal++;
 	}
 
-	return minVersionWhenReady(waitForAll(quorumResults), allReplies);
+	return minVersionWhenReady(waitForAll(quorumResults), std::move(allReplies), versionSet.version, pending);
 }
 
 // Version vector/unicast specific: If the best server is not known to have been locked/stopped

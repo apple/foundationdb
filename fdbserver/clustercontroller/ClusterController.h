@@ -3550,7 +3550,14 @@ public:
 		return recentHealthTriggeredRecoveryTime.size();
 	}
 
+	// A one-shot placement preference for the next master and its transaction system.
+	Optional<NetworkAddress> stalledLog;
+	double stalledLogUntil = 0;
+
 	bool isExcludedDegradedServer(const NetworkAddressList& a) const {
+		if (stalledLog.present() && now() < stalledLogUntil && a.contains(stalledLog.get())) {
+			return true;
+		}
 		for (const auto& server : excludedDegradedServers) {
 			if (a.contains(server.first))
 				return true;
