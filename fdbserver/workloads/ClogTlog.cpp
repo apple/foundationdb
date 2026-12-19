@@ -18,6 +18,8 @@
  * limitations under the License.
  */
 
+#include <set>
+
 #include "fdbclient/GenericManagementAPI.h"
 #include "fdbclient/ManagementAPI.h"
 #include "fdbclient/NativeAPI.h"
@@ -26,7 +28,6 @@
 #include "fdbserver/core/FDBSimulatorProcessInfo.h"
 #include "fdbserver/core/RecoveryState.h"
 #include "fdbserver/core/ServerDBInfo.h"
-#include <set>
 #include "fdbserver/core/TesterInterface.h"
 #include "fdbserver/tester/workloads.h"
 #include "fdbrpc/simulator.h"

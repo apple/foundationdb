@@ -318,6 +318,9 @@ struct LogSystem : ReferenceCounted<LogSystem> {
 	// Guess: It probably serves as a minimum version of what data should be on a TLog in the next generation and
 	// sending a pop for anything less than durableKnownCommittedVersion for the TLog will be absurd.
 	std::map<std::pair<UID, Tag>, std::pair<Version, Version>> outstandingPops;
+	// A storage tag can release its previous generation once per log system.
+	// Wake the existing pop actors without racing a second RPC against them.
+	std::map<Tag, Promise<Void>> recoveryPopReady;
 
 	// Stores each <log router, tag> pair's last popped version. This is used to determine whether we need to pop an old
 	// generation log router.

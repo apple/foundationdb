@@ -1004,7 +1004,12 @@ Future<Void> LogSystem::popFromLog(Reference<AsyncVar<OptionalInterface<TLogInte
                                    bool popLogRouter) {
 	Version last = 0;
 	while (true) {
-		co_await delay(delayBeforePop, TaskPriority::TLogPop);
+		if (!popLogRouter && tag.locality >= 0 && !oldLogData.empty() && oldLogData.front().recoverAt > 0 &&
+		    recoveryPopReady[tag].canBeSet()) {
+			co_await (delay(delayBeforePop, TaskPriority::TLogPop) || recoveryPopReady[tag].getFuture());
+		} else {
+			co_await delay(delayBeforePop, TaskPriority::TLogPop);
+		}
 
 		// to: first is upto version, second is durableKnownComittedVersion
 		std::pair<Version, Version> to = outstandingPops[std::make_pair(log->get().id(), tag)];

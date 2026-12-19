@@ -486,6 +486,32 @@ TEST_CASE("/LogSystem/GetPseudoPopTag/LogRouterWithoutMappedLocality") {
 	return Void();
 }
 
+TEST_CASE("/LogSystem/RecoveryPop/OnlyAtStorageFrontier") {
+	LocalityData locality;
+	TLogInterface log(locality);
+	log.popMessages.getEndpoint(TaskPriority::TLogPop);
+	auto system = makeReference<LogSystem>(UID(), locality, LogEpoch(2));
+	auto logs = makeSingleLogSet({ log });
+	logs->locality = tagLocalitySpecial;
+	system->tLogs.push_back(logs);
+	system->oldLogData.emplace_back().recoverAt = 100;
+	LogSystemConsumer consumer(system);
+	const Tag tag(0, 1);
+	auto requests = log.popMessages.getFuture();
+	consumer.pop(100, tag, 95);
+	ASSERT(!requests.isReady());
+	ASSERT(system->recoveryPopReady.at(tag).canBeSet());
+	consumer.pop(101, tag, 96);
+	ASSERT(requests.isReady());
+	auto request = requests.pop();
+	ASSERT(request.tag == tag && request.to == 101 && request.durableKnownCommittedVersion == 96);
+	request.reply.send(Void());
+	consumer.pop(105, tag, 99);
+	ASSERT(!requests.isReady());
+	ASSERT(!system->recoveryPopReady.at(tag).canBeSet());
+	return Void();
+}
+
 TEST_CASE("/LogSystem/PopLogRouter/CurrentGenerationAcceptsPredecessor") {
 	constexpr Version generationStart = 100;
 	constexpr int8_t remoteTLogLocality = 1;
