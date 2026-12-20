@@ -665,7 +665,8 @@ Future<Void> copyUpDirectory(std::string dirpath, std::string s3url) {
 
 Future<Void> copyUpBulkDumpFileSet(std::string s3url,
                                    BulkLoadFileSet sourceFileSet,
-                                   BulkLoadFileSet destinationFileSet) {
+                                   BulkLoadFileSet destinationFileSet,
+                                   std::string manifestChecksum) {
 	std::string resource;
 	S3BlobStoreEndpoint::ParametersT parameters;
 	Reference<S3BlobStoreEndpoint> endpoint = getEndpoint(s3url, resource, parameters);
@@ -687,7 +688,12 @@ Future<Void> copyUpBulkDumpFileSet(std::string s3url,
 	}
 	// Destination for manifest file.
 	auto destinationManifestPath = joinPath(batch_dir, destinationFileSet.getManifestFileName());
-	co_await copyUpFile(endpoint, bucket, destinationManifestPath, sourceFileSet.getManifestFileFullPath());
+	co_await copyUpFile(endpoint,
+	                    bucket,
+	                    destinationManifestPath,
+	                    sourceFileSet.getManifestFileFullPath(),
+	                    PartConfig(),
+	                    manifestChecksum);
 	if (sourceFileSet.hasDataFile()) {
 		auto destinationDataPath = joinPath(batch_dir, destinationFileSet.getDataFileName());
 		co_await copyUpFile(endpoint,

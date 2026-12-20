@@ -105,7 +105,8 @@ Future<Void> copyDownDirectory(std::string s3url, std::string dirpath);
 // Returns a Future that completes when the operation is done
 Future<Void> copyUpBulkDumpFileSet(std::string s3url,
                                    BulkLoadFileSet sourceFileSet,
-                                   BulkLoadFileSet destinationFileSet);
+                                   BulkLoadFileSet destinationFileSet,
+                                   std::string manifestChecksum = "");
 
 // Delete the file or directory at s3url -- recursively.
 // s3url: S3 URL to delete (must include bucket parameter)

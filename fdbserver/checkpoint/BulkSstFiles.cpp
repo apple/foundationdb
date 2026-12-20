@@ -60,6 +60,20 @@ std::string writeKVSToSSTFile(std::string filePath, std::map<Key, Value>& sorted
 	return sstWriter->getFileChecksum();
 }
 
+// Simulation only: flip one byte of a dumped file after its checksum was taken. The upload must detect this.
+static void maybeCorruptFileForSimulation(const std::string& path, BulkLoadTransportMethod transportMethod, UID logId) {
+	if (!g_network->isSimulated() || transportMethod != BulkLoadTransportMethod::BLOBSTORE ||
+	    SERVER_KNOBS->SS_BULKDUMP_CORRUPT_DATA_FILE_PROBABILITY <= 0 ||
+	    deterministicRandom()->random01() >= SERVER_KNOBS->SS_BULKDUMP_CORRUPT_DATA_FILE_PROBABILITY) {
+		return;
+	}
+	std::string bytes = readFileBytes(path, std::numeric_limits<int>::max());
+	const int offset = deterministicRandom()->randomInt(0, bytes.size());
+	bytes[offset] ^= 0xff;
+	writeFileBytes(path, reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
+	TraceEvent(SevWarn, "SSBulkDumpCorruptDataFile", logId).detail("DataFilePathLocal", path).detail("Offset", offset);
+}
+
 Future<BulkLoadManifest> dumpDataFileToLocalDirectory(UID logId,
                                                       std::shared_ptr<RangeDumpRawData> rangeDumpRawData,
                                                       BulkLoadFileSet localFileSet,
@@ -78,19 +92,7 @@ Future<BulkLoadManifest> dumpDataFileToLocalDirectory(UID logId,
 	if (!rangeDumpRawData->kvs.empty()) {
 		dataFileChecksum = BulkLoadChecksum(
 		    "xxh64", writeKVSToSSTFile(abspath(localFileSet.getDataFileFullPath()), rangeDumpRawData->kvs, logId));
-		if (g_network->isSimulated() && transportMethod == BulkLoadTransportMethod::BLOBSTORE &&
-		    SERVER_KNOBS->SS_BULKDUMP_CORRUPT_DATA_FILE_PROBABILITY > 0 &&
-		    deterministicRandom()->random01() < SERVER_KNOBS->SS_BULKDUMP_CORRUPT_DATA_FILE_PROBABILITY) {
-			// Corrupt the file after the writer hashed it. The upload must detect this.
-			const std::string path = abspath(localFileSet.getDataFileFullPath());
-			std::string bytes = readFileBytes(path, std::numeric_limits<int>::max());
-			const int offset = deterministicRandom()->randomInt(0, bytes.size());
-			bytes[offset] ^= 0xff;
-			writeFileBytes(path, reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
-			TraceEvent(SevWarn, "SSBulkDumpCorruptDataFile", logId)
-			    .detail("DataFilePathLocal", path)
-			    .detail("Offset", offset);
-		}
+		maybeCorruptFileForSimulation(abspath(localFileSet.getDataFileFullPath()), transportMethod, logId);
 		containDataFile = true;
 	} else {
 		ASSERT(rangeDumpRawData->sampled.empty());
@@ -132,6 +134,7 @@ Future<BulkLoadManifest> dumpDataFileToLocalDirectory(UID logId,
 	std::string manifestStr = manifestMetadata.toString();
 	std::shared_ptr<std::string> manifest = std::make_shared<std::string>(std::move(manifestStr));
 	co_await writeBulkFileBytes(abspath(localFileSet.getManifestFileFullPath()), manifest);
+	maybeCorruptFileForSimulation(abspath(localFileSet.getManifestFileFullPath()), transportMethod, logId);
 	co_return manifestMetadata;
 }
 

@@ -103,7 +103,8 @@ Future<Void> uploadBulkDumpJobManifestFile(BulkLoadTransportMethod transportMeth
 Future<Void> uploadBulkDumpFileSet(BulkLoadTransportMethod transportMethod,
                                    BulkLoadFileSet sourceFileSet,
                                    BulkLoadFileSet destinationFileSet,
-                                   UID logId);
+                                   UID logId,
+                                   std::string manifestChecksum = "");
 
 class ParallelismLimitor {
 public:
