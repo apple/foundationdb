@@ -157,15 +157,26 @@ Future<Level> StorageReplicationFactor::fetchLevel(Reference<IWorkerEventProvide
 
 	try {
 		// MovingData counts scheduled relocations, which can disappear or be admitted long after a
-		// failure. Use the live team summary across both regions for replication severity instead.
-		int64_t highestTeamPriority = 0;
+		// failure. Use live team summaries for replication severity instead.
+		int64_t highestPrimaryTeamPriority = 0;
+		int64_t highestRemoteTeamPriority = 0;
+		bool teamMetricsMissing = false;
 		for (auto const& [address, traceEvent] : teamEvents) {
-			int64_t priority = traceEvent.getInt64("HighestTeamPriority");
-			if (priority < 0) {
+			std::string value;
+			bool hasPrimaryPriority = traceEvent.tryGetValue("HighestPrimaryTeamPriority", value);
+			bool hasRemotePriority = traceEvent.tryGetValue("HighestRemoteTeamPriority", value);
+			if (hasPrimaryPriority != hasRemotePriority) {
 				co_return Level::METRICS_MISSING;
 			}
-			highestTeamPriority = std::max(highestTeamPriority, priority);
+			// An older DD cannot identify the affected region. Retain its conservative combined score.
+			int64_t primaryPriority =
+			    traceEvent.getInt64(hasPrimaryPriority ? "HighestPrimaryTeamPriority" : "HighestTeamPriority");
+			int64_t remotePriority = hasRemotePriority ? traceEvent.getInt64("HighestRemoteTeamPriority") : 0;
+			teamMetricsMissing = teamMetricsMissing || primaryPriority < 0 || remotePriority < 0;
+			highestPrimaryTeamPriority = std::max(highestPrimaryTeamPriority, primaryPriority);
+			highestRemoteTeamPriority = std::max(highestRemoteTeamPriority, remotePriority);
 		}
+		int64_t highestTeamPriority = std::max(highestPrimaryTeamPriority, highestRemoteTeamPriority);
 
 		int64_t queuedOrInFlightRepairMoves = 0;
 		for (auto const& [address, traceEvent] : filteredEvents) {
@@ -183,12 +194,18 @@ Future<Level> StorageReplicationFactor::fetchLevel(Reference<IWorkerEventProvide
 			}
 		}
 
-		if (highestTeamPriority >= SERVER_KNOBS->PRIORITY_TEAM_0_LEFT) {
+		// A known primary outage takes precedence over missing remote team health.
+		if (highestPrimaryTeamPriority >= SERVER_KNOBS->PRIORITY_TEAM_0_LEFT) {
 			CODE_PROBE(trackCodeProbes, "ClusterHealth StorageReplicationFactor returns OUTAGE");
 			co_return Level::OUTAGE;
 		}
-		if (highestTeamPriority >= SERVER_KNOBS->PRIORITY_TEAM_1_LEFT &&
-		    workerEventProvider->shouldTreatStorageTeamOneReplicaLeftAsCritical()) {
+		if (teamMetricsMissing) {
+			co_return Level::METRICS_MISSING;
+		}
+		// Remote replica loss requires intervention without implying that primary data is unavailable.
+		if (highestRemoteTeamPriority >= SERVER_KNOBS->PRIORITY_TEAM_0_LEFT ||
+		    (highestTeamPriority >= SERVER_KNOBS->PRIORITY_TEAM_1_LEFT &&
+		     workerEventProvider->shouldTreatStorageTeamOneReplicaLeftAsCritical())) {
 			CODE_PROBE(trackCodeProbes,
 			           "ClusterHealth StorageReplicationFactor returns CRITICAL_INTERVENTION_REQUIRED");
 			co_return Level::CRITICAL_INTERVENTION_REQUIRED;
@@ -321,6 +338,32 @@ Future<Level> RkThrottlingFactor::fetchLevel(Reference<IWorkerEventProvider cons
 		TraceEvent(SevWarnAlways, "RkThrottlingFactorFetchFailed").error(e);
 		co_return Level::METRICS_MISSING;
 	}
+}
+
+std::string_view DatacenterLagFactor::getName() const {
+	return "DatacenterLag";
+}
+
+Future<Level> DatacenterLagFactor::fetchLevel(Reference<IWorkerEventProvider const> workerEventProvider,
+                                              TrackCodeProbes trackCodeProbes) {
+	const auto lag = workerEventProvider->getDatacenterLag();
+	if (!lag.expected) {
+		co_return Level::HEALTHY;
+	}
+
+	// A metrics RPC can stall indefinitely. Allow one health poll beyond the normal sampling interval.
+	const double maxAge = SERVER_KNOBS->VERSION_LAG_METRIC_INTERVAL + SERVER_KNOBS->CLUSTER_HEALTH_METRIC_POLL_INTERVAL;
+	if (!lag.versions.present() || now() - lag.sampleTime > maxAge) {
+		co_return Level::METRICS_MISSING;
+	}
+
+	// The cluster controller requires strictly less lag than this to switch regions.
+	const Level level =
+	    lag.versions.get() >= SERVER_KNOBS->MAX_VERSION_DIFFERENCE ? Level::INTERVENTION_REQUIRED : Level::HEALTHY;
+	CODE_PROBE(trackCodeProbes && level == Level::INTERVENTION_REQUIRED,
+	           "ClusterHealth DatacenterLagFactor returns INTERVENTION_REQUIRED");
+	CODE_PROBE(trackCodeProbes && level == Level::HEALTHY, "ClusterHealth DatacenterLagFactor returns HEALTHY");
+	co_return level;
 }
 
 } // namespace cluster_health

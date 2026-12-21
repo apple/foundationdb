@@ -280,7 +280,7 @@ struct ValidateStorage : TestWorkload {
 		                           { "TestKeyE"_sr, "TestValueE"_sr },
 		                           { "TestKeyF"_sr, "TestValueF"_sr } });
 
-		Version ver = co_await populateData(this, cx, &kvs);
+		Version ver = co_await populateData(cx, &kvs);
 
 		TraceEvent("TestValueWritten").detail("AtVersion", ver);
 
@@ -292,35 +292,35 @@ struct ValidateStorage : TestWorkload {
 		testStringToAuditPhaseFunctionality();
 		TraceEvent("TestAuditStorageStringToAuditPhaseFuncionalityDone");
 
-		co_await testSSUserDataValidation(this, cx, KeyRangeRef("TestKeyA"_sr, "TestKeyF"_sr));
+		co_await testSSUserDataValidation(cx, KeyRangeRef("TestKeyA"_sr, "TestKeyF"_sr));
 		TraceEvent("TestAuditStorageValidateValueDone");
 
-		co_await testAuditStorageFunctionality(this, cx);
+		co_await testAuditStorageFunctionality(cx);
 		TraceEvent("TestAuditStorageFunctionalityDone");
 
-		co_await testAuditStorageIDGenerator(this, cx);
+		co_await testAuditStorageIDGenerator(cx);
 		TraceEvent("TestAuditStorageIDGeneratorDone");
 
-		co_await testAuditStorageConcurrentRunForDifferentType(this, cx);
+		co_await testAuditStorageConcurrentRunForDifferentType(cx);
 		TraceEvent("TestAuditStorageConcurrentRunForDifferentTypeDone");
 
-		co_await testAuditStorageConcurrentRunForSameType(this, cx);
+		co_await testAuditStorageConcurrentRunForSameType(cx);
 		TraceEvent("TestAuditStorageConcurrentRunForSameTypeDone");
 
-		co_await testAuditStorageCancellation(this, cx);
+		co_await testAuditStorageCancellation(cx);
 		TraceEvent("TestAuditStorageCancellationDone");
 
-		co_await testAuditStorageProgress(this, cx);
+		co_await testAuditStorageProgress(cx);
 		TraceEvent("TestAuditStorageProgressDone");
 
-		co_await testAuditStorageWhenDDSecurityMode(this, cx);
+		co_await testAuditStorageWhenDDSecurityMode(cx);
 		TraceEvent("TestAuditStorageWhenDDSecurityModeDone");
 
-		co_await testAuditStorageWhenDDBackToNormalMode(this, cx);
+		co_await testAuditStorageWhenDDBackToNormalMode(cx);
 		TraceEvent("TestAuditStorageWhenDDBackToNormalModeDone");
 	}
 
-	Future<Version> populateData(ValidateStorage* self, Database cx, std::map<Key, Value>* kvs) {
+	Future<Version> populateData(Database cx, std::map<Key, Value>* kvs) {
 		auto tr = makeReference<ReadYourWritesTransaction>(cx);
 		Version version{ 0 };
 		UID debugID;
@@ -385,7 +385,7 @@ struct ValidateStorage : TestWorkload {
 		return;
 	}
 
-	Future<Void> testSSUserDataValidation(ValidateStorage* self, Database cx, KeyRange range) {
+	Future<Void> testSSUserDataValidation(Database cx, KeyRange range) {
 		TraceEvent("TestSSUserDataValidationBegin").detail("Range", range);
 		Transaction tr(cx);
 		tr.setOption(FDBTransactionOptions::PRIORITY_SYSTEM_IMMEDIATE);
@@ -448,8 +448,7 @@ struct ValidateStorage : TestWorkload {
 		TraceEvent("TestSSUserDataValidationDone").detail("Range", range);
 	}
 
-	Future<UID> auditStorageForType(ValidateStorage* self,
-	                                Database cx,
+	Future<UID> auditStorageForType(Database cx,
 	                                AuditType type,
 	                                std::string context,
 	                                bool stopWaitWhenCleared = false) {
@@ -457,40 +456,38 @@ struct ValidateStorage : TestWorkload {
 			                                             partialKeys5, partialKeys6, partialKeys7, allKeys };
 		KeyRangeRef auditRange = deterministicRandom()->randomChoice(auditKeysCollection);
 		// Send audit request until the server accepts the request
-		UID auditId = co_await self->triggerAuditStorageForType(cx, type, context, auditRange);
+		UID auditId = co_await triggerAuditStorageForType(cx, type, context, auditRange);
 		if (auditRange.empty()) {
 			ASSERT(!auditId.isValid());
 			co_return UID();
 		}
 		// Wait until the request completes
-		co_await self->waitAuditStorageUntilComplete(cx, type, auditId, context, stopWaitWhenCleared);
+		co_await waitAuditStorageUntilComplete(cx, type, auditId, context, stopWaitWhenCleared);
 		// Check internal persist state
-		co_await self->checkAuditStorageInternalState(cx, type, auditId, context);
+		co_await checkAuditStorageInternalState(cx, type, auditId, context);
 		co_return auditId;
 	}
 
-	Future<Void> testAuditStorageFunctionality(ValidateStorage* self, Database cx) {
-		UID auditIdA =
-		    co_await self->auditStorageForType(self, cx, AuditType::ValidateHA, "TestAuditStorageFunctionality");
+	Future<Void> testAuditStorageFunctionality(Database cx) {
+		UID auditIdA = co_await auditStorageForType(cx, AuditType::ValidateHA, "TestAuditStorageFunctionality");
 		TraceEvent("TestFunctionalityHADone", auditIdA);
-		UID auditIdB =
-		    co_await self->auditStorageForType(self, cx, AuditType::ValidateReplica, "TestAuditStorageFunctionality");
+		UID auditIdB = co_await auditStorageForType(cx, AuditType::ValidateReplica, "TestAuditStorageFunctionality");
 		TraceEvent("TestFunctionalityReplicaDone", auditIdB);
-		UID auditIdC = co_await self->auditStorageForType(
-		    self, cx, AuditType::ValidateLocationMetadata, "TestAuditStorageFunctionality");
+		UID auditIdC =
+		    co_await auditStorageForType(cx, AuditType::ValidateLocationMetadata, "TestAuditStorageFunctionality");
 		TraceEvent("TestFunctionalityShardLocationMetadataDone", auditIdC);
-		UID auditIdD = co_await self->auditStorageForType(
-		    self, cx, AuditType::ValidateStorageServerShard, "TestAuditStorageFunctionality");
+		UID auditIdD =
+		    co_await auditStorageForType(cx, AuditType::ValidateStorageServerShard, "TestAuditStorageFunctionality");
 		TraceEvent("TestFunctionalitySSShardInfoDone", auditIdD);
-		co_await self->testGetAuditStateWhenNoOngingAudit(self, cx);
+		co_await testGetAuditStateWhenNoOngingAudit(cx);
 		TraceEvent("TestGetAuditStateDone");
 	}
 
-	Future<Void> testAuditStorageIDGenerator(ValidateStorage* self, Database cx) {
+	Future<Void> testAuditStorageIDGenerator(Database cx) {
 		AuditType type = AuditType::ValidateReplica;
 		TraceEvent("TestAuditStorageIDGeneratorBegin").detail("AuditType", type);
-		UID auditIdA = co_await self->auditStorageForType(self, cx, type, "FirstRunInTestIDGenerator");
-		UID auditIdB = co_await self->auditStorageForType(self, cx, type, "SecondRunInTestIDGenerator");
+		UID auditIdA = co_await auditStorageForType(cx, type, "FirstRunInTestIDGenerator");
+		UID auditIdB = co_await auditStorageForType(cx, type, "SecondRunInTestIDGenerator");
 		if (auditIdA == auditIdB && auditIdA.isValid()) {
 			TraceEvent(SevError, "TestAuditStorageIDGeneratorError")
 			    .detail("AuditType", type)
@@ -501,7 +498,7 @@ struct ValidateStorage : TestWorkload {
 		;
 	}
 
-	Future<Void> testGetAuditStateWhenNoOngingAuditForType(ValidateStorage* self, Database cx, AuditType type) {
+	Future<Void> testGetAuditStateWhenNoOngingAuditForType(Database cx, AuditType type) {
 		TraceEvent("TestGetAuditStateBegin").detail("AuditType", type);
 		std::vector<AuditStorageState> res1 = co_await getAuditStates(cx, type, /*newFirst=*/true, 1);
 		if (res1.size() > 1) { // == 0 if empty range when testAuditStorageFunctionality
@@ -551,80 +548,76 @@ struct ValidateStorage : TestWorkload {
 		TraceEvent("TestGetAuditStateEnd").detail("AuditType", type);
 	}
 
-	Future<Void> testGetAuditStateWhenNoOngingAudit(ValidateStorage* self, Database cx) {
-		co_await self->testGetAuditStateWhenNoOngingAuditForType(self, cx, AuditType::ValidateHA);
+	Future<Void> testGetAuditStateWhenNoOngingAudit(Database cx) {
+		co_await testGetAuditStateWhenNoOngingAuditForType(cx, AuditType::ValidateHA);
 		TraceEvent("TestGetAuditStateHADone");
 
-		co_await self->testGetAuditStateWhenNoOngingAuditForType(self, cx, AuditType::ValidateReplica);
+		co_await testGetAuditStateWhenNoOngingAuditForType(cx, AuditType::ValidateReplica);
 		TraceEvent("TestGetAuditStateReplicaDone");
 
-		co_await self->testGetAuditStateWhenNoOngingAuditForType(self, cx, AuditType::ValidateLocationMetadata);
+		co_await testGetAuditStateWhenNoOngingAuditForType(cx, AuditType::ValidateLocationMetadata);
 		TraceEvent("TestGetAuditStateShardLocationMetadataDone");
 
-		co_await self->testGetAuditStateWhenNoOngingAuditForType(self, cx, AuditType::ValidateStorageServerShard);
+		co_await testGetAuditStateWhenNoOngingAuditForType(cx, AuditType::ValidateStorageServerShard);
 		TraceEvent("TestGetAuditStateSSShardInfoDone");
 	}
 
-	Future<Void> testAuditStorageConcurrentRunForDifferentType(ValidateStorage* self, Database cx) {
+	Future<Void> testAuditStorageConcurrentRunForDifferentType(Database cx) {
 		TraceEvent("TestAuditStorageConcurrentRunForDifferentTypeBegin");
 		std::vector<Future<Void>> fs;
 		std::vector<UID> auditIds = { UID(), UID(), UID(), UID() };
 		fs.push_back(
-		    store(auditIds[0],
-		          self->auditStorageForType(self, cx, AuditType::ValidateHA, "TestConcurrentRunForDifferentType")));
-		fs.push_back(store(
-		    auditIds[1],
-		    self->auditStorageForType(self, cx, AuditType::ValidateReplica, "TestConcurrentRunForDifferentType")));
-		fs.push_back(store(auditIds[2],
-		                   self->auditStorageForType(
-		                       self, cx, AuditType::ValidateLocationMetadata, "TestConcurrentRunForDifferentType")));
-		fs.push_back(store(auditIds[3],
-		                   self->auditStorageForType(
-		                       self, cx, AuditType::ValidateStorageServerShard, "TestConcurrentRunForDifferentType")));
+		    store(auditIds[0], auditStorageForType(cx, AuditType::ValidateHA, "TestConcurrentRunForDifferentType")));
+		fs.push_back(store(auditIds[1],
+		                   auditStorageForType(cx, AuditType::ValidateReplica, "TestConcurrentRunForDifferentType")));
+		fs.push_back(
+		    store(auditIds[2],
+		          auditStorageForType(cx, AuditType::ValidateLocationMetadata, "TestConcurrentRunForDifferentType")));
+		fs.push_back(
+		    store(auditIds[3],
+		          auditStorageForType(cx, AuditType::ValidateStorageServerShard, "TestConcurrentRunForDifferentType")));
 		co_await waitForAll(fs);
 		fs.clear();
 		TraceEvent("TestAuditStorageConcurrentRunForDifferentTypeEnd");
 	}
 
-	Future<Void> testAuditStorageConcurrentRunForSameType(ValidateStorage* self, Database cx) {
+	Future<Void> testAuditStorageConcurrentRunForSameType(Database cx) {
 		TraceEvent("TestAuditStorageConcurrentRunForSameTypeBegin");
 		std::vector<Future<Void>> fs;
 		std::vector<UID> auditIds = { UID(), UID(), UID(), UID() };
-		fs.push_back(store(
-		    auditIds[0],
-		    self->auditStorageForType(
-		        self, cx, AuditType::ValidateReplica, "TestConcurrentRunForSameType", /*stopWaitWhenCleared=*/true)));
-		fs.push_back(store(
-		    auditIds[1],
-		    self->auditStorageForType(
-		        self, cx, AuditType::ValidateReplica, "TestConcurrentRunForSameType", /*stopWaitWhenCleared=*/true)));
-		fs.push_back(store(
-		    auditIds[2],
-		    self->auditStorageForType(
-		        self, cx, AuditType::ValidateReplica, "TestConcurrentRunForSameType", /*stopWaitWhenCleared=*/true)));
-		fs.push_back(store(
-		    auditIds[3],
-		    self->auditStorageForType(
-		        self, cx, AuditType::ValidateReplica, "TestConcurrentRunForSameType", /*stopWaitWhenCleared=*/true)));
+		fs.push_back(
+		    store(auditIds[0],
+		          auditStorageForType(
+		              cx, AuditType::ValidateReplica, "TestConcurrentRunForSameType", /*stopWaitWhenCleared=*/true)));
+		fs.push_back(
+		    store(auditIds[1],
+		          auditStorageForType(
+		              cx, AuditType::ValidateReplica, "TestConcurrentRunForSameType", /*stopWaitWhenCleared=*/true)));
+		fs.push_back(
+		    store(auditIds[2],
+		          auditStorageForType(
+		              cx, AuditType::ValidateReplica, "TestConcurrentRunForSameType", /*stopWaitWhenCleared=*/true)));
+		fs.push_back(
+		    store(auditIds[3],
+		          auditStorageForType(
+		              cx, AuditType::ValidateReplica, "TestConcurrentRunForSameType", /*stopWaitWhenCleared=*/true)));
 		co_await waitForAll(fs);
 		TraceEvent("TestAuditStorageConcurrentRunForSameTypeEnd");
 	}
 
-	Future<Void> testAuditStorageCancellation(ValidateStorage* self, Database cx) {
+	Future<Void> testAuditStorageCancellation(Database cx) {
 		TraceEvent("TestAuditStorageCancellationBegin");
-		UID auditId = co_await self->triggerAuditStorageForType(cx, AuditType::ValidateHA, "TestAuditCancellation");
+		UID auditId = co_await triggerAuditStorageForType(cx, AuditType::ValidateHA, "TestAuditCancellation");
 		std::vector<Future<Void>> fs;
-		fs.push_back(self->waitCancelAuditStorageUntilComplete(cx, AuditType::ValidateHA, auditId));
-		fs.push_back(self->waitCancelAuditStorageUntilComplete(cx, AuditType::ValidateHA, auditId));
-		fs.push_back(self->waitCancelAuditStorageUntilComplete(cx, AuditType::ValidateReplica, auditId));
-		fs.push_back(self->checkAuditStorageInternalState(cx, AuditType::ValidateHA, auditId, "TestAuditCancellation"));
-		fs.push_back(
-		    self->checkAuditStorageInternalState(cx, AuditType::ValidateReplica, auditId, "TestAuditCancellation"));
+		fs.push_back(waitCancelAuditStorageUntilComplete(cx, AuditType::ValidateHA, auditId));
+		fs.push_back(waitCancelAuditStorageUntilComplete(cx, AuditType::ValidateHA, auditId));
+		fs.push_back(waitCancelAuditStorageUntilComplete(cx, AuditType::ValidateReplica, auditId));
+		fs.push_back(checkAuditStorageInternalState(cx, AuditType::ValidateHA, auditId, "TestAuditCancellation"));
+		fs.push_back(checkAuditStorageInternalState(cx, AuditType::ValidateReplica, auditId, "TestAuditCancellation"));
 		co_await waitForAll(fs);
 		fs.clear();
-		fs.push_back(self->checkAuditStorageInternalState(cx, AuditType::ValidateHA, auditId, "TestAuditCancellation"));
-		fs.push_back(
-		    self->checkAuditStorageInternalState(cx, AuditType::ValidateReplica, auditId, "TestAuditCancellation"));
+		fs.push_back(checkAuditStorageInternalState(cx, AuditType::ValidateHA, auditId, "TestAuditCancellation"));
+		fs.push_back(checkAuditStorageInternalState(cx, AuditType::ValidateReplica, auditId, "TestAuditCancellation"));
 		co_await waitForAll(fs);
 		std::vector<AuditStorageState> currentAuditStates1 =
 		    co_await getAuditStates(cx, AuditType::ValidateHA, /*newFirst=*/true, CLIENT_KNOBS->TOO_MANY);
@@ -649,7 +642,7 @@ struct ValidateStorage : TestWorkload {
 		TraceEvent("TestAuditStorageCancellationEnd");
 	}
 
-	Future<Void> persistAuditStateByRange(ValidateStorage* self, Database cx, AuditStorageState auditState) {
+	Future<Void> persistAuditStateByRange(Database cx, AuditStorageState auditState) {
 		Transaction tr(cx);
 		RangeResult auditStates;
 		while (true) {
@@ -672,7 +665,7 @@ struct ValidateStorage : TestWorkload {
 	}
 
 	// Test audit progress persist invariant
-	Future<Void> testAuditStorageProgress(ValidateStorage* self, Database cx) {
+	Future<Void> testAuditStorageProgress(Database cx) {
 		TraceEvent("TestAuditStorageProgressBegin");
 		UID auditId = deterministicRandom()->randomUniqueID();
 		AuditType auditType = AuditType::ValidateHA;
@@ -690,7 +683,7 @@ struct ValidateStorage : TestWorkload {
 			auditState.range = progressRanges[i];
 			auditState.ddId = ddId;
 			auditState.setPhase(AuditPhase::Complete);
-			co_await self->persistAuditStateByRange(self, cx, auditState);
+			co_await persistAuditStateByRange(cx, auditState);
 			alreadyPersisteRanges.push_back(progressRanges[i]);
 			std::vector<AuditStorageState> auditStates = co_await getAuditStateByRange(cx, auditType, auditId, allKeys);
 			for (int i = 0; i < auditStates.size(); i++) {
@@ -727,38 +720,37 @@ struct ValidateStorage : TestWorkload {
 		TraceEvent("TestAuditStorageProgressEnd");
 	}
 
-	Future<Void> testAuditStorageWhenDDSecurityMode(ValidateStorage* self, Database cx) {
+	Future<Void> testAuditStorageWhenDDSecurityMode(Database cx) {
 		TraceEvent("TestAuditStorageWhenDDSecurityModeBegin");
 		co_await setDDMode(cx, 2);
-		UID auditIdA =
-		    co_await self->auditStorageForType(self, cx, AuditType::ValidateHA, "TestAuditStorageWhenDDSecurityMode");
+		UID auditIdA = co_await auditStorageForType(cx, AuditType::ValidateHA, "TestAuditStorageWhenDDSecurityMode");
 		TraceEvent("TestFunctionalityHADoneWhenDDSecurityMode", auditIdA);
-		UID auditIdB = co_await self->auditStorageForType(
-		    self, cx, AuditType::ValidateReplica, "TestAuditStorageWhenDDSecurityMode");
+		UID auditIdB =
+		    co_await auditStorageForType(cx, AuditType::ValidateReplica, "TestAuditStorageWhenDDSecurityMode");
 		TraceEvent("TestFunctionalityReplicaDoneWhenDDSecurityMode", auditIdB);
-		UID auditIdC = co_await self->auditStorageForType(
-		    self, cx, AuditType::ValidateLocationMetadata, "TestAuditStorageWhenDDSecurityMode");
+		UID auditIdC =
+		    co_await auditStorageForType(cx, AuditType::ValidateLocationMetadata, "TestAuditStorageWhenDDSecurityMode");
 		TraceEvent("TestFunctionalityShardLocationMetadataDoneWhenDDSecurityMode", auditIdC);
-		UID auditIdD = co_await self->auditStorageForType(
-		    self, cx, AuditType::ValidateStorageServerShard, "TestAuditStorageWhenDDSecurityMode");
+		UID auditIdD = co_await auditStorageForType(
+		    cx, AuditType::ValidateStorageServerShard, "TestAuditStorageWhenDDSecurityMode");
 		TraceEvent("TestFunctionalitySSShardInfoDoneWhenDDSecurityMode", auditIdD);
 		TraceEvent("TestAuditStorageWhenDDSecurityModeEnd");
 	}
 
-	Future<Void> testAuditStorageWhenDDBackToNormalMode(ValidateStorage* self, Database cx) {
+	Future<Void> testAuditStorageWhenDDBackToNormalMode(Database cx) {
 		TraceEvent("TestAuditStorageWhenDDBackToNormalModeBegin");
 		co_await setDDMode(cx, 1);
-		UID auditIdA = co_await self->auditStorageForType(
-		    self, cx, AuditType::ValidateHA, "TestAuditStorageWhenDDBackToNormalMode");
+		UID auditIdA =
+		    co_await auditStorageForType(cx, AuditType::ValidateHA, "TestAuditStorageWhenDDBackToNormalMode");
 		TraceEvent("TestFunctionalityHADoneWhenDDBackToNormalMode", auditIdA);
-		UID auditIdB = co_await self->auditStorageForType(
-		    self, cx, AuditType::ValidateReplica, "TestAuditStorageWhenDDBackToNormalMode");
+		UID auditIdB =
+		    co_await auditStorageForType(cx, AuditType::ValidateReplica, "TestAuditStorageWhenDDBackToNormalMode");
 		TraceEvent("TestFunctionalityReplicaDoneWhenDDBackToNormalMode", auditIdB);
-		UID auditIdC = co_await self->auditStorageForType(
-		    self, cx, AuditType::ValidateLocationMetadata, "TestAuditStorageWhenDDBackToNormalMode");
+		UID auditIdC = co_await auditStorageForType(
+		    cx, AuditType::ValidateLocationMetadata, "TestAuditStorageWhenDDBackToNormalMode");
 		TraceEvent("TestFunctionalityShardLocationMetadataDoneWhenDDBackToNormalMode", auditIdC);
-		UID auditIdD = co_await self->auditStorageForType(
-		    self, cx, AuditType::ValidateStorageServerShard, "TestAuditStorageWhenDDBackToNormalMode");
+		UID auditIdD = co_await auditStorageForType(
+		    cx, AuditType::ValidateStorageServerShard, "TestAuditStorageWhenDDBackToNormalMode");
 		TraceEvent("TestFunctionalitySSShardInfoDoneWhenDDBackToNormalMode", auditIdD);
 		TraceEvent("TestAuditStorageWhenDDBackToNormalModeEnd");
 	}

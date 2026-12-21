@@ -30,10 +30,10 @@ struct CommitBugWorkload : TestWorkload {
 
 	Future<Void> setup(Database const& cx) override { return Void(); }
 
-	Future<Void> start(Database const& cx) override { return timeout(bug1(cx, this) && bug2(cx, this), 60, Void()); }
+	Future<Void> start(Database const& cx) override { return timeout(bug1(cx) && bug2(cx), 60, Void()); }
 
-	Future<Void> bug1(Database cx, CommitBugWorkload* self) {
-		Key key = StringRef(format("B1Key%d", self->clientId));
+	Future<Void> bug1(Database cx) {
+		Key key = StringRef(format("B1Key%d", clientId));
 		Value val1 = "Value1"_sr;
 		Value val2 = "Value2"_sr;
 
@@ -75,7 +75,7 @@ struct CommitBugWorkload : TestWorkload {
 					if (!v.present() || v.get() != val2) {
 						TraceEvent(SevError, "CommitBugFailed")
 						    .detail("Value", v.present() ? printable(v.get()) : "Not present");
-						self->success = false;
+						success = false;
 						co_return;
 					}
 
@@ -103,8 +103,8 @@ struct CommitBugWorkload : TestWorkload {
 		}
 	}
 
-	Future<Void> bug2(Database cx, CommitBugWorkload* self) {
-		Key key = StringRef(format("B2Key%d", self->clientId));
+	Future<Void> bug2(Database cx) {
+		Key key = StringRef(format("B2Key%d", clientId));
 
 		for (int i = 0; i < 1000; ++i) {
 			Transaction tr(cx);
@@ -118,7 +118,7 @@ struct CommitBugWorkload : TestWorkload {
 						num = atoi(val.get().toString().c_str());
 						if (num != i) {
 							TraceEvent(SevError, "CommitBug2Failed").detail("Value", num).detail("Expected", i);
-							self->success = false;
+							success = false;
 							co_return;
 						}
 					}

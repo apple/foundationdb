@@ -26,7 +26,7 @@ import (
 	"strconv"
 	"strings"
 
-	"k8s.io/utils/pointer"
+	"k8s.io/utils/ptr"
 )
 
 // ProcessConfiguration models the configuration for starting a FoundationDB
@@ -39,6 +39,11 @@ type ProcessConfiguration struct {
 	// This defaults to true, but you can set it to false to prevent starting
 	// new fdbserver processes.
 	RunServers *bool `json:"runServers,omitempty"`
+
+	// UseSharedBinary defines whether the monitor must always launch the binary that was staged in the shared binary
+	// directory by the sidecar, even if the version is protocol compatible with the version of the main container.
+	// This defaults to false, in which case the binary of the main container is used for protocol compatible versions.
+	UseSharedBinary *bool `json:"useSharedBinary,omitempty"`
 
 	// BinaryPath provides the path to the binary to launch.
 	BinaryPath string `json:"-"`
@@ -185,11 +190,20 @@ func (configuration *ProcessConfiguration) GenerateArguments(processNumber int, 
 	return results, nil
 }
 
+// ShouldUseSharedBinary returns true if UseSharedBinary is set to true.
+func (configuration *ProcessConfiguration) ShouldUseSharedBinary() bool {
+	if configuration == nil {
+		return false
+	}
+
+	return ptr.Deref(configuration.UseSharedBinary, false)
+}
+
 // ShouldRunServers returns true if RunServers is unset or set to true.
 func (configuration *ProcessConfiguration) ShouldRunServers() bool {
 	if configuration == nil {
 		return false
 	}
 
-	return pointer.BoolDeref(configuration.RunServers, true)
+	return ptr.Deref(configuration.RunServers, true)
 }

@@ -3684,6 +3684,11 @@ public:
 						}
 					}
 
+					int highestPrimaryTeamPriority = self->getHighestTeamPriority(IsPrimary::True);
+					int highestRemoteTeamPriority = self->getHighestTeamPriority(IsPrimary::False);
+					int highestTeamPriority = highestPrimaryTeamPriority < 0 || highestRemoteTeamPriority < 0
+					                              ? -1
+					                              : std::max(highestPrimaryTeamPriority, highestRemoteTeamPriority);
 					TraceEvent("TotalDataInFlight", self->distributorId)
 					    .detail("Primary", self->primary)
 					    .detail("TotalBytes", self->getDebugTotalDataInFlight())
@@ -3692,7 +3697,9 @@ public:
 					    .detail("StorageTeamSize", self->configuration.storageTeamSize)
 					    .detail("ZeroHealthy", self->zeroOptimalTeams.get())
 					    .detail("HighestPriority", highestPriority)
-					    .detail("HighestTeamPriority", self->getHighestTeamPriority())
+					    .detail("HighestTeamPriority", highestTeamPriority)
+					    .detail("HighestPrimaryTeamPriority", highestPrimaryTeamPriority)
+					    .detail("HighestRemoteTeamPriority", highestRemoteTeamPriority)
 					    .trackLatest(self->primary ? "TotalDataInFlight"
 					                               : "TotalDataInFlightRemote"); // This trace event's trackLatest
 					                                                             // lifetime is controlled by
@@ -3829,6 +3836,7 @@ public:
 					e.detail("IsUnhealthy", it->second.isUnhealthy());
 					e.detail("Locality", it->second.locality.toString());
 				}
+				e.log();
 
 				server++;
 				if (++traceEventsPrinted % SERVER_KNOBS->DD_TEAMS_INFO_PRINT_YIELD_COUNT == 0) {
@@ -4641,17 +4649,25 @@ void DDTeamCollection::resetLocalitySet() {
 	}
 }
 
-int DDTeamCollection::getHighestTeamPriority() const {
+int DDTeamCollection::getHighestTeamPriority(IsPrimary primaryRegion) const {
 	if (teamCollections.empty()) {
 		return -1;
 	}
 	int highestPriority = 0;
+	bool foundRegion = false;
 	for (const auto* collection : teamCollections) {
-		if (collection == nullptr || !collection->initialFailureReactionDelay.isReady()) {
+		if (collection == nullptr) {
 			return -1;
 		}
-		// Team health is updated independently of relocation admission and completion. Include both regions
-		// and conservatively keep counting degraded teams until their trackers are retired.
+		if (collection->primary != primaryRegion) {
+			continue;
+		}
+		foundRegion = true;
+		if (!collection->initialFailureReactionDelay.isReady()) {
+			return -1;
+		}
+		// Team health is independent of relocation admission and completion. Keep counting degraded teams
+		// until their trackers are retired.
 		int collectionPriority = -1;
 		for (const auto& [priority, count] : collection->priority_teams) {
 			if (count > 0) {
@@ -4663,7 +4679,7 @@ int DDTeamCollection::getHighestTeamPriority() const {
 		}
 		highestPriority = std::max(highestPriority, collectionPriority);
 	}
-	return highestPriority;
+	return foundRegion || (!primaryRegion && configuration.usableRegions <= 1) ? highestPriority : -1;
 }
 
 bool DDTeamCollection::satisfiesPolicy(const std::vector<Reference<TCServerInfo>>& team, int amount) const {
@@ -5163,6 +5179,21 @@ void DDTeamCollection::addTeam(const std::vector<Reference<TCServerInfo>>& newTe
 	// Move satisfiesPolicy to the end for performance benefit
 	auto badTeam = IsBadTeam{ redundantTeam || !satisfiesPolicy(teamInfo->getServers()) ||
 		                      (!ddLargeTeamEnabled() && teamInfo->size() != configuration.storageTeamSize) };
+
+	if (!badTeam) {
+		// A rebuilt team owns the same shard mappings as its old bad-team entries. Keeping both
+		// trackers alive can repeatedly relocate a shard to itself.
+		for (size_t i = 0; i < badTeams.size();) {
+			if (badTeams[i]->getServerIDs() != teamInfo->getServerIDs()) {
+				++i;
+				continue;
+			}
+			auto obsoleteTeam = badTeams[i];
+			badTeams[i] = badTeams.back();
+			badTeams.pop_back();
+			obsoleteTeam->tracker.cancel();
+		}
+	}
 
 	teamInfo->tracker = teamTracker(teamInfo, badTeam, redundantTeam, checkTeamDelay);
 	// ASSERT( teamInfo->serverIDs.size() > 0 ); //team can be empty at DB initialization
@@ -6571,6 +6602,37 @@ public:
 	                                                            int processCount) {
 		auto shardsAffectedByTeamFailure = makeReference<ShardsAffectedByTeamFailure>();
 		return testTeamCollection(teamSize, policy, processCount, shardsAffectedByTeamFailure);
+	}
+
+	static void HighestTeamPriorityByRegion() {
+		auto primary = testTeamCollection(1, makeReference<PolicyOne>(), 0);
+		auto remote = testTeamCollection(1, makeReference<PolicyOne>(), 0);
+		primary->configuration.usableRegions = 2;
+		remote->primary = false;
+		primary->teamCollections = { primary.get(), remote.get() };
+		remote->teamCollections = primary->teamCollections;
+		primary->initialFailureReactionDelay = Future<Void>(Void());
+		remote->initialFailureReactionDelay = Future<Void>(Void());
+		primary->priority_teams = { { SERVER_KNOBS->PRIORITY_TEAM_HEALTHY, 1 } };
+		remote->priority_teams = { { SERVER_KNOBS->PRIORITY_TEAM_0_LEFT, 1 } };
+
+		ASSERT_EQ(primary->getHighestTeamPriority(IsPrimary::True), SERVER_KNOBS->PRIORITY_TEAM_HEALTHY);
+		ASSERT_EQ(primary->getHighestTeamPriority(IsPrimary::False), SERVER_KNOBS->PRIORITY_TEAM_0_LEFT);
+
+		std::swap(primary->primary, remote->primary);
+		ASSERT_EQ(primary->getHighestTeamPriority(IsPrimary::True), SERVER_KNOBS->PRIORITY_TEAM_0_LEFT);
+		ASSERT_EQ(primary->getHighestTeamPriority(IsPrimary::False), SERVER_KNOBS->PRIORITY_TEAM_HEALTHY);
+		std::swap(primary->primary, remote->primary);
+
+		remote->initialFailureReactionDelay = Never();
+		ASSERT_EQ(primary->getHighestTeamPriority(IsPrimary::True), SERVER_KNOBS->PRIORITY_TEAM_HEALTHY);
+		ASSERT_EQ(primary->getHighestTeamPriority(IsPrimary::False), -1);
+
+		primary->teamCollections = { primary.get() };
+		ASSERT_EQ(primary->getHighestTeamPriority(IsPrimary::False), -1);
+		primary->configuration.usableRegions = 1;
+		ASSERT_EQ(primary->getHighestTeamPriority(IsPrimary::False), 0);
+		primary->teamCollections.clear();
 	}
 
 	static std::unique_ptr<DDTeamCollection> testMachineTeamCollection(int teamSize,
@@ -8238,6 +8300,94 @@ public:
 		          initialTeamCollectionInfoTime);
 	}
 
+	static Future<Void> TeamTracker_RetiresRecreatedRedundantTeam() {
+		constexpr double checkTeamDelay = 0.05;
+		const UID first(1, 0), second(2, 0), third(3, 0), fourth(4, 0);
+		const ShardsAffectedByTeamFailure::Team target({ first, second }, true);
+		const KeyRange keys = KeyRangeRef("a"_sr, "b"_sr);
+		auto shards = makeReference<ShardsAffectedByTeamFailure>();
+		shards->setCheckMode(ShardsAffectedByTeamFailure::CheckMode::ForceCheck);
+		shards->assignRangeToTeams(keys, { target });
+
+		Reference<IReplicationPolicy> policy = makeReference<PolicyAcross>(2, "zoneid", makeReference<PolicyOne>());
+		auto collection = testTeamCollection(2, policy, 4, shards);
+		collection->teamCollections = { collection.get() };
+		collection->initialFailureReactionDelay = Future<Void>(Void());
+		collection->teamCollectionInfoEventHolder =
+		    makeReference<EventCacheHolder>("TeamTrackerRetiresRecreatedRedundantTeam");
+		FutureStream<RelocateShard> relocations = collection->output.getFuture();
+		collection->addTeam(std::set<UID>({ first, second }), IsInitialTeam::True);
+		collection->addTeam(std::set<UID>({ third, fourth }), IsInitialTeam::True);
+		co_await delay(0.01);
+		ASSERT_EQ(collection->healthyTeamCount, 2);
+		const int initialOptimalTeamCount = collection->optimalTeamCount;
+		ASSERT(!relocations.isReady());
+
+		Reference<TCTeamInfo> original = collection->teams.front();
+		ASSERT(collection->removeTeam(original));
+		collection->addTeam(original->getServers(), IsInitialTeam::True, IsRedundantTeam::True, checkTeamDelay);
+		Reference<TCTeamInfo> obsolete = collection->badTeams.back();
+		collection->addTeam({ collection->server_info[first], collection->server_info[third] },
+		                    IsInitialTeam::True,
+		                    IsRedundantTeam::True,
+		                    checkTeamDelay);
+		Reference<TCTeamInfo> unrelated = collection->badTeams.back();
+		co_await delay(0.01);
+		ASSERT(relocations.isReady());
+		RelocateShard initial = relocations.pop();
+		ASSERT_EQ(initial.keys, keys);
+		ASSERT_EQ(initial.priority, SERVER_KNOBS->PRIORITY_TEAM_REDUNDANT);
+		ASSERT(!relocations.isReady());
+		ASSERT_EQ(collection->priority_teams[SERVER_KNOBS->PRIORITY_TEAM_REDUNDANT], 2);
+
+		collection->processingUnhealthy->set(true);
+		collection->addTeam(original->getServers(), IsInitialTeam::True, IsRedundantTeam::False, checkTeamDelay);
+		co_await delay(0.01);
+		ASSERT(obsolete->tracker.isReady());
+		ASSERT(obsolete->tracker.isError());
+		ASSERT_EQ(obsolete->tracker.getError().code(), error_code_actor_cancelled);
+		ASSERT_EQ(collection->badTeams.size(), 1);
+		ASSERT(collection->badTeams.front() == unrelated);
+		ASSERT_EQ(collection->priority_teams[SERVER_KNOBS->PRIORITY_TEAM_REDUNDANT], 1);
+		ASSERT_EQ(collection->healthyTeamCount, 2);
+		ASSERT_EQ(collection->optimalTeamCount, initialOptimalTeamCount);
+		ASSERT_EQ(collection->teams.size(), 2);
+		ASSERT_EQ(collection->teamsByServerIDs.size(), collection->teams.size());
+		Reference<TCTeamInfo> replacement = collection->teamsByServerIDs.at(original->getServerIDsStr());
+		ASSERT(replacement != original);
+		ASSERT(replacement->isHealthy());
+		for (const auto& server : replacement->getServers()) {
+			ASSERT_EQ(std::count(server->getTeams().begin(), server->getTeams().end(), replacement), 1);
+		}
+		ASSERT_EQ(std::count(replacement->machineTeam->getServerTeams().begin(),
+		                     replacement->machineTeam->getServerTeams().end(),
+		                     replacement),
+		          1);
+		ASSERT(collection->sanityCheckTeams());
+		ASSERT(shards->hasShards(target));
+
+		collection->processingUnhealthy->set(false);
+		collection->pipelineFull->set(true);
+		co_await delay(0.01);
+		collection->pipelineFull->set(false);
+		co_await delay(2 * checkTeamDelay + 0.01);
+		ASSERT(!relocations.isReady());
+
+		collection->server_status.set(first,
+		                              ServerStatus(IsFailed::True,
+		                                           IsUndesired::False,
+		                                           IsWiggling::False,
+		                                           collection->server_info[first]->getLastKnownInterface().locality));
+		co_await delay(0.01);
+		ASSERT(relocations.isReady());
+		RelocateShard recovery = relocations.pop();
+		ASSERT_EQ(recovery.keys, keys);
+		ASSERT_EQ(recovery.priority, SERVER_KNOBS->PRIORITY_TEAM_1_LEFT);
+		ASSERT(!relocations.isReady());
+		ASSERT(!replacement->isHealthy());
+		ASSERT_EQ(collection->healthyTeamCount, 1);
+	}
+
 	static Future<Void> TeamTracker_RechecksHealthyZone() {
 		Reference<IReplicationPolicy> policy = makeReference<PolicyAcross>(3, "zoneid", makeReference<PolicyOne>());
 		auto collection = testTeamCollection(3, policy, 3);
@@ -8280,6 +8430,11 @@ TEST_CASE("DataDistribution/AddAllTeams/isExhaustive") {
 
 TEST_CASE("/DataDistribution/AddAllTeams/withLimit") {
 	DDTeamCollectionUnitTest::AddAllTeams_withLimit();
+	co_return;
+}
+
+TEST_CASE("/DataDistribution/HighestTeamPriorityByRegion") {
+	DDTeamCollectionUnitTest::HighestTeamPriorityByRegion();
 	co_return;
 }
 
@@ -8456,6 +8611,10 @@ TEST_CASE("/DataDistribution/ServerList/RestartsFetchOnRemoval") {
 
 TEST_CASE("/DataDistribution/TeamTracker/RetriesMergedShardForUndesiredServer") {
 	co_await DDTeamCollectionUnitTest::TeamTracker_RetriesMergedShardForUndesiredServer();
+}
+
+TEST_CASE("/DataDistribution/TeamTracker/RetiresRecreatedRedundantTeam") {
+	co_await DDTeamCollectionUnitTest::TeamTracker_RetiresRecreatedRedundantTeam();
 }
 
 TEST_CASE("/DataDistribution/TeamTracker/RechecksHealthyZone") {

@@ -226,23 +226,23 @@ struct FuzzApiCorrectnessWorkload : TestWorkload {
 
 	Future<Void> setup(Database const& cx) override {
 		if (clientId == 0) {
-			return _setup(cx, this);
+			return _setup(cx);
 		}
 
 		return Void();
 	}
 
-	Future<Void> _setup(Database cx, FuzzApiCorrectnessWorkload* self) {
+	Future<Void> _setup(Database cx) {
 		Reference<IDatabase> db =
 		    co_await unsafeThreadFutureToFuture(ThreadSafeDatabase::createFromExistingDatabase(cx));
-		self->db = db;
+		this->db = db;
 
-		ASSERT(self->numTenants == 0);
+		ASSERT(numTenants == 0);
 	}
 
 	Future<Void> start(Database const& cx) override {
 		if (clientId == 0) {
-			return loadAndRun(this, cx);
+			return loadAndRun(cx);
 		}
 		return Void();
 	}
@@ -302,34 +302,34 @@ struct FuzzApiCorrectnessWorkload : TestWorkload {
 		}
 	}
 
-	Future<Void> loadAndRun(FuzzApiCorrectnessWorkload* self, Database cx) {
+	Future<Void> loadAndRun(Database cx) {
 		double startTime = now();
-		self->workloadDeadline = startTime + self->testDuration;
-		int nodesPerTenant = std::max<int>(1, self->nodes / (self->numTenants + 1));
+		workloadDeadline = startTime + testDuration;
+		int nodesPerTenant = std::max<int>(1, nodes / (numTenants + 1));
 		int keysPerBatch =
 		    std::min<int64_t>(1000,
 		                      1 + CLIENT_KNOBS->TRANSACTION_SIZE_LIMIT / 2 /
-		                              (self->getKeyForIndex(-1, nodesPerTenant).size() + self->valueSizeRange.second));
+		                              (getKeyForIndex(-1, nodesPerTenant).size() + valueSizeRange.second));
 		try {
 			while (true) {
 				// TODO: Remove tenant-related logic
-				for (int tenantNum = self->minTenantNum; tenantNum < self->numTenants; ++tenantNum) {
-					co_await self->writeBarrier(self->db);
+				for (int tenantNum = minTenantNum; tenantNum < numTenants; ++tenantNum) {
+					co_await writeBarrier(db);
 					for (int i = 0; i < nodesPerTenant; i += keysPerBatch) {
 						ASSERT(tenantNum < 0);
-						Reference<ITransaction> tr = self->db->createTransaction();
+						Reference<ITransaction> tr = db->createTransaction();
 						while (true) {
-							if (now() - startTime > self->testDuration)
+							if (now() - startTime > testDuration)
 								co_return;
 							Error err;
 							bool hasErr = false;
 							try {
-								if (self->useSystemKeys && tenantNum == -1) {
+								if (useSystemKeys && tenantNum == -1) {
 									tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
 								}
-								if (self->specialKeysRelaxed)
+								if (specialKeysRelaxed)
 									tr->setOption(FDBTransactionOptions::SPECIAL_KEY_SPACE_RELAXED);
-								if (self->specialKeysWritesEnabled)
+								if (specialKeysWritesEnabled)
 									tr->setOption(FDBTransactionOptions::SPECIAL_KEY_SPACE_ENABLE_WRITES);
 
 								if (i == 0) {
@@ -337,14 +337,13 @@ struct FuzzApiCorrectnessWorkload : TestWorkload {
 								}
 
 								int end = std::min(nodesPerTenant, i + keysPerBatch);
-								tr->clear(KeyRangeRef(self->getKeyForIndex(tenantNum, i),
-								                      self->getKeyForIndex(tenantNum, end)));
+								tr->clear(KeyRangeRef(getKeyForIndex(tenantNum, i), getKeyForIndex(tenantNum, end)));
 
 								for (int j = i; j < end; j++) {
-									if (deterministicRandom()->random01() < self->initialKeyDensity) {
-										Key key = self->getKeyForIndex(tenantNum, j);
+									if (deterministicRandom()->random01() < initialKeyDensity) {
+										Key key = getKeyForIndex(tenantNum, j);
 										if (key.size() <= getMaxWriteKeySize(key, false)) {
-											Value value = self->getRandomValue();
+											Value value = getRandomValue();
 											value = value.substr(
 											    0, std::min<int>(value.size(), CLIENT_KNOBS->VALUE_SIZE_LIMIT));
 											tr->set(key, value);
@@ -367,13 +366,13 @@ struct FuzzApiCorrectnessWorkload : TestWorkload {
 
 				while (true) {
 					try {
-						co_await (self->randomTransaction(self, cx) && delay(self->numOps * .001));
+						co_await (randomTransaction(cx) && delay(numOps * .001));
 					} catch (Error& e) {
 						if (e.code() != error_code_not_committed)
 							throw e;
 						break;
 					}
-					if (now() - startTime > self->testDuration)
+					if (now() - startTime > testDuration)
 						co_return;
 				}
 			}
@@ -383,7 +382,7 @@ struct FuzzApiCorrectnessWorkload : TestWorkload {
 		}
 	}
 
-	Future<Void> randomTransaction(FuzzApiCorrectnessWorkload* self, Database cx) {
+	Future<Void> randomTransaction(Database cx) {
 		Reference<ITransaction> tr;
 		bool readYourWritesDisabled = deterministicRandom()->coinflip();
 		bool readAheadDisabled = deterministicRandom()->coinflip();
@@ -391,7 +390,7 @@ struct FuzzApiCorrectnessWorkload : TestWorkload {
 		int waitLocation = 0;
 
 		int tenantNum = -1;
-		tr = self->db->createTransaction();
+		tr = db->createTransaction();
 
 		bool rawAccess = tenantNum == -1 && deterministicRandom()->coinflip();
 
@@ -401,19 +400,19 @@ struct FuzzApiCorrectnessWorkload : TestWorkload {
 				tr->setOption(FDBTransactionOptions::READ_YOUR_WRITES_DISABLE);
 			if (readAheadDisabled)
 				tr->setOption(FDBTransactionOptions::READ_AHEAD_DISABLE);
-			if (self->useSystemKeys && tenantNum == -1) {
+			if (useSystemKeys && tenantNum == -1) {
 				tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
 			}
-			if (self->specialKeysRelaxed) {
+			if (specialKeysRelaxed) {
 				tr->setOption(FDBTransactionOptions::SPECIAL_KEY_SPACE_RELAXED);
 			}
-			if (self->specialKeysWritesEnabled) {
+			if (specialKeysWritesEnabled) {
 				tr->setOption(FDBTransactionOptions::SPECIAL_KEY_SPACE_ENABLE_WRITES);
 			}
 			if (rawAccess) {
 				tr->setOption(FDBTransactionOptions::RAW_ACCESS);
 			}
-			tr->addWriteConflictRange(self->conflictRange);
+			tr->addWriteConflictRange(conflictRange);
 
 			Error err;
 			bool hasErr = false;
@@ -423,17 +422,17 @@ struct FuzzApiCorrectnessWorkload : TestWorkload {
 				// Code path here will create a bunch of ops, wait for ONE of them to complete,
 				// then add more ops, wait for another one, and so on.
 				for (int i = 0; i < numWaits; ++i) {
-					int numOps = deterministicRandom()->randomInt(1, self->numOps);
+					int numOps = deterministicRandom()->randomInt(1, this->numOps);
 					for (int j = 0; j < numOps; ++j) {
 						int operationType = deterministicRandom()->randomInt(0, testCases.size());
-						printf("%d: Selected Operation %d\n", self->operationId + 1, operationType);
+						printf("%d: Selected Operation %d\n", operationId + 1, operationType);
 						try {
-							operations.push_back(testCases[operationType](++self->operationId, self, tr));
+							operations.push_back(testCases[operationType](++operationId, this, tr));
 						} catch (Error& e) {
 							TraceEvent(SevWarn, "IgnoredOperation")
 							    .error(e)
 							    .detail("Operation", operationType)
-							    .detail("Id", self->operationId);
+							    .detail("Id", operationId);
 						}
 					}
 
@@ -1121,9 +1120,9 @@ struct FuzzApiCorrectnessWorkload : TestWorkload {
 				                        ExceptionContract::requiredIf((key >= workload->getMaxKey(tr)))),
 				         std::make_pair(error_code_client_invalid_operation,
 				                        ExceptionContract::requiredIf((op == MutationRef::SetVersionstampedKey &&
-				                                                       (pos < 0 || pos + 10 > key.size() - 4)) ||
+				                                                       (pos < 0 || pos > key.size() - 4 - 10)) ||
 				                                                      (op == MutationRef::SetVersionstampedValue &&
-				                                                       (pos < 0 || pos + 10 > value.size() - 4)))) };
+				                                                       (pos < 0 || pos > value.size() - 4 - 10)))) };
 		}
 
 		void callback(Reference<ITransaction> tr) override { tr->atomicOp(key, value, (FDBMutationTypes::Option)op); }

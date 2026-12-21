@@ -19,7 +19,6 @@
  */
 
 #include "fdbclient/CommitProxyInterface.h"
-#include "fdbclient/DatabaseConfiguration.h"
 #include "fdbrpc/simulator.h"
 #include "flow/EncryptUtils.h"
 #include "flow/FastRef.h"
@@ -72,7 +71,7 @@ std::atomic<int> g_bulkDumpTaskCompleteCount(0);
 std::atomic<int> g_bulkLoadRestoreTaskCompleteCount(0);
 
 // Helper function to monitor BulkDump job completion
-// Returns true if the job completed, false if it stopped making progress for timeoutDuration.
+// Returns true if the job completed, false if it failed or stopped making progress for timeoutDuration.
 //
 // The budget is a no-progress window, not a total duration. A dump advances one bounded slice per
 // scheduling round (the SS returns after SS_BULKDUMP_BATCH_COUNT_MAX_PER_REQUEST batches and the
@@ -104,9 +103,15 @@ Future<bool> monitorBulkDumpJobCompletion(Database cx, UID jobId, double timeout
 				// A sample that fails carries no information: leave the window running rather than
 				// letting a transient read error either fail the backup or extend its deadline.
 				try {
-					size_t completeCount = co_await getBulkDumpCompleteTaskCount(cx, currentJob.get().getJobRange());
-					if (completeCount > lastCompleteCount) {
-						lastCompleteCount = completeCount;
+					BulkDumpTaskCounts counts = co_await getBulkDumpTaskCounts(cx, currentJob.get().getJobRange());
+					if (counts.error > 0) {
+						TraceEvent(SevWarn, "BulkDumpJobFailed")
+						    .detail("BulkDumpJobId", jobId)
+						    .detail("ErrorTasks", counts.error);
+						co_return false;
+					}
+					if (counts.complete > lastCompleteCount) {
+						lastCompleteCount = counts.complete;
 						lastProgressTime = now();
 					}
 				} catch (Error& e) {
@@ -267,6 +272,20 @@ Key FileBackupAgent::getPauseKey() {
 	return backupAgent.taskBucket->getPauseKey();
 }
 
+Future<bool> FileBackupAgent::isBackupUnderBulkLoadJob(Reference<ReadYourWritesTransaction> tr,
+                                                       MutationLogType mutationLogType,
+                                                       Standalone<VectorRef<KeyRangeRef>> ranges) {
+	if (mutationLogType != MutationLogType::DEFAULT) {
+		co_return co_await isRangeUnderBulkLoadJob(tr, normalKeys);
+	}
+	for (const auto& range : ranges) {
+		if (co_await isRangeUnderBulkLoadJob(tr, range)) {
+			co_return true;
+		}
+	}
+	co_return false;
+}
+
 Optional<std::string> FileBackupAgent::bulkLoadRestoreRefusal(Key tagName,
                                                               Standalone<VectorRef<KeyRangeRef>> ranges,
                                                               Key addPrefix,
@@ -352,66 +371,90 @@ KeyBackedTag::KeyBackedTag(std::string tagName, StringRef tagMapPrefix)
   : KeyBackedProperty<UidAndAbortedFlagT>(TagUidMap(tagMapPrefix).getProperty(tagName)), tagName(tagName),
     tagMapPrefix(tagMapPrefix) {}
 
-// Lists all backups and find if any partitioned backup is running.
-Future<bool> anyPartitionedBackupRunning(Reference<ReadYourWritesTransaction> tr) {
+Future<MutationLogType> BackupConfig::getMutationLogType(Reference<ReadYourWritesTransaction> tr, Snapshot snapshot) {
+	// The caller may discard the config while the read is outstanding.
+	Subspace space = configSpace;
+	auto type = co_await mutationLogType().get(tr, snapshot);
+	if (type.present()) {
+		co_return type.get();
+	}
+
+	// 7.4 recorded the request at submission and the worker flag when it registered this UID.
+	// A queued request alone does not mean workers are saving this backup's logs.
+	KeyBackedProperty<bool> requested = space.pack("partitionedLogEnabled"_sr);
+	KeyBackedProperty<bool> registered = space.pack("backupWorkerEnabled"_sr);
+	auto wantsWorkers = requested.getD(tr, snapshot);
+	auto hasWorkers = registered.getD(tr, snapshot);
+	co_await (success(wantsWorkers) && success(hasWorkers));
+	co_return wantsWorkers.get() && hasWorkers.get() ? MutationLogType::PARTITIONED_LOG : MutationLogType::DEFAULT;
+}
+
+namespace {
+struct RunningBackup {
+	std::string tagName;
+	BackupConfig config;
+};
+} // namespace
+
+// Returns the tag and config of every backup whose state is runnable, read in the caller's transaction.
+static Future<std::vector<RunningBackup>> getRunningBackups(Reference<ReadYourWritesTransaction> tr) {
 	tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
 	tr->setOption(FDBTransactionOptions::LOCK_AWARE);
 	std::vector<KeyBackedTag> tags = co_await getAllBackupTags(tr);
 
-	std::vector<Future<Optional<UidAndAbortedFlagT>>> futures;
-	futures.reserve(tags.size());
+	std::vector<Future<Optional<UidAndAbortedFlagT>>> uids;
+	uids.reserve(tags.size());
 	for (const auto& tag : tags) {
-		futures.push_back(tag.get(tr));
+		uids.push_back(tag.get(tr));
 	}
+	co_await waitForAll(uids);
 
-	co_await waitForAll(futures);
-	int i = 0;
-	for (i = 0; i < futures.size(); i++) {
-		if (futures[i].get().present()) {
-			Optional<MutationLogType> mutationLogType;
-			EBackupState eState;
-			BackupConfig config(futures[i].get().get().first);
+	std::vector<RunningBackup> backups;
+	std::vector<Future<EBackupState>> states;
+	for (int i = 0; i < uids.size(); i++) {
+		if (uids[i].get().present()) {
+			backups.push_back(RunningBackup{ tags[i].tagName, BackupConfig(uids[i].get().get().first) });
+			states.push_back(backups.back().config.stateEnum().getD(tr, Snapshot::False, EBackupState::STATE_NEVERRAN));
+		}
+	}
+	co_await waitForAll(states);
 
-			co_await (store(eState, config.stateEnum().getD(tr, Snapshot::False, EBackupState::STATE_NEVERRAN)) &&
-			          store(mutationLogType, config.mutationLogType().get(tr)));
-			if (FileBackupAgent::isRunnable(eState) &&
-			    mutationLogType.orDefault(MutationLogType::DEFAULT) == MutationLogType::PARTITIONED_LOG) {
-				co_return true;
-			}
+	std::vector<RunningBackup> running;
+	for (int i = 0; i < backups.size(); i++) {
+		if (FileBackupAgent::isRunnable(states[i].get())) {
+			running.push_back(std::move(backups[i]));
+		}
+	}
+	co_return running;
+}
+
+// Returns true if a runnable backup uses the given mutation log type.
+static Future<bool> anyBackupRunningWithLogType(Reference<ReadYourWritesTransaction> tr, MutationLogType logType) {
+	std::vector<RunningBackup> backups = co_await getRunningBackups(tr);
+	for (auto& backup : backups) {
+		MutationLogType mutationLogType = co_await backup.config.getMutationLogType(tr);
+		if (mutationLogType == logType) {
+			co_return true;
 		}
 	}
 	co_return false;
 }
 
-// Lists all backups and find if any range-partitioned backup is running.
-Future<bool> anyRangePartitionedBackupRunning(Reference<ReadYourWritesTransaction> tr) {
-	tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-	tr->setOption(FDBTransactionOptions::LOCK_AWARE);
-	std::vector<KeyBackedTag> tags = co_await getAllBackupTags(tr);
-
-	std::vector<Future<Optional<UidAndAbortedFlagT>>> futures;
-	futures.reserve(tags.size());
-	for (const auto& tag : tags) {
-		futures.push_back(tag.get(tr));
-	}
-
-	co_await waitForAll(futures);
-	int i = 0;
-	for (i = 0; i < futures.size(); i++) {
-		if (futures[i].get().present()) {
-			Optional<MutationLogType> mutationLogType;
-			EBackupState eState;
-			BackupConfig config(futures[i].get().get().first);
-
-			co_await (store(eState, config.stateEnum().getD(tr, Snapshot::False, EBackupState::STATE_NEVERRAN)) &&
-			          store(mutationLogType, config.mutationLogType().get(tr)));
-			if (FileBackupAgent::isRunnable(eState) &&
-			    mutationLogType.orDefault(MutationLogType::DEFAULT) == MutationLogType::RANGE_PARTITIONED_LOG) {
-				co_return true;
-			}
+Future<Optional<std::string>> FileBackupAgent::findRunningBackupAtLocation(Reference<ReadYourWritesTransaction> tr,
+                                                                           Reference<IBackupContainer> bc,
+                                                                           std::string excludeTag) {
+	std::vector<RunningBackup> backups = co_await getRunningBackups(tr);
+	std::string location = bc->getLocation();
+	for (auto& backup : backups) {
+		if (backup.tagName == excludeTag) {
+			continue;
+		}
+		Optional<Reference<IBackupContainer>> other = co_await backup.config.backupContainer().get(tr);
+		if (other.present() && other.get() && other.get()->getLocation() == location) {
+			co_return backup.tagName;
 		}
 	}
-	co_return false;
+	co_return Optional<std::string>();
 }
 
 class RestoreConfig : public KeyBackedTaskConfig {
@@ -437,6 +480,9 @@ public:
 	KeyBackedProperty<bool> bulkLoadComplete() { return configSpace.pack(__FUNCTION__sr); }
 	// Original BulkLoad mode before restore enabled it - used to restore state after completion/crash
 	KeyBackedProperty<int> originalBulkLoadMode() { return configSpace.pack(__FUNCTION__sr); }
+	// Set while this restore may own the live bulkload job. A job id is the dump job id, so it does not by itself
+	// distinguish this restore's job from another restore of the same backup.
+	KeyBackedProperty<bool> bulkLoadJobSubmitted() { return configSpace.pack(__FUNCTION__sr); }
 	// XXX: Remove restoreRange() once it is safe to remove. It has been changed to restoreRanges
 	KeyBackedProperty<KeyRange> restoreRange() { return configSpace.pack(__FUNCTION__sr); }
 	// XXX: Changed to restoreRangeSet. It can be removed.
@@ -783,6 +829,12 @@ Future<std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t>> getBulk
 // outside isRunnable(), which makes abortRestore() return before reaching its unlockDatabase() call -- so
 // this must release the lock itself, or a failed restore leaves the database locked with no route out
 // through the restore API. The commit retries because an unpersisted ABORTED loses both properties.
+//
+// The restore's queued tasks are dropped only when the tag's aborted flag is set, which is what
+// abortRestore() does for a runnable restore. ABORTED alone leaves them valid, so the task bucket re-runs the
+// failed bulkload task, resubmitting the job over and over. The tag is cancelled only while it still points
+// at this restore: submitRestore() repoints a tag at a newer uid, and a lingering task of this restore must
+// not flag that one.
 Future<Void> abortBulkLoadRestore(Database cx, RestoreConfig restore, std::string message) {
 	co_await restore.logError(cx, restore_bulkload_failed(), message);
 	auto abortTr = makeReference<ReadYourWritesTransaction>(cx);
@@ -793,6 +845,14 @@ Future<Void> abortBulkLoadRestore(Database cx, RestoreConfig restore, std::strin
 			abortTr->setOption(FDBTransactionOptions::LOCK_AWARE);
 			restore.stateEnum().set(abortTr, ERestoreState::ABORTED);
 			restore.clearApplyMutationsKeys(abortTr);
+			std::string tagName = co_await restore.tag().getD(abortTr);
+			Optional<UidAndAbortedFlagT> tagState = co_await makeRestoreTag(tagName).get(abortTr);
+			if (tagState.present() && tagState.get().first == restore.getUid()) {
+				co_await makeRestoreTag(tagName).cancel(abortTr);
+			}
+			// No live job of this restore remains, so a later abort on this tag must not match another
+			// restore's job with the same id.
+			restore.bulkLoadJobSubmitted().clear(abortTr);
 			bool unlockDB = co_await restore.unlockDBAfterRestore().getD(abortTr, Snapshot::False, true);
 			if (unlockDB) {
 				co_await unlockDatabase(abortTr, restore.getUid());
@@ -807,6 +867,19 @@ Future<Void> abortBulkLoadRestore(Database cx, RestoreConfig restore, std::strin
 		}
 		co_await abortTr->onError(err);
 	}
+}
+
+// Progress of the bulkdump job running for this backup. The cluster runs one bulkdump job at a time, so the job in
+// flight may be another backup's or an operator's, and reporting it as this backup's snapshot would be wrong.
+Future<Optional<BulkDumpProgress>> getBulkDumpProgressOfBackup(Database cx, UID backupUid) {
+	Optional<BulkDumpProgress> progress = co_await getBulkDumpProgress(cx);
+	if (progress.present()) {
+		Optional<BulkDumpOwnerInfo> owner = co_await getBulkDumpOwner(cx, progress.get().jobId);
+		if (!owner.present() || owner.get().ownerType != "backup" || owner.get().ownerUID != backupUid) {
+			co_return Optional<BulkDumpProgress>();
+		}
+	}
+	co_return progress;
 }
 
 // Monitor BulkLoad job completion and update restore progress counters
@@ -2343,9 +2416,6 @@ struct BackupRangeTaskFunc : BackupTaskFuncBase {
 		                                ReadLowPriority(CLIENT_KNOBS->BACKUP_READS_USE_LOW_PRIORITY));
 		std::unique_ptr<IRangeFileWriter> rangeFile;
 		BackupConfig backup(task);
-		Arena arena;
-
-		DatabaseConfiguration config = co_await getDatabaseConfiguration(cx);
 
 		// Don't need to check keepRunning(task) here because we will do that while finishing each output file, but
 		// if bc is false then clearly the backup is no longer in progress
@@ -3499,13 +3569,13 @@ struct BackupLogsDispatchTask : BackupTaskFuncBase {
 		EBackupState backupState;
 		Optional<std::string> tag;
 		Optional<Version> latestSnapshotEndVersion;
-		Optional<MutationLogType> mutationLogType;
+		MutationLogType mutationLogType;
 
 		co_await (store(stopWhenDone, config.stopWhenDone().getOrThrow(tr)) &&
 		          store(restorableVersion, config.getLatestRestorableVersion(tr)) &&
 		          store(backupState, config.stateEnum().getOrThrow(tr)) && store(tag, config.tag().get(tr)) &&
 		          store(latestSnapshotEndVersion, config.latestSnapshotEndVersion().get(tr)) &&
-		          store(mutationLogType, config.mutationLogType().get(tr)));
+		          store(mutationLogType, config.getMutationLogType(tr)));
 
 		// If restorable, update the last restorable version for this tag
 		if (restorableVersion.present() && tag.present()) {
@@ -3542,10 +3612,11 @@ struct BackupLogsDispatchTask : BackupTaskFuncBase {
 
 		Reference<TaskFuture> logDispatchBatchFuture = futureBucket->future(tr);
 
-		// If a snapshot has ended for this backup then mutations are higher priority to reduce backup lag
-		int priority = latestSnapshotEndVersion.present() ? 1 : 0;
+		// If a snapshot has ended for this backup then mutations are higher priority to reduce backup lag.
+		// Priority 2 also puts them ahead of other backups' initial snapshot range tasks (priority 1).
+		int priority = latestSnapshotEndVersion.present() ? 2 : 0;
 
-		if (!mutationLogType.present() || mutationLogType.get() == MutationLogType::DEFAULT) {
+		if (mutationLogType == MutationLogType::DEFAULT) {
 			// Add the initial log range task to read/copy the mutations and the next logs dispatch task which will
 			// run after this batch is done
 			// read blog/ prefix and write those (param1, param2) into files
@@ -3710,7 +3781,82 @@ struct BackupSnapshotManifest : BackupTaskFuncBase {
 	static struct {
 		static TaskParam<Version> endVersion() { return __FUNCTION__sr; }
 		static TaskParam<int64_t> totalBytes() { return __FUNCTION__sr; }
+		static TaskParam<bool> foundLogGap() { return __FUNCTION__sr; }
 	} Params;
+
+	// Returns true if describeBackup says the snapshot isn't restorable, which today means a gap in its logs.
+	// Returns false if (a) no gap found, (b) on error, or (c) when no next snapshot will start.
+	static Future<bool> findLogGap(Database cx,
+	                               BackupConfig config,
+	                               Reference<IBackupContainer> bc,
+	                               Version beginVersion,
+	                               Version endVersion) {
+		// A single-version snapshot needs no logs.
+		if (beginVersion == endVersion) {
+			co_return false;
+		}
+		try {
+			double startTime = now();
+			MutationLogType logType;
+			co_await runRYWTransaction(cx, [&](Reference<ReadYourWritesTransaction> tr) -> Future<Void> {
+				tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+				tr->setOption(FDBTransactionOptions::LOCK_AWARE);
+				return store(logType, config.getMutationLogType(tr));
+			});
+			// describeBackup can't read range-partitioned logs, so we don't check in that case.
+			// This is fine considering range-partitioned log is v3, experimental.
+			ASSERT_WE_THINK(logType != MutationLogType::RANGE_PARTITIONED_LOG);
+			if (logType == MutationLogType::RANGE_PARTITIONED_LOG) {
+				co_return false;
+			}
+			KeyBackedProperty<Version> savedLogEndKey = logType == MutationLogType::PARTITIONED_LOG
+			                                                ? config.latestBackupWorkerSavedVersion()
+			                                                : config.latestLogEndVersion();
+			// Wait until the logs through the newest range file are all written.
+			// Without this, a log still being written is mistaken for a gap.
+			while (true) {
+				bool stopWhenDone = false;
+				Optional<Version> savedLogEnd;
+				co_await runRYWTransaction(cx, [&](Reference<ReadYourWritesTransaction> tr) -> Future<Void> {
+					tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+					tr->setOption(FDBTransactionOptions::LOCK_AWARE);
+					return store(stopWhenDone, config.stopWhenDone().getD(tr, Snapshot::False, false)) &&
+					       store(savedLogEnd, savedLogEndKey.get(tr));
+				});
+				// If this is set, it means there's no next snapshot we need to worry about speeding up.
+				// In certain cases (e.g. `fdbbackup discontinue` was run), this also prevents waiting forever.
+				if (stopWhenDone) {
+					co_return false;
+				}
+				if (savedLogEnd.orDefault(0) > endVersion) {
+					break;
+				}
+				co_await delay(CLIENT_KNOBS->BACKUP_POLL_PROGRESS_SECONDS);
+			}
+			BackupDescription desc = co_await bc->describeBackup(/*deepScan=*/false, invalidVersion);
+			// The manifest this task just wrote. Snapshots don't overlap, so its versions are unique.
+			auto snapshot =
+			    std::find_if(desc.snapshots.begin(), desc.snapshots.end(), [&](const KeyspaceSnapshotFile& s) {
+				    return s.beginVersion == beginVersion && s.endVersion == endVersion;
+			    });
+			bool found = snapshot != desc.snapshots.end();
+			bool hasGap = found && !snapshot->restorable.orDefault(true);
+			TraceEvent(hasGap ? SevWarnAlways : (found ? SevInfo : SevWarn), "FileBackupSnapshotLogCheck")
+			    .detail("BackupUID", config.getUid())
+			    .detail("BeginVersion", beginVersion)
+			    .detail("EndVersion", endVersion)
+			    .detail("WaitedSeconds", now() - startTime)
+			    .detail("SnapshotFound", found)
+			    .detail("HasGap", hasGap);
+			co_return hasGap;
+		} catch (Error& e) {
+			if (e.code() == error_code_actor_cancelled) {
+				throw;
+			}
+			TraceEvent(SevWarn, "FileBackupSnapshotLogCheck").error(e).detail("BackupUID", config.getUid());
+		}
+		co_return false;
+	}
 
 	static Future<Void> _execute(Database cx,
 	                             Reference<TaskBucket> taskBucket,
@@ -3718,7 +3864,6 @@ struct BackupSnapshotManifest : BackupTaskFuncBase {
 	                             Reference<Task> task) {
 		BackupConfig config(task);
 		Reference<IBackupContainer> bc;
-		DatabaseConfiguration dbConfig;
 
 		auto tr = makeReference<ReadYourWritesTransaction>(cx);
 
@@ -3735,7 +3880,6 @@ struct BackupSnapshotManifest : BackupTaskFuncBase {
 				tr->setOption(FDBTransactionOptions::LOCK_AWARE);
 
 				co_await taskBucket->keepRunning(tr, task);
-				dbConfig = co_await getDatabaseConfiguration(cx);
 
 				if (!bc) {
 					// Backup container must be present if we're still here
@@ -3824,6 +3968,9 @@ struct BackupSnapshotManifest : BackupTaskFuncBase {
 		    .detail("EndVersion", maxVer)
 		    .detail("TotalBytes", totalBytes);
 
+		bool foundLogGap = co_await findLogGap(cx, config, bc, minVer, maxVer);
+		Params.foundLogGap().set(task, foundLogGap);
+
 		co_return;
 	}
 
@@ -3866,10 +4013,13 @@ struct BackupSnapshotManifest : BackupTaskFuncBase {
 		if (restorableVersion.present() && backupState != EBackupState::STATE_RUNNING_DIFFERENTIAL)
 			config.stateEnum().set(tr, EBackupState::STATE_RUNNING_DIFFERENTIAL);
 
-		// Unless we are to stop, start the next snapshot using the default interval
+		// Unless we are to stop, start the next snapshot. After a gap, run it at full speed
 		Reference<TaskFuture> snapshotDoneFuture = task->getDoneFuture(futureBucket);
 		if (!stopWhenDone) {
-			co_await (config.initNewSnapshot(tr) &&
+			// 0 = full speed as it hands out every range at once
+			// -1 = use the regular interval.
+			int64_t intervalSeconds = Params.foundLogGap().getOrDefault(task, false) ? 0 : -1;
+			co_await (config.initNewSnapshot(tr, intervalSeconds) &&
 			          success(BackupSnapshotDispatchTask::addTask(
 			              tr, taskBucket, task, 1, TaskCompletionKey::signal(snapshotDoneFuture))));
 		} else {
@@ -4038,6 +4188,28 @@ struct BulkDumpTaskFunc : BackupTaskFuncBase {
 				// Store job ID for monitoring
 				Params.bulkDumpJobId().set(task, bulkDumpJob.getJobId().toString());
 
+				// Also record it on the config now rather than only on completion, so that status and any
+				// operator tooling can name the job while it is still running. Restorability is reported
+				// from bulkDumpSnapshotEndVersion, which is set only once the dump finishes, so an id
+				// present here does not imply the data exists yet.
+				{
+					Transaction idTr(cx);
+					std::string runningJobId = bulkDumpJob.getJobId().toString();
+					while (true) {
+						Error err;
+						try {
+							idTr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+							idTr.setOption(FDBTransactionOptions::LOCK_AWARE);
+							config.bulkDumpJobId().set(&idTr, runningJobId);
+							co_await idTr.commit();
+							break;
+						} catch (Error& e) {
+							err = e;
+						}
+						co_await idTr.onError(err);
+					}
+				}
+
 				// Monitor BulkDump progress - timeout is configurable for large datasets
 				bool completed = co_await monitorBulkDumpJobCompletion(cx,
 				                                                       bulkDumpJob.getJobId(),
@@ -4061,7 +4233,7 @@ struct BulkDumpTaskFunc : BackupTaskFuncBase {
 					    .detail("BulkDumpJobId", bulkDumpJob.getJobId())
 					    .detail("TimeoutDuration", CLIENT_KNOBS->BULKDUMP_JOB_TIMEOUT)
 					    .detail("Reason",
-					            "BulkDump made no progress within the timeout; backup would not be "
+					            "BulkDump failed or made no progress within the timeout; backup would not be "
 					            "bulkload-restorable");
 					Params.timeoutOccurred().set(task, true);
 					throw backup_error();
@@ -4177,13 +4349,6 @@ struct BulkDumpTaskFunc : BackupTaskFuncBase {
 		// rangefile and bulkdump data exist before marking backup as restorable
 		config.bulkDumpSnapshotEndVersion().set(tr, snapshotVersion);
 
-		// CRITICAL: Set bulkDumpJobId on the backup CONFIG so that status checks
-		// and restore operations can find it. Without this, the backup status shows
-		// "BulkLoad Compatible: no" and bulkload restore fails with "Missing backup data".
-		if (!jobId.empty()) {
-			config.bulkDumpJobId().set(tr, jobId);
-		}
-
 		// Set firstSnapshotEndVersion if not already set, BUT only if we're NOT in
 		// mode=BOTH. In mode=BOTH, firstSnapshotEndVersion tracks the rangefile snapshot
 		// completion and must only be set by BackupSnapshotManifest::_finish().
@@ -4252,13 +4417,13 @@ struct StartFullBackupTaskFunc : BackupTaskFuncBase {
 
 		auto tr = makeReference<ReadYourWritesTransaction>(cx);
 		BackupConfig config(task);
-		Future<Optional<MutationLogType>> mutationLogType;
+		Future<MutationLogType> mutationLogType;
 		while (true) {
 			Error err;
 			try {
 				tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
 				tr->setOption(FDBTransactionOptions::LOCK_AWARE);
-				mutationLogType = config.mutationLogType().get(tr);
+				mutationLogType = config.getMutationLogType(tr);
 				co_await mutationLogType;
 				break;
 			} catch (Error& e) {
@@ -4268,15 +4433,44 @@ struct StartFullBackupTaskFunc : BackupTaskFuncBase {
 		}
 
 		// Enable the appropriate backup worker type if not already enabled.
-		if (mutationLogType.get().present()) {
-			if (mutationLogType.get().get() == MutationLogType::PARTITIONED_LOG) {
-				co_await enableBackupWorker(cx);
-			} else if (mutationLogType.get().get() == MutationLogType::RANGE_PARTITIONED_LOG) {
-				co_await enableRangePartitionedBackupWorker(cx);
+		if (mutationLogType.get() == MutationLogType::PARTITIONED_LOG) {
+			co_await enableBackupWorker(cx);
+		} else if (mutationLogType.get() == MutationLogType::RANGE_PARTITIONED_LOG) {
+			co_await enableRangePartitionedBackupWorker(cx);
+		}
+
+		// Wait for backupPartitionListKey to appear before reading the backup's start version. Not strictly
+		// required for restore correctness (restore uses snapshotBeginVersion, which is set later in _finish
+		// via initNewSnapshot; by then workers are up via backupStartedKey/allWorkerStarted coordination, so
+		// snapshotBeginVersion >= PartitionMap version). But this keeps Params.beginVersion in backupStartedKey
+		// honest about when workers actually start capturing mutations.
+		if (mutationLogType.get() == MutationLogType::RANGE_PARTITIONED_LOG) {
+			while (true) {
+				Error err;
+				Future<Void> watchFuture;
+				try {
+					tr->reset();
+					tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+					tr->setOption(FDBTransactionOptions::LOCK_AWARE);
+
+					Optional<Value> partitionList = co_await tr->get(backupPartitionListKey);
+					if (partitionList.present()) {
+						break;
+					}
+
+					tr->set(backupPartitionRequiredKey, backupPartitionRequiredValue(1));
+					watchFuture = tr->watch(backupPartitionListKey);
+					co_await tr->commit();
+					co_await watchFuture;
+				} catch (Error& e) {
+					err = e;
+				}
+				co_await tr->onError(err);
 			}
 		}
 
-		// Get start version after backup worker are enabled
+		// Get a start version to pass as backup's start version in UID of backup in backupStartedKey after backup
+		// workers are enabled.
 		while (true) {
 			Error err;
 			try {
@@ -4294,7 +4488,37 @@ struct StartFullBackupTaskFunc : BackupTaskFuncBase {
 			co_await tr->onError(err);
 		}
 
-		// Set the "backupStartedKey" and wait for all backup worker started
+		// Coordinate between BackupAgent and BackupWorkers using two paired keys, so neither gets stuck if a watch is
+		// silently lost.
+		//
+		//   - backupStartedKey: BackupAgent writes the new UID; BackupWorkers watch this key. Tells workers a new
+		//   backup exists.
+		//   - BackupConfig(uid).allWorkerStarted: workers set this once they've all registered the backup; BackupAgent
+		//   watches it. Tells BackupAgent it's safe to snapshot.
+		//
+		// Why both are needed: each side needs to know the other has acted before proceeding. If only one key existed,
+		// a lost watch on EITHER side would leave one party stuck — BackupAgent snapshotting too early (worker hasn't
+		// registered yet -> gap, backup not restorable) or BackupAgent never snapshotting (worker registered but
+		// BackupAgent has no signal). With both keys, each side has a separate signal it can poll/retry, so a lost
+		// watch only delays progress, never breaks it.
+		//
+		// Watch-loss recovery:
+		//   (1) Worker misses its watch on backupStartedKey:
+		//       Workers never register the backup, so allWorkerStarted is never set.
+		//       BackupAgent's task times out, gets reassigned, re-reads backupStartedKey, keeps
+		//       the original version and waits again.
+		//
+		//   (2) BackupAgent misses its watch on allWorkerStarted:
+		//       Workers already set the key, but BackupAgent stays parked. Task times out and
+		//       retries; the new exec finds allWorkerStarted already true, skips the watch, and
+		//       the snapshot reads at the cluster's current version when it actually runs.
+		//
+		// beginVersion (stored in backupStartedKey) stays the same across retries — it's a
+		// logical marker, not where the snapshot reads. The snapshot task does its own
+		// getReadVersion() when it runs, so the actual snapshot version moves forward across
+		// retries. Restorability depends on the snapshot version: by the time the snapshot
+		// runs, workers have already registered the backup and their mutation logs cover the
+		// snapshot's range, so the backup is restorable.
 		tr->reset();
 		while (true) {
 			Future<Void> watchFuture;
@@ -4306,10 +4530,10 @@ struct StartFullBackupTaskFunc : BackupTaskFuncBase {
 
 				Future<Optional<Value>> started = tr->get(backupStartedKey);
 				Future<Optional<Value>> taskStarted = tr->get(config.allWorkerStarted().key);
-				mutationLogType = config.mutationLogType().get(tr);
+				mutationLogType = config.getMutationLogType(tr);
 				co_await (success(started) && success(taskStarted) && success(mutationLogType));
 
-				if (!mutationLogType.get().present() || mutationLogType.get().get() == MutationLogType::DEFAULT) {
+				if (mutationLogType.get() == MutationLogType::DEFAULT) {
 					co_return; // Skip if not using partitioned or range partitioned logs
 				}
 
@@ -4318,11 +4542,7 @@ struct StartFullBackupTaskFunc : BackupTaskFuncBase {
 					ids = decodeBackupStartedValue(started.get().get());
 				}
 
-				// First range-partitioned backup on this cluster: ask DD to compute the partition list.
-				if (ids.empty() && mutationLogType.get().get() == MutationLogType::RANGE_PARTITIONED_LOG) {
-					tr->set(backupPartitionRequiredKey, backupPartitionRequiredValue(1));
-				}
-
+				// Add this backup's UID and start version to backupStartedKey.
 				const UID uid = config.getUid();
 				auto it = std::find_if(
 				    ids.begin(), ids.end(), [uid](const std::pair<UID, Version>& p) { return p.first == uid; });
@@ -4331,21 +4551,16 @@ struct StartFullBackupTaskFunc : BackupTaskFuncBase {
 				} else {
 					Params.beginVersion().set(task, it->second);
 				}
-
 				tr->set(backupStartedKey, encodeBackupStartedValue(ids));
 
-				// Only PartitionedLog workers set BackupConfig.allWorkerStarted, so watch it for that mutation log
-				// type.
-				const bool isPartitionedLog = mutationLogType.get().get() == MutationLogType::PARTITIONED_LOG;
-
 				// The task may be restarted. Set the watch if started key has NOT been set.
-				if (isPartitionedLog && !taskStarted.get().present()) {
+				if (!taskStarted.get().present()) {
 					watchFuture = tr->watch(config.allWorkerStarted().key);
 				}
 
 				co_await keepRunning;
 				co_await tr->commit();
-				if (isPartitionedLog && !taskStarted.get().present()) {
+				if (!taskStarted.get().present()) {
 					co_await watchFuture;
 				}
 				co_return;
@@ -4365,7 +4580,7 @@ struct StartFullBackupTaskFunc : BackupTaskFuncBase {
 
 		Future<std::vector<KeyRange>> backupRangesFuture = config.backupRanges().getOrThrow(tr);
 		Future<Key> destUidValueFuture = config.destUidValue().getOrThrow(tr);
-		Future<Optional<MutationLogType>> mutationLogType = config.mutationLogType().get(tr);
+		Future<MutationLogType> mutationLogType = config.getMutationLogType(tr);
 		Future<Optional<bool>> incrementalBackupOnly = config.incrementalBackupOnly().get(tr);
 		co_await (success(backupRangesFuture) && success(destUidValueFuture) && success(mutationLogType) &&
 		          success(incrementalBackupOnly));
@@ -4373,7 +4588,7 @@ struct StartFullBackupTaskFunc : BackupTaskFuncBase {
 		Key destUidValue = destUidValueFuture.get();
 
 		// Start logging the mutations for the specified ranges of the tag if needed
-		if (!mutationLogType.get().present() || mutationLogType.get().get() == MutationLogType::DEFAULT) {
+		if (mutationLogType.get() == MutationLogType::DEFAULT) {
 			for (auto& backupRange : backupRanges) {
 				config.startMutationLogs(tr, backupRange, destUidValue);
 			}
@@ -4538,25 +4753,21 @@ struct BulkLoadRestoreTaskFunc : RestoreTaskFuncBase {
 
 				// Verify BulkDump dataset completeness before proceeding
 				bool datasetComplete = co_await verifyBulkDumpDatasetCompleteness(bcRef, bulkDumpJobId);
+				if (g_network->isSimulated() && CLIENT_KNOBS->BULKLOAD_RESTORE_SIM_INCOMPLETE_DATASET) {
+					datasetComplete = false;
+				}
 				if (!datasetComplete) {
 					// Dataset is incomplete - abort the restore permanently
-					TraceEvent(SevError, "BulkLoadRestoreDatasetIncomplete")
+					TraceEvent(SevWarnAlways, "BulkLoadRestoreDatasetIncomplete")
 					    .detail("RestoreUID", restore.getUid())
 					    .detail("BulkDumpJobId", bulkDumpJobId)
 					    .detail("BackupUrl", backupUrl)
 					    .detail("Action", "Aborting restore - bulkdump dataset is incomplete");
-					co_await restore.logError(
+					co_await abortBulkLoadRestore(
 					    cx,
-					    restore_missing_data(),
-					    "BulkLoad restore failed: bulkdump dataset incomplete; retry with --mode rangefile",
-					    nullptr);
-					// Abort the restore by setting state to ABORTED
-					auto abortTr = makeReference<ReadYourWritesTransaction>(cx);
-					abortTr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-					abortTr->setOption(FDBTransactionOptions::LOCK_AWARE);
-					restore.stateEnum().set(abortTr, ERestoreState::ABORTED);
-					co_await abortTr->commit();
-					throw restore_missing_data();
+					    restore,
+					    "BulkLoad restore failed: bulkdump dataset incomplete; retry with --mode rangefile");
+					throw restore_bulkload_failed();
 				}
 				TraceEvent("BulkLoadRestoreDatasetVerified")
 				    .detail("RestoreUID", restore.getUid())
@@ -4612,8 +4823,32 @@ struct BulkLoadRestoreTaskFunc : RestoreTaskFuncBase {
 				    .detail("RestoreUID", restore.getUid())
 				    .detail("BulkLoadJobId", bulkLoadJob.getJobId());
 
+				// Recorded before the submit so an abort landing mid-submit still finds the job to cancel.
+				co_await runRYWTransaction(cx, [&](Reference<ReadYourWritesTransaction> markerTr) -> Future<Void> {
+					markerTr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+					markerTr->setOption(FDBTransactionOptions::LOCK_AWARE);
+					restore.bulkLoadJobSubmitted().set(markerTr, true);
+					return Void();
+				});
+
 				// Submit BulkLoad job (must be lockAware since DB is locked during restore)
-				co_await submitBulkLoadJob(cx, bulkLoadJob, true /* lockAware */);
+				bool underBackup = false;
+				try {
+					co_await submitBulkLoadJob(cx, bulkLoadJob, true /* lockAware */);
+				} catch (Error& e) {
+					if (e.code() != error_code_bulkload_range_under_backup) {
+						throw;
+					}
+					underBackup = true;
+				}
+				if (underBackup) {
+					// A retry fails the same way while the backup runs, and the restore holds the database lock.
+					co_await abortBulkLoadRestore(
+					    cx,
+					    restore,
+					    "A backup or DR covers the restore range; stop it, or restore with --mode rangefile");
+					throw restore_bulkload_failed();
+				}
 
 				TraceEvent("BulkLoadRestoreJobSubmitted")
 				    .detail("RestoreUID", restore.getUid())
@@ -4965,8 +5200,6 @@ struct RestoreRangeTaskFunc : RestoreFileTaskFuncBase {
 			}
 			throw;
 		}
-		Arena arena;
-		DatabaseConfiguration config = co_await getDatabaseConfiguration(cx);
 
 		// First and last key are the range for this file
 		KeyRange fileRange;
@@ -5023,6 +5256,11 @@ struct RestoreRangeTaskFunc : RestoreFileTaskFuncBase {
 				try {
 					tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
 					tr->setOption(FDBTransactionOptions::LOCK_AWARE);
+					// With RYW the clear below is split into one clear per gap between the sets, doubling the
+					// storage mutations. Without it the clear stays one mutation, applied before the sets.
+					if (CLIENT_KNOBS->RESTORE_RANGE_DISABLE_RYW) {
+						tr->setOption(FDBTransactionOptions::READ_YOUR_WRITES_DISABLE);
+					}
 
 					int i = start;
 					int txBytes = 0;
@@ -5043,7 +5281,21 @@ struct RestoreRangeTaskFunc : RestoreFileTaskFuncBase {
 					                 : data[start].key.removePrefix(removePrefix.get()).withPrefix(addPrefix.get()),
 					    (iend == end) ? fileRange.end
 					                  : data[iend].key.removePrefix(removePrefix.get()).withPrefix(addPrefix.get()));
-					tr->clear(trRange);
+					// A clear in the same transaction as the sets makes the storage server split it around every
+					// set. A span with no keys has nothing to remove, so skip the clear; a span that has keys (a
+					// re-applied block, the validation prefix, an overlapping file) is cleared as before. The read is
+					// not a snapshot read, and the span stays in the write conflict set either way, so two
+					// transactions cannot both see an overlapping span empty and both skip the clear.
+					bool clearSpan = true;
+					if (CLIENT_KNOBS->RESTORE_RANGE_READ_BEFORE_CLEAR) {
+						RangeResult existing = co_await tr->getRange(trRange, 1);
+						clearSpan = !existing.empty();
+					}
+					if (clearSpan) {
+						tr->clear(trRange);
+					} else {
+						tr->addWriteConflictRange(trRange);
+					}
 
 					for (; i < iend; ++i) {
 						tr->setOption(FDBTransactionOptions::NEXT_WRITE_NO_WRITE_CONFLICT_RANGE);
@@ -6293,6 +6545,7 @@ struct RestoreDispatchPartitionedTaskFunc : RestoreTaskFuncBase {
 		std::vector<Future<Key>> addTaskFutures;
 		int i = 0;
 		int blocksDispatched = 0;
+		int logFilesSelected = 0;
 		// need to process all range files, keep using the same RestoreRangeTaskFunc as non-partitioned restore.
 		// this can be done first, because they are not overlap within a restore uid
 		// each task will read the file, restore those key to their original keys after clear that range
@@ -6352,24 +6605,66 @@ struct RestoreDispatchPartitionedTaskFunc : RestoreTaskFuncBase {
 			    beginRangeBlock));
 		} else {
 			// Log files are only needed after all snapshot blocks in this window have been dispatched.
-			// Include files starting before beginVersion if their end overlaps this window.
-			Optional<RestoreConfig::RestoreFile> beginLogInclude = Optional<RestoreConfig::RestoreFile>{};
-			// because of the encoding of RestoreFile, we use greaterThanOrEqual(end + 1) instead of greaterThan(end)
-			// because RestoreFile::pack has the version at the most significant position, and keyAfter(end) does not
-			// result in a end+1
-			Optional<RestoreConfig::RestoreFile> endLogExclude = co_await restore.logFileSet().seekGreaterOrEqual(
-			    tr, RestoreConfig::RestoreFile({ endVersion + 1, "", false }));
-			RestoreConfig::FileSetT::RangeResultType logFiles =
-			    co_await restore.logFileSet().getRange(tr, beginLogInclude, endLogExclude, fileLimit);
-			int64_t maxTagID = 0;
+			// The set is ordered by begin version, so a file that overlaps the window can start before beginVersion
+			// and the whole window's files must be read regardless of how many there are. Silently dropping any of
+			// them loses mutations.
+			// RestoreFile::pack has the version first and real file names are non-empty, so these pivots sort before
+			// every file with that version.
+			auto pivot = [](Version v) { return RestoreConfig::RestoreFile({ v, "", false }); };
+			int pageSize = std::max(1, CLIENT_KNOBS->RESTORE_PARTITIONED_LOG_FILE_PAGE_SIZE);
+
+			// Files starting at or before beginVersion: walk backwards until every tag has produced a file ending at
+			// or before beginVersion. Within a tag, files are contiguous and their end versions do not decrease
+			// with their begin versions, so no earlier file of that tag can overlap the window. Log files of
+			// different epochs do not overlap in version space, so a tag id closed by a newer epoch's file cannot
+			// have an older-epoch file overlapping the window either. If the tag count is unknown the walk reaches
+			// the start of the set.
 			std::vector<RestoreConfig::RestoreFile> logs;
-			for (const auto& f : logFiles.results) {
-				if (f.endVersion > beginVersion) {
-					// skip all files whose endVersion is smaller or equal to beginVersion
-					logs.push_back(f);
-					maxTagID = std::max(maxTagID, f.tagId);
+			std::set<int64_t> closedTags;
+			Optional<RestoreConfig::RestoreFile> backwardEnd = pivot(beginVersion + 1);
+			bool moreBackward = true;
+			while (moreBackward) {
+				RestoreConfig::FileSetT::RangeResultType page = co_await restore.logFileSet().getRange(
+				    tr, Optional<RestoreConfig::RestoreFile>{}, backwardEnd, pageSize, Snapshot::False, Reverse::True);
+				moreBackward = page.more && !page.results.empty();
+				for (const auto& f : page.results) {
+					if (f.endVersion > beginVersion) {
+						if (!closedTags.contains(f.tagId)) {
+							logs.push_back(f);
+						}
+					} else {
+						closedTags.insert(f.tagId);
+					}
+					if (f.totalTags > 0 && closedTags.size() >= static_cast<size_t>(f.totalTags)) {
+						moreBackward = false;
+						break;
+					}
+				}
+				if (!page.results.empty()) {
+					backwardEnd = page.results.back();
 				}
 			}
+			std::reverse(logs.begin(), logs.end());
+
+			// Files starting inside the window.
+			Optional<RestoreConfig::RestoreFile> forwardBegin = pivot(beginVersion + 1);
+			Optional<RestoreConfig::RestoreFile> forwardEnd = pivot(endVersion + 1);
+			bool moreForward = true;
+			while (moreForward) {
+				RestoreConfig::FileSetT::RangeResultType page =
+				    co_await restore.logFileSet().getRange(tr, forwardBegin, forwardEnd, pageSize);
+				moreForward = page.more && !page.results.empty();
+				logs.insert(logs.end(), page.results.begin(), page.results.end());
+				if (!page.results.empty()) {
+					forwardBegin = page.results.back();
+					forwardBegin.get().fileName += '\x00';
+				}
+			}
+			int64_t maxTagID = 0;
+			for (const auto& f : logs) {
+				maxTagID = std::max(maxTagID, f.tagId);
+			}
+			logFilesSelected = logs.size();
 			addTaskFutures.push_back(
 			    RestoreLogDataPartitionedTaskFunc::addTask(tr,
 			                                               taskBucket,
@@ -6402,6 +6697,7 @@ struct RestoreDispatchPartitionedTaskFunc : RestoreTaskFuncBase {
 		    .detail("ApplyLag", applyLag)
 		    .detail("Decision", ranges.empty() ? "dispatch_batch_complete" : "dispatch_range_chunk")
 		    .detail("BlocksDispatched", blocksDispatched)
+		    .detail("LogFiles", logFilesSelected)
 		    .detail("TaskLimit", taskBatchSize)
 		    .detail("TransactionBytes", tr->getApproximateSize());
 
@@ -7168,8 +7464,80 @@ Future<ERestoreState> abortRestore(Reference<ReadYourWritesTransaction> tr, Key 
 	co_return ERestoreState::ABORTED;
 }
 
+// Aborting cancels the restore's tasks, so nothing is left to finish or clean up the bulkload job the restore
+// submitted: the job and its exclusive range lock on the restore range would outlive the restore. Must run after the
+// abort commits, which releases the database lock; cancelBulkLoadJob is not lock-aware.
+Future<Void> cancelBulkLoadOfRestore(Database cx, UID restoreUid) {
+	RestoreConfig restore(restoreUid);
+	auto tr = makeReference<ReadYourWritesTransaction>(cx);
+	bool useRangeFileRestore = true;
+	bool submitted = false;
+	std::string bulkDumpJobId;
+	int originalBulkLoadMode = 0;
+	while (true) {
+		Error err;
+		try {
+			tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+			tr->setOption(FDBTransactionOptions::LOCK_AWARE);
+			useRangeFileRestore = co_await restore.useRangeFileRestore().getD(tr, Snapshot::False, true);
+			bulkDumpJobId = co_await restore.bulkDumpJobId().getD(tr, Snapshot::False, "");
+			originalBulkLoadMode = co_await restore.originalBulkLoadMode().getD(tr, Snapshot::False, 0);
+			submitted = co_await restore.bulkLoadJobSubmitted().getD(tr, Snapshot::False, false);
+			break;
+		} catch (Error& e) {
+			err = e;
+		}
+		co_await tr->onError(err);
+	}
+	if (useRangeFileRestore || bulkDumpJobId.empty() || !submitted) {
+		co_return;
+	}
+
+	Optional<BulkLoadJobState> aliveJob;
+	{
+		Transaction jobTr(cx);
+		while (true) {
+			Error err;
+			try {
+				jobTr.setOption(FDBTransactionOptions::LOCK_AWARE);
+				aliveJob = co_await getSubmittedBulkLoadJob(&jobTr);
+				break;
+			} catch (Error& e) {
+				err = e;
+			}
+			co_await jobTr.onError(err);
+		}
+	}
+
+	// The cluster-wide mode is only ours to reset if we cancelled our own job.
+	if (aliveJob.present() && aliveJob.get().getJobId() == UID::fromString(bulkDumpJobId)) {
+		Error cancelError;
+		try {
+			co_await cancelBulkLoadJob(cx, aliveJob.get().getJobId());
+		} catch (Error& e) {
+			cancelError = e;
+		}
+		// A different job took over between the read and the cancel; it is not ours.
+		if (cancelError.isValid() && cancelError.code() != error_code_bulkload_task_outdated) {
+			throw cancelError;
+		}
+		if (!cancelError.isValid() && originalBulkLoadMode != 1) {
+			co_await setBulkLoadMode(cx, originalBulkLoadMode);
+		}
+	}
+
+	// Without this, re-running abort on this tag would cancel a later restore's job that has the same id.
+	co_await runRYWTransaction(cx, [&](Reference<ReadYourWritesTransaction> markerTr) -> Future<Void> {
+		markerTr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+		markerTr->setOption(FDBTransactionOptions::LOCK_AWARE);
+		restore.bulkLoadJobSubmitted().clear(markerTr);
+		return Void();
+	});
+}
+
 Future<ERestoreState> abortRestore(Database cx, Key tagName) {
 	auto tr = makeReference<ReadYourWritesTransaction>(cx);
+	UID restoreUid;
 
 	while (true) {
 		Error err;
@@ -7178,6 +7546,8 @@ Future<ERestoreState> abortRestore(Database cx, Key tagName) {
 			if (estate != ERestoreState::ABORTED) {
 				co_return estate;
 			}
+			Optional<UidAndAbortedFlagT> current = co_await makeRestoreTag(tagName.toString()).get(tr);
+			restoreUid = current.get().first;
 			co_await tr->commit();
 			break;
 		} catch (Error& e) {
@@ -7185,6 +7555,8 @@ Future<ERestoreState> abortRestore(Database cx, Key tagName) {
 		}
 		co_await tr->onError(err);
 	}
+
+	co_await cancelBulkLoadOfRestore(cx, restoreUid);
 
 	tr = makeReference<ReadYourWritesTransaction>(cx);
 
@@ -7734,7 +8106,6 @@ public:
 	                                       StopWhenDone stopWhenDone,
 	                                       Reference<IBackupContainer>* pContainer = nullptr,
 	                                       UID* pUID = nullptr) {
-		std::string backTrace;
 		KeyBackedTag tag = makeBackupTag(tagName);
 
 		while (true) {
@@ -7826,7 +8197,7 @@ public:
 		// PARTITIONED_LOG and RANGE_PARTITIONED_LOG backups are mutually exclusive: backup worker
 		// recruitment is determined by the active non-default type, so both cannot run concurrently.
 		if (mutationLogType == MutationLogType::PARTITIONED_LOG) {
-			if (co_await anyRangePartitionedBackupRunning(tr)) {
+			if (co_await anyBackupRunningWithLogType(tr, MutationLogType::RANGE_PARTITIONED_LOG)) {
 				TraceEvent(SevError, "FBA_SubmitBackupMutationLogTypeConflict")
 				    .detail("TagName", tagName)
 				    .detail("RequestedType", mutationLogTypeToString(MutationLogType::PARTITIONED_LOG))
@@ -7837,7 +8208,7 @@ public:
 				throw backup_error();
 			}
 		} else if (mutationLogType == MutationLogType::RANGE_PARTITIONED_LOG) {
-			if (co_await anyPartitionedBackupRunning(tr)) {
+			if (co_await anyBackupRunningWithLogType(tr, MutationLogType::PARTITIONED_LOG)) {
 				TraceEvent(SevError, "FBA_SubmitBackupMutationLogTypeConflict")
 				    .detail("TagName", tagName)
 				    .detail("RequestedType", mutationLogTypeToString(MutationLogType::RANGE_PARTITIONED_LOG))
@@ -7913,6 +8284,12 @@ public:
 			throw backup_error();
 		}
 
+		// A load commits no mutations, so a backup starting under it would never log the loaded data.
+		if (co_await FileBackupAgent::isBackupUnderBulkLoadJob(tr, mutationLogType, backupRanges)) {
+			TraceEvent(SevWarnAlways, "FBA_SubmitBackupBulkLoadRunning").detail("TagName", tagName);
+			throw backup_range_under_bulkload();
+		}
+
 		// This check will ensure that current backupUid is later than the last backup Uid
 		Standalone<StringRef> nowStr = BackupAgentBase::getCurrentTime();
 		std::string backupContainer = outContainer.toString();
@@ -7925,6 +8302,22 @@ public:
 
 		Reference<IBackupContainer> bc =
 		    IBackupContainer::openContainer(backupContainer, proxy, encryptionKeyFileName, encryptionBlockSize);
+
+		// Two backups writing the same files would corrupt each other. The tagName of the backup we are
+		// starting is skipped. It's okay to skip because if it were already running, backup_duplicate
+		// would have been thrown above.
+		Optional<std::string> conflictingTag = co_await FileBackupAgent::findRunningBackupAtLocation(tr, bc, tagName);
+		if (conflictingTag.present()) {
+			TraceEvent(SevWarnAlways, "FBA_SubmitBackupLocationInUse")
+			    .detail("TagName", tagName)
+			    .detail("ConflictingTag", conflictingTag.get())
+			    .detail("Location", bc->getLocation());
+			fprintf(stderr,
+			        "ERROR: The backup location is already in use by the running backup on tag `%s'.\n",
+			        printable(StringRef(conflictingTag.get())).c_str());
+			throw backup_error();
+		}
+
 		try {
 			// Use longer timeout for blobstore:// URLs in simulation to handle slow S3 mock operations
 			double createTimeout = (g_network->isSimulated() && isBlobstoreUrl(backupContainer)) ? 300.0 : 30.0;
@@ -8266,8 +8659,9 @@ public:
 	}
 
 	static Future<Void> checkAndDisableBackupWorkers(Database cx) {
-		bool running = co_await runRYWTransaction(
-		    cx, [=](Reference<ReadYourWritesTransaction> tr) { return anyPartitionedBackupRunning(tr); });
+		bool running = co_await runRYWTransaction(cx, [=](Reference<ReadYourWritesTransaction> tr) {
+			return anyBackupRunningWithLogType(tr, MutationLogType::PARTITIONED_LOG);
+		});
 		if (!running) {
 			co_await disableBackupWorker(cx);
 		}
@@ -8276,7 +8670,7 @@ public:
 
 	static Future<Void> checkAndDisableRangePartitionedBackupWorkers(Database cx) {
 		bool running = co_await runRYWTransaction(cx, [=](Reference<ReadYourWritesTransaction> tr) -> Future<bool> {
-			bool r = co_await anyRangePartitionedBackupRunning(tr);
+			bool r = co_await anyBackupRunningWithLogType(tr, MutationLogType::RANGE_PARTITIONED_LOG);
 			if (!r) {
 				// Last range-partitioned backup just finished. Ask DD to clear the partition list.
 				tr->set(backupPartitionRequiredKey, backupPartitionRequiredValue(2));
@@ -8392,8 +8786,7 @@ public:
 						co_await (
 						    store(latestRestorable, getTimestampedVersion(tr, config.getLatestRestorableVersion(tr))) &&
 						    store(bc, config.backupContainer().getOrThrow(tr)) &&
-						    store(mutationLogType,
-						          config.mutationLogType().getD(tr, Snapshot::False, MutationLogType::DEFAULT)));
+						    store(mutationLogType, config.getMutationLogType(tr)));
 						bc = fileBackup::getBackupContainerWithProxy(bc);
 
 						doc.setKey("Restorable", latestRestorable.present());
@@ -8410,6 +8803,9 @@ public:
 						doc.setKey("DestinationURL", bc->getURL());
 						doc.setKey("MutationLogType", mutationLogTypeToString(mutationLogType));
 					}
+
+					Optional<int> snapshotModeOpt = co_await config.snapshotMode().get(tr);
+					int snapshotModeValue = snapshotModeOpt.present() ? snapshotModeOpt.get() : 0;
 
 					if (backupState == EBackupState::STATE_RUNNING_DIFFERENTIAL ||
 					    backupState == EBackupState::STATE_RUNNING) {
@@ -8475,12 +8871,14 @@ public:
 							snapshot.setKey("LastDispatch", dispatchDoc);
 						}
 
-						doc.setKey("CurrentSnapshot", snapshot);
+						// These fields belong to the rangefile snapshot loop; a bulkdump-only backup never updates
+						// them, so they would read as a snapshot stuck at its start.
+						if (snapshotModeValue != 1) {
+							doc.setKey("CurrentSnapshot", snapshot);
+						}
 					}
 
 					// Add snapshot mode information
-					Optional<int> snapshotModeOpt = co_await config.snapshotMode().get(tr);
-					int snapshotModeValue = snapshotModeOpt.present() ? snapshotModeOpt.get() : 0;
 					std::string snapshotModeText;
 					switch (snapshotModeValue) {
 					case 0:
@@ -8501,13 +8899,15 @@ public:
 					}
 					doc.setKey("SnapshotMode", snapshotModeText);
 
-					// Check if backup is BulkLoad compatible
-					Optional<std::string> bulkDumpJobIdOpt = co_await config.bulkDumpJobId().get(tr);
-					doc.setKey("BulkLoadCompatible", bulkDumpJobIdOpt.present() && !bulkDumpJobIdOpt.get().empty());
+					// Check if backup is BulkLoad ready: keyed off bulkDumpSnapshotEndVersion, the marker
+					// that the dumped data exists, rather than the job id, which only names the job.
+					Optional<Version> bulkDumpSnapshotEnd = co_await config.bulkDumpSnapshotEndVersion().get(tr);
+					doc.setKey("BulkLoadReady", bulkDumpSnapshotEnd.present());
 
 					// If using bulkdump mode, get bulkdump progress
 					if (snapshotModeValue == 1 || snapshotModeValue == 2) {
-						Optional<BulkDumpProgress> bulkDumpProgressOpt = co_await getBulkDumpProgress(cx);
+						Optional<BulkDumpProgress> bulkDumpProgressOpt =
+						    co_await getBulkDumpProgressOfBackup(cx, config.getUid());
 						if (bulkDumpProgressOpt.present()) {
 							BulkDumpProgress bdProgress = bulkDumpProgressOpt.get();
 							JsonBuilderObject bdDoc;
@@ -8520,23 +8920,6 @@ public:
 							bdDoc.setKey("CompletedBytes", bdProgress.completedBytes);
 							bdDoc.setKey("AvgBytesPerSecond", bdProgress.avgBytesPerSecond());
 							bdDoc.setKey("ElapsedSeconds", bdProgress.elapsedSeconds);
-
-							// Add stalled tasks if any
-							if (!bdProgress.stalledTasks.empty()) {
-								JsonBuilderArray stalledArray;
-								for (const auto& stalled : bdProgress.stalledTasks) {
-									JsonBuilderObject stalledDoc;
-									stalledDoc.setKey("TaskId", stalled.taskId.toString());
-									stalledDoc.setKey("Range", stalled.range.toString());
-									stalledDoc.setKey("StalledSeconds", stalled.stalledSeconds);
-									stalledDoc.setKey("RestartCount", stalled.restartCount);
-									if (!stalled.lastError.empty()) {
-										stalledDoc.setKey("LastError", stalled.lastError);
-									}
-									stalledArray.push_back(stalledDoc);
-								}
-								bdDoc.setKey("StalledTasks", stalledArray);
-							}
 
 							doc.setKey("BulkDumpProgress", bdDoc);
 						}
@@ -8661,17 +9044,17 @@ public:
 					}
 					statusText += format("Snapshot Mode: %s\n", snapshotModeText.c_str());
 
-					MutationLogType mutationLogType =
-					    co_await config.mutationLogType().getD(tr, Snapshot::False, MutationLogType::DEFAULT);
+					MutationLogType mutationLogType = co_await config.getMutationLogType(tr);
 					statusText += format("Mutation Log Type: %s\n", mutationLogTypeToString(mutationLogType).c_str());
 
-					// Check if backup is BulkLoad compatible (has bulkdump_data/).
+					// Check if backup is BulkLoad ready (has bulkdump_data/).
 					// In rangefile mode no bulkdump task ever runs, so the answer is
 					// always "no" and the line carries no information — skip it.
+					// Keyed off bulkDumpSnapshotEndVersion, the marker that the dumped data exists, rather than
+					// the job id, which only names the job.
 					if (snapshotModeValue != 0) {
-						Optional<std::string> bulkDumpJobIdOpt = co_await config.bulkDumpJobId().get(tr);
-						bool bulkLoadCompatible = bulkDumpJobIdOpt.present() && !bulkDumpJobIdOpt.get().empty();
-						statusText += format("BulkLoad Compatible: %s\n", bulkLoadCompatible ? "yes" : "no");
+						Optional<Version> bulkDumpSnapshotEnd = co_await config.bulkDumpSnapshotEndVersion().get(tr);
+						statusText += format("BulkLoad Ready: %s\n", bulkDumpSnapshotEnd.present() ? "yes" : "no");
 					}
 
 					bool showBulkDump = (snapshotModeValue == 1 || snapshotModeValue == 2);
@@ -8710,7 +9093,8 @@ public:
 						          timeKeeperEpochsFromVersion(snapshotTargetEndVersion, tr)));
 
 						if (showBulkDump) {
-							Optional<BulkDumpProgress> bulkDumpProgressOpt = co_await getBulkDumpProgress(cx);
+							Optional<BulkDumpProgress> bulkDumpProgressOpt =
+							    co_await getBulkDumpProgressOfBackup(cx, uidAndAbortedFlag.get().first);
 							statusText += "\nBulkDump Snapshot:\n";
 							if (bulkDumpProgressOpt.present()) {
 								BulkDumpProgress bdProgress = bulkDumpProgressOpt.get();
@@ -8732,22 +9116,6 @@ public:
 									statusText +=
 									    format(" Elapsed: %s\n",
 									           formatDurationHumanReadable((int)bdProgress.elapsedSeconds).c_str());
-								}
-
-								if (!bdProgress.stalledTasks.empty()) {
-									statusText += format("\nWARNING: %zu stalled tasks (no progress > 60s):\n",
-									                     bdProgress.stalledTasks.size());
-									for (const auto& stalled : bdProgress.stalledTasks) {
-										statusText += format(" Task %s: %s, stalled %.0fs, %d restarts\n",
-										                     stalled.taskId.shortString().c_str(),
-										                     stalled.range.toString().c_str(),
-										                     stalled.stalledSeconds,
-										                     stalled.restartCount);
-										if (!stalled.lastError.empty()) {
-											statusText +=
-											    format("           Last error: %s\n", stalled.lastError.c_str());
-										}
-									}
 								}
 							} else {
 								statusText += " Status: pending\n";
@@ -9015,7 +9383,6 @@ public:
 	                                     Key removePrefix) {
 		auto ryw_tr = makeReference<ReadYourWritesTransaction>(cx);
 		BackupConfig backupConfig;
-		DatabaseConfiguration config = co_await getDatabaseConfiguration(cx);
 		while (true) {
 			Error err;
 			try {

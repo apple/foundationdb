@@ -745,7 +745,7 @@ Future<Void> forward(Reference<AsyncVar<T> const> from, AsyncTrigger* to) {
 
 class Debouncer : NonCopyable {
 public:
-	explicit Debouncer(double delay) { worker = debounceWorker(this, delay); }
+	explicit Debouncer(double delay) { worker = debounceWorker(delay); }
 	Debouncer(Debouncer&& at) = default;
 	Debouncer& operator=(Debouncer&& at) = default;
 	Future<Void> onTrigger() { return output.onChange(); }
@@ -756,16 +756,16 @@ private:
 	AsyncVar<Void> output;
 	Future<Void> worker;
 
-	Future<Void> debounceWorker(Debouncer* self, double bounceTime) {
+	Future<Void> debounceWorker(double bounceTime) {
 		while (true) {
-			co_await self->input.onChange();
+			co_await input.onChange();
 			while (true) {
-				auto res = co_await race(self->input.onChange(), delay(bounceTime));
+				auto res = co_await race(input.onChange(), delay(bounceTime));
 				if (res.index() == 1) {
 					break;
 				}
 			}
-			self->output.setUnconditional(Void());
+			output.setUnconditional(Void());
 		}
 	}
 };
@@ -775,7 +775,7 @@ Future<Void> asyncDeserialize(Reference<AsyncVar<Standalone<StringRef>>> input,
                               Reference<AsyncVar<Optional<T>>> output) {
 	while (true) {
 		if (!input->get().empty()) {
-			ObjectReader reader(input->get().begin(), IncludeVersion());
+			ObjectReader reader(input->get(), IncludeVersion());
 			T res;
 			reader.deserialize(res);
 			output->set(res);
@@ -2006,6 +2006,31 @@ private:
 	Promise<Void> lastPromise;
 };
 
+// Owns a FlowMutex::Lock and releases it when destroyed, so an exception can't leave the mutex held. It doesn't take
+// the lock itself since a constructor can't be a coroutine: `FlowMutexLockHolder holder = co_await mutex.take();`
+struct FlowMutexLockHolder {
+	FlowMutexLockHolder() = default;
+	FlowMutexLockHolder(FlowMutexLockHolder const&) = delete;
+	FlowMutexLockHolder& operator=(FlowMutexLockHolder const&) = delete;
+	FlowMutexLockHolder(FlowMutexLockHolder&&) = delete;
+	FlowMutexLockHolder& operator=(FlowMutexLockHolder&&) = delete;
+	explicit(false) FlowMutexLockHolder(FlowMutex::Lock const&) = delete;
+	explicit(false) FlowMutexLockHolder(FlowMutex::Lock const&& l) : lock(l) {}
+	FlowMutexLockHolder& operator=(FlowMutex::Lock const&& l) {
+		lock = l;
+		return *this;
+	}
+	~FlowMutexLockHolder() {
+		if (lock.promise.canBeSet()) {
+			lock.release();
+		}
+	}
+	FlowMutex::Lock* getLock() { return &lock; }
+
+private:
+	FlowMutex::Lock lock;
+};
+
 template <class T, class V>
 Future<T> forwardErrors(Future<T> f, PromiseStream<V> output, ExplicitVoid = {}) {
 	try {
@@ -2316,16 +2341,22 @@ struct YieldedFutureActor final : SAV<Void>,
 		} else {
 			// We hit this case when and only when the delay() created by a previous doYield() fires.  Then we want to
 			// get at least one task done, regardless of what check_yield() would say.
+			ASSERT(int16_t(in_error_state.code()) == SET_ERROR_CODE);
 			finish();
 		}
 	}
 	void a_callback_error(ActorCallback<YieldedFutureActor, 1, Void>*, Error const& err) {
-		ASSERT(int16_t(in_error_state.code()) == UNSET_ERROR_CODE);
-		in_error_state = err;
-		if (check_yield())
-			doYield();
-		else
+		if (int16_t(in_error_state.code()) == UNSET_ERROR_CODE) {
+			in_error_state = err;
+			if (check_yield())
+				doYield();
+			else
+				finish();
+		} else {
+			// The delayed error created by a previous doYield() fired.
+			ASSERT(int16_t(in_error_state.code()) > SET_ERROR_CODE);
 			finish();
+		}
 	}
 	void finish() {
 		ActorCallback<YieldedFutureActor, 1, Void>::remove();
@@ -2349,8 +2380,13 @@ struct YieldedFutureActor final : SAV<Void>,
 		source->unwait();
 
 		// Link all the callbacks, including this one, into the ring of a delay future so that after a short time they
-		// will be fired again
-		delay(0, g_network->getCurrentTask()).addCallbackChainAndClear(static_cast<CB1*>(this));
+		// will be fired again. Only this callback has seen the source's outcome, so an error must be re-delivered as an
+		// error; a plain delay would wake the others with success.
+		TaskPriority taskID = g_network->getCurrentTask();
+		Future<Void> refire = int16_t(in_error_state.code()) == SET_ERROR_CODE
+		                          ? delay(0, taskID)
+		                          : tagError<Void>(delay(0, taskID), in_error_state);
+		refire.addCallbackChainAndClear(static_cast<CB1*>(this));
 	}
 };
 
