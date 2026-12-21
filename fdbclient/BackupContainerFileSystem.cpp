@@ -624,79 +624,36 @@ public:
 		}
 	}
 
-	// Checks if list of sorted logfiles have the logs from snapshotBeginVersion to snapshotEndversion.
-	// Which means the sorted log files(have beginVersion and endVersion) should cover
-	// all the versions between snapshotBegingVersion and snapshotEndversion.
-	// Note: logs should be pre-sorted according to version order.
+	// Starting at the first file covering beginVersion, follow exactly adjacent unpartitioned logs,
+	// skipping repeat uploads of the same version range.
+	// The input is sorted by version. Stop early once the exclusive end covers throughVersion.
+	static Version findContinuousLogEnd(const std::vector<LogFile>& logs,
+	                                    Version beginVersion,
+	                                    Version throughVersion = std::numeric_limits<Version>::max()) {
+		auto current = std::find_if(logs.begin(), logs.end(), [beginVersion](const LogFile& log) {
+			return log.beginVersion <= beginVersion && beginVersion < log.endVersion;
+		});
+		if (current == logs.end()) {
+			return invalidVersion;
+		}
+
+		for (auto next = current + 1; current->endVersion <= throughVersion && next != logs.end(); ++next) {
+			if (next->beginVersion == current->beginVersion && next->endVersion == current->endVersion) {
+				continue;
+			}
+			if (next->beginVersion != current->endVersion) {
+				break;
+			}
+			current = next;
+		}
+		return current->endVersion;
+	}
+
 	static bool hasContinuousLogsForSnapshot(const std::vector<LogFile>& logs,
 	                                         Version snapshotBeginVersion,
 	                                         Version snapshotEndVersion) {
-		auto it = logs.begin();
-
-		// find the first mutation log file that covers snapshotBeginVersion
-		while (it != logs.end()) {
-			if (it->beginVersion <= snapshotBeginVersion && it->endVersion > snapshotBeginVersion)
-				break;
-			++it;
-		}
-
-		// no log find found covering snaphostBeginVersion, return false
-		if (it == logs.end())
-			return false;
-
-		// If current log entry(it), covers the entire snapshot, return true
-		if (it->endVersion > snapshotEndVersion)
-			return true;
-
-		// Iterate over the next logs, check if they are continuous and if
-		// the log file is covering the snapshot.
-		Version prevEnd = it->endVersion;
-		++it;
-
-		while (it != logs.end()) {
-			if (it->beginVersion == prevEnd &&
-			    it->endVersion > snapshotEndVersion) // continuous logs until snapshot is covered
-				return true;
-			else if (it->beginVersion != prevEnd) // not continuous logs
-				return false;
-
-			prevEnd = it->endVersion;
-			++it;
-		} // comes out if the logs are not found until snapshotEndVersion.
-
-		return prevEnd > snapshotEndVersion;
-	}
-
-	// Find the continuous log end version starting from beginVersion in the
-	// given list of sorted logfiles.
-	// Note: logs should be pre-sorted according to version order.
-	static Version findContinuousLogEnd(const std::vector<LogFile>& logs, Version beginVersion) {
-		auto it = logs.begin();
-
-		// find the first mutation log file that covers beginVersion
-		while (it != logs.end()) {
-			if (it->beginVersion <= beginVersion && it->endVersion > beginVersion)
-				break;
-			++it;
-		}
-
-		// no log find found covering beginVersion, return invalidVersion
-		if (it == logs.end())
-			return invalidVersion;
-
-		// Iterate over the next logs, check if they are continuous
-		Version prevEnd = it->endVersion;
-		++it;
-
-		while (it != logs.end()) {
-			if (it->beginVersion != prevEnd) // not continuous logs
-				return prevEnd;
-
-			prevEnd = it->endVersion;
-			++it;
-		} // out of logs.
-
-		return prevEnd;
+		Version end = findContinuousLogEnd(logs, snapshotBeginVersion, snapshotEndVersion);
+		return end != invalidVersion && end > snapshotEndVersion;
 	}
 
 	// Read encryption metadata from JSON file
@@ -941,7 +898,8 @@ public:
 
 		// Verify the job and use its actual bounds before computing restorability. Older
 		// descriptors recorded the job start as a point snapshot. Even a correctly bounded
-		// descriptor cannot protect an earlier snapshot from expiration if its job is missing.
+		// descriptor cannot protect an earlier snapshot from expiration if its job is missing. Snapshots that are
+		// skipped here keep the default snapshot type, so one ending before unreliableEndVersion shows as a range file.
 		for (auto& s : desc.snapshots) {
 			if (s.totalSize != 0 || s.endVersion < desc.unreliableEndVersion.orDefault(0)) {
 				continue;
@@ -951,6 +909,8 @@ public:
 				if (job.empty()) {
 					continue;
 				}
+				// A plain bulkdump snapshot's file name carries no type, so only its manifest says what it is.
+				s.snapshotType = "bulkdump";
 				auto batches = co_await BackupContainerFileSystem::readBulkDumpRanges(bc, job);
 				auto bounds = std::minmax_element(
 				    batches.begin(), batches.end(), [](const auto& a, const auto& b) { return a.version < b.version; });
@@ -2951,6 +2911,18 @@ TEST_CASE("/backup/logs_continuous") {
 	ASSERT(BackupContainerFileSystemImpl::findContinuousLogEnd(files, 401) == invalidVersion);
 	ASSERT(BackupContainerFileSystemImpl::findContinuousLogEnd(files, 450) == invalidVersion);
 
+	// [10, 100), [90, 130), [100, 200): the overlap breaks the chain starting at version 10.
+	files.insert(files.begin() + 1, { 90, 130, 10, "overlap", 100 });
+	ASSERT(BackupContainerFileSystemImpl::findContinuousLogEnd(files, 10) == 100);
+	ASSERT(BackupContainerFileSystemImpl::hasContinuousLogsForSnapshot(files, 10, 99));
+	ASSERT(!BackupContainerFileSystemImpl::hasContinuousLogsForSnapshot(files, 10, 100));
+
+	// A second copy of [10, 100) neither breaks the chain nor bridges the gap at 200.
+	files[1] = { 10, 100, 10, "duplicate", 100 };
+	ASSERT(BackupContainerFileSystemImpl::findContinuousLogEnd(files, 50) == 200);
+	ASSERT(BackupContainerFileSystemImpl::hasContinuousLogsForSnapshot(files, 50, 199));
+	ASSERT(!BackupContainerFileSystemImpl::hasContinuousLogsForSnapshot(files, 50, 200));
+
 	return Void();
 }
 
@@ -3447,6 +3419,20 @@ Future<Void> testBackupContinuousLogEndVer(std::string url, Optional<std::string
 	ASSERT_EQ(desc1.maxRestorableVersion, v - 1);
 	ASSERT_EQ(desc1.snapshots[0].restorable, true);
 	ASSERT_EQ(desc1.contiguousLogEnd, v);
+
+	// An earlier, disconnected log forces describe to check the snapshot's own chain.
+	// Duplicate a file needed by the snapshot and another needed to reach the last version.
+	co_await writeTestLogFile(c, 1, 5);
+	co_await writeTestLogFile(c, snapshotBeginVersion, snapshotBeginVersion + logSize);
+	co_await writeTestLogFile(c, nextLogBegin, nextLogBegin + logSize);
+	auto restore = co_await c->getRestoreSet(v - 1);
+	ASSERT(restore.present());
+	ASSERT_EQ(restore.get().logs.size(), numLogFiles);
+	auto afterGap = co_await c->describeBackup(/*deepScan=*/true);
+	ASSERT_EQ(afterGap.contiguousLogEnd, 5);
+	ASSERT_EQ(afterGap.snapshots[0].restorable, true);
+	ASSERT_EQ(afterGap.minRestorableVersion, snapshotEndVersion);
+	ASSERT_EQ(afterGap.maxRestorableVersion, v - 1);
 }
 
 TEST_CASE("/backup/containers/localdir/continuousLogEndVersion") {
@@ -3602,6 +3588,53 @@ TEST_CASE("/backup/containers/localdir/partitionedLogs/restorableAfterGap/single
 	                                     { { 10, 50 }, { 250 } },
 	                                     250,
 	                                     399);
+	co_await test;
+}
+
+// All tags: [0, 100), gap, [200, 400), with every tag 1 file uploaded twice.
+TEST_CASE("/backup/containers/localdir/partitionedLogs/restorableAfterGap/duplicateLogs") {
+	std::vector<std::pair<Version, Version>> logs = { { 0, 100 }, { 200, 300 }, { 300, 400 } };
+	std::vector<std::pair<Version, Version>> tag1Logs = { { 0, 100 },   { 0, 100 },   { 200, 300 },
+		                                                  { 200, 300 }, { 300, 400 }, { 300, 400 } };
+	Future<Void> test =
+	    testPartitionedLogsRestorability(format("file://%s/fdb_backups/%llx", params.getDataDir().c_str(), timer_int()),
+	                                     { logs, tag1Logs },
+	                                     { { 10, 50 }, { 250, 280 } },
+	                                     280,
+	                                     399,
+	                                     { { 50, true }, { 99, true }, { 100, false } });
+	co_await test;
+}
+
+// All tags: [0, 100), gap, [200, 400). Tag 1 also has [200, 250) and [300, 350), left by uploads that were retried
+// from the same begin version.
+TEST_CASE("/backup/containers/localdir/partitionedLogs/restorableAfterGap/retriedLogs") {
+	std::vector<std::pair<Version, Version>> logs = { { 0, 100 }, { 200, 300 }, { 300, 400 } };
+	std::vector<std::pair<Version, Version>> tag1Logs = {
+		{ 0, 100 }, { 200, 250 }, { 200, 300 }, { 300, 350 }, { 300, 400 }
+	};
+	Future<Void> test =
+	    testPartitionedLogsRestorability(format("file://%s/fdb_backups/%llx", params.getDataDir().c_str(), timer_int()),
+	                                     { logs, tag1Logs },
+	                                     { { 10, 50 }, { 250, 280 } },
+	                                     280,
+	                                     399);
+	co_await test;
+}
+
+// All tags: [0, 100), gap, [200, 500), except that tag 1 is missing [350, 400). Tag 1's duplicates must not hide
+// that gap.
+TEST_CASE("/backup/containers/localdir/partitionedLogs/restorableAfterGap/duplicateLogsWithSingleTagGap") {
+	std::vector<std::pair<Version, Version>> logs = { { 0, 100 }, { 200, 300 }, { 300, 400 }, { 400, 500 } };
+	std::vector<std::pair<Version, Version>> tag1Logs = { { 0, 100 },   { 200, 300 }, { 200, 300 },
+		                                                  { 300, 350 }, { 300, 350 }, { 400, 500 } };
+	Future<Void> test =
+	    testPartitionedLogsRestorability(format("file://%s/fdb_backups/%llx", params.getDataDir().c_str(), timer_int()),
+	                                     { logs, tag1Logs, logs },
+	                                     { { 10, 50 }, { 250, 280 } },
+	                                     280,
+	                                     349,
+	                                     { { 450, false } });
 	co_await test;
 }
 

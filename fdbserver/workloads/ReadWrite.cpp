@@ -531,10 +531,9 @@ struct ReadWriteWorkload : ReadWriteCommon {
 		for (int c = 0; c < actorCount; c++) {
 			Future<Void> worker;
 			if (useRYW) {
-				worker =
-				    randomReadWriteClient<ReadYourWritesTransaction>(cx, this, actorCount / transactionsPerSecond, c);
+				worker = randomReadWriteClient<ReadYourWritesTransaction>(cx, actorCount / transactionsPerSecond, c);
 			} else {
-				worker = randomReadWriteClient<Transaction>(cx, this, actorCount / transactionsPerSecond, c);
+				worker = randomReadWriteClient<Transaction>(cx, actorCount / transactionsPerSecond, c);
 			}
 			clients.push_back(worker);
 		}
@@ -565,61 +564,60 @@ struct ReadWriteWorkload : ReadWriteCommon {
 	}
 
 	template <class Trans>
-	Future<Void> randomReadWriteClient(Database cx, ReadWriteWorkload* self, double delay, int clientIndex) {
+	Future<Void> randomReadWriteClient(Database cx, double delay, int clientIndex) {
 		double startTime = now();
 		double lastTime = now();
 		double GRVStartTime{ 0 };
 		UID debugID;
 
-		if (self->rampUpConcurrency) {
-			co_await ::delay(self->testDuration / 2 *
-			                 (double(clientIndex) / self->actorCount +
-			                  double(self->clientId) / self->clientCount / self->actorCount));
+		if (rampUpConcurrency) {
+			co_await ::delay(testDuration / 2 *
+			                 (double(clientIndex) / actorCount + double(clientId) / clientCount / actorCount));
 			TraceEvent("ClientStarting")
 			    .detail("ActorIndex", clientIndex)
-			    .detail("ClientIndex", self->clientId)
-			    .detail("NumActors", clientIndex * self->clientCount + self->clientId + 1);
+			    .detail("ClientIndex", clientId)
+			    .detail("NumActors", clientIndex * clientCount + clientId + 1);
 		}
 
 		while (true) {
 			co_await poisson(&lastTime, delay);
 
-			if (self->rampUpConcurrency) {
-				if (now() - startTime >= self->testDuration / 2 *
-				                             (2 - (double(clientIndex) / self->actorCount +
-				                                   double(self->clientId) / self->clientCount / self->actorCount))) {
+			if (rampUpConcurrency) {
+				if (now() - startTime >=
+				    testDuration / 2 *
+				        (2 - (double(clientIndex) / actorCount + double(clientId) / clientCount / actorCount))) {
 					TraceEvent("ClientStopping")
 					    .detail("ActorIndex", clientIndex)
-					    .detail("ClientIndex", self->clientId)
-					    .detail("NumActors", clientIndex * self->clientCount + self->clientId);
+					    .detail("ClientIndex", clientId)
+					    .detail("NumActors", clientIndex * clientCount + clientId);
 					co_await Future<Void>(Never());
 				}
 			}
 
-			if (!self->rampUpLoad || deterministicRandom()->random01() < self->sweepAlpha(startTime)) {
+			if (!rampUpLoad || deterministicRandom()->random01() < sweepAlpha(startTime)) {
 				double tstart = now();
-				bool aTransaction = deterministicRandom()->random01() >
-				                    (self->rampTransactionType ? self->sweepAlpha(startTime) : self->alpha);
+				bool aTransaction =
+				    deterministicRandom()->random01() > (rampTransactionType ? sweepAlpha(startTime) : alpha);
 
 				std::vector<int64_t> keys;
 				std::vector<Value> values;
 				std::vector<KeyRange> extra_ranges;
-				int reads = aTransaction ? self->readsPerTransactionA : self->readsPerTransactionB;
-				int writes = aTransaction ? self->writesPerTransactionA : self->writesPerTransactionB;
-				int extra_read_conflict_ranges = writes ? self->extraReadConflictRangesPerTransaction : 0;
-				int extra_write_conflict_ranges = writes ? self->extraWriteConflictRangesPerTransaction : 0;
-				if (!self->adjacentReads) {
+				int reads = aTransaction ? readsPerTransactionA : readsPerTransactionB;
+				int writes = aTransaction ? writesPerTransactionA : writesPerTransactionB;
+				int extra_read_conflict_ranges = writes ? extraReadConflictRangesPerTransaction : 0;
+				int extra_write_conflict_ranges = writes ? extraWriteConflictRangesPerTransaction : 0;
+				if (!adjacentReads) {
 					for (int op = 0; op < reads; op++)
-						keys.push_back(self->getRandomKey(self->nodeCount));
+						keys.push_back(getRandomKey(nodeCount));
 				} else {
-					int startKey = self->getRandomKey(self->nodeCount - reads);
+					int startKey = getRandomKey(nodeCount - reads);
 					for (int op = 0; op < reads; op++)
 						keys.push_back(startKey + op);
 				}
 
 				values.reserve(writes);
 				for (int op = 0; op < writes; op++)
-					values.push_back(self->randomValue());
+					values.push_back(randomValue());
 
 				extra_ranges.reserve(extra_read_conflict_ranges + extra_write_conflict_ranges);
 				for (int op = 0; op < extra_read_conflict_ranges + extra_write_conflict_ranges; op++)
@@ -627,8 +625,7 @@ struct ReadWriteWorkload : ReadWriteCommon {
 
 				Trans tr(cx);
 
-				if (tstart - self->clientBegin > self->debugTime &&
-				    tstart - self->clientBegin <= self->debugTime + self->debugInterval) {
+				if (tstart - clientBegin > debugTime && tstart - clientBegin <= debugTime + debugInterval) {
 					debugID = deterministicRandom()->randomUniqueID();
 					tr.debugTransaction(debugID);
 					g_traceBatch.addEvent(
@@ -637,45 +634,44 @@ struct ReadWriteWorkload : ReadWriteCommon {
 					debugID = UID();
 				}
 
-				self->transactionSuccessMetric->retries = 0;
-				self->transactionSuccessMetric->commitLatency = -1;
+				transactionSuccessMetric->retries = 0;
+				transactionSuccessMetric->commitLatency = -1;
 
 				while (true) {
 					Error err;
 					try {
-						self->setupTransaction(tr);
+						setupTransaction(tr);
 
 						GRVStartTime = now();
-						self->transactionFailureMetric->startLatency = -1;
+						transactionFailureMetric->startLatency = -1;
 
-						Version v =
-						    co_await (self->inconsistentReads ? getInconsistentReadVersion(cx) : tr.getReadVersion());
-						if (self->inconsistentReads)
+						Version v = co_await (inconsistentReads ? getInconsistentReadVersion(cx) : tr.getReadVersion());
+						if (inconsistentReads)
 							tr.setVersion(v);
 
 						double grvLatency = now() - GRVStartTime;
-						self->transactionSuccessMetric->startLatency = grvLatency * 1e9;
-						self->transactionFailureMetric->startLatency = grvLatency * 1e9;
-						if (self->shouldRecord())
-							self->GRVLatencies.addSample(grvLatency);
+						transactionSuccessMetric->startLatency = grvLatency * 1e9;
+						transactionFailureMetric->startLatency = grvLatency * 1e9;
+						if (shouldRecord())
+							GRVLatencies.addSample(grvLatency);
 
 						double readStart = now();
-						co_await self->readOp(&tr, keys, self->shouldRecord());
+						co_await readOp(&tr, keys, shouldRecord());
 
 						double readLatency = now() - readStart;
-						if (self->shouldRecord())
-							self->fullReadLatencies.addSample(readLatency);
+						if (shouldRecord())
+							fullReadLatencies.addSample(readLatency);
 
 						if (!writes)
 							break;
 
-						if (self->adjacentWrites) {
-							int64_t startKey = self->getRandomKey(self->nodeCount - writes);
+						if (adjacentWrites) {
+							int64_t startKey = getRandomKey(nodeCount - writes);
 							for (int op = 0; op < writes; op++)
-								tr.set(self->keyForIndex(startKey + op, false), values[op]);
+								tr.set(keyForIndex(startKey + op, false), values[op]);
 						} else {
 							for (int op = 0; op < writes; op++)
-								tr.set(self->keyForIndex(self->getRandomKey(self->nodeCount), false), values[op]);
+								tr.set(keyForIndex(getRandomKey(nodeCount), false), values[op]);
 						}
 						for (int op = 0; op < extra_read_conflict_ranges; op++)
 							tr.addReadConflictRange(extra_ranges[op]);
@@ -686,28 +682,28 @@ struct ReadWriteWorkload : ReadWriteCommon {
 						co_await tr.commit();
 
 						double commitLatency = now() - commitStart;
-						self->transactionSuccessMetric->commitLatency = commitLatency * 1e9;
-						if (self->shouldRecord())
-							self->commitLatencies.addSample(commitLatency);
+						transactionSuccessMetric->commitLatency = commitLatency * 1e9;
+						if (shouldRecord())
+							commitLatencies.addSample(commitLatency);
 
 						break;
 					} catch (Error& e) {
 						err = e;
 					}
 					if (err.code() == error_code_tag_throttled) {
-						++self->transactionsTagThrottled;
+						++transactionsTagThrottled;
 					}
 
-					self->transactionFailureMetric->errorCode = err.code();
-					self->transactionFailureMetric->log();
+					transactionFailureMetric->errorCode = err.code();
+					transactionFailureMetric->log();
 
 					co_await tr.onError(err);
 
-					++self->transactionSuccessMetric->retries;
-					++self->totalRetriesMetric;
+					++transactionSuccessMetric->retries;
+					++totalRetriesMetric;
 
-					if (self->shouldRecord())
-						++self->retries;
+					if (shouldRecord())
+						++this->retries;
 				}
 
 				if (debugID != UID())
@@ -716,16 +712,16 @@ struct ReadWriteWorkload : ReadWriteCommon {
 				tr = Trans();
 
 				double transactionLatency = now() - tstart;
-				self->transactionSuccessMetric->totalLatency = transactionLatency * 1e9;
-				self->transactionSuccessMetric->log();
+				transactionSuccessMetric->totalLatency = transactionLatency * 1e9;
+				transactionSuccessMetric->log();
 
-				if (self->shouldRecord()) {
+				if (shouldRecord()) {
 					if (aTransaction)
-						++self->aTransactions;
+						++aTransactions;
 					else
-						++self->bTransactions;
+						++bTransactions;
 
-					self->latencies.addSample(transactionLatency);
+					latencies.addSample(transactionLatency);
 				}
 			}
 		}

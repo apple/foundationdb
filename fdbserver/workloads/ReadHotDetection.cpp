@@ -76,12 +76,11 @@ struct ReadHotDetectionWorkload : TestWorkload {
 	Future<Void> start(Database const& cx) override {
 		for (int c = 0; c < actorCount; c++) {
 			clients.push_back(timeout(
-			    keyReader(
-			        cx->clone(), this, actorCount / transactionsPerSecond, deterministicRandom()->random01() > 0.4),
+			    keyReader(cx->clone(), actorCount / transactionsPerSecond, deterministicRandom()->random01() > 0.4),
 			    testDuration,
 			    Void()));
 		}
-		readHotCheck = clientId == 0 ? _check(cx->clone(), this) : Void();
+		readHotCheck = clientId == 0 ? _check(cx->clone()) : Void();
 		return delay(testDuration);
 	}
 
@@ -91,18 +90,17 @@ struct ReadHotDetectionWorkload : TestWorkload {
 		return passed;
 	}
 
-	Future<Void> _check(Database cx, ReadHotDetectionWorkload* self) {
+	Future<Void> _check(Database cx) {
 		while (true) {
 			Transaction tr(cx);
 			Error err;
 			try {
-				StorageMetrics sm = co_await cx->getStorageMetrics(self->wholeRange, 100);
+				StorageMetrics sm = co_await cx->getStorageMetrics(wholeRange, 100);
 				(void)sm; // suppress unused variable warning
 				// TraceEvent("RHDCheckPhaseLog")
 				//     .detail("KeyRangeSize", sm.bytes)
 				//     .detail("KeyRangeReadBandwidth", sm.bytesReadPerKSecond);
-				Standalone<VectorRef<ReadHotRangeWithMetrics>> keyRanges =
-				    co_await cx->getReadHotRanges(self->wholeRange);
+				Standalone<VectorRef<ReadHotRangeWithMetrics>> keyRanges = co_await cx->getReadHotRanges(wholeRange);
 				// TraceEvent("RHDCheckPhaseLog")
 				//     .detail("KeyRangesSize", keyRanges.size())
 				//     .detail("ReadKey", self->readKey.printable().c_str())
@@ -110,8 +108,8 @@ struct ReadHotDetectionWorkload : TestWorkload {
 				//     .detail("KeyRangesBackEndKey", keyRanges.back().end);
 				// Loose check.
 				for (const auto& kr : keyRanges) {
-					if (kr.keys.contains(self->readKey)) {
-						self->passed = true;
+					if (kr.keys.contains(readKey)) {
+						passed = true;
 						co_return;
 					}
 				}
@@ -125,7 +123,7 @@ struct ReadHotDetectionWorkload : TestWorkload {
 				// 	TraceEvent("RHDCheckPhaseFailed").detail("KeyRagneBegin", kr.begin).detail("KeyRagneEnd",
 				// kr.end);
 				// }
-				self->passed = false;
+				passed = false;
 			} catch (Error& e) {
 				err = e;
 			}
@@ -136,7 +134,7 @@ struct ReadHotDetectionWorkload : TestWorkload {
 
 	void getMetrics(std::vector<PerfMetric>& m) override {}
 
-	Future<Void> keyReader(Database cx, ReadHotDetectionWorkload* self, double delay, bool useReadKey) {
+	Future<Void> keyReader(Database cx, double delay, bool useReadKey) {
 		double lastTime = now();
 		while (true) {
 			co_await poisson(&lastTime, delay);
@@ -145,9 +143,8 @@ struct ReadHotDetectionWorkload : TestWorkload {
 				Error err;
 				try {
 					Optional<Value> v = co_await tr.get(
-					    useReadKey
-					        ? self->readKey
-					        : StringRef(format("testkey%08x", deterministicRandom()->randomInt(0, self->keyCount))));
+					    useReadKey ? readKey
+					               : StringRef(format("testkey%08x", deterministicRandom()->randomInt(0, keyCount))));
 					break;
 				} catch (Error& e) {
 					err = e;

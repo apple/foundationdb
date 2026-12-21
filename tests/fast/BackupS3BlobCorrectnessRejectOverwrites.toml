@@ -1,0 +1,34 @@
+# This test runs the S3/blobstore backup and restore of BackupS3BlobCorrectness against a mock S3 that rejects a write
+# replacing an existing object with different content, as a proxy in front of S3 might. A backup must only rewrite
+# the metadata under properties/, and only by deleting the object first. Any other conflicting write fails the backup.
+
+testClass = "Backup"
+
+[configuration]
+buggify = false
+faultInjection = false
+
+[[test]]
+testTitle = 'BackupS3BlobCorrectnessRejectOverwrites'
+clearAfterTest = false
+simBackupAgents = 'BackupToFile'
+waitForQuiescenceEnd = false
+runConsistencyCheck = false
+connectionFailuresDisableDuration = 90
+
+    [[test.workload]]
+    testName = 'Cycle'
+    nodeCount = 10000
+    transactionsPerSecond = 1000.0
+    testDuration = 30.0
+
+    [[test.workload]]
+    testName = 'BackupS3BlobCorrectness'
+    backupAfter = 10.0
+    restoreAfter = 80.0
+    abortAndRestartAfter = 0.0
+    stopDifferentialAfter = 0.0
+    performRestore = true
+    skipDirtyRestore = false
+    rejectOverwrites = true
+    backupURL = 'blobstore://mocks3:mocksecret:mocktoken@127.0.0.1:8080/backup_container?bucket=backup_bucket&region=us-east-1&secure_connection=0&cwpf=1&cu=1&overwrite_via_delete=1'

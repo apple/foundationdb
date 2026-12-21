@@ -89,7 +89,7 @@ struct SerializabilityWorkload : TestWorkload {
 
 	Future<Void> start(Database const& cx) override {
 		if (clientId == 0)
-			return _start(cx, this);
+			return _start(cx);
 		return Void();
 	}
 
@@ -321,7 +321,7 @@ struct SerializabilityWorkload : TestWorkload {
 		//TraceEvent("SRL_Reset");
 	}
 
-	Future<Void> _start(Database cx, SerializabilityWorkload* self) {
+	Future<Void> _start(Database cx) {
 		double startTime = now();
 
 		while (true) {
@@ -342,23 +342,23 @@ struct SerializabilityWorkload : TestWorkload {
 			{
 				Error err;
 				try {
-					if (now() - startTime > self->testDuration)
+					if (now() - startTime > testDuration)
 						co_return;
 
 					// Generate initial data
 					Standalone<VectorRef<KeyValueRef>> initialData;
 					int initialAmount = deterministicRandom()->randomInt(0, 100);
 					for (int i = 0; i < initialAmount; i++) {
-						Key key = self->getRandomKey();
-						Value value = self->getRandomValue();
+						Key key = getRandomKey();
+						Value value = getRandomValue();
 						initialData.push_back_deep(initialData.arena(), KeyValueRef(key, value));
 						//TraceEvent("SRL_Init").detail("Key", printable(key)).detail("Value", printable(value));
 					}
 
 					// Generate three random transactions
-					std::vector<TransactionOperation> a = self->randomTransaction();
-					std::vector<TransactionOperation> b = self->randomTransaction();
-					std::vector<TransactionOperation> c = self->randomTransaction();
+					std::vector<TransactionOperation> a = randomTransaction();
+					std::vector<TransactionOperation> b = randomTransaction();
+					std::vector<TransactionOperation> c = randomTransaction();
 
 					// reset database to known state
 					co_await resetDatabase(cx, initialData);
@@ -380,7 +380,7 @@ struct SerializabilityWorkload : TestWorkload {
 					co_await tr[2].commit();
 
 					// get contents of database
-					RangeResult result1 = co_await getDatabaseContents(cx, self->nodes);
+					RangeResult result1 = co_await getDatabaseContents(cx, nodes);
 
 					// reset database to known state
 					co_await resetDatabase(cx, initialData);
@@ -395,7 +395,7 @@ struct SerializabilityWorkload : TestWorkload {
 					co_await tr[4].commit();
 
 					// get contents of database
-					RangeResult result2 = co_await getDatabaseContents(cx, self->nodes);
+					RangeResult result2 = co_await getDatabaseContents(cx, nodes);
 
 					if (result1.size() != result2.size()) {
 						TraceEvent(SevError, "SRL_ResultMismatch")
