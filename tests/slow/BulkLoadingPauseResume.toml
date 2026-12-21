@@ -72,6 +72,14 @@ dd_bulkload_parallelism = 1
 
 ss_serve_bulkdump_parallelism = 1
 
+# Injected task failures make some seeds retry downloads endlessly, which overflows the default trace line limit
+# restored at teardown. This test is about pause and resume, not failure recovery.
+bulkload_sim_failure_injection = false
+
+# One task per manifest. Simulation otherwise randomises this to 1-10, and a high draw packs the whole job into
+# fewer tasks than the probe needs to see dispatched.
+manifest_count_max_per_bulkload_task = 1
+
 [[test]]
 testTitle = 'BulkLoadingPauseResumeWorkload'
 useDB = true
@@ -87,8 +95,9 @@ timeout = 7200
     # Dump normally, then pause the load job mid-flight, require that no task is admitted while paused and
     # that resume restarts admission. See probePauseResume.
     testLoadPauseResume = true
-    # Many tasks, so the load cannot finish before the probe pauses it; this is why the test is in slow/.
-    dataKeyCount = 60000
+    # Many tasks, so the load cannot finish before the probe pauses it; this is why the test is in slow/. Kept
+    # small enough that the trace stays under the default max_trace_lines, which is restored at teardown.
+    dataKeyCount = 20000
     # Pause once this many tasks have been dispatched: early, with most of the job still ahead. Keep it
     # above the dispatch parallelism so the in-flight drain cannot consume every outstanding task.
     minAdmissionsToProbe = 5
