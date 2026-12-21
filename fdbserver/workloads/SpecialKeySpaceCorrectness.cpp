@@ -61,7 +61,7 @@ struct SpecialKeySpaceCorrectnessWorkload : TestWorkload {
 		ASSERT(conflictRangeSizeFactor >= 1);
 	}
 
-	Future<Void> setup(Database const& cx) override { return _setup(cx, this); }
+	Future<Void> setup(Database const& cx) override { return _setup(cx); }
 	Future<bool> check(Database const& cx) override { return wrongResults.getValue() == 0; }
 	void getMetrics(std::vector<PerfMetric>& m) override {}
 	// disable the default timeout setting
@@ -76,40 +76,40 @@ struct SpecialKeySpaceCorrectnessWorkload : TestWorkload {
 		out.insert("all");
 	}
 
-	Future<Void> _setup(Database cx, SpecialKeySpaceCorrectnessWorkload* self) {
+	Future<Void> _setup(Database cx) {
 		cx->specialKeySpace = std::make_unique<SpecialKeySpace>();
-		self->ryw = makeReference<ReadYourWritesTransaction>(cx);
-		self->ryw->setOption(FDBTransactionOptions::RAW_ACCESS);
-		self->ryw->setOption(FDBTransactionOptions::SPECIAL_KEY_SPACE_RELAXED);
-		self->ryw->setOption(FDBTransactionOptions::SPECIAL_KEY_SPACE_ENABLE_WRITES);
-		self->ryw->setVersion(100);
-		self->ryw->clear(normalKeys);
+		ryw = makeReference<ReadYourWritesTransaction>(cx);
+		ryw->setOption(FDBTransactionOptions::RAW_ACCESS);
+		ryw->setOption(FDBTransactionOptions::SPECIAL_KEY_SPACE_RELAXED);
+		ryw->setOption(FDBTransactionOptions::SPECIAL_KEY_SPACE_ENABLE_WRITES);
+		ryw->setVersion(100);
+		ryw->clear(normalKeys);
 		// generate key ranges
-		for (int i = 0; i < self->rangeCount; ++i) {
+		for (int i = 0; i < rangeCount; ++i) {
 			std::string baseKey = deterministicRandom()->randomAlphaNumeric(i + 1);
 			Key startKey(baseKey + "/");
 			Key endKey(baseKey + "/\xff");
-			self->keys.push_back_deep(self->keys.arena(), KeyRangeRef(startKey, endKey));
-			if (deterministicRandom()->random01() < 0.2 && !self->rwImpls.empty()) {
-				self->asyncReadImpls.push_back(std::make_shared<SKSCTestAsyncReadImpl>(KeyRangeRef(startKey, endKey)));
+			keys.push_back_deep(keys.arena(), KeyRangeRef(startKey, endKey));
+			if (deterministicRandom()->random01() < 0.2 && !this->rwImpls.empty()) {
+				asyncReadImpls.push_back(std::make_shared<SKSCTestAsyncReadImpl>(KeyRangeRef(startKey, endKey)));
 				cx->specialKeySpace->registerKeyRange(SpecialKeySpace::MODULE::TESTONLY,
 				                                      SpecialKeySpace::IMPLTYPE::READONLY,
-				                                      self->keys.back(),
-				                                      self->asyncReadImpls.back().get());
+				                                      keys.back(),
+				                                      asyncReadImpls.back().get());
 			} else {
-				self->rwImpls.push_back(std::make_shared<SKSCTestRWImpl>(KeyRangeRef(startKey, endKey)));
+				this->rwImpls.push_back(std::make_shared<SKSCTestRWImpl>(KeyRangeRef(startKey, endKey)));
 				// Although there are already ranges registered, the testing range will replace them
 				cx->specialKeySpace->registerKeyRange(SpecialKeySpace::MODULE::TESTONLY,
 				                                      SpecialKeySpace::IMPLTYPE::READWRITE,
-				                                      self->keys.back(),
-				                                      self->rwImpls.back().get());
+				                                      keys.back(),
+				                                      this->rwImpls.back().get());
 			}
 			// generate keys in each key range
-			int keysInRange = deterministicRandom()->randomInt(self->minKeysPerRange, self->maxKeysPerRange + 1);
-			self->keysCount += keysInRange;
+			int keysInRange = deterministicRandom()->randomInt(minKeysPerRange, maxKeysPerRange + 1);
+			keysCount += keysInRange;
 			for (int j = 0; j < keysInRange; ++j) {
-				self->ryw->set(Key(deterministicRandom()->randomAlphaNumeric(self->keyBytes)).withPrefix(startKey),
-				               Value(deterministicRandom()->randomAlphaNumeric(self->valBytes)));
+				ryw->set(Key(deterministicRandom()->randomAlphaNumeric(keyBytes)).withPrefix(startKey),
+				         Value(deterministicRandom()->randomAlphaNumeric(valBytes)));
 			}
 		}
 		ASSERT(!rwImpls.empty());
@@ -118,14 +118,44 @@ struct SpecialKeySpaceCorrectnessWorkload : TestWorkload {
 	}
 	Future<Void> start(Database const& cx) override {
 		testRywLifetime(cx);
-		co_await timeout(testSpecialKeySpaceErrors(cx, this) && getRangeCallActor(cx, this) &&
+		co_await timeout(testSpecialKeySpaceErrors(cx) && getRangeCallActor(cx) &&
 		                     testConflictRanges(cx, /*read*/ true) && testConflictRanges(cx, /*read*/ false) &&
-		                     metricsApiCorrectnessActor(cx, this),
+		                     metricsApiCorrectnessActor(cx),
 		                 testDuration,
 		                 Void());
 		// Only use one client to avoid potential conflicts on changing cluster configuration
-		if (clientId == 0)
-			co_await managementApiCorrectnessActor(cx, this);
+		if (clientId == 0) {
+			co_await testVersionstampedWriteConflicts(cx->clone());
+			co_await managementApiCorrectnessActor(cx);
+		}
+	}
+
+	static Future<Void> testVersionstampedWriteConflicts(Database cx) {
+		const KeyRef flushedKeys[] = { "b1"_sr, "b2"_sr, "b3"_sr };
+		while (true) {
+			ReadYourWritesTransaction tr(cx);
+			Error err;
+			try {
+				tr.addReadConflictRange(singleKeyRange("a"_sr));
+				for (KeyRef key : flushedKeys) {
+					tr.set(key, "v"_sr);
+				}
+				// The stamp flushes three ranges. Commit sorts the later "a" range ahead of all three.
+				tr.atomicOp("b0123456789\x01\x00\x00\x00"_sr, "v"_sr, MutationRef::SetVersionstampedKey);
+				tr.set("a"_sr, "v"_sr);
+				co_await tr.commit();
+				for (KeyRef key : flushedKeys) {
+					auto boundary = co_await tr.get(writeConflictRangeKeysRange.begin.withSuffix(key));
+					ASSERT(boundary.present() && boundary.get() == "1"_sr);
+				}
+				co_return;
+			} catch (Error& e) {
+				if (e.code() == error_code_actor_cancelled)
+					throw;
+				err = e;
+			}
+			co_await tr.onError(err);
+		}
 	}
 
 	// This would be a unit test except we need a Database to create an ryw transaction
@@ -144,24 +174,24 @@ struct SpecialKeySpaceCorrectnessWorkload : TestWorkload {
 		ASSERT(f.getError().code() == error_code_transaction_cancelled);
 	}
 
-	Future<Void> getRangeCallActor(Database cx, SpecialKeySpaceCorrectnessWorkload* self) {
+	Future<Void> getRangeCallActor(Database cx) {
 		double lastTime = now();
 		Reverse reverse = Reverse::False;
 		while (true) {
-			co_await poisson(&lastTime, 1.0 / self->transactionsPerSecond);
+			co_await poisson(&lastTime, 1.0 / transactionsPerSecond);
 			reverse.set(deterministicRandom()->coinflip());
-			GetRangeLimits limit = self->randomLimits();
-			KeySelector begin = self->randomKeySelector();
-			KeySelector end = self->randomKeySelector();
-			auto correctResultFuture = self->ryw->getRange(begin, end, limit, Snapshot::False, reverse);
+			GetRangeLimits limit = randomLimits();
+			KeySelector begin = randomKeySelector();
+			KeySelector end = randomKeySelector();
+			auto correctResultFuture = ryw->getRange(begin, end, limit, Snapshot::False, reverse);
 			ASSERT(correctResultFuture.isReady());
 			auto correctResult = correctResultFuture.getValue();
-			auto testResultFuture = cx->specialKeySpace->getRange(self->ryw.getPtr(), begin, end, limit, reverse);
+			auto testResultFuture = cx->specialKeySpace->getRange(ryw.getPtr(), begin, end, limit, reverse);
 			ASSERT(testResultFuture.isReady());
 			auto testResult = testResultFuture.getValue();
 
 			// check the consistency of results
-			if (!self->compareRangeResult(correctResult, testResult)) {
+			if (!compareRangeResult(correctResult, testResult)) {
 				TraceEvent(SevError, "TestFailure")
 				    .detail("Reason", "Results from getRange are inconsistent")
 				    .detail("Begin", begin)
@@ -169,40 +199,40 @@ struct SpecialKeySpaceCorrectnessWorkload : TestWorkload {
 				    .detail("LimitRows", limit.rows)
 				    .detail("LimitBytes", limit.bytes)
 				    .detail("Reverse", reverse);
-				++self->wrongResults;
+				++wrongResults;
 			}
 
 			// check ryw result consistency
-			KeyRange rkr = self->randomRWKeyRange();
+			KeyRange rkr = randomRWKeyRange();
 			KeyRef rkey1 = rkr.begin;
 			KeyRef rkey2 = rkr.end;
 			// randomly set/clear two keys or clear a key range
 			if (deterministicRandom()->coinflip()) {
-				Value rvalue1 = self->randomValue();
-				cx->specialKeySpace->set(self->ryw.getPtr(), rkey1, rvalue1);
-				self->ryw->set(rkey1, rvalue1);
-				Value rvalue2 = self->randomValue();
-				cx->specialKeySpace->set(self->ryw.getPtr(), rkey2, rvalue2);
-				self->ryw->set(rkey2, rvalue2);
+				Value rvalue1 = randomValue();
+				cx->specialKeySpace->set(ryw.getPtr(), rkey1, rvalue1);
+				ryw->set(rkey1, rvalue1);
+				Value rvalue2 = randomValue();
+				cx->specialKeySpace->set(ryw.getPtr(), rkey2, rvalue2);
+				ryw->set(rkey2, rvalue2);
 			} else if (deterministicRandom()->coinflip()) {
-				cx->specialKeySpace->clear(self->ryw.getPtr(), rkey1);
-				self->ryw->clear(rkey1);
-				cx->specialKeySpace->clear(self->ryw.getPtr(), rkey2);
-				self->ryw->clear(rkey2);
+				cx->specialKeySpace->clear(ryw.getPtr(), rkey1);
+				ryw->clear(rkey1);
+				cx->specialKeySpace->clear(ryw.getPtr(), rkey2);
+				ryw->clear(rkey2);
 			} else {
-				cx->specialKeySpace->clear(self->ryw.getPtr(), rkr);
-				self->ryw->clear(rkr);
+				cx->specialKeySpace->clear(ryw.getPtr(), rkr);
+				ryw->clear(rkr);
 			}
 			// use the same key selectors again to test consistency of ryw
-			auto correctRywResultFuture = self->ryw->getRange(begin, end, limit, Snapshot::False, reverse);
+			auto correctRywResultFuture = ryw->getRange(begin, end, limit, Snapshot::False, reverse);
 			ASSERT(correctRywResultFuture.isReady());
 			auto correctRywResult = correctRywResultFuture.getValue();
-			auto testRywResultFuture = cx->specialKeySpace->getRange(self->ryw.getPtr(), begin, end, limit, reverse);
+			auto testRywResultFuture = cx->specialKeySpace->getRange(ryw.getPtr(), begin, end, limit, reverse);
 			ASSERT(testRywResultFuture.isReady());
 			auto testRywResult = testRywResultFuture.getValue();
 
 			// check the consistency of results
-			if (!self->compareRangeResult(correctRywResult, testRywResult)) {
+			if (!compareRangeResult(correctRywResult, testRywResult)) {
 				TraceEvent(SevError, "TestFailure")
 				    .detail("Reason", "Results from getRange(ryw) are inconsistent")
 				    .detail("Begin", begin)
@@ -210,7 +240,7 @@ struct SpecialKeySpaceCorrectnessWorkload : TestWorkload {
 				    .detail("LimitRows", limit.rows)
 				    .detail("LimitBytes", limit.bytes)
 				    .detail("Reverse", reverse);
-				++self->wrongResults;
+				++wrongResults;
 			}
 		}
 	}
@@ -312,7 +342,7 @@ struct SpecialKeySpaceCorrectnessWorkload : TestWorkload {
 		return limit;
 	}
 
-	Future<Void> testSpecialKeySpaceErrors(Database cx_, SpecialKeySpaceCorrectnessWorkload* self) {
+	Future<Void> testSpecialKeySpaceErrors(Database cx_) {
 		Database cx = cx_->clone();
 		// TODO: explaining the purpose of and difference between `tx`, `defaultTx1`, and `defaultTx2`.
 		auto tx = makeReference<ReadYourWritesTransaction>(cx);
@@ -756,7 +786,7 @@ struct SpecialKeySpaceCorrectnessWorkload : TestWorkload {
 		return true;
 	}
 
-	Future<Void> managementApiCorrectnessActor(Database cx_, SpecialKeySpaceCorrectnessWorkload* self) {
+	Future<Void> managementApiCorrectnessActor(Database cx_) {
 		// All management api related tests that cannot run with failure injections
 		Database cx = cx_->clone();
 		auto tx = makeReference<ReadYourWritesTransaction>(cx);
@@ -1122,6 +1152,12 @@ struct SpecialKeySpaceCorrectnessWorkload : TestWorkload {
 					Optional<Value> val3 = co_await tx->get(rebalanceDDIgnoreKey);
 					ASSERT(val3.present() &&
 					       BinaryReader::fromStringRef<uint8_t>(val3.get(), Unversioned()) == ddIgnoreValue);
+					auto maintenance = SpecialKeySpace::getManagementApiCommandRange("maintenance");
+					tx->setOption(FDBTransactionOptions::SPECIAL_KEY_SPACE_ENABLE_WRITES);
+					tx->clear(maintenance);
+					RangeResult rows =
+					    co_await tx->getRange(singleKeyRange(healthyZone.first.withPrefix(maintenance.begin)), 1);
+					ASSERT(rows.empty());
 					tx->reset();
 					break;
 				} catch (Error& e) {
@@ -1172,7 +1208,7 @@ struct SpecialKeySpaceCorrectnessWorkload : TestWorkload {
 		}
 	}
 
-	Future<Void> metricsApiCorrectnessActor(Database cx_, SpecialKeySpaceCorrectnessWorkload* self) {
+	Future<Void> metricsApiCorrectnessActor(Database cx_) {
 		Database cx = cx_->clone();
 		auto tx = makeReference<ReadYourWritesTransaction>(cx);
 		tx->setOption(FDBTransactionOptions::READ_SYSTEM_KEYS);

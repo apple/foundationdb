@@ -70,7 +70,7 @@ struct WatchAndWaitWorkload : TestWorkload {
 		}
 
 		double d = double(index) / nodeCount;
-		emplaceIndex(data, idx, *(int64_t*)&d);
+		emplaceIndex(data, idx, std::bit_cast<int64_t>(d));
 
 		return result;
 	}
@@ -96,27 +96,27 @@ struct WatchAndWaitWorkload : TestWorkload {
 		    .detail("Start", startNode)
 		    .detail("Npw", NodesPerWatch);
 		for (uint64_t i = startNode; i < endNode; i += NodesPerWatch) {
-			watches.push_back(watchAndWait(cx, this, i));
+			watches.push_back(watchAndWait(cx, i));
 		}
 		co_await delay(testDuration); // || waitForAll( watches )
 		TraceEvent("WatchAndWaitEnd").detail("Duration", testDuration);
 	}
 
-	Future<Void> watchAndWait(Database cx, WatchAndWaitWorkload* self, int index) {
+	Future<Void> watchAndWait(Database cx, int index) {
 		try {
 			ReadYourWritesTransaction tr(cx);
 			while (true) {
 				cx->maxOutstandingWatches = 1e6;
 				Error err;
 				try {
-					Future<Void> watch = tr.watch(self->keyForIndex(index));
+					Future<Void> watch = tr.watch(keyForIndex(index));
 					co_await tr.commit();
 					co_await watch;
-					++self->triggers;
+					++triggers;
 				} catch (Error& e) {
 					err = e;
 				}
-				++self->retries;
+				++retries;
 				co_await tr.onError(err);
 			}
 		} catch (Error& e) {

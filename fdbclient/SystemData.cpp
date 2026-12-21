@@ -219,15 +219,20 @@ void decodeKeyServersValue(std::map<Tag, UID> const& tag_uid,
 	}
 
 	BinaryReader rd(value, IncludeVersion());
-	rd.checkpoint();
-	int srcLen, destLen;
-	rd >> srcLen;
-	rd.readBytes(srcLen * sizeof(Tag));
-	rd >> destLen;
-	rd.rewind();
+	bool tagEncoded = false;
+	if (rd.protocolVersion().hasKeyServerValueV2() && !rd.protocolVersion().hasShardEncodeLocationMetaData()) {
+		// Early V2 writers used the same protocol version for both UIDs and tags.
+		rd.checkpoint();
+		int srcLen, destLen;
+		rd >> srcLen;
+		rd.readBytes(srcLen * sizeof(Tag));
+		rd >> destLen;
+		rd.rewind();
+		tagEncoded = value.size() ==
+		             sizeof(ProtocolVersion) + sizeof(int) + srcLen * sizeof(Tag) + sizeof(int) + destLen * sizeof(Tag);
+	}
 
-	if (value.size() !=
-	    sizeof(ProtocolVersion) + sizeof(int) + srcLen * sizeof(Tag) + sizeof(int) + destLen * sizeof(Tag)) {
+	if (!tagEncoded) {
 		rd >> src >> dest;
 		if (rd.protocolVersion().hasShardEncodeLocationMetaData()) {
 			UID srcId, destId;
@@ -294,7 +299,7 @@ Value accumulativeChecksumValue(const AccumulativeChecksumState& acsState) {
 
 AccumulativeChecksumState decodeAccumulativeChecksum(const ValueRef& value) {
 	AccumulativeChecksumState acsState;
-	ObjectReader reader(value.begin(), IncludeVersion());
+	ObjectReader reader(value, IncludeVersion());
 	reader.deserialize(acsState);
 	return acsState;
 }
@@ -387,7 +392,7 @@ Value auditStorageStateValue(const AuditStorageState& auditStorageState) {
 
 AuditStorageState decodeAuditStorageState(const ValueRef& value) {
 	AuditStorageState auditState;
-	ObjectReader reader(value.begin(), IncludeVersion());
+	ObjectReader reader(value, IncludeVersion());
 	reader.deserialize(auditState);
 	return auditState;
 }
@@ -414,7 +419,7 @@ UID decodeCheckpointKey(const KeyRef& key) {
 
 CheckpointMetaData decodeCheckpointValue(const ValueRef& value) {
 	CheckpointMetaData checkpoint;
-	ObjectReader reader(value.begin(), IncludeVersion());
+	ObjectReader reader(value, IncludeVersion());
 	reader.deserialize(checkpoint);
 	return checkpoint;
 }
@@ -449,7 +454,7 @@ UID decodeDataMoveKey(const KeyRef& key) {
 
 DataMoveMetaData decodeDataMoveValue(const ValueRef& value) {
 	DataMoveMetaData dataMove;
-	ObjectReader reader(value.begin(), IncludeVersion());
+	ObjectReader reader(value, IncludeVersion());
 	reader.deserialize(dataMove);
 	return dataMove;
 }
@@ -674,7 +679,7 @@ UID decodeServerMetadataKey(const KeyRef& key) {
 
 StorageMetadataType decodeServerMetadataValue(const KeyRef& value) {
 	StorageMetadataType type;
-	ObjectReader rd(value.begin(), IncludeVersion());
+	ObjectReader rd(value, IncludeVersion());
 	rd.deserialize(type);
 	return type;
 }
@@ -1126,7 +1131,7 @@ UID decodeServerListKey(KeyRef const& key) {
 
 StorageServerInterface decodeServerListValueFB(ValueRef const& value) {
 	StorageServerInterface s;
-	ObjectReader reader(value.begin(), IncludeVersion());
+	ObjectReader reader(value, IncludeVersion());
 	reader.deserialize(s);
 	return s;
 }
@@ -1148,7 +1153,7 @@ Value swVersionValue(SWVersion const& swversion) {
 
 SWVersion decodeSWVersionValue(ValueRef const& value) {
 	SWVersion s;
-	ObjectReader reader(value.begin(), IncludeVersion());
+	ObjectReader reader(value, IncludeVersion());
 	reader.deserialize(s);
 	return s;
 }
@@ -1454,7 +1459,7 @@ Value bulkLoadTaskStateValue(const BulkLoadTaskState& bulkLoadTaskState) {
 
 BulkLoadTaskState decodeBulkLoadTaskState(const ValueRef& value) {
 	BulkLoadTaskState bulkLoadTaskState;
-	ObjectReader reader(value.begin(), IncludeVersion());
+	ObjectReader reader(value, IncludeVersion());
 	reader.deserialize(bulkLoadTaskState);
 	return bulkLoadTaskState;
 }
@@ -1465,7 +1470,7 @@ Value ssBulkLoadMetadataValue(const SSBulkLoadMetadata& ssBulkLoadMetadata) {
 
 SSBulkLoadMetadata decodeSSBulkLoadMetadata(const ValueRef& value) {
 	SSBulkLoadMetadata ssBulkLoadMetadata;
-	ObjectReader reader(value.begin(), IncludeVersion());
+	ObjectReader reader(value, IncludeVersion());
 	reader.deserialize(ssBulkLoadMetadata);
 	return ssBulkLoadMetadata;
 }
@@ -1479,7 +1484,7 @@ Value bulkLoadJobValue(const BulkLoadJobState& bulkLoadJobState) {
 
 BulkLoadJobState decodeBulkLoadJobState(const ValueRef& value) {
 	BulkLoadJobState bulkLoadJobState;
-	ObjectReader reader(value.begin(), IncludeVersion());
+	ObjectReader reader(value, IncludeVersion());
 	reader.deserialize(bulkLoadJobState);
 	return bulkLoadJobState;
 }
@@ -1507,7 +1512,7 @@ Value bulkDumpStateValue(const BulkDumpState& bulkDumpState) {
 
 BulkDumpState decodeBulkDumpState(const ValueRef& value) {
 	BulkDumpState bulkDumpState;
-	ObjectReader reader(value.begin(), IncludeVersion());
+	ObjectReader reader(value, IncludeVersion());
 	reader.deserialize(bulkDumpState);
 	return bulkDumpState;
 }
@@ -1546,7 +1551,7 @@ Value rangeLockStateSetValue(const RangeLockStateSet& rangeLockStateSet) {
 
 RangeLockStateSet decodeRangeLockStateSet(const ValueRef& value) {
 	RangeLockStateSet rangeLockStateSet;
-	ObjectReader reader(value.begin(), IncludeVersion());
+	ObjectReader reader(value, IncludeVersion());
 	reader.deserialize(rangeLockStateSet);
 	return rangeLockStateSet;
 }
@@ -1567,7 +1572,7 @@ Value rangeLockOwnerValue(const RangeLockOwner& rangeLockOwner) {
 
 RangeLockOwner decodeRangeLockOwner(const ValueRef& value) {
 	RangeLockOwner rangeLockOwner;
-	ObjectReader reader(value.begin(), IncludeVersion());
+	ObjectReader reader(value, IncludeVersion());
 	reader.deserialize(rangeLockOwner);
 	return rangeLockOwner;
 }
@@ -1965,6 +1970,26 @@ TEST_CASE("noSim/SystemData/compat/KeyServers") {
 
 	printf("ssi serdes test complete\n");
 
+	return Void();
+}
+
+TEST_CASE("noSim/SystemData/compat/KeyServers/UidLooksLikeTags") {
+	// Bytes 6..9 of the first UID look like a destination tag count of 14.
+	// Two source tags plus 14 destination tags occupy the same space as three UIDs.
+	const std::vector<UID> src{ UID(0x000ee8dea5979eed, 0x40ab35524ed30000), UID(1ULL << 60, 0) };
+	const std::map<Tag, UID> tags{ { Tag(0, 0), src[0] }, { Tag(0, 1), src[1] } };
+	std::vector<UID> decodedSrc, decodedDest;
+	decodeKeyServersValue(tags, keyServersValue(src, {}, UID(1, 1), UID()), decodedSrc, decodedDest);
+	ASSERT(decodedSrc == src && decodedDest.empty());
+
+	const std::vector<UID> dest{ UID(2, 2) };
+	BinaryWriter legacy(IncludeVersion(ProtocolVersion::withKeyServerValue()));
+	legacy << src << dest;
+	decodeKeyServersValue(tags, legacy.toValue(), decodedSrc, decodedDest);
+	ASSERT(decodedSrc == src && decodedDest == dest);
+
+	decodeKeyServersValue(tags, keyServersValue(std::vector<Tag>{ Tag(0, 0), Tag(0, 1) }), decodedSrc, decodedDest);
+	ASSERT(decodedSrc == src && decodedDest.empty());
 	return Void();
 }
 

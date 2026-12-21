@@ -51,16 +51,13 @@ struct TargetedKillWorkload : TestWorkload {
 	Future<Void> setup(Database const& cx) override { return Void(); }
 	Future<Void> start(Database const& cx) override {
 		if (enabled)
-			return assassin(cx, this);
+			return assassin(cx);
 		return Void();
 	}
 	Future<bool> check(Database const& cx) override { return true; }
 	void getMetrics(std::vector<PerfMetric>& m) override {}
 
-	Future<Void> killEndpoint(std::vector<WorkerDetails> workers,
-	                          NetworkAddress address,
-	                          Database cx,
-	                          TargetedKillWorkload* self) {
+	Future<Void> killEndpoint(std::vector<WorkerDetails> workers, NetworkAddress address, Database cx) {
 		if (g_simulator == g_network) {
 			g_simulator->killInterface(address, ISimulator::KillType::KillInstantly);
 			return Void();
@@ -68,14 +65,14 @@ struct TargetedKillWorkload : TestWorkload {
 
 		int killed = 0;
 		RebootRequest rbReq;
-		if (self->reboot) {
-			rbReq.waitForDuration = self->suspendDuration;
+		if (this->reboot) {
+			rbReq.waitForDuration = suspendDuration;
 		} else {
 			rbReq.waitForDuration = std::numeric_limits<uint32_t>::max();
 		}
 		for (int i = 0; i < workers.size(); i++) {
 			if (workers[i].interf.master.getEndpoint().getPrimaryAddress() == address ||
-			    (self->killAllMachineProcesses &&
+			    (killAllMachineProcesses &&
 			     workers[i].interf.master.getEndpoint().getPrimaryAddress().ip == address.ip &&
 			     workers[i].processClass != ProcessClass::TesterClass)) {
 				TraceEvent("WorkerKill").detail("TargetedMachine", address).detail("Worker", workers[i].interf.id());
@@ -92,71 +89,70 @@ struct TargetedKillWorkload : TestWorkload {
 		return Void();
 	}
 
-	Future<Void> assassin(Database cx, TargetedKillWorkload* self) {
-		co_await delay(self->killAt);
+	Future<Void> assassin(Database cx) {
+		co_await delay(killAt);
 		std::vector<StorageServerInterface> storageServers = co_await getStorageServers(cx);
-		std::vector<WorkerDetails> workers = co_await getWorkers(self->dbInfo);
+		std::vector<WorkerDetails> workers = co_await getWorkers(dbInfo);
 
 		NetworkAddress machine;
 		NetworkAddress ccAddr;
 		int killed = 0;
 		int s = 0;
 		int j = 0;
-		if (self->machineToKill == "master") {
-			machine = self->dbInfo->get().master.address();
-		} else if (self->machineToKill == "commitproxy") {
+		if (machineToKill == "master") {
+			machine = dbInfo->get().master.address();
+		} else if (machineToKill == "commitproxy") {
 			auto commitProxies = cx->getCommitProxies(UseProvisionalProxies::False);
 			int o = deterministicRandom()->randomInt(0, commitProxies->size());
 			for (int i = 0; i < commitProxies->size(); i++) {
 				CommitProxyInterface mpi = commitProxies->getInterface(o);
 				machine = mpi.address();
-				if (machine != self->dbInfo->get().clusterInterface.getWorkers.getEndpoint().getPrimaryAddress())
+				if (machine != dbInfo->get().clusterInterface.getWorkers.getEndpoint().getPrimaryAddress())
 					break;
-				o = ++o % commitProxies->size();
+				o = (o + 1) % commitProxies->size();
 			}
-		} else if (self->machineToKill == "grvproxy") {
+		} else if (machineToKill == "grvproxy") {
 			auto grvProxies = cx->getGrvProxies(UseProvisionalProxies::False);
 			int o = deterministicRandom()->randomInt(0, grvProxies->size());
 			for (int i = 0; i < grvProxies->size(); i++) {
 				GrvProxyInterface gpi = grvProxies->getInterface(o);
 				machine = gpi.address();
-				if (machine != self->dbInfo->get().clusterInterface.getWorkers.getEndpoint().getPrimaryAddress())
+				if (machine != dbInfo->get().clusterInterface.getWorkers.getEndpoint().getPrimaryAddress())
 					break;
-				o = ++o % grvProxies->size();
+				o = (o + 1) % grvProxies->size();
 			}
-		} else if (self->machineToKill == "tlog") {
-			auto tlogs = self->dbInfo->get().logSystemConfig.allPresentLogs();
+		} else if (machineToKill == "tlog") {
+			auto tlogs = dbInfo->get().logSystemConfig.allPresentLogs();
 			int o = deterministicRandom()->randomInt(0, tlogs.size());
 			for (int i = 0; i < tlogs.size(); i++) {
 				TLogInterface tli = tlogs[o];
 				machine = tli.address();
-				if (machine != self->dbInfo->get().clusterInterface.getWorkers.getEndpoint().getPrimaryAddress())
+				if (machine != dbInfo->get().clusterInterface.getWorkers.getEndpoint().getPrimaryAddress())
 					break;
-				o = ++o % tlogs.size();
+				o = (o + 1) % tlogs.size();
 			}
-		} else if (self->machineToKill == "storage" || self->machineToKill == "ss" ||
-		           self->machineToKill == "storageserver") {
+		} else if (machineToKill == "storage" || machineToKill == "ss" || machineToKill == "storageserver") {
 			s = deterministicRandom()->randomInt(0, storageServers.size());
-			ccAddr = self->dbInfo->get().clusterInterface.getWorkers.getEndpoint().getPrimaryAddress();
+			ccAddr = dbInfo->get().clusterInterface.getWorkers.getEndpoint().getPrimaryAddress();
 			for (j = 0; j < storageServers.size(); j++) {
 				StorageServerInterface ssi = storageServers[s];
 				machine = ssi.address();
 				if (machine != ccAddr) {
-					TraceEvent("IsolatedMark").detail("TargetedMachine", machine).detail("Role", self->machineToKill);
-					co_await self->killEndpoint(workers, machine, cx, self);
+					TraceEvent("IsolatedMark").detail("TargetedMachine", machine).detail("Role", machineToKill);
+					co_await killEndpoint(workers, machine, cx);
 					killed++;
-					if (killed == self->numKillStorages)
+					if (killed == numKillStorages)
 						co_return;
 				}
-				s = ++s % storageServers.size();
+				s = (s + 1) % storageServers.size();
 			}
-		} else if (self->machineToKill == "clustercontroller" || self->machineToKill == "cc") {
-			machine = self->dbInfo->get().clusterInterface.getWorkers.getEndpoint().getPrimaryAddress();
+		} else if (machineToKill == "clustercontroller" || machineToKill == "cc") {
+			machine = dbInfo->get().clusterInterface.getWorkers.getEndpoint().getPrimaryAddress();
 		}
 
-		TraceEvent("IsolatedMark").detail("TargetedMachine", machine).detail("Role", self->machineToKill);
+		TraceEvent("IsolatedMark").detail("TargetedMachine", machine).detail("Role", machineToKill);
 
-		co_await self->killEndpoint(workers, machine, cx, self);
+		co_await killEndpoint(workers, machine, cx);
 	}
 };
 

@@ -24,6 +24,8 @@
 #include "flow/NetworkAddress.h"
 #pragma once
 
+#include <string_view>
+
 #include "flow/flow.h"
 #include "flow/ActorCollection.h"
 #include "flow/IConnection.h"
@@ -45,6 +47,7 @@ constexpr int HTTP_STATUS_CODE_UNAUTHORIZED = 401;
 constexpr int HTTP_STATUS_CODE_NOT_FOUND = 404;
 constexpr int HTTP_STATUS_CODE_NOT_ACCEPTABLE = 406;
 constexpr int HTTP_STATUS_CODE_TIMEOUT = 408;
+constexpr int HTTP_STATUS_CODE_PRECONDITION_FAILED = 412;
 constexpr int HTTP_STATUS_CODE_TOO_MANY_REQUESTS = 429;
 constexpr int HTTP_STATUS_CODE_INTERNAL_SERVER_ERROR = 500;
 constexpr int HTTP_STATUS_CODE_BAD_GATEWAY = 502;
@@ -77,7 +80,7 @@ struct HTTPData {
 };
 
 // computes the sum in base-64 for http
-std::string computeMD5Sum(std::string content);
+std::string computeMD5Sum(std::string_view content);
 
 // class methods on template type classes are weird
 bool verifyMD5(HTTPData<std::string>* data,

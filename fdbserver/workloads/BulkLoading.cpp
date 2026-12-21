@@ -52,6 +52,7 @@ struct BulkLoadTaskTestUnit {
 
 	BulkLoadTaskState bulkLoadTask;
 	std::vector<KeyValue> data;
+	int64_t sampledBytes = 0;
 };
 
 struct BulkLoading : TestWorkload {
@@ -231,9 +232,9 @@ struct BulkLoading : TestWorkload {
 		co_return std::make_pair(true, errorTasks);
 	}
 
-	Future<std::vector<BulkLoadTaskState>> waitUntilAllTaskCompleteOrError(BulkLoading* self, Database cx) {
+	Future<std::vector<BulkLoadTaskState>> waitUntilAllTaskCompleteOrError(Database cx) {
 		while (true) {
-			std::pair<bool, std::vector<BulkLoadTaskState>> res = co_await self->checkAllTaskCompleteOrError(cx);
+			std::pair<bool, std::vector<BulkLoadTaskState>> res = co_await checkAllTaskCompleteOrError(cx);
 			if (res.first) { // If all tasks are complete or error
 				co_return res.second; // Return errorTasks
 			}
@@ -241,7 +242,7 @@ struct BulkLoading : TestWorkload {
 		}
 	}
 
-	Future<bool> checkBulkLoadMetadataCleared(BulkLoading* self, Database cx) {
+	Future<bool> checkBulkLoadMetadataCleared(Database cx) {
 		Key beginKey = normalKeys.begin;
 		Key endKey = normalKeys.end;
 		Transaction tr(cx);
@@ -256,7 +257,7 @@ struct BulkLoading : TestWorkload {
 				int clearedCount = 0;
 				int nonEmptyCount = 0;
 				for (int i = 0; i < static_cast<int>(res.size()) - 1; i++) {
-					ASSERT(!self->initializeBulkLoadMetadata || !res[i].value.empty());
+					ASSERT(!initializeBulkLoadMetadata || !res[i].value.empty());
 					if (res[i].value.empty()) {
 						continue;
 					}
@@ -276,7 +277,7 @@ struct BulkLoading : TestWorkload {
 					ASSERT(bulkLoadTaskState.getRange().contains(currentRange));
 					nonEmptyCount++;
 				}
-				if (self->initializeBulkLoadMetadata && (clearedCount > nonEmptyCount + 1)) {
+				if (initializeBulkLoadMetadata && (clearedCount > nonEmptyCount + 1)) {
 					TraceEvent(SevError, "BulkLoadingWorkLoadTooManyClearedCount")
 					    .detail("ClearedCount", clearedCount)
 					    .detail("NonEmptyCount", nonEmptyCount);
@@ -301,8 +302,7 @@ struct BulkLoading : TestWorkload {
 		return false;
 	}
 
-	Future<std::vector<KeyValue>> getKvsFromDB(BulkLoading* self,
-	                                           Database cx,
+	Future<std::vector<KeyValue>> getKvsFromDB(Database cx,
 	                                           std::vector<KeyRange> ignoreRanges,
 	                                           std::vector<KeyRange> loadedRanges) {
 		std::vector<KeyValue> res;
@@ -314,10 +314,10 @@ struct BulkLoading : TestWorkload {
 				RangeResult result = co_await tr.getRange(normalKeys, CLIENT_KNOBS->TOO_MANY);
 				ASSERT(!result.more);
 				for (int i = 0; i < result.size(); i++) {
-					if (self->keyContainedInRanges(result[i].key, ignoreRanges)) {
+					if (keyContainedInRanges(result[i].key, ignoreRanges)) {
 						continue; // ignoreRanges
 					}
-					if (self->backgroundTrafficEnabled && !self->keyContainedInRanges(result[i].key, loadedRanges)) {
+					if (backgroundTrafficEnabled && !keyContainedInRanges(result[i].key, loadedRanges)) {
 						continue; // When background traffic is enabled, ignore any data outside the loaded range
 					}
 					res.push_back(Standalone(KeyValueRef(result[i].key, result[i].value)));
@@ -339,10 +339,10 @@ struct BulkLoading : TestWorkload {
 		return stringBuffer;
 	}
 
-	KeyRange getRandomRange(BulkLoading* self, KeyRange scope) const {
+	KeyRange getRandomRange(KeyRange scope) const {
 		while (true) {
-			Standalone<StringRef> keyA = self->getRandomStringRef();
-			Standalone<StringRef> keyB = self->getRandomStringRef();
+			Standalone<StringRef> keyA = getRandomStringRef();
+			Standalone<StringRef> keyB = getRandomStringRef();
 			if (!scope.contains(keyA) || !scope.contains(keyB)) {
 				continue;
 			}
@@ -354,10 +354,10 @@ struct BulkLoading : TestWorkload {
 		}
 	}
 
-	std::vector<KeyValue> generateOrderedKVS(BulkLoading* self, KeyRange range, size_t count) {
+	std::vector<KeyValue> generateOrderedKVS(KeyRange range, size_t count) {
 		std::set<Key> keys; // ordered
 		while (keys.size() < count) {
-			Standalone<StringRef> str = self->getRandomStringRef();
+			Standalone<StringRef> str = getRandomStringRef();
 			Key key = range.begin.withSuffix(str);
 			if (keys.contains(key)) {
 				continue;
@@ -369,13 +369,13 @@ struct BulkLoading : TestWorkload {
 		}
 		std::vector<KeyValue> res;
 		for (const auto& key : keys) {
-			Value val = self->getRandomStringRef();
+			Value val = getRandomStringRef();
 			res.push_back(Standalone(KeyValueRef(key, val)));
 		}
 		return res; // ordered
 	}
 
-	BulkLoadFileSet generateSSTFiles(BulkLoading* self, std::string rootPath, BulkLoadTaskTestUnit task) {
+	BulkLoadFileSet generateSSTFiles(std::string rootPath, BulkLoadTaskTestUnit& task) {
 		const std::string dataFileNameBase = deterministicRandom()->randomUniqueID().toString();
 		const std::string dataFileName = dataFileNameBase + "-data.sst";
 		const std::string sampleFileName = dataFileNameBase + "-sample.sst";
@@ -385,11 +385,18 @@ struct BulkLoading : TestWorkload {
 		ASSERT(platform::createDirectory(folder));
 		std::string dataFile = res.getDataFileFullPath();
 		std::unique_ptr<IRocksDBSstFileWriter> sstWriter = newRocksDBSstFileWriter();
+		if (sstWriter == nullptr) {
+			TraceEvent(SevWarnAlways, "BulkLoadingNoSstWriter")
+			    .detail("Reason", "Binary was built without RocksDB and cannot write SST files")
+			    .detail("DataFile", dataFile);
+			throw unsupported_operation();
+		}
 		sstWriter->open(abspath(dataFile));
 		std::vector<KeyValue> bytesSample;
 		for (const auto& kv : task.data) {
 			ByteSampleInfo sampleInfo = isKeyValueInSample(kv);
 			if (sampleInfo.inSample) {
+				task.sampledBytes += sampleInfo.sampledSize;
 				Key sampleKey = kv.key;
 				Value sampleValue = BinaryWriter::toValue(sampleInfo.sampledSize, Unversioned());
 				bytesSample.push_back(Standalone(KeyValueRef(sampleKey, sampleValue)));
@@ -403,7 +410,7 @@ struct BulkLoading : TestWorkload {
 		    .detail("Folder", folder)
 		    .detail("DataFile", dataFile);
 
-		if (self->debugging) {
+		if (debugging) {
 			TraceEvent e("DebugBulkLoadDataProducedKVS");
 			e.setMaxEventLength(-1);
 			e.setMaxFieldLength(-1);
@@ -449,16 +456,15 @@ struct BulkLoading : TestWorkload {
 		return res;
 	}
 
-	BulkLoadTaskTestUnit generateBulkLoadTaskUnit(BulkLoading* self,
-	                                              std::string folderPath,
+	BulkLoadTaskTestUnit generateBulkLoadTaskUnit(std::string folderPath,
 	                                              int dataSize,
 	                                              Optional<KeyRange> range = Optional<KeyRange>()) {
-		KeyRange rangeToLoad = range.present() ? range.get() : self->getRandomRange(self, normalKeys);
+		KeyRange rangeToLoad = range.present() ? range.get() : getRandomRange(normalKeys);
 		BulkLoadTaskTestUnit taskUnit;
-		taskUnit.data = self->generateOrderedKVS(self, rangeToLoad, dataSize);
-		BulkLoadFileSet fileSet = self->generateSSTFiles(self, folderPath, taskUnit);
+		taskUnit.data = generateOrderedKVS(rangeToLoad, dataSize);
+		BulkLoadFileSet fileSet = generateSSTFiles(folderPath, taskUnit);
 		taskUnit.bulkLoadTask =
-		    createBulkLoadTask(self->jobId,
+		    createBulkLoadTask(jobId,
 		                       rangeToLoad,
 		                       fileSet,
 		                       BulkLoadByteSampleSetting(0,
@@ -474,17 +480,17 @@ struct BulkLoading : TestWorkload {
 		TraceEvent("BulkLoadingWorkLoadTaskUnitGenerated")
 		    .detail("TaskUnit", taskUnit.toString())
 		    .detail("RangeToLoad", rangeToLoad)
-		    .detail("Data", describe(self->getAllKeys(taskUnit.data)));
+		    .detail("Data", describe(getAllKeys(taskUnit.data)));
 		return taskUnit;
 	}
 
-	bool checkSame(BulkLoading* self, std::vector<KeyValue> kvs, std::vector<KeyValue> kvsdb) {
+	bool checkSame(std::vector<KeyValue> kvs, std::vector<KeyValue> kvsdb) {
 		if (kvs.size() != kvsdb.size()) {
 			TraceEvent(SevError, "BulkLoadingWorkLoadDataWrong")
 			    .detail("Reason", "KeyValue count wrong")
 			    .detail("KVS", kvs.size())
 			    .detail("DB", kvsdb.size());
-			if (self->debugging) {
+			if (debugging) {
 				TraceEvent e("DebugBulkLoadKVS");
 				e.setMaxEventLength(-1);
 				e.setMaxFieldLength(-1);
@@ -514,8 +520,8 @@ struct BulkLoading : TestWorkload {
 				    .detail("Reason", "Key mismatch")
 				    .detail("KVS", kvs[i])
 				    .detail("DB", kvsdb[i])
-				    .detail("AllKVS", describe(self->getAllKeys(kvs)))
-				    .detail("AllDB", describe(self->getAllKeys(kvsdb)));
+				    .detail("AllKVS", describe(getAllKeys(kvs)))
+				    .detail("AllDB", describe(getAllKeys(kvsdb)));
 				return false;
 			} else if (kvs[i].value != kvsdb[i].value) {
 				TraceEvent(SevError, "BulkLoadingWorkLoadDataWrong")
@@ -529,7 +535,7 @@ struct BulkLoading : TestWorkload {
 	}
 
 	// Issue three non-overlapping tasks and check data consistency and correctness
-	Future<Void> simpleTest(BulkLoading* self, Database cx) {
+	Future<Void> simpleTest(Database cx) {
 		TraceEvent("BulkLoadingWorkLoadSimpleTestBegin");
 		int oldBulkLoadMode = 0;
 		std::vector<BulkLoadTaskState> bulkLoadTaskStates;
@@ -545,18 +551,22 @@ struct BulkLoading : TestWorkload {
 			std::string folderPath = joinPath(simulationBulkLoadFolder, indexStr);
 			int dataSize = std::pow(10, deterministicRandom()->randomInt(0, 4));
 			BulkLoadTaskTestUnit taskUnit =
-			    self->generateBulkLoadTaskUnit(self, folderPath, dataSize, KeyRangeRef(beginKey, endKey));
+			    generateBulkLoadTaskUnit(folderPath, dataSize, KeyRangeRef(beginKey, endKey));
+			const auto& manifest = taskUnit.bulkLoadTask.getManifests().front();
+			if (i == 0 && manifest.hasByteSampleFile()) {
+				writeFile(manifest.getBytesSampleFileFullPath(), "invalid SST");
+			}
 			bulkLoadTaskStates.push_back(taskUnit.bulkLoadTask);
 			taskRanges.push_back(taskUnit.bulkLoadTask.getRange());
 			taskUnits.push_back(taskUnit);
-			bool succeed = co_await self->submitBulkLoadTask(cx, taskUnit.bulkLoadTask);
+			bool succeed = co_await submitBulkLoadTask(cx, taskUnit.bulkLoadTask);
 			ASSERT(succeed);
 		}
 
 		TraceEvent("BulkLoadingWorkLoadSimpleTestIssuedTasks");
 		oldBulkLoadMode = co_await setBulkLoadMode(cx, 1);
 		TraceEvent("BulkLoadingWorkLoadSimpleTestSetMode").detail("OldMode", oldBulkLoadMode).detail("NewMode", 1);
-		std::vector<BulkLoadTaskState> errorTasks = co_await self->waitUntilAllTaskCompleteOrError(self, cx);
+		std::vector<BulkLoadTaskState> errorTasks = co_await waitUntilAllTaskCompleteOrError(cx);
 		errorRanges.reserve(errorTasks.size());
 		for (const auto& errorTask : errorTasks) {
 			errorRanges.push_back(errorTask.getRange());
@@ -566,7 +576,7 @@ struct BulkLoading : TestWorkload {
 		// Check data
 		oldBulkLoadMode = co_await setBulkLoadMode(cx, 0);
 		TraceEvent("BulkLoadingWorkLoadSimpleTestSetMode").detail("OldMode", oldBulkLoadMode).detail("NewMode", 0);
-		std::vector<KeyValue> dbkvs = co_await self->getKvsFromDB(self, cx, errorRanges, taskRanges);
+		std::vector<KeyValue> dbkvs = co_await getKvsFromDB(cx, errorRanges, taskRanges);
 		std::vector<KeyValue> kvs;
 		for (int j = 0; j < taskUnits.size(); j++) {
 			bool rangeTaskError = false;
@@ -579,20 +589,21 @@ struct BulkLoading : TestWorkload {
 			if (rangeTaskError) {
 				continue; // Ignore error ranges
 			}
+			StorageMetrics metrics = co_await cx->getStorageMetrics(taskUnits[j].getRange(), CLIENT_KNOBS->TOO_MANY);
+			ASSERT_EQ(metrics.bytes, taskUnits[j].sampledBytes);
 			kvs.insert(kvs.end(), taskUnits[j].data.begin(), taskUnits[j].data.end());
 		}
-		ASSERT(self->checkSame(self, kvs, dbkvs));
+		ASSERT(checkSame(kvs, dbkvs));
 
 		// Check bulk load metadata
 		oldBulkLoadMode = co_await setBulkLoadMode(cx, 1);
 		TraceEvent("BulkLoadingWorkLoadSimpleTestSetMode").detail("OldMode", oldBulkLoadMode).detail("NewMode", 1);
 		for (i = 0; i < bulkLoadTaskStates.size(); i++) {
-			co_await self->finalizeBulkLoadTask(
-			    cx, bulkLoadTaskStates[i].getRange(), bulkLoadTaskStates[i].getTaskId());
+			co_await finalizeBulkLoadTask(cx, bulkLoadTaskStates[i].getRange(), bulkLoadTaskStates[i].getTaskId());
 		}
-		co_await acknowledgeAllErrorBulkLoadTasks(cx, self->jobId, normalKeys);
+		co_await acknowledgeAllErrorBulkLoadTasks(cx, jobId, normalKeys);
 		while (true) {
-			bool cleared = co_await self->checkBulkLoadMetadataCleared(self, cx);
+			bool cleared = co_await checkBulkLoadMetadataCleared(cx);
 			if (cleared) {
 				break;
 			}
@@ -618,17 +629,17 @@ struct BulkLoading : TestWorkload {
 		}
 	}
 
-	Future<Void> backgroundWriteTraffic(BulkLoading* self, Database cx) {
+	Future<Void> backgroundWriteTraffic(Database cx) {
 		while (true) {
 			int keyCount = deterministicRandom()->randomInt(1, 20);
-			std::vector<KeyValue> kvs = self->generateOrderedKVS(self, normalKeys, keyCount);
-			co_await self->setKeys(cx, kvs);
+			std::vector<KeyValue> kvs = generateOrderedKVS(normalKeys, keyCount);
+			co_await setKeys(cx, kvs);
 			double delayTime = deterministicRandom()->random01() * 5.0;
 			co_await delay(delayTime);
 		}
 	}
 
-	Future<Void> complexTest(BulkLoading* self, Database cx) {
+	Future<Void> complexTest(Database cx) {
 		KeyRangeMap<Optional<BulkLoadTaskTestUnit>> taskMap;
 		taskMap.insert(allKeys, Optional<BulkLoadTaskTestUnit>());
 		int i = 0;
@@ -643,14 +654,14 @@ struct BulkLoading : TestWorkload {
 		for (; i < 3; i++) {
 			std::string folderPath = joinPath(simulationBulkLoadFolder, std::to_string(i));
 			int dataSize = std::pow(10, deterministicRandom()->randomInt(0, 4));
-			taskUnit = self->generateBulkLoadTaskUnit(self, folderPath, dataSize);
+			taskUnit = generateBulkLoadTaskUnit(folderPath, dataSize);
 			ASSERT(normalKeys.contains(taskUnit.bulkLoadTask.getRange()));
-			bool succeed = co_await self->submitBulkLoadTask(cx, taskUnit.bulkLoadTask);
+			bool succeed = co_await submitBulkLoadTask(cx, taskUnit.bulkLoadTask);
 			if (succeed) {
 				taskMap.insert(taskUnit.bulkLoadTask.getRange(), taskUnit);
 			}
 			if (deterministicRandom()->coinflip()) {
-				std::vector<BulkLoadTaskState> errorTasks = co_await self->waitUntilAllTaskCompleteOrError(self, cx);
+				std::vector<BulkLoadTaskState> errorTasks = co_await waitUntilAllTaskCompleteOrError(cx);
 			}
 			if (deterministicRandom()->coinflip()) {
 				oldBulkLoadMode = co_await setBulkLoadMode(cx, 0);
@@ -668,7 +679,7 @@ struct BulkLoading : TestWorkload {
 			}
 		}
 		// Wait until all tasks have completed
-		std::vector<BulkLoadTaskState> errorTasks = co_await self->waitUntilAllTaskCompleteOrError(self, cx);
+		std::vector<BulkLoadTaskState> errorTasks = co_await waitUntilAllTaskCompleteOrError(cx);
 		errorRanges.reserve(errorTasks.size());
 		for (const auto& errorTask : errorTasks) {
 			errorRanges.push_back(errorTask.getRange()); // for any error range, do not check data
@@ -688,7 +699,7 @@ struct BulkLoading : TestWorkload {
 			if (range.value().get().bulkLoadTask.getRange() != range.range()) {
 				ASSERT(range.value().get().bulkLoadTask.getRange().contains(range.range()));
 				outdatedRanges.push_back(range.range());
-				if (self->debugging) {
+				if (debugging) {
 					TraceEvent("DebugBulkLoadOutdateTask").detail("Task", range.value().get().bulkLoadTask.toString());
 				}
 				continue;
@@ -701,7 +712,7 @@ struct BulkLoading : TestWorkload {
 				}
 			}
 			if (taskError) {
-				if (self->debugging) {
+				if (debugging) {
 					TraceEvent("DebugBulkLoadErrorTask").detail("Task", range.value().get().bulkLoadTask.toString());
 				}
 				bulkLoadTaskStates.push_back(range.value().get().bulkLoadTask);
@@ -716,19 +727,18 @@ struct BulkLoading : TestWorkload {
 		ignoreRanges.reserve(outdatedRanges.size() + errorRanges.size());
 		ignoreRanges.insert(ignoreRanges.end(), outdatedRanges.begin(), outdatedRanges.end());
 		ignoreRanges.insert(ignoreRanges.end(), errorRanges.begin(), errorRanges.end());
-		std::vector<KeyValue> dbkvs = co_await self->getKvsFromDB(self, cx, ignoreRanges, completeTaskRanges);
-		ASSERT(self->checkSame(self, kvs, dbkvs));
+		std::vector<KeyValue> dbkvs = co_await getKvsFromDB(cx, ignoreRanges, completeTaskRanges);
+		ASSERT(checkSame(kvs, dbkvs));
 
 		// Clear metadata
 		oldBulkLoadMode = co_await setBulkLoadMode(cx, 1);
 		TraceEvent("BulkLoadingWorkLoadComplexTestSetMode").detail("OldMode", oldBulkLoadMode).detail("NewMode", 1);
 		for (i = 0; i < bulkLoadTaskStates.size(); i++) {
-			co_await self->finalizeBulkLoadTask(
-			    cx, bulkLoadTaskStates[i].getRange(), bulkLoadTaskStates[i].getTaskId());
+			co_await finalizeBulkLoadTask(cx, bulkLoadTaskStates[i].getRange(), bulkLoadTaskStates[i].getTaskId());
 		}
-		co_await acknowledgeAllErrorBulkLoadTasks(cx, self->jobId, normalKeys);
+		co_await acknowledgeAllErrorBulkLoadTasks(cx, jobId, normalKeys);
 		while (true) {
-			bool cleared = co_await self->checkBulkLoadMetadataCleared(self, cx);
+			bool cleared = co_await checkBulkLoadMetadataCleared(cx);
 			if (cleared) {
 				break;
 			}
@@ -764,7 +774,7 @@ struct BulkLoading : TestWorkload {
 			int actorCount = deterministicRandom()->randomInt(1, 10);
 			trafficActors.reserve(actorCount);
 			for (int i = 0; i < actorCount; i++) {
-				trafficActors.push_back(backgroundWriteTraffic(this, cx));
+				trafficActors.push_back(backgroundWriteTraffic(cx));
 			}
 		}
 
@@ -776,10 +786,10 @@ struct BulkLoading : TestWorkload {
 		// Run test
 		if (deterministicRandom()->coinflip()) {
 			// Inject data to three non-overlapping ranges
-			co_await simpleTest(this, cx);
+			co_await simpleTest(cx);
 		} else {
 			// Inject data to many ranges and those ranges can be overlapping
-			co_await complexTest(this, cx);
+			co_await complexTest(cx);
 		}
 
 		co_await removeRangeLockOwner(cx, rangeLockNameForBulkLoad);

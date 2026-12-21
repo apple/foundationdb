@@ -88,7 +88,7 @@ struct PhysicalShardMoveWorkLoad : TestWorkload {
 		                           { "TestKeyE"_sr, "TestValueE"_sr },
 		                           { "TestKeyF"_sr, "TestValueF"_sr } });
 
-		co_await populateData(this, cx, &kvs);
+		co_await populateData(cx, &kvs);
 
 		TraceEvent("TestValueWritten").log();
 
@@ -99,7 +99,6 @@ struct PhysicalShardMoveWorkLoad : TestWorkload {
 		    deterministicRandom()->randomInt(1, static_cast<int>(DataMovementReason::NUMBER_OF_REASONS)));
 		KeyRangeRef currentRange = KeyRangeRef("TestKeyA"_sr, "TestKeyF"_sr);
 		teamA = co_await moveShard(
-		    this,
 		    cx,
 		    newDataMoveId(deterministicRandom()->randomUInt64(),
 		                  AssignEmptyRange::False,
@@ -122,7 +121,6 @@ struct PhysicalShardMoveWorkLoad : TestWorkload {
 		// Move range [TestKeyA, TestKeyB) to sh0.
 		currentRange = KeyRangeRef("TestKeyA"_sr, "TestKeyB"_sr);
 		teamA = co_await moveShard(
-		    this,
 		    cx,
 		    newDataMoveId(sh0,
 		                  AssignEmptyRange::False,
@@ -138,14 +136,13 @@ struct PhysicalShardMoveWorkLoad : TestWorkload {
 
 		std::vector<KeyRange> checkpointRanges;
 		checkpointRanges.push_back(KeyRangeRef("TestKeyA"_sr, "TestKeyAC"_sr));
-		co_await checkpointRestore(this, cx, checkpointRanges, checkpointRanges, CheckpointAsKeyValues::True, &kvs);
+		co_await checkpointRestore(cx, checkpointRanges, checkpointRanges, CheckpointAsKeyValues::True, &kvs);
 		TraceEvent(SevDebug, "TestCheckpointRestored1");
 
 		// Move range [TestKeyD, TestKeyF) to sh0;
 		includes.insert(teamA.begin(), teamA.end());
 		currentRange = KeyRangeRef("TestKeyD"_sr, "TestKeyF"_sr);
 		std::vector<UID> teamE = co_await moveShard(
-		    this,
 		    cx,
 		    newDataMoveId(sh0,
 		                  AssignEmptyRange::False,
@@ -175,14 +172,13 @@ struct PhysicalShardMoveWorkLoad : TestWorkload {
 		checkpointRanges.clear();
 		checkpointRanges.push_back(KeyRangeRef("TestKeyA"_sr, "TestKeyB"_sr));
 		checkpointRanges.push_back(KeyRangeRef("TestKeyD"_sr, "TestKeyE"_sr));
-		co_await checkpointRestore(this, cx, checkpointRanges, checkpointRanges, CheckpointAsKeyValues::True, &kvs);
+		co_await checkpointRestore(cx, checkpointRanges, checkpointRanges, CheckpointAsKeyValues::True, &kvs);
 		TraceEvent(SevDebug, "TestCheckpointRestored2");
 
 		// Move range [TestKeyB, TestKeyC) to sh1, on the same server.
 		currentRange = KeyRangeRef("TestKeyB"_sr, "TestKeyC"_sr);
 		includes.insert(teamA.begin(), teamA.end());
 		std::vector<UID> teamB = co_await moveShard(
-		    this,
 		    cx,
 		    newDataMoveId(sh1,
 		                  AssignEmptyRange::False,
@@ -213,12 +209,11 @@ struct PhysicalShardMoveWorkLoad : TestWorkload {
 		std::vector<KeyRange> restoreRanges;
 		restoreRanges.push_back(KeyRangeRef("TestKeyA"_sr, "TestKeyB"_sr));
 		restoreRanges.push_back(KeyRangeRef("TestKeyB"_sr, "TestKeyC"_sr));
-		co_await checkpointRestore(this, cx, checkpointRanges, restoreRanges, CheckpointAsKeyValues::True, &kvs);
+		co_await checkpointRestore(cx, checkpointRanges, restoreRanges, CheckpointAsKeyValues::True, &kvs);
 		TraceEvent(SevDebug, "TestCheckpointRestored3");
 
 		currentRange = KeyRangeRef("TestKeyB"_sr, "TestKeyC"_sr);
 		std::vector<UID> teamC = co_await moveShard(
-		    this,
 		    cx,
 		    newDataMoveId(sh2,
 		                  AssignEmptyRange::False,
@@ -248,7 +243,7 @@ struct PhysicalShardMoveWorkLoad : TestWorkload {
 			(void)_;
 		}
 
-		co_await validateData(this, cx, KeyRangeRef("TestKeyA"_sr, "TestKeyF"_sr), &kvs);
+		co_await validateData(cx, KeyRangeRef("TestKeyA"_sr, "TestKeyF"_sr), &kvs);
 		TraceEvent("TestValueVerified").log();
 	}
 
@@ -290,8 +285,7 @@ struct PhysicalShardMoveWorkLoad : TestWorkload {
 		}
 	}
 
-	Future<Void> checkpointRestore(PhysicalShardMoveWorkLoad* self,
-	                               Database cx,
+	Future<Void> checkpointRestore(Database cx,
 	                               std::vector<KeyRange> checkpointRanges,
 	                               std::vector<KeyRange> restoreRanges,
 	                               CheckpointAsKeyValues asKeyValues,
@@ -385,7 +379,7 @@ struct PhysicalShardMoveWorkLoad : TestWorkload {
 		for (const auto& it : records) {
 			checkpointIds.push_back(it.second.checkpointID);
 		}
-		co_await self->deleteCheckpoints(cx, checkpointIds);
+		co_await deleteCheckpoints(cx, checkpointIds);
 
 		// Restore KVS.
 		std::string rocksDBTestDir = "rocksdb-kvstore-test-restored-db";
@@ -444,7 +438,7 @@ struct PhysicalShardMoveWorkLoad : TestWorkload {
 		TraceEvent(SevDebug, "TestRocksDBClosed").detail("Checkpoint", describe(fetchedCheckpoints));
 	}
 
-	Future<Version> populateData(PhysicalShardMoveWorkLoad* self, Database cx, std::map<Key, Value>* kvs) {
+	Future<Version> populateData(Database cx, std::map<Key, Value>* kvs) {
 		auto tr = makeReference<ReadYourWritesTransaction>(cx);
 		Version version{ 0 };
 		UID debugID;
@@ -473,7 +467,7 @@ struct PhysicalShardMoveWorkLoad : TestWorkload {
 		co_return version;
 	}
 
-	Future<Void> validateData(PhysicalShardMoveWorkLoad* self, Database cx, KeyRange range, std::map<Key, Value>* kvs) {
+	Future<Void> validateData(Database cx, KeyRange range, std::map<Key, Value>* kvs) {
 		Transaction tr(cx);
 		UID debugID;
 		while (true) {
@@ -499,10 +493,7 @@ struct PhysicalShardMoveWorkLoad : TestWorkload {
 		TraceEvent("ValidateTestDataDone").detail("DebugID", debugID);
 	}
 
-	Future<Void> readAndVerify(PhysicalShardMoveWorkLoad* self,
-	                           Database cx,
-	                           Key key,
-	                           ErrorOr<Optional<Value>> expectedValue) {
+	Future<Void> readAndVerify(Database cx, Key key, ErrorOr<Optional<Value>> expectedValue) {
 		Transaction tr(cx);
 		Version readVersion{ 0 };
 		tr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
@@ -515,7 +506,7 @@ struct PhysicalShardMoveWorkLoad : TestWorkload {
 				Optional<Value> res = co_await timeoutError(tr.get(key), 30.0);
 				const bool equal = !expectedValue.isError() && res == expectedValue.get();
 				if (!equal) {
-					self->validationFailed(expectedValue, ErrorOr<Optional<Value>>(res));
+					validationFailed(expectedValue, ErrorOr<Optional<Value>>(res));
 				}
 				break;
 			} catch (Error& e) {
@@ -531,7 +522,7 @@ struct PhysicalShardMoveWorkLoad : TestWorkload {
 		TraceEvent("TestReadSuccess").detail("Version", readVersion);
 	}
 
-	Future<Version> writeAndVerify(PhysicalShardMoveWorkLoad* self, Database cx, Key key, Optional<Value> value) {
+	Future<Version> writeAndVerify(Database cx, Key key, Optional<Value> value) {
 		// state Transaction tr(cx);
 		auto tr = makeReference<ReadYourWritesTransaction>(cx);
 		Version version{ 0 };
@@ -561,15 +552,14 @@ struct PhysicalShardMoveWorkLoad : TestWorkload {
 
 		TraceEvent("TestCommitSuccess").detail("CommitVersion", tr->getCommittedVersion()).detail("DebugID", debugID);
 
-		co_await self->readAndVerify(self, cx, key, value);
+		co_await readAndVerify(cx, key, value);
 
 		co_return version;
 	}
 
 	// Move keys to a random selected team consisting of a single SS, this requires DD is disabled to prevent shards
 	// being moved by DD automatically. Returns the address of the single SS of the new team.
-	Future<std::vector<UID>> moveShard(PhysicalShardMoveWorkLoad* self,
-	                                   Database cx,
+	Future<std::vector<UID>> moveShard(Database cx,
 	                                   UID dataMoveId,
 	                                   KeyRange keys,
 	                                   int teamSize,
@@ -623,7 +613,7 @@ struct PhysicalShardMoveWorkLoad : TestWorkload {
 					co_await cleanUpDataMove(cx,
 					                         dataMoveId,
 					                         moveKeysLock,
-					                         &self->cleanUpDataMoveParallelismLock,
+					                         &cleanUpDataMoveParallelismLock,
 					                         dataMove.ranges.front(),
 					                         &ddEnabledState);
 					TraceEvent("TestCancelDataMoveEnd").detail("DataMove", dataMove.toString());
@@ -637,8 +627,8 @@ struct PhysicalShardMoveWorkLoad : TestWorkload {
 				                                 dests,
 				                                 moveKeysLock,
 				                                 Promise<Void>(),
-				                                 &self->startMoveKeysParallelismLock,
-				                                 &self->finishMoveKeysParallelismLock,
+				                                 &startMoveKeysParallelismLock,
+				                                 &finishMoveKeysParallelismLock,
 				                                 false,
 				                                 deterministicRandom()->randomUniqueID(), // for logging only
 				                                 &ddEnabledState,

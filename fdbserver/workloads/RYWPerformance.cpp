@@ -35,18 +35,18 @@ struct RYWPerformanceWorkload : TestWorkload {
 
 	Future<Void> setup(Database const& cx) override {
 		if (clientId == 0)
-			return _setup(cx, this);
+			return _setup(cx);
 		return Void();
 	}
 
-	Future<Void> _setup(Database cx, RYWPerformanceWorkload* self) {
+	Future<Void> _setup(Database cx) {
 		Transaction tr(cx);
 
 		while (true) {
 			Error err;
 			try {
-				for (int i = 0; i < self->nodes; i++)
-					tr.set(self->keyForIndex(i), "bar"_sr);
+				for (int i = 0; i < nodes; i++)
+					tr.set(keyForIndex(i), "bar"_sr);
 
 				co_await tr.commit();
 				break;
@@ -309,7 +309,7 @@ struct RYWPerformanceWorkload : TestWorkload {
 		memset(data, '.', keyBytes);
 
 		double d = double(index) / nodes;
-		emplaceIndex(data, 0, *(int64_t*)&d);
+		emplaceIndex(data, 0, std::bit_cast<int64_t>(d));
 
 		return result;
 	}

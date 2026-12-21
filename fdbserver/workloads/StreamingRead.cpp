@@ -60,7 +60,7 @@ struct StreamingReadWorkload : TestWorkload {
 
 	Future<Void> start(Database const& cx) override {
 		for (int c = clientId; c < actorCount; c += clientCount)
-			clients.push_back(timeout(streamingReadClient(cx, this, clientId, c), testDuration, Void()));
+			clients.push_back(timeout(streamingReadClient(cx, clientId, c), testDuration, Void()));
 		return waitForAll(clients);
 	}
 
@@ -88,49 +88,49 @@ struct StreamingReadWorkload : TestWorkload {
 		memset(data, '.', keyBytes);
 
 		double d = double(index) / nodeCount;
-		emplaceIndex(data, 0, *(int64_t*)&d);
+		emplaceIndex(data, 0, std::bit_cast<int64_t>(d));
 
 		return result;
 	}
 
 	Standalone<KeyValueRef> operator()(int n) { return KeyValueRef(keyForIndex(n), constantValue); }
 
-	Future<Void> streamingReadClient(Database cx, StreamingReadWorkload* self, int clientId, int actorId) {
-		int minIndex = actorId * self->nodeCount / self->actorCount;
-		int maxIndex = std::min((actorId + 1) * self->nodeCount / self->actorCount, self->nodeCount);
+	Future<Void> streamingReadClient(Database cx, int clientId, int actorId) {
+		int minIndex = actorId * nodeCount / actorCount;
+		int maxIndex = std::min((actorId + 1) * nodeCount / actorCount, nodeCount);
 		int currentIndex = minIndex;
 
 		while (true) {
 			double tstart = now();
 			Transaction tr(cx);
-			int rangeSize = (double)self->readsPerTransaction / self->rangesPerTransaction + 0.5;
+			int rangeSize = (double)readsPerTransaction / rangesPerTransaction + 0.5;
 			int range = 0;
 			while (true) {
-				int thisRangeSize = (range < self->rangesPerTransaction - 1)
+				int thisRangeSize = (range < rangesPerTransaction - 1)
 				                        ? rangeSize
-				                        : self->readsPerTransaction - (self->rangesPerTransaction - 1) * rangeSize;
-				if (self->readSequentially && thisRangeSize > maxIndex - minIndex)
+				                        : readsPerTransaction - (rangesPerTransaction - 1) * rangeSize;
+				if (readSequentially && thisRangeSize > maxIndex - minIndex)
 					thisRangeSize = maxIndex - minIndex;
 				while (true) {
 					Error err;
 					try {
-						if (!self->readSequentially)
-							currentIndex = deterministicRandom()->randomInt(0, self->nodeCount - thisRangeSize);
+						if (!readSequentially)
+							currentIndex = deterministicRandom()->randomInt(0, nodeCount - thisRangeSize);
 						else if (currentIndex > maxIndex - thisRangeSize)
 							currentIndex = minIndex;
 
 						RangeResult values =
-						    co_await tr.getRange(firstGreaterOrEqual(self->keyForIndex(currentIndex)),
-						                         firstGreaterOrEqual(self->keyForIndex(currentIndex + thisRangeSize)),
+						    co_await tr.getRange(firstGreaterOrEqual(keyForIndex(currentIndex)),
+						                         firstGreaterOrEqual(keyForIndex(currentIndex + thisRangeSize)),
 						                         thisRangeSize);
 
 						for (int i = 0; i < values.size(); i++)
-							self->readValueBytes += values[i].value.size();
+							readValueBytes += values[i].value.size();
 
-						if (self->readSequentially)
+						if (readSequentially)
 							currentIndex += values.size();
 
-						self->readKeys += values.size();
+						readKeys += values.size();
 						break;
 					} catch (Error& e) {
 						err = e;
@@ -141,11 +141,11 @@ struct StreamingReadWorkload : TestWorkload {
 				if (now() - tstart > 3)
 					break;
 
-				if (++range == self->rangesPerTransaction)
+				if (++range == rangesPerTransaction)
 					break;
 			}
-			self->latencies.addSample(now() - tstart);
-			++self->transactions;
+			latencies.addSample(now() - tstart);
+			++transactions;
 		}
 	}
 };

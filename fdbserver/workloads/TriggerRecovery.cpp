@@ -49,14 +49,14 @@ struct TriggerRecoveryLoopWorkload : TestWorkload {
 		    .detail("DelayBetweenRecoveries", delayBetweenRecoveries);
 	}
 
-	Future<Void> setOriginalNumOfResolvers(Database cx, TriggerRecoveryLoopWorkload* self) {
+	Future<Void> setOriginalNumOfResolvers(Database cx) {
 		DatabaseConfiguration config = co_await getDatabaseConfiguration(cx);
-		self->originalNumOfResolvers = self->currentNumOfResolvers = config.getDesiredResolvers();
+		originalNumOfResolvers = currentNumOfResolvers = config.getDesiredResolvers();
 	}
 
 	Future<Void> setup(Database const& cx) override {
 		if (clientId == 0) {
-			return setOriginalNumOfResolvers(cx, this);
+			return setOriginalNumOfResolvers(cx);
 		}
 		return Void();
 	}
@@ -80,23 +80,23 @@ struct TriggerRecoveryLoopWorkload : TestWorkload {
 		}
 	}
 
-	Future<Void> changeResolverConfig(Database cx, TriggerRecoveryLoopWorkload* self, bool setToOriginal = false) {
+	Future<Void> changeResolverConfig(Database cx, bool setToOriginal = false) {
 		int32_t numResolversToSet{ 0 };
 		if (setToOriginal) {
-			numResolversToSet = self->originalNumOfResolvers.get();
+			numResolversToSet = originalNumOfResolvers.get();
 		} else {
-			numResolversToSet = self->currentNumOfResolvers.get() == self->originalNumOfResolvers.get()
-			                        ? self->originalNumOfResolvers.get() + 1
-			                        : self->originalNumOfResolvers.get();
+			numResolversToSet = currentNumOfResolvers.get() == originalNumOfResolvers.get()
+			                        ? originalNumOfResolvers.get() + 1
+			                        : originalNumOfResolvers.get();
 		}
 		Standalone<StringRef> configStr = StringRef(format("resolvers=%d", numResolversToSet));
 		while (true) {
 			Optional<ConfigureAutoResult> conf;
 			ConfigurationResult r = co_await ManagementAPI::changeConfig(cx.getReference(), { configStr }, conf, true);
 			if (r == ConfigurationResult::SUCCESS) {
-				self->currentNumOfResolvers = numResolversToSet;
+				currentNumOfResolvers = numResolversToSet;
 				TraceEvent(SevInfo, "TriggerRecoveryLoop_ChangeResolverConfigSuccess")
-				    .detail("NumOfResolvers", self->currentNumOfResolvers.get());
+				    .detail("NumOfResolvers", currentNumOfResolvers.get());
 				break;
 			}
 			TraceEvent(SevWarn, "TriggerRecoveryLoop_ChangeResolverConfigFailed").detail("Result", r);
@@ -147,7 +147,7 @@ struct TriggerRecoveryLoopWorkload : TestWorkload {
 				if (deterministicRandom()->random01() < killAllProportion) {
 					co_await killAll(cx);
 				} else {
-					co_await changeResolverConfig(cx, this);
+					co_await changeResolverConfig(cx);
 				}
 				numRecoveriesDone++;
 				TraceEvent(SevInfo, "TriggerRecoveryLoop_AttempedRecovery").detail("RecoveryNum", numRecoveriesDone);
@@ -164,7 +164,7 @@ struct TriggerRecoveryLoopWorkload : TestWorkload {
 			// Reset the resolver count before propagating the original failure.
 			error = e;
 		}
-		co_await changeResolverConfig(cx, this, true);
+		co_await changeResolverConfig(cx, true);
 		if (error.present()) {
 			throw error.get();
 		}

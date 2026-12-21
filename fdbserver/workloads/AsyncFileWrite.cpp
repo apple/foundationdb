@@ -55,29 +55,28 @@ struct AsyncFileWriteWorkload : public AsyncFileWorkload {
 
 	Future<Void> setup(Database const& cx) override {
 		if (enabled)
-			return _setup(this);
+			return _setup();
 
 		return Void();
 	}
 
-	Future<Void> _setup(AsyncFileWriteWorkload* self) {
+	Future<Void> _setup() {
 		// Allow only 4K aligned writes if using unbuffered IO
-		if (self->unbufferedIO && self->writeSize % AsyncFileWorkload::_PAGE_SIZE != 0)
-			self->writeSize = std::max(AsyncFileWorkload::_PAGE_SIZE,
-			                           self->writeSize - self->writeSize % AsyncFileWorkload::_PAGE_SIZE);
+		if (unbufferedIO && writeSize % AsyncFileWorkload::_PAGE_SIZE != 0)
+			writeSize = std::max(AsyncFileWorkload::_PAGE_SIZE, writeSize - writeSize % AsyncFileWorkload::_PAGE_SIZE);
 
 		// Allocate the write buffer
-		self->writeBuffer = self->allocateBuffer(self->writeSize);
+		writeBuffer = allocateBuffer(writeSize);
 
-		int64_t initialSize = self->fileSize;
-		if (self->sequential)
+		int64_t initialSize = this->fileSize;
+		if (sequential)
 			initialSize = 0;
 
-		co_await self->openFile(self, IAsyncFile::OPEN_READWRITE, 0666, initialSize);
+		co_await openFile(IAsyncFile::OPEN_READWRITE, 0666, initialSize);
 
-		int64_t fileSize = co_await self->fileHandle->file->size();
+		int64_t fileSize = co_await fileHandle->file->size();
 		if (fileSize != 0)
-			self->fileSize = fileSize;
+			this->fileSize = fileSize;
 	}
 
 	Future<Void> start(Database const& cx) override {
@@ -91,7 +90,7 @@ struct AsyncFileWriteWorkload : public AsyncFileWorkload {
 		StatisticsState statState;
 		customSystemMonitor("AsyncFile Metrics", &statState);
 
-		co_await timeout(runWriteTest(this), testDuration, Void());
+		co_await timeout(runWriteTest(), testDuration, Void());
 
 		SystemStatistics stats = customSystemMonitor("AsyncFile Metrics", &statState);
 		averageCpuUtilization = stats.processCPUSeconds / stats.elapsed;
@@ -100,43 +99,42 @@ struct AsyncFileWriteWorkload : public AsyncFileWorkload {
 		co_await timeout(waitForAll(writeFutures), 10, Void());
 	}
 
-	Future<Void> runWriteTest(AsyncFileWriteWorkload* self) {
-		int64_t offset = self->fileSize;
+	Future<Void> runWriteTest() {
+		int64_t offset = fileSize;
 		Future<Void> prevSync = Void();
 		while (true) {
 			// Write chunks of the file using different actors
-			for (int i = 0; i < self->numParallelWrites; i++) {
+			for (int i = 0; i < numParallelWrites; i++) {
 				// Perform the write.  Don't allow it to be cancelled (because the underlying IO may not be cancellable)
 				// and don't allow objects that the write uses to be deleted
-				self->writeFutures.push_back(uncancellable(holdWhile(
-				    self->fileHandle,
-				    holdWhile(self->writeBuffer,
-				              self->fileHandle->file->write(self->writeBuffer->buffer,
-				                                            std::min((int64_t)self->writeSize, self->fileSize - offset),
-				                                            offset)))));
+				writeFutures.push_back(uncancellable(holdWhile(
+				    fileHandle,
+				    holdWhile(writeBuffer,
+				              fileHandle->file->write(
+				                  writeBuffer->buffer, std::min((int64_t)writeSize, fileSize - offset), offset)))));
 
-				if (self->sequential) {
-					offset += self->writeSize;
+				if (sequential) {
+					offset += writeSize;
 
 					// If the file is exhausted, start over at the beginning
-					if (offset >= self->fileSize)
+					if (offset >= fileSize)
 						offset = 0;
-				} else if (self->unbufferedIO) {
-					offset = (int64_t)(deterministicRandom()->random01() * (self->fileSize - 1) /
-					                   AsyncFileWorkload::_PAGE_SIZE) *
-					         AsyncFileWorkload::_PAGE_SIZE;
+				} else if (unbufferedIO) {
+					offset =
+					    (int64_t)(deterministicRandom()->random01() * (fileSize - 1) / AsyncFileWorkload::_PAGE_SIZE) *
+					    AsyncFileWorkload::_PAGE_SIZE;
 				} else {
-					offset = (int64_t)(deterministicRandom()->random01() * (self->fileSize - 1));
+					offset = (int64_t)(deterministicRandom()->random01() * (fileSize - 1));
 				}
 			}
 
-			co_await waitForAll(self->writeFutures);
+			co_await waitForAll(writeFutures);
 			co_await prevSync;
-			prevSync = self->fileHandle->file->sync();
+			prevSync = fileHandle->file->sync();
 
-			self->writeFutures.clear();
+			writeFutures.clear();
 
-			self->bytesWritten += static_cast<int64_t>(self->writeSize) * self->numParallelWrites;
+			bytesWritten += static_cast<int64_t>(writeSize) * numParallelWrites;
 		}
 	}
 

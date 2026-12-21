@@ -74,7 +74,7 @@ struct WatchCommitTimeoutWorkload : TestWorkload {
 
 	Future<Void> start(Database const& cx) override {
 		for (int c = 0; c < actorsPerClient; c++) {
-			clients.push_back(worker(cx, this, c));
+			clients.push_back(worker(cx, c));
 		}
 		return waitForAll(clients);
 	}
@@ -107,18 +107,18 @@ struct WatchCommitTimeoutWorkload : TestWorkload {
 		    format("watchCommitTimeout/w/%03d-%03d-%012llx", clientId, clientIdx, (unsigned long long)iteration)));
 	}
 
-	Future<Void> worker(Database cx, WatchCommitTimeoutWorkload* self, int clientIdx) {
-		double endTime = now() + self->testDuration;
+	Future<Void> worker(Database cx, int clientIdx) {
+		double endTime = now() + testDuration;
 		uint64_t iteration = 0;
 		try {
 			while (now() < endTime) {
-				Key setKey = self->setKeyFor(clientIdx, iteration);
-				Key watchKey = self->watchKeyFor(clientIdx, iteration);
+				Key setKey = setKeyFor(clientIdx, iteration);
+				Key watchKey = watchKeyFor(clientIdx, iteration);
 				++iteration;
 
 				ReadYourWritesTransaction tr(cx);
 				// Arm a transaction timeout so the commit below can be cancelled by it.
-				tr.setOption(FDBTransactionOptions::TIMEOUT, StringRef((uint8_t*)&self->timeoutMs, sizeof(int64_t)));
+				tr.setOption(FDBTransactionOptions::TIMEOUT, StringRef((uint8_t*)&timeoutMs, sizeof(int64_t)));
 				tr.set(setKey, "v"_sr);
 				Future<Void> watch = tr.watch(watchKey);
 
@@ -142,19 +142,19 @@ struct WatchCommitTimeoutWorkload : TestWorkload {
 				if (!commitError.present()) {
 					// Commit succeeded: cancel the watch (watchKey was never written,
 					// so it won't fire naturally) and move on.
-					++self->commitSuccesses;
+					++commitSuccesses;
 					watch.cancel();
 					continue;
 				}
 
-				++self->commitErrors;
+				++commitErrors;
 				// Contract: a commit error must resolve the watch (error OR success;
 				// the SS-side watch actor can race with the commit-error propagation
 				// path and resolve the watch with Void() under cluster recovery).
 				// Bound the wait so a regression (orphaned watch) is detected here
 				// rather than hanging forever.
 				try {
-					co_await (watch || delay(self->watchResolveBound));
+					co_await (watch || delay(watchResolveBound));
 				} catch (Error& e2) {
 					if (e2.code() == error_code_actor_cancelled) {
 						throw;
@@ -164,11 +164,11 @@ struct WatchCommitTimeoutWorkload : TestWorkload {
 				}
 
 				if (!watch.isReady()) {
-					++self->orphanedWatches;
+					++orphanedWatches;
 					TraceEvent(SevError, "WatchOrphanedAfterCommitError")
 					    .error(commitError.get())
 					    .detail("WatchKey", watchKey)
-					    .detail("ResolveBoundSec", self->watchResolveBound);
+					    .detail("ResolveBoundSec", watchResolveBound);
 				}
 				// Watch resolved (or was just declared orphan): the "no orphan"
 				// contract — every watch on a failed commit eventually resolves —

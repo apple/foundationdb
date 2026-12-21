@@ -1,0 +1,5 @@
+[[test]]
+testTitle = 'GetRangeStreamSelectorConflicts'
+
+    [[test.workload]]
+    testName = 'GetRangeStreamSelectorConflicts'
