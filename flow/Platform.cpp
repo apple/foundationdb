@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <iostream>
 #include <fstream>
+#include <optional>
 #include <sstream>
 #include <cstring>
 #include <string>
@@ -124,6 +125,11 @@ static_assert(std::is_same<boost::asio::ip::address_v6::bytes_type, std::array<u
 #include <signal.h>
 /* Needed for gnu_dev_{major,minor} */
 #include <sys/sysmacros.h>
+/* Needed for ReadinessPoller and socketSendQueueBytes */
+#include <linux/sockios.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #endif // __linux__
 
 #ifdef __FreeBSD__
@@ -154,6 +160,8 @@ static_assert(std::is_same<boost::asio::ip::address_v6::bytes_type, std::array<u
 #include <devstat.h>
 #include <kvm.h>
 #include <libutil.h>
+/* Needed for ReadinessPoller */
+#include <sys/event.h>
 #endif // __FreeBSD__
 
 #ifdef __APPLE__
@@ -172,6 +180,8 @@ static_assert(std::is_same<boost::asio::ip::address_v6::bytes_type, std::array<u
 #include <sys/sysctl.h>
 #include <sys/syslimits.h>
 #include <sys/uio.h>
+/* Needed for ReadinessPoller */
+#include <sys/event.h>
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
@@ -716,6 +726,22 @@ const char* getInterfaceName(const IPAddress& _ip) {
 	else
 		return nullptr;
 }
+
+// Cached because getifaddrs() can take tens of milliseconds
+static const char* getCachedInterfaceName(const IPAddress& ip) {
+	thread_local std::optional<IPAddress> cachedIp;
+	thread_local std::string cachedName;
+	if (cachedIp == ip) {
+		return cachedName.c_str();
+	}
+	const char* name = getInterfaceName(ip);
+	if (!name) {
+		return nullptr;
+	}
+	cachedIp = ip;
+	cachedName = name;
+	return cachedName.c_str();
+}
 #endif
 
 #if defined(__linux__)
@@ -730,7 +756,7 @@ void getNetworkTraffic(const IPAddress& ip,
 	                          // other platforms do, and since all of our simulation testing is on Linux...
 	const char* ifa_name = nullptr;
 	try {
-		ifa_name = getInterfaceName(ip);
+		ifa_name = getCachedInterfaceName(ip);
 	} catch (Error& e) {
 		if (e.code() != error_code_platform_error) {
 			throw;
@@ -978,7 +1004,7 @@ void getNetworkTraffic(const IPAddress ip,
 
 	const char* ifa_name = nullptr;
 	try {
-		ifa_name = getInterfaceName(ip);
+		ifa_name = getCachedInterfaceName(ip);
 	} catch (Error& e) {
 		if (e.code() != error_code_platform_error) {
 			throw;
@@ -1170,7 +1196,7 @@ void getNetworkTraffic(const IPAddress& ip,
 
 	const char* ifa_name = nullptr;
 	try {
-		ifa_name = getInterfaceName(ip);
+		ifa_name = getCachedInterfaceName(ip);
 	} catch (Error& e) {
 		if (e.code() != error_code_platform_error) {
 			throw;
@@ -2531,6 +2557,24 @@ std::string cleanPath(std::string const& path) {
 	return result.empty() ? "." : result;
 }
 
+bool relativePathIsContained(const std::string& path) {
+	const std::string unixPath{ [&path] {
+		std::string s{ path };
+		std::ranges::replace(s, CANONICAL_PATH_SEPARATOR, '/');
+		return s;
+	}() };
+	if (!unixPath.empty() && unixPath[0] == '/') {
+		return false;
+	}
+	StringRef p{ unixPath };
+	while (!p.empty()) {
+		if (p.eat("/"_sr) == dotdot) {
+			return false;
+		}
+	}
+	return true;
+}
+
 std::string popPath(const std::string& path) {
 	int i = path.size() - 1;
 	// Skip over any trailing separators
@@ -2875,6 +2919,134 @@ void setCloseOnExec(int fd) {
 	}
 #endif
 }
+
+#ifdef __linux__
+
+ReadinessPoller::ReadinessPoller() {
+	pollFd = ::epoll_create1(EPOLL_CLOEXEC);
+	wakeFd = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	// Level-triggered, and drained by wait(); a null tag marks it.
+	epoll_event ev{};
+	ev.events = EPOLLIN;
+	ev.data.ptr = nullptr;
+	if (pollFd < 0 || wakeFd < 0 || ::epoll_ctl(pollFd, EPOLL_CTL_ADD, wakeFd, &ev) != 0) {
+		for (int fd : { pollFd, wakeFd }) {
+			if (fd >= 0) {
+				::close(fd);
+			}
+		}
+		throw platform_error();
+	}
+}
+
+ReadinessPoller::~ReadinessPoller() {
+	::close(wakeFd);
+	::close(pollFd);
+}
+
+int ReadinessPoller::watch(int fd, void* tag) {
+	ASSERT(tag != nullptr);
+	epoll_event ev{};
+	// EPOLLERR and EPOLLHUP are always reported.
+	ev.events = EPOLLIN | EPOLLRDHUP | EPOLLET;
+	ev.data.ptr = tag;
+	return ::epoll_ctl(pollFd, EPOLL_CTL_ADD, fd, &ev) == 0 ? 0 : errno;
+}
+
+void ReadinessPoller::unwatch(int fd) {
+	// Kernels before 2.6.9 require a non-null event even for EPOLL_CTL_DEL.
+	epoll_event ev{};
+	[[maybe_unused]] int rc = ::epoll_ctl(pollFd, EPOLL_CTL_DEL, fd, &ev);
+}
+
+void ReadinessPoller::wait(int timeoutMs, std::vector<void*>& ready) {
+	// Descriptors beyond this batch stay ready in the kernel and are reported by the next call.
+	epoll_event events[128];
+	int n = ::epoll_wait(pollFd, events, 128, timeoutMs);
+	for (int i = 0; i < n; ++i) {
+		if (events[i].data.ptr != nullptr) {
+			ready.push_back(events[i].data.ptr);
+		} else {
+			uint64_t count;
+			[[maybe_unused]] auto rc = ::read(wakeFd, &count, sizeof(count));
+		}
+	}
+}
+
+void ReadinessPoller::wake() {
+	uint64_t one = 1;
+	[[maybe_unused]] auto rc = ::write(wakeFd, &one, sizeof(one));
+}
+
+int socketSendQueueBytes(int fd) {
+	int bytes = 0;
+	return ::ioctl(fd, SIOCOUTQ, &bytes) == 0 ? bytes : -1;
+}
+
+#elif defined(__APPLE__) || defined(__FreeBSD__)
+
+ReadinessPoller::ReadinessPoller() {
+	pollFd = ::kqueue();
+	if (pollFd < 0) {
+		throw platform_error();
+	}
+	setCloseOnExec(pollFd);
+	// wake() triggers this user event; EV_CLEAR resets it once reported.
+	struct kevent ev;
+	EV_SET(&ev, 0, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
+	if (::kevent(pollFd, &ev, 1, nullptr, 0, nullptr) != 0) {
+		::close(pollFd);
+		throw platform_error();
+	}
+}
+
+ReadinessPoller::~ReadinessPoller() {
+	::close(pollFd);
+}
+
+int ReadinessPoller::watch(int fd, void* tag) {
+	ASSERT(tag != nullptr);
+	// EV_CLEAR makes the read filter edge-triggered; hang-ups and errors are reported through it with EV_EOF.
+	struct kevent ev;
+	EV_SET(&ev, fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, tag);
+	return ::kevent(pollFd, &ev, 1, nullptr, 0, nullptr) == 0 ? 0 : errno;
+}
+
+void ReadinessPoller::unwatch(int fd) {
+	struct kevent ev;
+	EV_SET(&ev, fd, EVFILT_READ, EV_DELETE, 0, 0, nullptr);
+	[[maybe_unused]] int rc = ::kevent(pollFd, &ev, 1, nullptr, 0, nullptr);
+}
+
+void ReadinessPoller::wait(int timeoutMs, std::vector<void*>& ready) {
+	timespec timeout{ timeoutMs / 1000, (timeoutMs % 1000) * 1000000L };
+	// Descriptors beyond this batch stay ready in the kernel and are reported by the next call.
+	struct kevent events[128];
+	int n = ::kevent(pollFd, nullptr, 0, events, 128, timeoutMs < 0 ? nullptr : &timeout);
+	for (int i = 0; i < n; ++i) {
+		if (events[i].filter == EVFILT_READ) {
+			ready.push_back(events[i].udata);
+		}
+	}
+}
+
+void ReadinessPoller::wake() {
+	struct kevent ev;
+	EV_SET(&ev, 0, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
+	[[maybe_unused]] int rc = ::kevent(pollFd, &ev, 1, nullptr, 0, nullptr);
+}
+
+int socketSendQueueBytes(int fd) {
+#ifdef __APPLE__
+	int bytes = 0;
+	socklen_t len = sizeof(bytes);
+	return ::getsockopt(fd, SOL_SOCKET, SO_NWRITE, &bytes, &len) == 0 ? bytes : -1;
+#else
+	return -1;
+#endif
+}
+
+#endif // __linux__
 
 } // namespace platform
 
@@ -4426,6 +4598,37 @@ void platformSpecificDirectoryOpsTests(const std::string& cwd, int& errors) {
 void platformSpecificDirectoryOpsTests(const std::string& cwd, int& errors) {}
 #endif
 
+TEST_CASE("/flow/Platform/relativePathIsContained") {
+	// Contained: relative with no ".." component, including names that merely contain dots.
+	ASSERT(relativePathIsContained(""));
+	ASSERT(relativePathIsContained("."));
+	ASSERT(relativePathIsContained("data.sst"));
+	ASSERT(relativePathIsContained("a/b/c"));
+	ASSERT(relativePathIsContained("logs/"));
+	ASSERT(relativePathIsContained("5676202155931feac1bbd501d491170b/0/data.sst"));
+	ASSERT(relativePathIsContained("kvranges/snapshot.000000000000000001//0/range,1,abc,1048576"));
+	ASSERT(relativePathIsContained("a/.hidden/b"));
+	ASSERT(relativePathIsContained("a..b/c"));
+	ASSERT(relativePathIsContained("..a"));
+	ASSERT(relativePathIsContained("..."));
+	ASSERT(relativePathIsContained("./a"));
+
+	// Not contained: absolute, or any ".." component (even one that would stay within the base).
+	ASSERT(!relativePathIsContained("/"));
+	ASSERT(!relativePathIsContained("/var/lib/foundationdb"));
+	ASSERT(!relativePathIsContained(".."));
+	ASSERT(!relativePathIsContained("../"));
+	ASSERT(!relativePathIsContained("../x"));
+	ASSERT(!relativePathIsContained("./../x"));
+	ASSERT(!relativePathIsContained("../../../../var/lib/foundationdb"));
+	ASSERT(!relativePathIsContained("a/../../etc"));
+	ASSERT(!relativePathIsContained("a/b/../../.."));
+	ASSERT(!relativePathIsContained("a/../b"));
+	ASSERT(!relativePathIsContained("a/b/.."));
+
+	return Void();
+}
+
 TEST_CASE("/flow/Platform/directoryOps") {
 	int errors = 0;
 
@@ -4550,3 +4753,21 @@ TEST_CASE("/flow/Platform/directoryOps") {
 	ASSERT(errors == 0);
 	return Void();
 }
+
+#ifdef __linux__
+// The first call looks the interface up and caches it; later calls use the cache. Both report the same interface.
+TEST_CASE("/flow/Platform/getNetworkTraffic") {
+	const IPAddress loopback(0x7f000001);
+	// Zero loopback traffic leaves the byte counters unchanged.
+	uint64_t sent[2] = {}, received[2] = {}, outSegs[2] = {}, retransSegs[2] = {};
+	for (int i = 0; i < 2; i++) {
+		getNetworkTraffic(loopback, sent[i], received[i], outSegs[i], retransSegs[i]);
+	}
+	ASSERT_GE(sent[1], sent[0]);
+	ASSERT_GE(received[1], received[0]);
+	ASSERT_GE(outSegs[1], outSegs[0]);
+	const char* name = getCachedInterfaceName(loopback);
+	ASSERT(name != nullptr && std::string(name) == "lo");
+	return Void();
+}
+#endif

@@ -146,7 +146,7 @@ public:
 		m.emplace_back("Number of Random Operations Performed", numRandomOperations.getValue(), Averaged::False);
 	}
 
-	Future<Void> performSetup(Database cx, ApiCorrectnessWorkload* self) {
+	Future<Void> performSetupImpl(Database cx) {
 		DatabaseConfiguration dbConfig = co_await getDatabaseConfiguration(cx);
 		// Choose a random transaction type (NativeAPI, ReadYourWrites, ThreadSafe, MultiVersion)
 		std::vector<TransactionType> types;
@@ -155,23 +155,23 @@ public:
 		types.push_back(THREAD_SAFE);
 		types.push_back(MULTI_VERSION);
 
-		co_await self->chooseTransactionFactory(cx, types);
+		co_await chooseTransactionFactory(cx, types);
 	}
 
-	Future<Void> performSetup(Database const& cx) override { return performSetup(cx, this); }
+	Future<Void> performSetup(Database const& cx) override { return performSetupImpl(cx); }
 
-	Future<Void> performTest(Database cx, Standalone<VectorRef<KeyValueRef>> data, ApiCorrectnessWorkload* self) {
+	Future<Void> performTestImpl(Database cx, Standalone<VectorRef<KeyValueRef>> data) {
 		// Run the scripted test for a maximum of 10 minutes
-		co_await timeout(self->runScriptedTest(self, data), 600, Void());
+		co_await timeout(runScriptedTest(data), 600, Void());
 
-		if (!self->hasFailed()) {
+		if (!hasFailed()) {
 			// Return database to original state (for a maximum of resetDBTimeout seconds)
 			try {
-				co_await timeoutError(::success(self->runSet(data, self)), self->resetDBTimeout);
+				co_await timeoutError(::success(runSet(data)), resetDBTimeout);
 			} catch (Error& e) {
 				if (e.code() == error_code_timed_out) {
-					if (!self->hasFailed())
-						self->testFailure("Timeout during database reset");
+					if (!hasFailed())
+						testFailure("Timeout during database reset");
 
 					co_return;
 				}
@@ -180,59 +180,59 @@ public:
 			}
 
 			// Run the random test for the user-specified duration
-			co_await timeout(self->runRandomTest(self, data), self->randomTestDuration, Void());
+			co_await timeout(runRandomTest(data), randomTestDuration, Void());
 		}
 	}
 
 	Future<Void> performTest(Database const& cx, Standalone<VectorRef<KeyValueRef>> const& data) override {
-		return performTest(cx, data, this);
+		return performTestImpl(cx, data);
 	}
 
 	// Run a scripted set of API operations
-	Future<Void> runScriptedTest(ApiCorrectnessWorkload* self, VectorRef<KeyValueRef> data) {
+	Future<Void> runScriptedTest(VectorRef<KeyValueRef> data) {
 		// Test the set function
-		bool setResult = co_await self->runSet(data, self);
+		bool setResult = co_await runSet(data);
 		if (!setResult)
 			co_return;
 
 		// Test the get function
-		co_await ::success(self->runGet(data, self->numGets, self));
+		co_await runGet(data, numGets);
 
 		// Test the getRange function
-		for (int i = 0; i < self->numGetRanges; i++)
-			co_await ::success(self->runGetRange(data, self));
+		for (int i = 0; i < numGetRanges; i++)
+			co_await runGetRange(data);
 
 		// Test the getRange function using key selectors
-		for (int i = 0; i < self->numGetRangeSelectors; i++)
-			co_await ::success(self->runGetRangeSelector(data, self));
+		for (int i = 0; i < numGetRangeSelectors; i++)
+			co_await runGetRangeSelector(data);
 
 		// Test the getKey function
-		co_await ::success(self->runGetKey(data, self->numGetKeys, self));
+		co_await runGetKey(data, numGetKeys);
 
 		// Test the clear function
-		bool clearResult = co_await self->runClear(data, self->numClears, self);
+		bool clearResult = co_await runClear(data, numClears);
 		if (!clearResult)
 			co_return;
 
 		// Test the clear function using keyRanges
-		for (int i = 0; i < self->numClearRanges; i++) {
+		for (int i = 0; i < numClearRanges; i++) {
 			// Alternate restoring the database to its original state and clearing a single range
-			if (self->store.size() < self->minSizeAfterClear) {
-				bool resetResult = co_await self->runSet(data, self);
+			if (store.size() < minSizeAfterClear) {
+				bool resetResult = co_await runSet(data);
 				if (!resetResult)
 					co_return;
 			}
 
-			bool clearRangeResults = co_await self->runClearRange(data, self);
+			bool clearRangeResults = co_await runClearRange(data);
 			if (!clearRangeResults)
 				co_return;
 		}
 	}
 
 	// Generate and execute a sequence of random operations
-	Future<Void> runRandomTest(ApiCorrectnessWorkload* self, Standalone<VectorRef<KeyValueRef>> data) {
+	Future<Void> runRandomTest(Standalone<VectorRef<KeyValueRef>> data) {
 		while (true) {
-			double setProbability = 1 - ((double)self->store.size()) / self->maxRandomTestKeys;
+			double setProbability = 1 - ((double)store.size()) / maxRandomTestKeys;
 			int pdfArray[] = { 0,
 				               (int)(100 * setProbability),
 				               100,
@@ -262,68 +262,68 @@ public:
 			}
 			ASSERT(operation != UNINITIALIZED);
 
-			++self->numRandomOperations;
+			++numRandomOperations;
 
 			// Test the set operation
 			if (operation == SET) {
 				bool useShortKeys = deterministicRandom()->randomInt(0, 2) == 1;
-				int minKeyLength = useShortKeys ? self->minShortKeyLength : self->minLongKeyLength;
-				int maxKeyLength = useShortKeys ? self->maxShortKeyLength : self->maxLongKeyLength;
+				int minKeyLength = useShortKeys ? minShortKeyLength : minLongKeyLength;
+				int maxKeyLength = useShortKeys ? maxShortKeyLength : maxLongKeyLength;
 
 				Standalone<VectorRef<KeyValueRef>> newData =
-				    self->generateData(std::min((uint64_t)100, self->maxRandomTestKeys - self->store.size()),
-				                       minKeyLength,
-				                       maxKeyLength,
-				                       self->minValueLength,
-				                       self->maxValueLength,
-				                       self->clientPrefix,
-				                       true);
+				    generateData(std::min((uint64_t)100, maxRandomTestKeys - store.size()),
+				                 minKeyLength,
+				                 maxKeyLength,
+				                 minValueLength,
+				                 maxValueLength,
+				                 clientPrefix,
+				                 true);
 
 				data.append_deep(data.arena(), newData.begin(), newData.size());
 
-				bool result = co_await self->runSet(newData, self);
+				bool result = co_await runSet(newData);
 				if (!result)
 					co_return;
 			}
 
 			// Test the get operation
 			else if (operation == GET) {
-				bool result = co_await self->runGet(data, 10, self);
+				bool result = co_await runGet(data, 10);
 				if (!result)
 					co_return;
 			}
 
 			// Test the getRange operation
 			else if (operation == GET_RANGE) {
-				bool result = co_await self->runGetRange(data, self);
+				bool result = co_await runGetRange(data);
 				if (!result)
 					co_return;
 			}
 
 			// Test the getRange operation with key selectors
 			else if (operation == GET_RANGE_SELECTOR) {
-				bool result = co_await self->runGetRangeSelector(data, self);
+				bool result = co_await runGetRangeSelector(data);
 				if (!result)
 					co_return;
 			}
 
 			// Test the getKey operation
 			else if (operation == GET_KEY) {
-				bool result = co_await self->runGetKey(data, 10, self);
+				bool result = co_await runGetKey(data, 10);
 				if (!result)
 					co_return;
 			}
 
 			// Test the clear operation
 			else if (operation == CLEAR) {
-				bool result = co_await self->runClear(data, 10, self);
+				bool result = co_await runClear(data, 10);
 				if (!result)
 					co_return;
 			}
 
 			// Test the clear operation (using key range)
 			else if (operation == CLEAR_RANGE) {
-				bool result = co_await self->runClearRange(data, self);
+				bool result = co_await runClearRange(data);
 				if (!result)
 					co_return;
 			}
@@ -331,10 +331,10 @@ public:
 	}
 
 	// Adds the key-value pairs in data to the database and memory store
-	Future<bool> runSet(VectorRef<KeyValueRef> data, ApiCorrectnessWorkload* self) {
+	Future<bool> runSet(VectorRef<KeyValueRef> data) {
 		int currentIndex = 0;
 		while (currentIndex < data.size()) {
-			Reference<TransactionWrapper> transaction = self->createTransaction();
+			Reference<TransactionWrapper> transaction = createTransaction();
 
 			// Set keys in the database
 			while (true) {
@@ -343,21 +343,19 @@ public:
 					// For now, make this transaction self-conflicting to avoid commit errors
 					Optional<Value> value = co_await transaction->get(data[currentIndex].key);
 
-					for (int i = currentIndex; i < std::min(currentIndex + self->maxKeysPerTransaction, data.size());
-					     i++) {
+					for (int i = currentIndex; i < std::min(currentIndex + maxKeysPerTransaction, data.size()); i++) {
 						transaction->addReadConflictRange(singleKeyRange(data[i].key));
 						transaction->set(data[i].key, data[i].value);
 					}
 
 					co_await transaction->commit();
-					for (int i = currentIndex; i < std::min(currentIndex + self->maxKeysPerTransaction, data.size());
-					     i++) {
+					for (int i = currentIndex; i < std::min(currentIndex + maxKeysPerTransaction, data.size()); i++) {
 						DEBUG_MUTATION("ApiCorrectnessSet",
 						               transaction->getCommittedVersion(),
 						               MutationRef(MutationRef::DebugKey, data[i].key, data[i].value));
 					}
 
-					currentIndex += self->maxKeysPerTransaction;
+					currentIndex += maxKeysPerTransaction;
 					break;
 				} catch (Error& e) {
 					err = e;
@@ -368,39 +366,38 @@ public:
 
 		// Set keys in memory
 		for (int i = 0; i < data.size(); i++) {
-			self->store.set(data[i].key, data[i].value);
-			self->debugKey(data[i].key, "Set");
+			store.set(data[i].key, data[i].value);
+			debugKey(data[i].key, "Set");
 		}
 
 		// Check that the database and memory store are the same
-		bool result = co_await self->compareDatabaseToMemory();
+		bool result = co_await compareDatabaseToMemory();
 		if (!result)
-			self->testFailure("Set resulted in incorrect database");
+			testFailure("Set resulted in incorrect database");
 
 		co_return result;
 	}
 
 	// Gets a specified number of values from the database and memory store and compares them, returning true if all
 	// results were the same
-	Future<bool> runGet(VectorRef<KeyValueRef> data, int numReads, ApiCorrectnessWorkload* self) {
+	Future<bool> runGet(VectorRef<KeyValueRef> data, int numReads) {
 		// Generate a set of random keys to get
 		Standalone<VectorRef<KeyRef>> keys;
 		for (int i = 0; i < numReads; i++)
-			keys.push_back_deep(keys.arena(), self->selectRandomKey(data, 0.9));
+			keys.push_back_deep(keys.arena(), selectRandomKey(data, 0.9));
 
 		std::vector<Optional<Value>> values;
 
 		int currentIndex = 0;
 		while (currentIndex < keys.size()) {
-			Reference<TransactionWrapper> transaction = self->createTransaction();
+			Reference<TransactionWrapper> transaction = createTransaction();
 
 			// Get the values from the database
 			while (true) {
 				Error err;
 				try {
 					std::vector<Future<Optional<Value>>> dbValueFutures;
-					for (int i = currentIndex; i < std::min(currentIndex + self->maxKeysPerTransaction, keys.size());
-					     i++)
+					for (int i = currentIndex; i < std::min(currentIndex + maxKeysPerTransaction, keys.size()); i++)
 						dbValueFutures.push_back(transaction->get(keys[i]));
 
 					co_await waitForAll(dbValueFutures);
@@ -408,7 +405,7 @@ public:
 					for (int i = 0; i < dbValueFutures.size(); i++)
 						values.push_back(dbValueFutures[i].get());
 
-					currentIndex += self->maxKeysPerTransaction;
+					currentIndex += maxKeysPerTransaction;
 
 					break;
 				} catch (Error& e) {
@@ -422,26 +419,26 @@ public:
 
 		// Get the values from the memory store and compare them
 		for (int i = 0; i < keys.size(); i++) {
-			if (values[i] != self->store.get(keys[i])) {
+			if (values[i] != store.get(keys[i])) {
 				result = false;
 				break;
 			}
 		}
 
 		if (!result)
-			self->testFailure("Get returned incorrect results");
+			testFailure("Get returned incorrect results");
 
 		co_return result;
 	}
 
 	// Gets a single range of values from the database and memory stores and compares them, returning true if the
 	// results were the same
-	Future<bool> runGetRange(VectorRef<KeyValueRef> data, ApiCorrectnessWorkload* self) {
+	Future<bool> runGetRange(VectorRef<KeyValueRef> data) {
 		Reverse reverse(deterministicRandom()->coinflip());
 
 		// Generate a random range
-		Key key = self->selectRandomKey(data, 0.5);
-		Key key2 = self->selectRandomKey(data, 0.5);
+		Key key = selectRandomKey(data, 0.5);
+		Key key2 = selectRandomKey(data, 0.5);
 
 		Key start = std::min(key, key2);
 		Key end = std::max(key, key2);
@@ -450,13 +447,13 @@ public:
 		int limit = deterministicRandom()->randomInt(0, 101);
 
 		// Get the range from memory
-		RangeResult storeResults = self->store.getRange(KeyRangeRef(start, end), limit, reverse);
+		RangeResult storeResults = store.getRange(KeyRangeRef(start, end), limit, reverse);
 
 		// Get the range from the database
 		RangeResult dbResults;
 		Version readVersion{ 0 };
 
-		Reference<TransactionWrapper> transaction = self->createTransaction();
+		Reference<TransactionWrapper> transaction = createTransaction();
 
 		while (true) {
 			Error err;
@@ -475,16 +472,16 @@ public:
 		}
 
 		// Compare the ranges
-		bool result = self->compareResults(dbResults, storeResults, readVersion);
+		bool result = compareResults(dbResults, storeResults, readVersion);
 		if (!result)
-			self->testFailure("GetRange returned incorrect results");
+			testFailure("GetRange returned incorrect results");
 
 		co_return result;
 	}
 
 	// Gets a single range of values using key selectors from the database and memory store and compares them, returning
 	// true if the results were the same
-	Future<bool> runGetRangeSelector(VectorRef<KeyValueRef> data, ApiCorrectnessWorkload* self) {
+	Future<bool> runGetRangeSelector(VectorRef<KeyValueRef> data) {
 		Reverse reverse(deterministicRandom()->coinflip());
 
 		KeySelector selectors[2];
@@ -500,13 +497,11 @@ public:
 			while (true) {
 				// Gradually decrease the maximum offset to increase the likelihood of finding a valid key selector in a
 				// small store
-				selectors[i] =
-				    self->generateKeySelector(data, std::min(100, maxSelectorAttempts - currentSelectorAttempts));
-				keys[i] = self->store.getKey(selectors[i]);
+				selectors[i] = generateKeySelector(data, std::min(100, maxSelectorAttempts - currentSelectorAttempts));
+				keys[i] = store.getKey(selectors[i]);
 
-				if (keys[i].startsWith(StringRef(self->clientPrefix)) ||
-				    (keys[i].empty() && self->clientPrefixInt == 0) ||
-				    (keys[i].startsWith("\xff"_sr) && self->clientPrefixInt == self->clientCount - 1)) {
+				if (keys[i].startsWith(StringRef(clientPrefix)) || (keys[i].empty() && clientPrefixInt == 0) ||
+				    (keys[i].startsWith("\xff"_sr) && clientPrefixInt == clientCount - 1)) {
 					break;
 				}
 
@@ -539,12 +534,12 @@ public:
 		int limit = deterministicRandom()->randomInt(0, 101);
 
 		// Get the range from the memory store
-		RangeResult storeResults = self->store.getRange(KeyRangeRef(startKey, endKey), limit, reverse);
+		RangeResult storeResults = store.getRange(KeyRangeRef(startKey, endKey), limit, reverse);
 
 		// Get the range from the database
 		RangeResult dbResults;
 
-		Reference<TransactionWrapper> transaction = self->createTransaction();
+		Reference<TransactionWrapper> transaction = createTransaction();
 		Version readVersion{ 0 };
 
 		while (true) {
@@ -555,7 +550,7 @@ public:
 
 				RangeResult range = co_await transaction->getRange(startSelector, endSelector, limit, reverse);
 
-				if (endKey == self->store.endKey()) {
+				if (endKey == store.endKey()) {
 					for (int i = 0; i < range.size(); i++) {
 						// Don't include results in the 0xFF key-space
 						if (!range[i].key.startsWith("\xff"_sr))
@@ -576,35 +571,34 @@ public:
 		}
 
 		// Compare the results
-		bool result = self->compareResults(dbResults, storeResults, readVersion);
+		bool result = compareResults(dbResults, storeResults, readVersion);
 
 		if (!result)
-			self->testFailure("GetRange (KeySelector) returned incorrect results");
+			testFailure("GetRange (KeySelector) returned incorrect results");
 
 		co_return result;
 	}
 
 	// Gets a specified number of keys from the database and memory store and compares them, returning true if all
 	// results were the same
-	Future<bool> runGetKey(VectorRef<KeyValueRef> data, int numGetKeys, ApiCorrectnessWorkload* self) {
+	Future<bool> runGetKey(VectorRef<KeyValueRef> data, int numGetKeys) {
 		// Generate a set of random key selectors
 		Standalone<VectorRef<KeySelectorRef>> selectors;
 		for (int i = 0; i < numGetKeys; i++)
-			selectors.push_back_deep(selectors.arena(), self->generateKeySelector(data, 100));
+			selectors.push_back_deep(selectors.arena(), generateKeySelector(data, 100));
 
 		Standalone<VectorRef<KeyRef>> keys;
 
 		int currentIndex = 0;
 		while (currentIndex < selectors.size()) {
 			// Get the keys from the database
-			Reference<TransactionWrapper> transaction = self->createTransaction();
+			Reference<TransactionWrapper> transaction = createTransaction();
 
 			while (true) {
 				Error err;
 				try {
 					std::vector<Future<Standalone<KeyRef>>> dbKeyFutures;
-					for (int i = currentIndex;
-					     i < std::min(currentIndex + self->maxKeysPerTransaction, selectors.size());
+					for (int i = currentIndex; i < std::min(currentIndex + maxKeysPerTransaction, selectors.size());
 					     i++)
 						dbKeyFutures.push_back(transaction->getKey(selectors[i]));
 
@@ -613,7 +607,7 @@ public:
 					for (int i = 0; i < dbKeyFutures.size(); i++)
 						keys.push_back_deep(keys.arena(), dbKeyFutures[i].get());
 
-					currentIndex += self->maxKeysPerTransaction;
+					currentIndex += maxKeysPerTransaction;
 
 					break;
 				} catch (Error& e) {
@@ -627,12 +621,12 @@ public:
 
 		// Get the keys from the memory store and compare them
 		for (int i = 0; i < selectors.size(); i++) {
-			Key key = self->store.getKey(selectors[i]);
-			if (keys[i].startsWith(StringRef(self->clientPrefix)) && keys[i] != key)
+			Key key = store.getKey(selectors[i]);
+			if (keys[i].startsWith(StringRef(clientPrefix)) && keys[i] != key)
 				result = false;
-			else if (keys[i] < StringRef(self->clientPrefix) && key != self->store.startKey())
+			else if (keys[i] < StringRef(clientPrefix) && key != store.startKey())
 				result = false;
-			else if (keys[i] > StringRef(self->clientPrefix + "\xff") && key != self->store.endKey())
+			else if (keys[i] > StringRef(clientPrefix + "\xff") && key != store.endKey())
 				result = false;
 
 			// If there was a failure, print some debugging info about the failed key
@@ -644,9 +638,9 @@ public:
 				int dir = selectors[i].offset > 0 ? 1 : -1;
 				for (int j = 0; j <= abs(selectors[i].offset); j++) {
 					KeySelector sel = KeySelectorRef(selectors[i].getKey(), selectors[i].orEqual, j * dir);
-					Key storeKey = self->store.getKey(sel);
+					Key storeKey = store.getKey(sel);
 
-					Reference<TransactionWrapper> tr = self->createTransaction();
+					Reference<TransactionWrapper> tr = createTransaction();
 
 					Key dbKey;
 					while (true) {
@@ -661,8 +655,8 @@ public:
 						co_await tr->onError(err);
 					}
 
-					if (!(storeKey == self->store.startKey() && dbKey < StringRef(self->clientPrefix)) &&
-					    !(storeKey == self->store.endKey() && dbKey > StringRef(self->clientPrefix + "\xff"))) {
+					if (!(storeKey == store.startKey() && dbKey < StringRef(clientPrefix)) &&
+					    !(storeKey == store.endKey() && dbKey > StringRef(clientPrefix + "\xff"))) {
 						printf("Offset %d: db=%s, mem=%s\n",
 						       j * dir,
 						       printable(dbKey).c_str(),
@@ -675,43 +669,41 @@ public:
 		}
 
 		if (!result)
-			self->testFailure("GetKey returned incorrect results");
+			testFailure("GetKey returned incorrect results");
 
 		co_return result;
 	}
 
 	// Clears a specified number of keys from the database and memory store
-	Future<bool> runClear(VectorRef<KeyValueRef> data, int numClears, ApiCorrectnessWorkload* self) {
+	Future<bool> runClear(VectorRef<KeyValueRef> data, int numClears) {
 		// Generate a random set of keys to clear
 		Standalone<VectorRef<KeyRef>> keys;
 		for (int i = 0; i < numClears; i++)
-			keys.push_back_deep(keys.arena(), self->selectRandomKey(data, 0.9));
+			keys.push_back_deep(keys.arena(), selectRandomKey(data, 0.9));
 
 		int currentIndex = 0;
 		while (currentIndex < keys.size()) {
 			// Clear the keys from the database
-			Reference<TransactionWrapper> transaction = self->createTransaction();
+			Reference<TransactionWrapper> transaction = createTransaction();
 			while (true) {
 				Error err;
 				try {
 					// For now, make this transaction self-conflicting to avoid commit errors
 					Optional<Value> value = co_await transaction->get(keys[0]);
 
-					for (int i = currentIndex; i < std::min(currentIndex + self->maxKeysPerTransaction, keys.size());
-					     i++) {
+					for (int i = currentIndex; i < std::min(currentIndex + maxKeysPerTransaction, keys.size()); i++) {
 						transaction->addReadConflictRange(singleKeyRange(keys[i]));
 						transaction->clear(keys[i]);
 					}
 
 					co_await transaction->commit();
-					for (int i = currentIndex; i < std::min(currentIndex + self->maxKeysPerTransaction, keys.size());
-					     i++) {
+					for (int i = currentIndex; i < std::min(currentIndex + maxKeysPerTransaction, keys.size()); i++) {
 						DEBUG_MUTATION("ApiCorrectnessClear",
 						               transaction->getCommittedVersion(),
 						               MutationRef(MutationRef::DebugKey, keys[i], StringRef()));
 					}
 
-					currentIndex += self->maxKeysPerTransaction;
+					currentIndex += maxKeysPerTransaction;
 					break;
 				} catch (Error& e) {
 					err = e;
@@ -722,32 +714,32 @@ public:
 
 		// Clear the keys from the memory store
 		for (int i = 0; i < keys.size(); i++) {
-			self->store.clear(keys[i]);
-			self->debugKey(keys[i], "Clear");
+			store.clear(keys[i]);
+			debugKey(keys[i], "Clear");
 		}
 
 		// Check that the database and memory store are the same
-		bool result = co_await self->compareDatabaseToMemory();
+		bool result = co_await compareDatabaseToMemory();
 		if (!result)
-			self->testFailure("Clear resulted in incorrect database");
+			testFailure("Clear resulted in incorrect database");
 
 		co_return result;
 	}
 
 	// Clears a single range of keys from the database and memory store
-	Future<bool> runClearRange(VectorRef<KeyValueRef> data, ApiCorrectnessWorkload* self) {
+	Future<bool> runClearRange(VectorRef<KeyValueRef> data) {
 		// Generate a random range to clear
-		Key key = self->selectRandomKey(data, 0.5);
-		Key key2 = self->selectRandomKey(data, 0.5);
+		Key key = selectRandomKey(data, 0.5);
+		Key key2 = selectRandomKey(data, 0.5);
 
 		Key start = std::min(key, key2);
 		Key end = std::max(key, key2);
 
 		// Clear the range in memory
-		self->store.clear(KeyRangeRef(start, end));
+		store.clear(KeyRangeRef(start, end));
 
 		// Clear the range in the database
-		Reference<TransactionWrapper> transaction = self->createTransaction();
+		Reference<TransactionWrapper> transaction = createTransaction();
 
 		while (true) {
 			Error err;
@@ -769,12 +761,12 @@ public:
 			co_await transaction->onError(err);
 		}
 
-		self->debugKey(KeyRangeRef(start, end), "ClearRange");
+		debugKey(KeyRangeRef(start, end), "ClearRange");
 
 		// Check that the database and memory store are the same
-		bool result = co_await self->compareDatabaseToMemory();
+		bool result = co_await compareDatabaseToMemory();
 		if (!result)
-			self->testFailure("Clear (range) resulted in incorrect database");
+			testFailure("Clear (range) resulted in incorrect database");
 
 		co_return result;
 	}

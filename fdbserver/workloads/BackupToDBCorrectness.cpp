@@ -18,8 +18,6 @@
  * limitations under the License.
  */
 
-#include "fdbclient/DatabaseConfiguration.h"
-#include "fdbclient/ManagementAPI.h"
 #include "fdbrpc/simulator.h"
 #include "fdbclient/BackupAgent.h"
 #include "fdbclient/ClusterConnectionMemoryRecord.h"
@@ -158,13 +156,13 @@ struct BackupToDBCorrectnessWorkload : TestWorkload {
 		if (clientId != 0) {
 			return Void();
 		}
-		return _setup(cx, this);
+		return _setup(cx);
 	}
 
-	Future<Void> _setup(Database cx, BackupToDBCorrectnessWorkload* self) {
+	Future<Void> _setup(Database cx) {
 		if (buggify()) {
 			for (auto r : getSystemBackupRanges()) {
-				self->backupRanges.push_back_deep(self->backupRanges.arena(), r);
+				backupRanges.push_back_deep(backupRanges.arena(), r);
 			}
 		}
 
@@ -571,7 +569,6 @@ struct BackupToDBCorrectnessWorkload : TestWorkload {
 		DatabaseBackupAgent backupAgent(cx);
 		DatabaseBackupAgent restoreTool(extraDB);
 		Future<Void> extraBackup;
-		DatabaseConfiguration config = co_await getDatabaseConfiguration(cx);
 		TraceEvent("BARW_Arguments")
 		    .detail("BackupTag", printable(backupTag))
 		    .detail("BackupAfter", backupAfter)

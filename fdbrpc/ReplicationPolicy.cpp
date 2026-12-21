@@ -44,9 +44,7 @@ bool IReplicationPolicy::validateFull(bool solved,
 	}
 
 	if (!solved) {
-		if (validate(totalSolution, fromServers)) {
-			valid = false;
-		} else if (validate(fromServers->getGroupEntries(), fromServers)) {
+		if (validate(totalSolution, fromServers) || validate(fromServers->getGroupEntries(), fromServers)) {
 			valid = false;
 		}
 	} else if (!validate(totalSolution, fromServers)) {
@@ -345,7 +343,7 @@ void testPolicySerialization(Reference<IReplicationPolicy>& policy) {
 	Reference<IReplicationPolicy> copy;
 	serializeReplicationPolicy(reader, copy);
 
-	ASSERT(policy->info() == copy->info());
+	ASSERT(policyInfo == copy->info());
 }
 
 void testReplicationPolicy(int nTests) {

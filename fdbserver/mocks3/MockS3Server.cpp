@@ -91,6 +91,22 @@ struct MockS3GlobalStorage {
 	bool persistenceEnabled = false;
 	bool persistenceLoaded = false;
 
+	// When set, a write that would replace an existing object with different content is rejected with a 412, as a
+	// proxy in front of S3 might do. Writing identical content is accepted.
+	bool rejectOverwrites = false;
+
+	bool wouldRejectOverwrite(const std::string& bucket, const std::string& object, const std::string& content) const {
+		if (!rejectOverwrites) {
+			return false;
+		}
+		auto bucketIter = buckets.find(bucket);
+		if (bucketIter == buckets.end()) {
+			return false;
+		}
+		auto objectIter = bucketIter->second.find(object);
+		return objectIter != bucketIter->second.end() && objectIter->second.content != content;
+	}
+
 	// Note: In FDB simulation, function-local statics are SHARED across all simulated processes
 	// because they all run on the same OS thread. This is exactly what we want for MockS3 storage.
 	MockS3GlobalStorage() = default;
@@ -100,6 +116,7 @@ struct MockS3GlobalStorage {
 	void clearStorage() {
 		buckets.clear();
 		multipartUploads.clear();
+		rejectOverwrites = false;
 		TraceEvent("MockS3GlobalStorageCleared").detail("Address", format("%p", this));
 	}
 
@@ -728,6 +745,13 @@ public:
 			TraceEvent(SevWarn, "MockS3MissingBucketInPath").detail("Resource", resource).detail("QueryString", query);
 			throw backup_invalid_url();
 		}
+		// bucket and object become paths under persistenceDir; don't let either escape it.
+		// A leading slash in object is harmless (it's appended after a '/'), so skip it.
+		const std::string objectPath = object.starts_with('/') ? object.substr(1) : object;
+		if (bucket == "." || bucket == ".." || !relativePathIsContained(objectPath)) {
+			TraceEvent(SevWarn, "MockS3InvalidPath").detail("Resource", resource);
+			throw backup_invalid_url();
+		}
 
 		TraceEvent("MockS3ParsedPath")
 		    .detail("OriginalResource", resource)
@@ -907,7 +931,14 @@ public:
 		            !combinedContent.empty() ? combinedContent.substr(0, std::min((size_t)20, combinedContent.size()))
 		                                     : "EMPTY");
 
-		// Create final object
+		// Create final object. A rejected completion leaves the upload in place.
+		if (getGlobalStorage().wouldRejectOverwrite(bucket, object, combinedContent)) {
+			self->sendError(response,
+			                HTTP::HTTP_STATUS_CODE_PRECONDITION_FAILED,
+			                "PreconditionFailed",
+			                "Object already exists with different content");
+			co_return;
+		}
 		ObjectData obj(combinedContent);
 		obj.headers = uploadIter->second.metadata;
 		getGlobalStorage().buckets[bucket][object] = std::move(obj);
@@ -1065,6 +1096,13 @@ public:
 		    .detail("ContentPreview", req->data.content.substr(0, std::min(100, (int)req->data.content.size())));
 
 		ObjectData obj(req->data.content);
+		if (getGlobalStorage().wouldRejectOverwrite(bucket, object, obj.content)) {
+			self->sendError(response,
+			                HTTP::HTTP_STATUS_CODE_PRECONDITION_FAILED,
+			                "PreconditionFailed",
+			                "Object already exists with different content");
+			co_return;
+		}
 		std::string etag = obj.etag;
 		getGlobalStorage().buckets[bucket][object] = std::move(obj);
 
@@ -1700,11 +1738,106 @@ TEST_CASE("/MockS3Server/multipartCompletionMetadata") {
 	co_return;
 }
 
+static Future<int> putObjectForTest(MockS3ServerImpl* server, std::string object, std::string content) {
+	auto request = makeReference<HTTP::IncomingRequest>();
+	request->data.content = content;
+	UnsentPacketQueue body;
+	auto response = makeReference<HTTP::OutgoingResponse>();
+	response->data.content = &body;
+	co_await MockS3ServerImpl::handlePutObject(server, request, response, "bucket", object);
+	co_return response->code;
+}
+
+static Future<int> deleteObjectForTest(MockS3ServerImpl* server, std::string object) {
+	auto request = makeReference<HTTP::IncomingRequest>();
+	UnsentPacketQueue body;
+	auto response = makeReference<HTTP::OutgoingResponse>();
+	response->data.content = &body;
+	co_await MockS3ServerImpl::handleDeleteObject(server, request, response, "bucket", object);
+	co_return response->code;
+}
+
+static Future<int> completeMultipartForTest(MockS3ServerImpl* server, std::string object, std::string uploadId) {
+	auto request = makeReference<HTTP::IncomingRequest>();
+	UnsentPacketQueue body;
+	auto response = makeReference<HTTP::OutgoingResponse>();
+	response->data.content = &body;
+	std::map<std::string, std::string> queryParams;
+	queryParams["uploadId"] = uploadId;
+	co_await MockS3ServerImpl::handleMultipartComplete(server, request, response, "bucket", object, queryParams);
+	co_return response->code;
+}
+
+TEST_CASE("/MockS3Server/rejectOverwrites") {
+	auto& storage = getGlobalStorage();
+	storage.clearStorage();
+	bool persistenceEnabled = storage.persistenceEnabled;
+	storage.persistenceEnabled = false;
+	MockS3ServerImpl server;
+	int code = 0;
+
+	// Overwriting is accepted until the mode is turned on.
+	code = co_await putObjectForTest(&server, "object", "a");
+	ASSERT_EQ(code, 200);
+	code = co_await putObjectForTest(&server, "object", "b");
+	ASSERT_EQ(code, 200);
+	ASSERT_EQ(storage.buckets.at("bucket").at("object").content, "b");
+
+	storage.rejectOverwrites = true;
+
+	// A new key, and an identical rewrite of an existing key, are accepted.
+	code = co_await putObjectForTest(&server, "other", "x");
+	ASSERT_EQ(code, 200);
+	code = co_await putObjectForTest(&server, "object", "b");
+	ASSERT_EQ(code, 200);
+
+	// Different content is rejected and the stored object is unchanged.
+	code = co_await putObjectForTest(&server, "object", "c");
+	ASSERT_EQ(code, 412);
+	ASSERT_EQ(storage.buckets.at("bucket").at("object").content, "b");
+
+	// The write is accepted after the object is deleted.
+	code = co_await deleteObjectForTest(&server, "object");
+	ASSERT_EQ(code, 204);
+	code = co_await putObjectForTest(&server, "object", "c");
+	ASSERT_EQ(code, 200);
+	ASSERT_EQ(storage.buckets.at("bucket").at("object").content, "c");
+
+	// Completing a multipart upload with different content is rejected and leaves the upload in place.
+	MockS3GlobalStorage::MultipartUpload different("bucket", "object");
+	different.parts[1] = { "etag", "d" };
+	std::string differentID = different.uploadId;
+	storage.multipartUploads[differentID] = std::move(different);
+	code = co_await completeMultipartForTest(&server, "object", differentID);
+	ASSERT_EQ(code, 412);
+	ASSERT_EQ(storage.buckets.at("bucket").at("object").content, "c");
+	ASSERT(storage.multipartUploads.contains(differentID));
+
+	// Completing it with identical content is accepted.
+	MockS3GlobalStorage::MultipartUpload identical("bucket", "object");
+	identical.parts[1] = { "etag", "c" };
+	std::string identicalID = identical.uploadId;
+	storage.multipartUploads[identicalID] = std::move(identical);
+	code = co_await completeMultipartForTest(&server, "object", identicalID);
+	ASSERT_EQ(code, 200);
+	ASSERT(!storage.multipartUploads.contains(identicalID));
+
+	// Clearing the storage turns the mode off.
+	storage.clearStorage();
+	ASSERT(!storage.rejectOverwrites);
+	storage.persistenceEnabled = persistenceEnabled;
+	co_return;
+}
+
 // Clear all MockS3 global storage - called at the start of each simulation test
 void clearMockS3Storage() {
 	getGlobalStorage().clearStorage();
 	// Note: Do NOT clear chaos server registry here - it must persist across tests
 	// like the simulator's httpHandlers map, to prevent duplicate registration attempts
+}
+
+void setMockS3RejectOverwrites(bool reject) {
+	getGlobalStorage().rejectOverwrites = reject;
 }
 
 // Enable persistence for MockS3 storage
@@ -2083,6 +2216,69 @@ TEST_CASE("/MockS3Server/parseS3Request/ParametersWithoutValues") {
 	ASSERT(bucket == "testbucket");
 	ASSERT(queryParams["flag"].empty()); // Parameter without value should be empty string
 	ASSERT(queryParams["region"] == "us-east-1");
+
+	return Void();
+}
+
+TEST_CASE("/MockS3Server/parseS3Request/ContainedObjectPaths") {
+
+	MockS3ServerImpl server;
+	// Object names in the layouts backup and bulkload write, and names that only contain dots.
+	const std::vector<std::string> objects = {
+		"data/backup_container/kvranges/snapshot.000000000000000100/0/"
+		"range,123,0123456789abcdef0123456789abcdef,1048576",
+		"data/backup_container/plogs/0000/0000/log,100,200,0123456789abcdef0123456789abcdef,1-of-3,1048576",
+		"backups/backup_container",
+		"5676202155931feac1bbd501d491170b/ca5d8fe85737a30b59da5f2c67343fad/0/50705947-manifest.txt",
+		"a..b/.hidden/...",
+	};
+	for (const std::string& expected : objects) {
+		std::string bucket, object;
+		std::map<std::string, std::string> queryParams;
+		server.parseS3Request("/backup_bucket/" + expected, bucket, object, queryParams);
+		ASSERT_EQ(bucket, std::string("backup_bucket"));
+		ASSERT_EQ(object, expected);
+	}
+
+	// Leading slashes in the object are kept as is.
+	std::string bucket, object;
+	std::map<std::string, std::string> queryParams;
+	server.parseS3Request("/backup_bucket//data/x", bucket, object, queryParams);
+	ASSERT_EQ(bucket, std::string("backup_bucket"));
+	ASSERT_EQ(object, std::string("/data/x"));
+
+	// The query string is not part of the path.
+	server.parseS3Request("/backup_bucket?list-type=2&prefix=../x", bucket, object, queryParams);
+	ASSERT_EQ(bucket, std::string("backup_bucket"));
+	ASSERT_EQ(queryParams["prefix"], std::string("../x"));
+
+	return Void();
+}
+
+TEST_CASE("/MockS3Server/parseS3Request/EscapingPaths") {
+
+	MockS3ServerImpl server;
+	// Bucket "." or "..", or an object with a ".." component, even after leading slashes.
+	const std::vector<std::string> resources = {
+		"/../x",
+		"/./x",
+		"/..",
+		"/bucket/../x",
+		"/bucket/a/../../x",
+		"/bucket/..",
+		"/bucket//../x",
+		"/bucket/../x?partNumber=1&uploadId=u",
+	};
+	for (const std::string& resource : resources) {
+		std::string bucket, object;
+		std::map<std::string, std::string> queryParams;
+		try {
+			server.parseS3Request(resource, bucket, object, queryParams);
+			ASSERT(false); // Should not reach here
+		} catch (Error& e) {
+			ASSERT(e.code() == error_code_backup_invalid_url);
+		}
+	}
 
 	return Void();
 }

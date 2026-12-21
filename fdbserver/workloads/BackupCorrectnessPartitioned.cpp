@@ -18,8 +18,6 @@
  * limitations under the License.
  */
 
-#include "fdbclient/DatabaseConfiguration.h"
-#include "fdbclient/ManagementAPI.h"
 #include "fdbclient/ReadYourWrites.h"
 #include "fdbrpc/simulator.h"
 #include "fdbclient/BackupAgent.h"
@@ -28,6 +26,7 @@
 #include "fdbserver/core/Knobs.h"
 #include "fdbserver/tester/workloads.h"
 #include "fdbserver/tester/TestEncryptionUtils.h"
+#include "BackupSteps.h"
 #include "BulkSetup.h"
 #include "flow/IRandom.h"
 
@@ -181,16 +180,16 @@ struct BackupAndRestorePartitionedCorrectnessWorkload : TestWorkload {
 			return Void();
 		}
 
-		return _setup(cx, this);
+		return _setup(cx);
 	}
 
-	Future<Void> _setup(Database cx, BackupAndRestorePartitionedCorrectnessWorkload* self) {
+	Future<Void> _setup(Database cx) {
 		if (buggify()) {
 			for (auto r : getSystemBackupRanges()) {
-				self->backupRanges.push_back_deep(self->backupRanges.arena(), r);
+				backupRanges.push_back_deep(backupRanges.arena(), r);
 			}
 			for (auto r : getSystemBackupRanges()) {
-				self->restoreRanges.push_back_deep(self->restoreRanges.arena(), r);
+				restoreRanges.push_back_deep(restoreRanges.arena(), r);
 			}
 		}
 
@@ -334,92 +333,8 @@ struct BackupAndRestorePartitionedCorrectnessWorkload : TestWorkload {
 			    .detail("Tag", printable(tag))
 			    .detail("DifferentialAfter", stopDifferentialDelay);
 
-			try {
-				if (buggify()) {
-					KeyBackedTag backupTag = makeBackupTag(tag.toString());
-					TraceEvent("BARW_DoBackupWaitForRestorable", randomID).detail("Tag", backupTag.tagName);
-
-					// Wait until the backup is in a restorable state and get the status, URL, and UID atomically
-					Reference<IBackupContainer> lastBackupContainer;
-					UID lastBackupUID;
-					EBackupState resultWait = co_await backupAgent->waitBackup(
-					    cx, backupTag.tagName, StopWhenDone::False, &lastBackupContainer, &lastBackupUID);
-
-					TraceEvent("BARW_DoBackupWaitForRestorable", randomID)
-					    .detail("Tag", backupTag.tagName)
-					    .detail("Result", BackupAgentBase::getStateText(resultWait));
-
-					bool restorable = false;
-					if (lastBackupContainer) {
-						Future<BackupDescription> fdesc = lastBackupContainer->describeBackup();
-						co_await ready(fdesc);
-
-						if (!fdesc.isError()) {
-							BackupDescription desc = fdesc.get();
-							co_await desc.resolveVersionTimes(cx);
-							printf("BackupDescription:\n%s\n", desc.toString().c_str());
-							restorable = desc.maxRestorableVersion.present();
-						}
-					}
-
-					TraceEvent("BARW_LastBackupContainer", randomID)
-					    .detail("BackupTag", printable(tag))
-					    .detail("LastBackupContainer", lastBackupContainer ? lastBackupContainer->getURL() : "")
-					    .detail("LastBackupUID", lastBackupUID)
-					    .detail("WaitStatus", BackupAgentBase::getStateText(resultWait))
-					    .detail("Restorable", restorable);
-
-					// Do not check the backup, if aborted
-					if (resultWait == EBackupState::STATE_ABORTED) {
-					}
-					// Ensure that a backup container was found
-					else if (!lastBackupContainer) {
-						TraceEvent(SevError, "BARW_MissingBackupContainer", randomID)
-						    .detail("LastBackupUID", lastBackupUID)
-						    .detail("BackupTag", printable(tag))
-						    .detail("WaitStatus", BackupAgentBase::getStateText(resultWait));
-						printf("BackupCorrectnessMissingBackupContainer   tag: %s  status: %s\n",
-						       printable(tag).c_str(),
-						       BackupAgentBase::getStateText(resultWait));
-					}
-					// Check that backup is restorable
-					else if (!restorable) {
-						TraceEvent(SevError, "BARW_NotRestorable", randomID)
-						    .detail("LastBackupUID", lastBackupUID)
-						    .detail("BackupTag", printable(tag))
-						    .detail("BackupFolder", lastBackupContainer->getURL())
-						    .detail("WaitStatus", BackupAgentBase::getStateText(resultWait));
-						printf("BackupCorrectnessNotRestorable:  tag: %s\n", printable(tag).c_str());
-					}
-
-					// Abort the backup, if not the first backup because the second backup may have aborted the backup
-					// by now
-					if (startDelay) {
-						TraceEvent("BARW_DoBackupAbortBackup2", randomID)
-						    .detail("Tag", printable(tag))
-						    .detail("WaitStatus", BackupAgentBase::getStateText(resultWait))
-						    .detail("LastBackupContainer", lastBackupContainer ? lastBackupContainer->getURL() : "")
-						    .detail("Restorable", restorable);
-						co_await backupAgent->abortBackup(cx, tag.toString());
-					} else {
-						TraceEvent("BARW_DoBackupDiscontinueBackup", randomID)
-						    .detail("Tag", printable(tag))
-						    .detail("DifferentialAfter", stopDifferentialDelay);
-						co_await backupAgent->discontinueBackup(cx, tag);
-					}
-				}
-
-				else {
-					TraceEvent("BARW_DoBackupDiscontinueBackup", randomID)
-					    .detail("Tag", printable(tag))
-					    .detail("DifferentialAfter", stopDifferentialDelay);
-					co_await backupAgent->discontinueBackup(cx, tag);
-				}
-			} catch (Error& e) {
-				TraceEvent("BARW_DoBackupDiscontinueBackupException", randomID).error(e).detail("Tag", printable(tag));
-				if (e.code() != error_code_backup_unneeded && e.code() != error_code_backup_duplicate)
-					throw;
-			}
+			co_await BackupSteps::endBackupAfterRestorable(
+			    cx, backupAgent, tag, randomID, "BARW_", startDelay != 0, stopDifferentialDelay);
 		}
 
 		// Wait for the backup to complete
@@ -438,12 +353,11 @@ struct BackupAndRestorePartitionedCorrectnessWorkload : TestWorkload {
 		    .detail("StatusValue", BackupAgentBase::getStateText(statusValue));
 	}
 
-	static Future<Void> clearAndRestoreSystemKeys(Database cx,
-	                                              BackupAndRestorePartitionedCorrectnessWorkload* self,
-	                                              FileBackupAgent* backupAgent,
-	                                              Version targetVersion,
-	                                              Reference<IBackupContainer> lastBackupContainer,
-	                                              Standalone<VectorRef<KeyRangeRef>> systemRestoreRanges) {
+	Future<Void> clearAndRestoreSystemKeys(Database cx,
+	                                       FileBackupAgent* backupAgent,
+	                                       Version targetVersion,
+	                                       Reference<IBackupContainer> lastBackupContainer,
+	                                       Standalone<VectorRef<KeyRangeRef>> systemRestoreRanges) {
 		// restore system keys before restoring any other ranges
 		co_await runRYWTransaction(cx, [=](Reference<ReadYourWritesTransaction> tr) -> Future<Void> {
 			tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
@@ -452,7 +366,7 @@ struct BackupAndRestorePartitionedCorrectnessWorkload : TestWorkload {
 			}
 			return Void();
 		});
-		Standalone<StringRef> restoreTag(self->backupTag.toString() + "_system");
+		Standalone<StringRef> restoreTag(backupTag.toString() + "_system");
 		printf("BackupCorrectness, backupAgent.restore is called for tag:%s\n", restoreTag.toString().c_str());
 		co_await backupAgent->restore(cx,
 		                              cx,
@@ -465,18 +379,17 @@ struct BackupAndRestorePartitionedCorrectnessWorkload : TestWorkload {
 		                              Verbose::True,
 		                              Key(),
 		                              Key(),
-		                              self->locked,
+		                              locked,
 		                              UnlockDB::True,
 		                              OnlyApplyMutationLogs::False,
 		                              InconsistentSnapshotOnly::False,
 		                              ::invalidVersion,
-		                              self->encryptionKeyFileName);
+		                              encryptionKeyFileName);
 		printf("BackupCorrectness, backupAgent.restore finished for tag:%s\n", restoreTag.toString().c_str());
 	}
 
 	Future<Void> _start(Database cx) {
 		FileBackupAgent backupAgent;
-		DatabaseConfiguration config = co_await getDatabaseConfiguration(cx);
 		TraceEvent("BARW_Arguments")
 		    .detail("BackupTag", printable(backupTag))
 		    .detail("PerformRestore", performRestore)
@@ -593,7 +506,7 @@ struct BackupAndRestorePartitionedCorrectnessWorkload : TestWorkload {
 				restoreRanges = modifiedRestoreRanges;
 				if (!systemRestoreRanges.empty()) {
 					co_await clearAndRestoreSystemKeys(
-					    cx, this, &backupAgent, targetVersion, lastBackupContainer, systemRestoreRanges);
+					    cx, &backupAgent, targetVersion, lastBackupContainer, systemRestoreRanges);
 				}
 
 				Standalone<StringRef> restoreTag(backupTag.toString() + "_" + std::to_string(restoreIndex));

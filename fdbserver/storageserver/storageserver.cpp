@@ -45,7 +45,6 @@
 #include "fdbserver/checkpoint/BulkSstFiles.h"
 #include "fdbserver/checkpoint/Checkpoint.h"
 #include "fdbserver/core/FDBSimulationPolicy.h"
-#include "fdbserver/core/FDBRocksDBVersion.h"
 #include "fdbserver/kvstore/IKeyValueStore.h"
 #include "fdbserver/core/Knobs.h"
 #include "fdbserver/kvstore/FDBExecHelper.h"
@@ -107,6 +106,14 @@
 #include "flow/CoroUtils.h"
 #include "flow/TDMetric.h"
 #include "flow/genericactors.h"
+
+#ifdef WITH_ROCKSDB
+#include "fdbserver/core/FDBRocksDBVersion.h"
+#else
+#define FDB_ROCKSDB_MAJOR 0
+#define FDB_ROCKSDB_MINOR 0
+#define FDB_ROCKSDB_PATCH 0
+#endif
 
 #ifndef __INTEL_COMPILER
 #pragma region Data Structures
@@ -499,9 +506,7 @@ public:
 		} else {
 			ASSERT(this->getMoveInShard());
 			const MoveInPhase phase = this->getMoveInShard()->getPhase();
-			if (phase < MoveInPhase::ReadWritePending) {
-				st = StorageServerShard::MovingIn;
-			} else if (phase == MoveInPhase::ReadWritePending) {
+			if (phase == MoveInPhase::ReadWritePending) {
 				st = StorageServerShard::ReadWritePending;
 			} else if (phase == MoveInPhase::Complete) {
 				st = StorageServerShard::ReadWrite;
@@ -735,9 +740,9 @@ struct UpdateEagerReadInfo {
 
 	void addMutation(MutationRef const& m) {
 		// SOMEDAY: Theoretically we can avoid a read if there is an earlier overlapping ClearRange
-		if (m.type == MutationRef::ClearRange && !m.param2.startsWith(systemKeys.end) && enableClearRangeEagerReads)
+		if (m.type == MutationRef::ClearRange && !m.param2.startsWith(systemKeys.end) && enableClearRangeEagerReads) {
 			keyBegin.push_back(m.param2);
-		else if (m.type == MutationRef::CompareAndClear) {
+		} else if (m.type == MutationRef::CompareAndClear) {
 			if (enableClearRangeEagerReads)
 				keyBegin.push_back(keyAfter(m.param1, arena));
 			if (!keys.empty() && keys.back().first == m.param1) {
@@ -834,10 +839,15 @@ struct BusiestWriteTagContext {
 	UID ratekeeperID;
 	Reference<EventCacheHolder> busiestWriteTagEventHolder;
 	double lastUpdateTime;
+	// True once an idle (reported=false) update has already been logged, so we don't repeat it
+	// every TAG_MEASUREMENT_INTERVAL while nothing changes. Cleared as soon as a real busy tag is
+	// reported again, or the ratekeeper changes.
+	bool wasIdleLastUpdate;
 
 	explicit BusiestWriteTagContext(const UID& thisServerID)
 	  : busiestWriteTagTrackingKey(thisServerID.toString() + "/BusiestWriteTag"), ratekeeperID(UID()),
-	    busiestWriteTagEventHolder(makeReference<EventCacheHolder>(busiestWriteTagTrackingKey)), lastUpdateTime(-1) {}
+	    busiestWriteTagEventHolder(makeReference<EventCacheHolder>(busiestWriteTagTrackingKey)), lastUpdateTime(-1),
+	    wasIdleLastUpdate(false) {}
 };
 
 struct SSBulkLoadMetrics {
@@ -1226,6 +1236,9 @@ public:
 		// Count of all fetchKey clearRange operations to the storage engine.
 		Counter kvClearRangesInFetchKeys;
 
+		// Bulkload fetches: SST ingests, fetches that fell back to key-value writes, and bytes of SST data downloaded.
+		Counter bulkLoadSstIngests, bulkLoadKvFallbacks, bulkLoadBytesDownloaded;
+
 		Counter sampledBytesCleared;
 		Counter atomicMutations;
 		Counter updateBatches, updateVersions;
@@ -1300,7 +1313,9 @@ public:
 		    pTreeSets("PTreeSets", cc), pTreeClears("PTreeClears", cc), pTreeClearSplits("PTreeClearSplits", cc),
 		    changeServerKeysAssigned("ChangeServerKeysAssigned", cc),
 		    changeServerKeysUnassigned("ChangeServerKeysUnassigned", cc),
-		    kvClearRangesInFetchKeys("KvClearRangesInFetchKeys", cc), readLatencySamples(self->thisServerID),
+		    kvClearRangesInFetchKeys("KvClearRangesInFetchKeys", cc), bulkLoadSstIngests("BulkLoadSstIngests", cc),
+		    bulkLoadKvFallbacks("BulkLoadKvFallbacks", cc), bulkLoadBytesDownloaded("BulkLoadBytesDownloaded", cc),
+		    readLatencySamples(self->thisServerID),
 		    updateLatencySample(std::make_unique<LatencySample>("UpdateLatencyMetrics",
 		                                                        self->thisServerID,
 		                                                        SERVER_KNOBS->LATENCY_METRICS_LOGGING_INTERVAL,
@@ -3409,7 +3424,7 @@ Future<Key> findKey(StorageServer* data,
                     KeySelectorRef sel,
                     Version version,
                     KeyRange range,
-                    int* pOffset,
+                    int64_t* pOffset,
                     SpanContext parentSpan,
                     Optional<ReadOptions> options)
 // Attempts to find the key indicated by sel in the data at version, within range.
@@ -3430,15 +3445,17 @@ Future<Key> findKey(StorageServer* data,
 	bool forward = sel.offset > 0; // If forward, result >= sel.getKey(); else result <= sel.getKey()
 	int sign = forward ? +1 : -1;
 	bool skipEqualKey = sel.orEqual == forward;
-	int distance = forward ? sel.offset : 1 - sel.offset;
+	int64_t distance = forward ? sel.offset : 1 - int64_t(sel.offset);
+	// readRange takes a signed row limit; INT_MIN cannot be safely negated there.
+	int rowLimit = std::min<int64_t>(distance + skipEqualKey, std::numeric_limits<int>::max()) * sign;
 	Span span("SS.findKey"_loc, parentSpan);
 
 	// Don't limit the number of bytes if this is a trivial key selector (there will be at most two items returned from
 	// the read range in this case)
 	int maxBytes{ 0 };
-	if (sel.offset <= 1 && sel.offset >= 0)
+	if (sel.offset <= 1 && sel.offset >= 0) {
 		maxBytes = std::numeric_limits<int>::max();
-	else {
+	} else {
 		maxBytes = (g_network->isSimulated() &&
 		            fdbSimulationHasCapability(FDBSimulationCapability::LimitStorageServerReadBytes) && buggify())
 		               ? SERVER_KNOBS->BUGGIFY_LIMIT_BYTES
@@ -3449,7 +3466,7 @@ Future<Key> findKey(StorageServer* data,
 	                                           version,
 	                                           forward ? KeyRangeRef(sel.getKey(), range.end)
 	                                                   : KeyRangeRef(range.begin, keyAfter(sel.getKey())),
-	                                           (distance + skipEqualKey) * sign,
+	                                           rowLimit,
 	                                           &maxBytes,
 	                                           span.context,
 	                                           options);
@@ -3467,7 +3484,7 @@ Future<Key> findKey(StorageServer* data,
 		ASSERT(rep.data.size() == 2 || !more);
 	}
 
-	int index = distance - 1;
+	int64_t index = distance - 1;
 	if (skipEqualKey && !rep.data.empty() && rep.data[0].key == sel.getKey())
 		++index;
 
@@ -3688,8 +3705,8 @@ Future<Void> getKeyValuesQ(StorageServer* data, GetKeyValuesRequest req)
 			throw wrong_shard_server();
 		}
 
-		int offset1 = 0;
-		int offset2{ 0 };
+		int64_t offset1 = 0;
+		int64_t offset2{ 0 };
 		Future<Key> fBegin = req.begin.isFirstGreaterOrEqual()
 		                         ? Future<Key>(req.begin.getKey())
 		                         : findKey(data, req.begin, version, shard, &offset1, span.context, req.options);
@@ -3831,11 +3848,11 @@ Future<Void> getKeyValuesQ(StorageServer* data, GetKeyValuesRequest req)
 		    data->latencyBandConfig.get().readConfig.maxReadBytes.orDefault(std::numeric_limits<int>::max());
 		int maxSelectorOffset =
 		    data->latencyBandConfig.get().readConfig.maxKeySelectorOffset.orDefault(std::numeric_limits<int>::max());
-		data->counters.readLatencyBands.addMeasurement(duration,
-		                                               1,
-		                                               Filtered(resultSize > maxReadBytes ||
-		                                                        abs(req.begin.offset) > maxSelectorOffset ||
-		                                                        abs(req.end.offset) > maxSelectorOffset));
+		data->counters.readLatencyBands.addMeasurement(
+		    duration,
+		    1,
+		    Filtered(resultSize > maxReadBytes || std::abs(int64_t(req.begin.offset)) > maxSelectorOffset ||
+		             std::abs(int64_t(req.end.offset)) > maxSelectorOffset));
 	}
 }
 
@@ -4463,6 +4480,25 @@ static inline Severity auditRestoreVerboseEventSev() {
 	return SERVER_KNOBS->ENABLE_AUDIT_VERBOSE_TRACE ? SevInfo : SevDebug;
 }
 
+// Errors a read of the data an audit compares can fail with because of the timing or load of the read (a lagging
+// replica, an overloaded server or proxy, throttling), not because of the data. Reading again succeeds. Anything
+// else is a finding about the audit and is reported as its result.
+static bool auditReadCanRetry(const Error& e) {
+	switch (e.code()) {
+	case error_code_future_version:
+	case error_code_transaction_too_old:
+	case error_code_server_overloaded:
+	case error_code_process_behind:
+	case error_code_grv_proxy_memory_limit_exceeded:
+	case error_code_tag_throttled:
+	case error_code_batch_transaction_throttled:
+	case error_code_transaction_throttled_hot_shard:
+		return true;
+	default:
+		return false;
+	}
+}
+
 // Adapt the byte budget of one validate_restore comparison batch (AIMD). See
 // AUDIT_RESTORE_BATCH_BYTE_LIMIT for why a fixed size does not work.
 //
@@ -4488,20 +4524,12 @@ static int nextAuditBatchBytes(int currentBytes, bool succeeded, int floorBytes,
 	return std::max(floorBytes, currentBytes / 2);
 }
 
-// Restored data is stored at validateRestoreLogKeys (\xff\x02/rlog/) in system key space.
-// NOTE: We read the ENTIRE restored keyspace (not just rangeToRead with prefix),
-// because restored keys are stored with their original names under the prefix.
-// E.g., source key "mykey" is restored as "\xff\x02/rlog/mykey"
-static Future<std::pair<GetKeyValuesReply, GetKeyValuesReply>> fetchSourceAndRestoredData(StorageServer* data,
-                                                                                          KeyRange rangeToRead,
-                                                                                          Version version,
-                                                                                          int limit,
-                                                                                          int limitBytes) {
-	// Construct the restored range by adding the restore prefix to the source range
-	// E.g., if source range is "key1 - key2", restored range is "\xff\x02/rlog/key1 - \xff\x02/rlog/key2"
-	Key restoredBegin = rangeToRead.begin.withPrefix(validateRestoreLogKeys.begin);
-	Key restoredEnd = rangeToRead.end.withPrefix(validateRestoreLogKeys.begin);
-	KeyRange restoredRange = KeyRangeRef(restoredBegin, restoredEnd);
+static Future<std::pair<RangeResult, RangeResult>> fetchSourceAndRestoredData(StorageServer* data,
+                                                                              KeyRange rangeToRead,
+                                                                              Version version,
+                                                                              int limit,
+                                                                              int limitBytes) {
+	KeyRange restoredRange = rangeToRead.withPrefix(validateRestoreLogKeys.begin);
 
 	TraceEvent(auditRestoreVerboseEventSev(), "SSAuditRestoreFetch", data->thisServerID)
 	    .detail("RangeToRead", rangeToRead)
@@ -4510,224 +4538,77 @@ static Future<std::pair<GetKeyValuesReply, GetKeyValuesReply>> fetchSourceAndRes
 	    .detail("Limit", limit)
 	    .detail("LimitBytes", limitBytes);
 
-	// Read BOTH source and restored data via database transactions to ensure consistent
-	// key ranges regardless of shard boundaries. Using the local SS for source reads
-	// can miss keys at shard boundaries after a bulkload restore.
-	ErrorOr<GetKeyValuesReply> sourceResult;
-	ErrorOr<GetKeyValuesReply> restoredResult;
-	try {
-		Transaction tr(data->cx);
-		tr.setVersion(version);
-		tr.setOption(FDBTransactionOptions::READ_LOCK_AWARE);
-		// ACCESS_SYSTEM_KEYS is needed for the restored range (it lives under \xff\x02/rlog/) and is set up
-		// front so both reads can be issued together.
-		tr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-		// Issue both reads concurrently. They are independent ranges on the same transaction at the same
-		// explicit read version, so there is no ordering dependency between them; awaiting them in sequence
-		// paid two serial round trips per batch.
-		GetRangeLimits sourceLimits(limit, limitBytes);
-		GetRangeLimits restoredLimits(limit, limitBytes);
-		Future<RangeResult> sourceFuture = tr.getRange(rangeToRead, sourceLimits, Snapshot::False, Reverse::False);
-		Future<RangeResult> restoredFuture =
-		    tr.getRange(restoredRange, restoredLimits, Snapshot::False, Reverse::False);
-		RangeResult sourceData = co_await sourceFuture;
+	// Issue both reads through the database at the same version. Local reads can miss keys at shard
+	// boundaries after a bulkload restore.
+	Transaction tr(data->cx);
+	tr.setVersion(version);
+	tr.setOption(FDBTransactionOptions::READ_LOCK_AWARE);
+	tr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+	GetRangeLimits limits(limit, limitBytes);
+	Future<RangeResult> sourceFuture = tr.getRange(rangeToRead, limits);
+	Future<RangeResult> restoredFuture = tr.getRange(restoredRange, limits);
+	RangeResult source = co_await sourceFuture;
+	RangeResult restored = co_await restoredFuture;
 
-		// Convert source to GetKeyValuesReply format
-		GetKeyValuesReply sourceReply;
-		sourceReply.data.append_deep(sourceReply.arena, sourceData.begin(), sourceData.size());
-		sourceReply.more = sourceData.more;
-		sourceReply.version = version;
-		sourceResult = sourceReply;
-
-		RangeResult restoredData = co_await restoredFuture;
-
-		// Convert restored to GetKeyValuesReply format
-		GetKeyValuesReply restoredReply;
-		restoredReply.data.append_deep(restoredReply.arena, restoredData.begin(), restoredData.size());
-		restoredReply.more = restoredData.more;
-		restoredReply.version = version;
-		restoredResult = restoredReply;
-	} catch (Error& e) {
-		if (sourceResult.isError() || !sourceResult.present()) {
-			sourceResult = e;
-		} else {
-			restoredResult = e;
-		}
-	}
-
-	// Check for errors
-	if (sourceResult.isError()) {
-		throw sourceResult.getError();
-	}
-	if (sourceResult.get().error.present()) {
-		throw sourceResult.get().error.get();
-	}
-	if (restoredResult.isError()) {
-		throw restoredResult.getError();
-	}
-	if (restoredResult.get().error.present()) {
-		throw restoredResult.get().error.get();
-	}
-
-	// Log what we fetched
 	TraceEvent(auditRestoreVerboseEventSev(), "SSAuditRestoreFetchResult", data->thisServerID)
-	    .detail("SourceKeys", sourceResult.get().data.size())
-	    .detail("RestoredKeys", restoredResult.get().data.size())
-	    .detail("SourceBytes", sourceResult.get().data.expectedSize())
-	    .detail("RestoredBytes", restoredResult.get().data.expectedSize())
-	    .detail("SourceMore", sourceResult.get().more)
-	    .detail("RestoredMore", restoredResult.get().more);
+	    .detail("SourceKeys", source.size())
+	    .detail("RestoredKeys", restored.size())
+	    .detail("SourceBytes", source.expectedSize())
+	    .detail("RestoredBytes", restored.expectedSize())
+	    .detail("SourceMore", source.more)
+	    .detail("RestoredMore", restored.more);
 
-	co_return std::make_pair(sourceResult.get(), restoredResult.get());
+	co_return std::make_pair(source, restored);
 }
 
-// Helper: Compare source and restored data, returning validation errors
-std::vector<std::string> compareSourceAndRestoredData(UID thisServerID,
-                                                      UID auditID,
-                                                      KeyRange auditRange,
-                                                      const GetKeyValuesReply& sourceReply,
-                                                      const GetKeyValuesReply& restoredReply,
-                                                      KeyRange rangeToRead,
-                                                      Version version,
-                                                      KeyRange claimRange,
-                                                      Key& lastKey,
-                                                      int64_t& numValidatedKeys) {
-	std::vector<std::string> errors;
-	int sourceIdx = 0;
-	int restoredIdx = 0;
+struct RestoreBatchComparison {
+	Key end;
+	int matchedKeys;
+	std::string error;
+};
 
-	TraceEvent(auditRestoreVerboseEventSev(), "SSAuditRestoreCompare", thisServerID)
-	    .detail("AuditID", auditID)
-	    .detail("SourceKeys", sourceReply.data.size())
-	    .detail("RestoredKeys", restoredReply.data.size())
-	    .detail("RangeToRead", rangeToRead)
-	    .detail("Version", version);
-
-	// Log first few keys from both sets for debugging
-	if (!sourceReply.data.empty()) {
-		TraceEvent(auditRestoreVerboseEventSev(), "SSAuditRestoreCompareSourceKeys", thisServerID)
-		    .detail("FirstSourceKey", sourceReply.data[0].key)
-		    .detail("LastSourceKey", sourceReply.data[sourceReply.data.size() - 1].key);
-	}
-	if (!restoredReply.data.empty()) {
-		TraceEvent(auditRestoreVerboseEventSev(), "SSAuditRestoreCompareRestoredKeys", thisServerID)
-		    .detail("FirstRestoredKey", restoredReply.data[0].key)
-		    .detail("LastRestoredKey", restoredReply.data[restoredReply.data.size() - 1].key);
-	}
-
-	TraceEvent(auditRestoreVerboseEventSev(), "SSAuditRestoreCompareStart", thisServerID)
-	    .detail("SourceSize", sourceReply.data.size())
-	    .detail("RestoredSize", restoredReply.data.size())
-	    .detail("SourceMore", sourceReply.more)
-	    .detail("RestoredMore", restoredReply.more);
-
-	while (sourceIdx < sourceReply.data.size() && restoredIdx < restoredReply.data.size()) {
-		KeyValueRef sourceKV = sourceReply.data[sourceIdx];
-		KeyValueRef restoredKV = restoredReply.data[restoredIdx];
-
-		// Remove the restore prefix from restored key to compare
-		Key restoredKeyWithoutPrefix = restoredKV.key.removePrefix(validateRestoreLogKeys.begin);
-
-		if (sourceKV.key == restoredKeyWithoutPrefix) {
-			// Keys match, compare values
-			if (sourceKV.value != restoredKV.value) {
-				std::string error = format("Value Mismatch for Key %s: source value: %s, restored value: %s",
-				                           Traceable<StringRef>::toString(sourceKV.key).c_str(),
-				                           Traceable<StringRef>::toString(sourceKV.value).c_str(),
-				                           Traceable<StringRef>::toString(restoredKV.value).c_str());
-				TraceEvent(SevError, "SSAuditRestoreError", thisServerID)
-				    .setMaxFieldLength(-1)
-				    .setMaxEventLength(-1)
-				    .detail("AuditId", auditID)
-				    .detail("AuditRange", auditRange)
-				    .detail("ErrorMessage", error)
-				    .detail("Version", version)
-				    .detail("ClaimRange", claimRange);
-				errors.push_back(error);
-				break;
-			}
-			lastKey = sourceKV.key;
-			++numValidatedKeys;
-			++sourceIdx;
-			++restoredIdx;
-		} else if (sourceKV.key < restoredKeyWithoutPrefix) {
-			// Source key missing from restored data
-			std::string error =
-			    format("Missing key in restored data: %s", Traceable<StringRef>::toString(sourceKV.key).c_str());
-			TraceEvent(SevError, "SSAuditRestoreError", thisServerID)
-			    .setMaxFieldLength(-1)
-			    .setMaxEventLength(-1)
-			    .detail("AuditId", auditID)
-			    .detail("AuditRange", auditRange)
-			    .detail("ErrorMessage", error)
-			    .detail("Version", version)
-			    .detail("ClaimRange", claimRange);
-			errors.push_back(error);
-			break;
-		} else {
-			// Extra key in restored data (treat as validation error)
-			std::string error =
-			    format("Extra key in restored data: %s", Traceable<StringRef>::toString(restoredKV.key).c_str());
-			TraceEvent(SevError, "SSAuditRestoreError", thisServerID)
-			    .setMaxFieldLength(-1)
-			    .setMaxEventLength(-1)
-			    .detail("AuditId", auditID)
-			    .detail("AuditRange", auditRange)
-			    .detail("ErrorMessage", error)
-			    .detail("ExtraRestoredKey", restoredKV.key)
-			    .detail("NextSourceKey", sourceKV.key)
-			    .detail("Version", version)
-			    .detail("ClaimRange", claimRange);
-			errors.push_back(error);
-			break;
+static RestoreBatchComparison compareRestoreBatch(KeyRangeRef range,
+                                                  const RangeResultRef& source,
+                                                  const RangeResultRef& restored) {
+	// The two reads can stop at different shard or byte limits. Only their common interval proves
+	// presence or absence on both sides. Its exclusive end is where both scans resume.
+	const KeyRef prefix = validateRestoreLogKeys.begin;
+	Key end = source.more ? source.getReadThrough() : Key(range.end);
+	if (restored.more) {
+		Key restoredThrough = restored.getReadThrough();
+		KeyRef through = restoredThrough.removePrefix(prefix);
+		if (through < end) {
+			end = through;
 		}
 	}
+	ASSERT(range.begin < end && end <= range.end);
 
-	// Check for any remaining source keys that are missing from restored data
-	// Only report as error if BOTH source and restored have no more data coming.
-	// We require !sourceReply.more because if there's more source data to fetch,
-	// we can't definitively say keys are missing until we've seen all source data.
-	if (errors.empty() && sourceIdx < sourceReply.data.size() && !sourceReply.more && !restoredReply.more) {
-		std::string error = format("Missing key(s) in restored data, next source key: %s",
-		                           Traceable<StringRef>::toString(sourceReply.data[sourceIdx].key).c_str());
-		TraceEvent(SevError, "SSAuditRestoreError", thisServerID)
-		    .setMaxFieldLength(-1)
-		    .setMaxEventLength(-1)
-		    .detail("AuditId", auditID)
-		    .detail("AuditRange", auditRange)
-		    .detail("ErrorMessage", error)
-		    .detail("Version", version)
-		    .detail("ClaimRange", claimRange);
-		errors.push_back(error);
+	for (int i = 0;; ++i) {
+		const KeyRef sourceKey = i < source.size() ? source[i].key : KeyRef(end);
+		const KeyRef restoredKey = i < restored.size() ? restored[i].key.removePrefix(prefix) : KeyRef(end);
+		if (sourceKey >= end && restoredKey >= end) {
+			return { end, i, {} };
+		}
+		if (sourceKey < restoredKey) {
+			return { end,
+				     i,
+				     format("Missing key in restored data: %s", Traceable<StringRef>::toString(sourceKey).c_str()) };
+		}
+		if (restoredKey < sourceKey) {
+			return { end,
+				     i,
+				     format("Extra key in restored data: %s",
+				            Traceable<StringRef>::toString(restored[i].key).c_str()) };
+		}
+		if (source[i].value != restored[i].value) {
+			return { end,
+				     i,
+				     format("Value Mismatch for Key %s: source value: %s, restored value: %s",
+				            Traceable<StringRef>::toString(sourceKey).c_str(),
+				            Traceable<StringRef>::toString(source[i].value).c_str(),
+				            Traceable<StringRef>::toString(restored[i].value).c_str()) };
+		}
 	}
-
-	// Check for any remaining restored keys that don't have matching source keys
-	if (errors.empty() && restoredIdx < restoredReply.data.size() && !restoredReply.more) {
-		// Extra keys found in restored data - treat as validation error
-		std::string error = format("Extra key(s) in restored data, first extra key: %s",
-		                           Traceable<StringRef>::toString(restoredReply.data[restoredIdx].key).c_str());
-		TraceEvent(SevError, "SSAuditRestoreError", thisServerID)
-		    .setMaxFieldLength(-1)
-		    .setMaxEventLength(-1)
-		    .detail("AuditId", auditID)
-		    .detail("AuditRange", auditRange)
-		    .detail("ErrorMessage", error)
-		    .detail("ExtraKeyCount", restoredReply.data.size() - restoredIdx)
-		    .detail("FirstExtraKey", restoredReply.data[restoredIdx].key)
-		    .detail("Version", version)
-		    .detail("ClaimRange", claimRange);
-		errors.push_back(error);
-	}
-
-	TraceEvent(auditRestoreVerboseEventSev(), "SSAuditRestoreCompareEnd", thisServerID)
-	    .detail("SourceIdx", sourceIdx)
-	    .detail("RestoredIdx", restoredIdx)
-	    .detail("SourceSize", sourceReply.data.size())
-	    .detail("RestoredSize", restoredReply.data.size())
-	    .detail("LastKey", printable(lastKey))
-	    .detail("ErrorCount", errors.size());
-
-	return errors;
 }
 
 Future<Void> auditRestoreQ(StorageServer* data, AuditStorageRequest req) {
@@ -4751,12 +4632,9 @@ Future<Void> auditRestoreQ(StorageServer* data, AuditStorageRequest req) {
 	}
 
 	AuditStorageState res(req.id, req.getType());
-	std::vector<std::string> errors;
 	Version version{ 0 };
-	KeyRange rangeToRead = req.range;
 	Key rangeToReadBegin = req.range.begin;
-	KeyRange claimRange;
-	int limit = SERVER_KNOBS->AUDIT_RESTORE_BATCH_KEY_LIMIT; // Use knob instead of hardcoded 10K
+	const int limit = SERVER_KNOBS->AUDIT_RESTORE_BATCH_KEY_LIMIT;
 	// Ceiling of an adaptive budget, not a fixed batch size. Deliberately not
 	// CLIENT_KNOBS->REPLY_BYTE_LIMIT, which is what silently defeated the key limit above; see that knob
 	// and nextAuditBatchBytes().
@@ -4771,12 +4649,9 @@ Future<Void> auditRestoreQ(StorageServer* data, AuditStorageRequest req) {
 	// BACKOFF_GROWTH_RATE), reset on success so an audit that hits an occasional retry does not ratchet
 	// to the maximum and stay there.
 	Backoff retryBackoff;
-	int64_t readBytes = 0;
-	Error nonRetryableError;
 	int64_t numValidatedKeys = 0;
 	int64_t validatedBytes = 0;
-	int64_t lastPersistBytes = 0; // Track when we last persisted progress
-	bool complete = false;
+	int64_t lastPersistBytes = 0;
 	double startTime = now();
 	// Time spent blocked on the audit rate limiter, which is now shared per server rather than per task.
 	double rateLimiterTotalWaitTime = 0;
@@ -4786,20 +4661,10 @@ Future<Void> auditRestoreQ(StorageServer* data, AuditStorageRequest req) {
 	{
 		Optional<Error> err;
 		try {
-			while (true) {
-				// Snapshot every piece of per-attempt state: a retryable failure re-reads this same batch
-				// from the same start key. `complete` matters most -- a stale true would end the audit
-				// early and report Complete over a range never fully read; only the persist block's
-				// !complete guard makes that unreachable today.
-				const int64_t batchStartValidatedKeys = numValidatedKeys;
-				const int64_t batchStartValidatedBytes = validatedBytes;
-				const int64_t batchStartPersistBytes = lastPersistBytes;
-				const bool batchStartComplete = complete;
+			while (rangeToReadBegin < req.range.end) {
+				KeyRange rangeToRead = KeyRangeRef(rangeToReadBegin, req.range.end);
+				Error batchError;
 				try {
-					readBytes = 0;
-					rangeToRead = KeyRangeRef(rangeToReadBegin, req.range.end);
-					ASSERT(!rangeToRead.empty());
-
 					TraceEvent(SevDebug, "SSAuditRestoreNewRoundBegin", data->thisServerID)
 					    .suppressFor(10.0)
 					    .detail("AuditID", req.id)
@@ -4807,196 +4672,105 @@ Future<Void> auditRestoreQ(StorageServer* data, AuditStorageRequest req) {
 					    .detail("ReadRangeBegin", rangeToReadBegin)
 					    .detail("ReadRangeEnd", req.range.end);
 
-					errors.clear();
-
-					// Use current durable version for reading
-					version = data->version.get();
-
-					// Fetch both source and restored data
-					std::pair<GetKeyValuesReply, GetKeyValuesReply> replyPair =
+					// A lagging storage server's own version could predate the restore being validated.
+					{
+						Transaction versionTr(data->cx);
+						versionTr.setOption(FDBTransactionOptions::READ_LOCK_AWARE);
+						version = co_await versionTr.getReadVersion();
+					}
+					auto [source, restored] =
 					    co_await fetchSourceAndRestoredData(data, rangeToRead, version, limit, limitBytes);
-					GetKeyValuesReply sourceReply = replyPair.first;
-					GetKeyValuesReply restoredReply = replyPair.second;
+					const int64_t readBytes = source.expectedSize() + restored.expectedSize();
 
-					readBytes = sourceReply.data.expectedSize() + restoredReply.data.expectedSize();
-					validatedBytes += readBytes;
-
-					// FAST-PATH: Detect completely empty sides early and fail immediately.
-					// This prevents iterating through millions of keys when one side is empty.
-
-					// Case 1: Baseline (restored) is completely empty but source has data
-					// This catches the case where mode=BOTH backup created empty range files.
-					if (numValidatedKeys == 0 && restoredReply.data.empty() && !restoredReply.more &&
-					    !sourceReply.data.empty()) {
-						std::string error = format(
-						    "Baseline restore data is completely empty but source has %d keys! "
-						    "This likely means the backup's range file snapshot was empty (mode=BOTH bug). "
-						    "First source key: %s",
-						    sourceReply.data.size(),
-						    !sourceReply.data.empty() ? Traceable<StringRef>::toString(sourceReply.data[0].key).c_str()
-						                              : "N/A");
-						TraceEvent(SevError, "SSAuditRestoreEmptyBaseline", data->thisServerID)
-						    .detail("AuditID", req.id)
+					// The restored copy is only kept stable while the audit runs; afterwards the caller may clear or
+					// rewrite it, which a task that arrives late would report as corruption. Checking after the reads
+					// means any difference found below was read while the audit was still running.
+					co_await checkAuditRunning(data->cx, req.getType(), req.id);
+					const auto batch = compareRestoreBatch(rangeToRead, source, restored);
+					TraceEvent(auditRestoreVerboseEventSev(), "SSAuditRestoreCompareEnd", data->thisServerID)
+					    .detail("AuditID", req.id)
+					    .detail("RangeToRead", rangeToRead)
+					    .detail("ComparedThrough", batch.end)
+					    .detail("MatchedKeys", batch.matchedKeys)
+					    .detail("ErrorCount", batch.error.empty() ? 0 : 1);
+					if (!batch.error.empty()) {
+						TraceEvent(SevError, "SSAuditRestoreError", data->thisServerID)
+						    .setMaxFieldLength(-1)
+						    .setMaxEventLength(-1)
+						    .detail("AuditId", req.id)
 						    .detail("AuditRange", req.range)
-						    .detail("SourceKeyCount", sourceReply.data.size())
-						    .detail("RestoredKeyCount", restoredReply.data.size())
-						    .detail("ErrorMessage", error);
-						errors.push_back(error);
-						break; // Exit loop immediately
+						    .detail("ErrorMessage", batch.error)
+						    .detail("Version", version)
+						    .detail("ClaimRange", rangeToRead);
 					}
 
-					// Case 2: Source (bulkload restore) is completely empty but baseline has data
-					// This catches the case where bulkload restore failed but baseline worked.
-					if (numValidatedKeys == 0 && sourceReply.data.empty() && !sourceReply.more &&
-					    !restoredReply.data.empty()) {
-						std::string error =
-						    format("Bulkload restore data is completely empty but baseline has %d keys! "
-						           "This likely means the bulkload restore failed. "
-						           "First baseline key: %s",
-						           restoredReply.data.size(),
-						           !restoredReply.data.empty()
-						               ? Traceable<StringRef>::toString(restoredReply.data[0].key).c_str()
-						               : "N/A");
-						TraceEvent(SevError, "SSAuditRestoreEmptySource", data->thisServerID)
-						    .detail("AuditID", req.id)
-						    .detail("AuditRange", req.range)
-						    .detail("SourceKeyCount", sourceReply.data.size())
-						    .detail("RestoredKeyCount", restoredReply.data.size())
-						    .detail("ErrorMessage", error);
-						errors.push_back(error);
-						break; // Exit loop immediately
-					}
-
-					// Check if we've completed reading
-					if (!sourceReply.more) {
-						complete = true;
-					}
-
-					// Compare source data with restored data
-					claimRange = rangeToRead;
-					Key lastKey = rangeToRead.begin;
-					errors = compareSourceAndRestoredData(data->thisServerID,
-					                                      req.id,
-					                                      req.range,
-					                                      sourceReply,
-					                                      restoredReply,
-					                                      rangeToRead,
-					                                      version,
-					                                      claimRange,
-					                                      lastKey,
-					                                      numValidatedKeys);
-
-					// Update progress in the database (only persist periodically to reduce transaction overhead)
-					KeyRange completeRange = Standalone(KeyRangeRef(rangeToRead.begin, keyAfter(lastKey)));
-					bool shouldPersist =
-					    (validatedBytes - lastPersistBytes) >= SERVER_KNOBS->AUDIT_PROGRESS_PERSIST_BYTES_INTERVAL;
-					if (!complete && shouldPersist && !completeRange.empty() &&
-					    claimRange.begin == completeRange.begin) {
-						claimRange = claimRange & completeRange;
-						AuditStorageState progressState(req.id, claimRange, req.getType());
+					const bool persistProgress = batch.error.empty() && batch.end < req.range.end &&
+					                             validatedBytes + readBytes - lastPersistBytes >=
+					                                 SERVER_KNOBS->AUDIT_PROGRESS_PERSIST_BYTES_INTERVAL;
+					if (persistProgress) {
+						AuditStorageState progressState(req.id, KeyRangeRef(req.range.begin, batch.end), req.getType());
 						progressState.setPhase(AuditPhase::Running);
 						progressState.ddId = req.ddId;
 						progressState.auditServerId = data->thisServerID;
 						co_await persistAuditStateByRange(data->cx, progressState);
-						lastPersistBytes = validatedBytes;
 					}
 
-					// Apply rate limiting. The limiter is shared by every concurrent audit task on this
-					// server, so unlike the old per-task limiter it can actually bind; account for the
-					// wait so a throttled audit is distinguishable from a slow one.
 					const double rateLimiterBeforeWaitTime = now();
 					co_await rateLimiter->getAllowance(readBytes);
 					rateLimiterTotalWaitTime += now() - rateLimiterBeforeWaitTime;
 
-					// If errors found or complete, break
-					if (!errors.empty() || complete) {
+					// Commit accounting and the cursor together after the last retryable operation.
+					validatedBytes += readBytes;
+					numValidatedKeys += batch.matchedKeys;
+					if (!batch.error.empty()) {
+						res.error = batch.error;
 						break;
 					}
-
-					// Move to next range
-					rangeToReadBegin = keyAfter(lastKey);
-					// The batch succeeded, so let the byte budget grow back toward its ceiling.
+					if (persistProgress) {
+						lastPersistBytes = validatedBytes;
+					}
+					rangeToReadBegin = batch.end;
 					consecutiveRetries = 0;
 					retryBackoff = Backoff();
 					limitBytes = nextAuditBatchBytes(limitBytes, true, limitBytesFloor, limitBytesCeiling);
-					if (rangeToReadBegin >= req.range.end) {
-						complete = true;
-						break;
-					}
-
+					continue;
 				} catch (Error& e) {
-					if (e.code() == error_code_actor_cancelled) {
-						throw e;
+					if (!auditReadCanRetry(e)) {
+						throw;
 					}
-					nonRetryableError = e;
+					batchError = e;
 				}
-				// Handle errors outside catch — co_await not allowed in handlers
-				if (nonRetryableError.isValid() && nonRetryableError.code() != error_code_success) {
-					if (nonRetryableError.code() == error_code_future_version ||
-					    nonRetryableError.code() == error_code_transaction_too_old ||
-					    nonRetryableError.code() == error_code_server_overloaded) {
-						// This batch is retried from the same start key, so undo its partial accounting.
-						numValidatedKeys = batchStartValidatedKeys;
-						validatedBytes = batchStartValidatedBytes;
-						lastPersistBytes = batchStartPersistBytes;
-						complete = batchStartComplete;
-						const int retriedBytes = limitBytes;
-						limitBytes = nextAuditBatchBytes(limitBytes, false, limitBytesFloor, limitBytesCeiling);
-						// A flat 1s per retry was pure latency when the remedy is a smaller batch, and
-						// these can number in the thousands per server.
-						++consecutiveRetries;
-						++totalRetryableErrors;
-						// Suppressed, with the running total reported in SSAuditRestoreComplete. Retrying
-						// is the normal path -- the budget halving above exists because these are expected.
-						// Event name kept for greps.
-						TraceEvent(SevWarn, "SSAuditRestoreRetryableError", data->thisServerID)
-						    .suppressFor(10.0)
-						    .detail("AuditID", req.id)
-						    .detail("Error", nonRetryableError.what())
-						    .detail("Version", version)
-						    .detail("Range", rangeToRead)
-						    .detail("BatchBytes", retriedBytes)
-						    .detail("NextBatchBytes", limitBytes)
-						    .detail("ConsecutiveRetries", consecutiveRetries)
-						    .detail("TotalRetryableErrors", totalRetryableErrors);
-						nonRetryableError = Error();
-						co_await retryBackoff.onError();
-						continue;
-					}
-					throw nonRetryableError;
-				}
+				const int retriedBytes = limitBytes;
+				limitBytes = nextAuditBatchBytes(limitBytes, false, limitBytesFloor, limitBytesCeiling);
+				++consecutiveRetries;
+				++totalRetryableErrors;
+				TraceEvent(SevWarn, "SSAuditRestoreRetryableError", data->thisServerID)
+				    .suppressFor(10.0)
+				    .detail("AuditID", req.id)
+				    .detail("Error", batchError.what())
+				    .detail("Version", version)
+				    .detail("Range", rangeToRead)
+				    .detail("BatchBytes", retriedBytes)
+				    .detail("NextBatchBytes", limitBytes)
+				    .detail("ConsecutiveRetries", consecutiveRetries)
+				    .detail("TotalRetryableErrors", totalRetryableErrors);
+				co_await retryBackoff.onError();
 			}
 
-			// Set final state
-			if (!errors.empty()) {
-				res.setPhase(AuditPhase::Error);
-				res.error = errors[0]; // Report first error
-				res.range = req.range;
-				TraceEvent(SevWarn, "SSAuditRestoreComplete", data->thisServerID)
-				    .detail("AuditID", req.id)
-				    .detail("AuditRange", req.range)
-				    .detail("Complete", complete)
-				    .detail("ValidationErrors", errors.size())
-				    .detail("NumValidatedKeys", numValidatedKeys)
-				    .detail("ValidatedBytes", validatedBytes)
-				    .detail("Duration", now() - startTime)
-				    .detail("RateLimiterTotalWaitTime", rateLimiterTotalWaitTime)
-				    .detail("FinalBatchBytes", limitBytes)
-				    .detail("TotalRetryableErrors", totalRetryableErrors);
-			} else {
-				res.setPhase(AuditPhase::Complete);
-				res.range = req.range;
-				TraceEvent(SevInfo, "SSAuditRestoreComplete", data->thisServerID)
-				    .detail("AuditID", req.id)
-				    .detail("AuditRange", req.range)
-				    .detail("Complete", complete)
-				    .detail("NumValidatedKeys", numValidatedKeys)
-				    .detail("ValidatedBytes", validatedBytes)
-				    .detail("Duration", now() - startTime)
-				    .detail("RateLimiterTotalWaitTime", rateLimiterTotalWaitTime)
-				    .detail("FinalBatchBytes", limitBytes)
-				    .detail("TotalRetryableErrors", totalRetryableErrors);
-			}
+			const bool complete = rangeToReadBegin == req.range.end;
+			res.setPhase(complete ? AuditPhase::Complete : AuditPhase::Error);
+			res.range = req.range;
+			TraceEvent(complete ? SevInfo : SevWarn, "SSAuditRestoreComplete", data->thisServerID)
+			    .detail("AuditID", req.id)
+			    .detail("AuditRange", req.range)
+			    .detail("Complete", complete)
+			    .detail("ValidationErrors", complete ? 0 : 1)
+			    .detail("NumValidatedKeys", numValidatedKeys)
+			    .detail("ValidatedBytes", validatedBytes)
+			    .detail("Duration", now() - startTime)
+			    .detail("RateLimiterTotalWaitTime", rateLimiterTotalWaitTime)
+			    .detail("FinalBatchBytes", limitBytes)
+			    .detail("TotalRetryableErrors", totalRetryableErrors);
 
 			// Persist final audit state
 			res.ddId = req.ddId;
@@ -5170,9 +4944,7 @@ Future<Void> auditRangeDigestQ(StorageServer* data, AuditStorageRequest req) {
 				}
 				// co_await is not allowed inside a catch handler; handle retry here.
 				if (nonRetryableError.isValid() && nonRetryableError.code() != error_code_success) {
-					if (nonRetryableError.code() == error_code_future_version ||
-					    nonRetryableError.code() == error_code_transaction_too_old ||
-					    nonRetryableError.code() == error_code_server_overloaded) {
+					if (auditReadCanRetry(nonRetryableError)) {
 						// This batch is retried from the same start key, so undo its partial fold.
 						digest = batchStartDigest;
 						kvCount = batchStartKvCount;
@@ -6241,8 +6013,8 @@ Future<Void> getMappedKeyValuesQ(StorageServer* data, GetMappedKeyValuesRequest 
 			throw wrong_shard_server();
 		}
 
-		int offset1 = 0;
-		int offset2{ 0 };
+		int64_t offset1 = 0;
+		int64_t offset2{ 0 };
 		Future<Key> fBegin = req.begin.isFirstGreaterOrEqual()
 		                         ? Future<Key>(req.begin.getKey())
 		                         : findKey(data, req.begin, version, shard, &offset1, span.context, req.options);
@@ -6363,11 +6135,11 @@ Future<Void> getMappedKeyValuesQ(StorageServer* data, GetMappedKeyValuesRequest 
 		    data->latencyBandConfig.get().readConfig.maxReadBytes.orDefault(std::numeric_limits<int>::max());
 		int maxSelectorOffset =
 		    data->latencyBandConfig.get().readConfig.maxKeySelectorOffset.orDefault(std::numeric_limits<int>::max());
-		data->counters.readLatencyBands.addMeasurement(duration,
-		                                               1,
-		                                               Filtered(resultSize > maxReadBytes ||
-		                                                        abs(req.begin.offset) > maxSelectorOffset ||
-		                                                        abs(req.end.offset) > maxSelectorOffset));
+		data->counters.readLatencyBands.addMeasurement(
+		    duration,
+		    1,
+		    Filtered(resultSize > maxReadBytes || std::abs(int64_t(req.begin.offset)) > maxSelectorOffset ||
+		             std::abs(int64_t(req.end.offset)) > maxSelectorOffset));
 	}
 }
 
@@ -6426,8 +6198,8 @@ Future<Void> getKeyValuesStreamQ(StorageServer* data, GetKeyValuesStreamRequest 
 			throw wrong_shard_server();
 		}
 
-		int offset1 = 0;
-		int offset2{ 0 };
+		int64_t offset1 = 0;
+		int64_t offset2{ 0 };
 		Future<Key> fBegin = req.begin.isFirstGreaterOrEqual()
 		                         ? Future<Key>(req.begin.getKey())
 		                         : findKey(data, req.begin, version, shard, &offset1, span.context, req.options);
@@ -6575,6 +6347,185 @@ Future<Void> getKeyValuesStreamQ(StorageServer* data, GetKeyValuesStreamRequest 
 	data->transactionTagCounter.addRequest(req.tags, resultSize);
 }
 
+// Encodes the (key, residual offset) pair findKey returns as the selector the caller continues from. The residual
+// must be in [INT_MIN - 1, INT_MAX]: an empty backward shard leaves INT_MIN - 1 unresolved rows, which the
+// firstGreaterOrEqual-relative encoding (offset + 1) brings back to INT_MIN.
+static KeySelectorRef keySelectorAfterFindKey(KeyRef key, int64_t offset) {
+	if (offset == 0) {
+		return KeySelectorRef(key, true, 0);
+	}
+	int64_t selectorOffset = offset < 0 ? offset + 1 : offset;
+	ASSERT(selectorOffset >= std::numeric_limits<int>::min() && selectorOffset <= std::numeric_limits<int>::max());
+	return KeySelectorRef(key, false, static_cast<int>(selectorOffset));
+}
+
+TEST_CASE("/fdbserver/storageserver/findKeyOffsetBounds") {
+	const UID id = deterministicRandom()->randomUniqueID();
+	std::unique_ptr<IKeyValueStore, void (*)(IKeyValueStore*)> store(
+	    keyValueStoreMemory(joinPath(params.getDataDir(), "key-selector-" + id.toString()), id, 10e6),
+	    [](IKeyValueStore* store) { store->dispose(); });
+	Future<Void> closed = store->onClosed();
+	co_await store->init();
+	{
+		StorageServer data(store.get(), makeReference<AsyncVar<ServerDBInfo>>(), StorageServerInterface(id));
+		data.mutableData().createNewVersion(1);
+		data.mutableData().forgetVersionsBefore(1);
+		data.oldestVersion.set(1);
+		data.version.set(1);
+		for (bool empty : { true, false }) {
+			std::vector<KeyRef> keys;
+			if (!empty) {
+				keys = { "a"_sr, "m"_sr, "z"_sr };
+				for (auto key : keys) {
+					store->set(KeyValueRef(key, "v"_sr));
+				}
+				co_await store->commit();
+			}
+			for (auto anchor : { "b"_sr, "m"_sr, "y"_sr }) {
+				for (bool orEqual : { false, true }) {
+					for (int offset : { std::numeric_limits<int>::min(),
+					                    std::numeric_limits<int>::min() + 1,
+					                    std::numeric_limits<int>::min() + 2,
+					                    -2,
+					                    -1,
+					                    0,
+					                    1,
+					                    2,
+					                    std::numeric_limits<int>::max() - 1,
+					                    std::numeric_limits<int>::max() }) {
+						const auto base = orEqual ? std::upper_bound(keys.begin(), keys.end(), anchor)
+						                          : std::lower_bound(keys.begin(), keys.end(), anchor);
+						const int64_t expectedIndex = (base - keys.begin()) + int64_t(offset) - 1;
+						int64_t remaining = 0;
+						Key key = co_await findKey(&data,
+						                           KeySelectorRef(anchor, orEqual, offset),
+						                           1,
+						                           allKeys,
+						                           &remaining,
+						                           SpanContext(),
+						                           Optional<ReadOptions>());
+						KeySelectorRef next = keySelectorAfterFindKey(key, remaining);
+						if (expectedIndex < 0) {
+							ASSERT_EQ(key, allKeys.begin);
+							ASSERT(!next.orEqual);
+							ASSERT_EQ(int64_t(next.offset), expectedIndex + 1);
+						} else if (expectedIndex >= int64_t(keys.size())) {
+							ASSERT_EQ(key, allKeys.end);
+							ASSERT(!next.orEqual);
+							ASSERT_EQ(int64_t(next.offset), expectedIndex - int64_t(keys.size()) + 1);
+						} else {
+							ASSERT_EQ(key, keys[expectedIndex]);
+							ASSERT(next.orEqual);
+							ASSERT_EQ(next.offset, 0);
+						}
+					}
+				}
+			}
+		}
+	}
+	store.reset();
+	co_await closed;
+}
+
+TEST_CASE("/fdbserver/storageserver/keySelectorAfterFindKeyBounds") {
+	constexpr int64_t kMin = std::numeric_limits<int>::min();
+	constexpr int64_t kMax = std::numeric_limits<int>::max();
+	struct Case {
+		int64_t residual;
+		bool orEqual;
+		int64_t offset;
+	};
+	// A backward residual r continues as firstGreaterOrEqual(key) + r, i.e. offset r + 1. The most negative residual
+	// findKey can produce is -(INT_MAX + 2) == INT_MIN - 1, which still encodes as INT_MIN.
+	for (Case c : { Case{ 0, true, 0 },
+	                Case{ -1, false, 0 },
+	                Case{ -2, false, -1 },
+	                Case{ kMin, false, kMin + 1 },
+	                Case{ kMin - 1, false, kMin },
+	                Case{ 1, false, 1 },
+	                Case{ 2, false, 2 },
+	                Case{ kMax, false, kMax } }) {
+		KeySelectorRef sel = keySelectorAfterFindKey("k"_sr, c.residual);
+		ASSERT_EQ(sel.orEqual, c.orEqual);
+		ASSERT_EQ(int64_t(sel.offset), c.offset);
+		ASSERT_EQ(sel.getKey(), "k"_sr);
+	}
+	return Void();
+}
+
+// Whatever one findKey call returns, the selector built from its result must resolve to the same key as the original
+// selector, because the caller continues from it, possibly on another shard. Covers both the cases where the range
+// ends before the answer and the ones where a byte limit stops the read ("more"), for a full and a narrower range.
+TEST_CASE("/fdbserver/storageserver/findKeyResidualResolvesSameKey") {
+	const UID id = deterministicRandom()->randomUniqueID();
+	std::unique_ptr<IKeyValueStore, void (*)(IKeyValueStore*)> store(
+	    keyValueStoreMemory(joinPath(params.getDataDir(), "key-selector-residual-" + id.toString()), id, 10e6),
+	    [](IKeyValueStore* store) { store->dispose(); });
+	Future<Void> closed = store->onClosed();
+	co_await store->init();
+	{
+		StorageServer data(store.get(), makeReference<AsyncVar<ServerDBInfo>>(), StorageServerInterface(id));
+		data.mutableData().createNewVersion(1);
+		data.mutableData().forgetVersionsBefore(1);
+		data.oldestVersion.set(1);
+		data.version.set(1);
+
+		// Eight values of 90 kB exceed STORAGE_LIMIT_BYTES, so a read that spans them stops early.
+		const std::string bigValue(90000, 'x');
+		const std::vector<KeyRef> keys = { "a"_sr, "c"_sr, "e"_sr, "g"_sr, "i"_sr, "k"_sr, "m"_sr, "o"_sr };
+		for (auto key : keys) {
+			store->set(KeyValueRef(key, StringRef(bigValue)));
+		}
+		co_await store->commit();
+
+		auto resolve = [&](KeySelectorRef const& sel) {
+			const auto base = sel.orEqual ? std::upper_bound(keys.begin(), keys.end(), sel.getKey())
+			                              : std::lower_bound(keys.begin(), keys.end(), sel.getKey());
+			return int64_t(base - keys.begin()) + int64_t(sel.offset) - 1;
+		};
+
+		int checked = 0;
+		int partial = 0;
+		for (KeyRange const& range : { KeyRange(allKeys), KeyRange(KeyRangeRef("d"_sr, "l"_sr)) }) {
+			for (auto anchor : { ""_sr, "a"_sr, "b"_sr, "e"_sr, "f"_sr, "k"_sr, "l"_sr, "z"_sr }) {
+				for (bool orEqual : { false, true }) {
+					for (int offset : { std::numeric_limits<int>::min(),
+					                    std::numeric_limits<int>::min() + 1,
+					                    -9,
+					                    -3,
+					                    -1,
+					                    0,
+					                    1,
+					                    2,
+					                    3,
+					                    9,
+					                    std::numeric_limits<int>::max() - 1,
+					                    std::numeric_limits<int>::max() }) {
+						KeySelectorRef sel(anchor, orEqual, offset);
+						if (!selectorInRange(sel, range)) {
+							continue;
+						}
+						int64_t remaining = 0;
+						Key key =
+						    co_await findKey(&data, sel, 1, range, &remaining, SpanContext(), Optional<ReadOptions>());
+						ASSERT_EQ(resolve(keySelectorAfterFindKey(key, remaining)), resolve(sel));
+						if (remaining == 0) {
+							ASSERT(key >= range.begin && key < range.end);
+						} else if (key != range.begin && key != range.end) {
+							++partial;
+						}
+						++checked;
+					}
+				}
+			}
+		}
+		ASSERT(checked > 0);
+		ASSERT(partial > 0);
+	}
+	store.reset();
+	co_await closed;
+}
+
 Future<Void> getKeyQ(StorageServer* data, GetKeyRequest req) {
 	Span span("SS:getKey"_loc, req.spanContext);
 	int64_t resultSize = 0;
@@ -6606,7 +6557,7 @@ Future<Void> getKeyQ(StorageServer* data, GetKeyRequest req) {
 
 		KeyRange shard = getShardKeyRange(data, req.sel);
 
-		int offset{ 0 };
+		int64_t offset{ 0 };
 		Key absoluteKey = co_await findKey(data, req.sel, version, shard, &offset, req.spanContext, req.options);
 
 		data->checkChangeCounter(changeCounter,
@@ -6614,17 +6565,7 @@ Future<Void> getKeyQ(StorageServer* data, GetKeyRequest req) {
 		                                     std::max<KeyRef>(req.sel.getKey(), absoluteKey)));
 
 		KeyRef k = absoluteKey;
-		KeySelector updated;
-		if (offset < 0) {
-			updated = firstGreaterOrEqual(k) +
-			          offset; // first thing on this shard OR (large offset case) smallest key retrieved in range read
-		} else if (offset > 0) {
-			updated =
-			    firstGreaterOrEqual(k) + offset -
-			    1; // first thing on next shard OR (large offset case) keyAfter largest key retrieved in range read
-		} else {
-			updated = KeySelectorRef(k, true, 0); // found
-		}
+		KeySelector updated = keySelectorAfterFindKey(k, offset);
 
 		resultSize = k.size();
 		data->counters.bytesQueried += resultSize;
@@ -6656,7 +6597,7 @@ Future<Void> getKeyQ(StorageServer* data, GetKeyRequest req) {
 		int maxSelectorOffset =
 		    data->latencyBandConfig.get().readConfig.maxKeySelectorOffset.orDefault(std::numeric_limits<int>::max());
 		data->counters.readLatencyBands.addMeasurement(
-		    duration, 1, Filtered(resultSize > maxReadBytes || abs(req.sel.offset) > maxSelectorOffset));
+		    duration, 1, Filtered(resultSize > maxReadBytes || std::abs(int64_t(req.sel.offset)) > maxSelectorOffset));
 	}
 }
 
@@ -6798,9 +6739,9 @@ bool convertAtomicOp(MutationRef& m, StorageServer::VersionedData const& data, U
 		Optional<StringRef> oldVal;
 		auto it = data.latestLastLessOrEqual(m.param1);
 		auto latestEnd = data.latestEnd();
-		if (it != latestEnd && it->isValue() && it.key() == m.param1)
+		if (it != latestEnd && it->isValue() && it.key() == m.param1) {
 			oldVal = it->getValue();
-		else if (it != latestEnd && it->isClearTo() && it->getEndKey() > m.param1) {
+		} else if (it != latestEnd && it->isClearTo() && it->getEndKey() > m.param1) {
 			CODE_PROBE(true, "Atomic op right after a clear.");
 		} else {
 			Optional<Value>& oldThing = eager->getValue(m.param1);
@@ -7206,6 +7147,7 @@ Future<Void> bulkLoadFetchKeyValueFileToLoad(StorageServer* data,
 	// Do not need byte sampling locally in fetchKeys
 	const double duration = now() - fetchStartTime;
 	const int64_t totalBytes = bulkLoadTaskState.getTotalBytes();
+	data->counters.bulkLoadBytesDownloaded += totalBytes;
 
 	std::string localFileSetString;
 	int count = 0;
@@ -7235,6 +7177,12 @@ Future<Void> tryGetRangeForBulkLoadFromSST(PromiseStream<RangeResult> results,
 	try {
 		std::unique_ptr<IRocksDBSstFileReader> reader = newRocksDBSstFileReader(
 		    keys, SERVER_KNOBS->SS_BULKLOAD_GETRANGE_BATCH_SIZE, SERVER_KNOBS->FETCH_BLOCK_BYTES);
+		if (reader == nullptr) {
+			TraceEvent(SevWarnAlways, "SSBulkLoadNoSstReader")
+			    .detail("Reason", "Binary was built without RocksDB and cannot read SST files")
+			    .detail("File", sstFilePath);
+			throw unsupported_operation();
+		}
 		// TODO(BulkLoad): this can be a slow task. We will make this as async call.
 		reader->open(abspath(sstFilePath));
 		while (true) {
@@ -7320,91 +7268,95 @@ Future<Void> tryGetRangeForBulkLoad(PromiseStream<RangeResult> results,
 	}
 }
 
-// Utility function to process sample files during bulk load
+// Stage one whole sample file so a failed read cannot publish partial samples or notify metrics twice.
+static std::vector<KeyValue> readBulkLoadByteSamples(const std::string& path, KeyRangeRef range) {
+	auto reader = newRocksDBSstFileReader();
+	if (!reader) {
+		throw unsupported_operation();
+	}
+	reader->open(abspath(path));
+	std::vector<KeyValue> samples;
+	while (reader->hasNext()) {
+		KeyValue kv = reader->next();
+		if (range.contains(kv.key)) {
+			if (kv.value.size() != sizeof(int64_t)) {
+				throw file_corrupt();
+			}
+			samples.push_back(std::move(kv));
+		}
+	}
+	return samples;
+}
+
+static Future<Void> rebuildBulkLoadByteSamples(StorageServer* data, KeyRange range, ReadOptions options) {
+	Key begin = range.begin;
+	while (begin < range.end) {
+		Optional<RangeResult> page;
+		try {
+			page = co_await data->storage.readRange(KeyRangeRef(begin, range.end),
+			                                        SERVER_KNOBS->SS_BULKLOAD_GETRANGE_BATCH_SIZE,
+			                                        SERVER_KNOBS->FETCH_BLOCK_BYTES,
+			                                        options);
+		} catch (Error& e) {
+			if (e.code() != error_code_transaction_too_old && e.code() != error_code_server_overloaded) {
+				throw;
+			}
+		}
+		if (!page.present()) {
+			co_await delayJittered(FLOW_KNOBS->PREVENT_FAST_SPIN_DELAY);
+			continue;
+		}
+		for (const auto& kv : page.get()) {
+			data->byteSampleApplySet(kv, invalidVersion);
+		}
+		if (!page.get().more) {
+			break;
+		}
+		begin = page.get().getReadThrough();
+	}
+	co_return;
+}
+
 static Future<Void> processSampleFiles(StorageServer* data,
                                        KeyRange maxRange,
-                                       std::string bulkLoadLocalDir,
-                                       std::shared_ptr<BulkLoadFileSetKeyMap> localFileSets) {
-	auto iter = localFileSets->begin();
-	auto end = localFileSets->end();
-	std::vector<KeyValue> rawSamples;
-	std::unique_ptr<IRocksDBSstFileReader> reader;
-
-	while (iter != end) {
-		const auto& [range, fileSet] = *iter;
-		if (fileSet.hasByteSampleFile()) {
-			std::string sampleFilePath = fileSet.getBytesSampleFileFullPath();
-			int retryCount = 0;
-			int maxRetries = 10; // Consider making this a KNOB
-			Error lastError;
-
-			// This outer loop retries reading the entire file if errors occur during opening/reading
-			while (retryCount < maxRetries) {
-				{
-					Error err;
-					try {
-						// Read all samples from the SST file into memory first
-						// Store as KeyValueRef to keep the original encoded size value
-						rawSamples.clear();
-						reader = newRocksDBSstFileReader();
-						reader->open(abspath(sampleFilePath));
-
-						TraceEvent(SevInfo, "StorageServerProcessingSampleFile", data->thisServerID)
-						    .detail("File", sampleFilePath);
-
-						// Read all samples
-						while (reader->hasNext()) {
-							// Copy the next kv to rawSamples.
-							rawSamples.push_back(reader->next());
-						}
-
-						// Now apply all read samples to the in-memory set and update metrics
-						for (const auto& kv : rawSamples) {
-							const KeyRef& key = kv.key;
-							if (!maxRange.contains(key)) {
-								// Skip keys outside the maxRange
-								continue;
-							}
-							int64_t size = BinaryReader::fromStringRef<int64_t>(kv.value, Unversioned());
-							data->metrics.byteSample.sample.insert(key, size);
-							data->metrics.notifyBytes(key, size);
-							data->addMutationToMutationLogOrStorage(
-							    invalidVersion,
-							    MutationRef(
-							        MutationRef::SetValue, key.withPrefix(persistByteSampleKeys.begin), kv.value));
-						}
-
-						// If we get here, processing was successful for this file
-						break; // Exit the retry loop
-
-					} catch (Error& e) {
-						err = e;
-					}
-					lastError = err;
-					retryCount++;
-					TraceEvent(retryCount < maxRetries ? SevWarn : SevError,
-					           "StorageServerSampleFileProcessingError",
-					           data->thisServerID)
-					    .error(err) // Log the actual error 'e'
-					    .detail("File", sampleFilePath)
-					    // REMOVED: .detail("Key", kv.key).detail("Value", kv.value) as 'kv' is out of scope
-					    .detail("RetryCount", retryCount)
-					    .detail("MaxRetries", maxRetries);
-
-					// No need to check/close reader here, unique_ptr handles it.
-
-					if (retryCount < maxRetries) {
-						// Wait before retrying, with exponential backoff
-						co_await delay(0.1 * pow(2, retryCount)); // Consider adding jitter
-						continue; // Retry reading the file
-					}
-					// On final retry failure, throw the last error encountered
-					throw lastError;
-				}
-			} // end retry loop
+                                       std::shared_ptr<BulkLoadFileSetKeyMap> localFileSets,
+                                       ReadOptions options) {
+	for (const auto& [range, fileSet] : *localFileSets) {
+		if (!fileSet.hasByteSampleFile()) {
+			continue;
 		}
-		++iter;
-	} // end file iteration loop
+
+		KeyRange sampleRange = range & maxRange;
+		const std::string path = fileSet.getBytesSampleFileFullPath();
+		Optional<std::vector<KeyValue>> samples;
+		try {
+			samples = readBulkLoadByteSamples(path, sampleRange);
+		} catch (Error& e) {
+			// Only recover errors reading the external input. Errors applying samples to local storage
+			// must still reach the storage server's error handler.
+			if (e.code() != error_code_file_corrupt && e.code() != error_code_io_error &&
+			    e.code() != error_code_transaction_too_old && e.code() != error_code_operation_failed) {
+				throw;
+			}
+			TraceEvent(SevWarnAlways, "BulkLoadRebuildByteSample", data->thisServerID)
+			    .error(e)
+			    .detail("File", path)
+			    .detail("Range", sampleRange);
+		}
+
+		if (!samples.present()) {
+			co_await rebuildBulkLoadByteSamples(data, sampleRange, options);
+			continue;
+		}
+		for (const auto& kv : samples.get()) {
+			int64_t size = BinaryReader::fromStringRef<int64_t>(kv.value, Unversioned());
+			data->metrics.byteSample.sample.insert(kv.key, size);
+			data->metrics.notifyBytes(kv.key, size);
+			data->addMutationToMutationLogOrStorage(
+			    invalidVersion,
+			    MutationRef(MutationRef::SetValue, kv.key.withPrefix(persistByteSampleKeys.begin), kv.value));
+		}
+	}
 }
 
 // Filter the whole task's file set down to what this fetchKeys owns. The set spans the task, while `keys` is a
@@ -7431,6 +7383,64 @@ static BulkLoadFileSetKeyMap selectOwnedBulkLoadFileSets(const BulkLoadFileSetKe
 		owned.push_back(fileSetPair);
 	}
 	return owned;
+}
+
+TEST_CASE("/fdbserver/storageserver/compareRestoreBatch") {
+	const KeyRangeRef range("a"_sr, "d"_sr);
+	const KeyRef prefix = validateRestoreLogKeys.begin;
+	auto page =
+	    [](KeyRef prefix, std::initializer_list<KeyValueRef> rows, bool more = false, Optional<KeyRef> through = {}) {
+		    RangeResult result;
+		    for (const auto& row : rows) {
+			    result.emplace_back(result.arena(), row.key.withPrefix(prefix, result.arena()), row.value);
+		    }
+		    result.more = more;
+		    if (through.present()) {
+			    result.setReadThrough(through.get().withPrefix(prefix, result.arena()));
+		    }
+		    return result;
+	    };
+	const KeyValueRef a("a"_sr, "value"_sr);
+	const KeyValueRef b("b"_sr, "value"_sr);
+	const KeyValueRef c("c"_sr, "value"_sr);
+	const auto source = page({}, { a, b, c });
+	const auto restored = page(prefix, { a, b, c });
+
+	// A trailing row inside the shared interval proves a difference, even when its page has more.
+	auto extra = compareRestoreBatch(range, page({}, { a }), page(prefix, { a, b }, true));
+	ASSERT(extra.error.starts_with("Extra key"));
+	ASSERT_EQ(extra.matchedKeys, 1);
+	auto missing = compareRestoreBatch(range, page({}, { a, b }, true), page(prefix, { a }));
+	ASSERT(missing.error.starts_with("Missing key"));
+	ASSERT_EQ(missing.matchedKeys, 1);
+
+	// When the exhausted page is longer, resume where the shorter page stopped.
+	auto shortRestored = compareRestoreBatch(range, source, page(prefix, { a }, true));
+	auto shortSource = compareRestoreBatch(range, page({}, { a }, true), restored);
+	for (const auto& result : { shortRestored, shortSource }) {
+		ASSERT(result.error.empty());
+		ASSERT_EQ(result.end, keyAfter(a.key));
+		ASSERT_EQ(result.matchedKeys, 1);
+	}
+	const KeyRangeRef tail(shortRestored.end, range.end);
+	auto match = compareRestoreBatch(tail, page({}, { b, c }), page(prefix, { b, c }));
+	ASSERT(match.error.empty());
+	ASSERT_EQ(match.end, range.end);
+	ASSERT_EQ(match.matchedKeys, 2);
+	auto mismatch = compareRestoreBatch(tail, page({}, { b, c }), page(prefix, { { "b"_sr, "changed"_sr }, c }));
+	ASSERT(mismatch.error.starts_with("Value Mismatch"));
+
+	// An empty read up to a shard boundary covers the gap but excludes the boundary key.
+	auto gap = compareRestoreBatch(range, page({}, { b }), page(prefix, {}, true, b.key));
+	ASSERT(gap.error.empty());
+	ASSERT_EQ(gap.end, b.key);
+	ASSERT_EQ(gap.matchedKeys, 0);
+	auto beforeBoundary = compareRestoreBatch(range, page({}, { b }), page(prefix, {}, true, c.key));
+	ASSERT(beforeBoundary.error.starts_with("Missing key"));
+	auto empty = compareRestoreBatch(range, page({}, {}), page(prefix, {}));
+	ASSERT(empty.error.empty());
+	ASSERT_EQ(empty.end, range.end);
+	return Void();
 }
 
 TEST_CASE("/fdbserver/storageserver/nextAuditBatchBytes") {
@@ -7874,26 +7884,43 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 					    .detail("FKID", fetchKeysID);
 					// Clear the key range before ingestion. This mirrors the replaceRange done in the case were
 					// we do not ingest SST files.
+					const double phasesStartTime = g_network->timer();
 					data->storage.getKeyValueStore()->clear(keys);
 
 					// Now wait on the durableVersion to be updated so clear has been committed.
 					co_await data->durableVersion.whenAtLeast(data->storageVersion() + 1);
+					const double clearDurableTime = g_network->timer();
 
 					// Compact the range before ingestion to optimize storage
 					co_await data->storage.getKeyValueStore()->compactRange(keys);
+					const double preCompactTime = g_network->timer();
 
 					// Ingest the SST files.
 					// Measure duration at this level so we capture the inter-thread handoff time.
 					double ingestStartTime = g_network->timer(); // Record start time
 					co_await data->storage.getKeyValueStore()->ingestSSTFiles(ownedBulkLoadFileSets);
+					++data->counters.bulkLoadSstIngests;
 					const double ingestDuration = g_network->timer() - ingestStartTime;
 					data->counters.ingestDurationLatencySample->addMeasurement(ingestDuration);
 
+					const double ingestEndTime = ingestStartTime + ingestDuration;
 					// Compact the range after ingestion to avoid accumulating compaction overtime
 					co_await data->storage.getKeyValueStore()->compactRange(keys);
+					const double postCompactTime = g_network->timer();
 
 					// Process sample files after SST ingestion
-					co_await processSampleFiles(data, keys, bulkLoadLocalDir, ownedBulkLoadFileSets);
+					co_await processSampleFiles(data, keys, ownedBulkLoadFileSets, readOptions);
+
+					TraceEvent(bulkLoadPerfEventSev(), "SSBulkLoadTaskIngestPhases", data->thisServerID)
+					    .detail("DataMoveId", dataMoveId.toString())
+					    .detail("Range", keys)
+					    .detail("FKID", fetchKeysID)
+					    .detail("FileSets", ownedBulkLoadFileSets->size())
+					    .detail("ClearDurable", clearDurableTime - phasesStartTime)
+					    .detail("PreCompact", preCompactTime - clearDurableTime)
+					    .detail("Ingest", ingestDuration)
+					    .detail("PostCompact", postCompactTime - ingestEndTime)
+					    .detail("SampleFiles", g_network->timer() - postCompactTime);
 
 					// NOTICE: We break the 'fetchKeys' loop here if we successfully ingest the SST files.
 					// EARLY EXIT FROM 'fetchKeys' LOOP!!!
@@ -7904,6 +7931,7 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 						// Falling back to KV-based writes because either:
 						// - Task range is not aligned with manifests (bulkloadCanIngestSSTFile=false)
 						// - File ranges don't fit within shard (allFilesContained=false)
+						++data->counters.bulkLoadKvFallbacks;
 						TraceEvent(bulkLoadVerboseEventSev(), "SSBulkLoadTaskFetchKey", data->thisServerID)
 						    .detail("DataMoveId", dataMoveId.toString())
 						    .detail("Range", keys)
@@ -8923,10 +8951,7 @@ Future<Void> fetchShard(StorageServer* data, MoveInShard* moveInShard) {
 				co_await fetchShardIngestCheckpoint(data, moveInShard);
 			} else if (phase == MoveInPhase::ApplyingUpdates) {
 				co_await fetchShardApplyUpdates(data, moveInShard, moveInUpdates);
-			} else if (phase == MoveInPhase::Complete) {
-				data->actors.add(cleanUpMoveInShard(data, data->data().getLatestVersion(), moveInShard));
-				break;
-			} else if (phase == MoveInPhase::Error || phase == MoveInPhase::Cancel) {
+			} else if (phase == MoveInPhase::Complete || phase == MoveInPhase::Error || phase == MoveInPhase::Cancel) {
 				data->actors.add(cleanUpMoveInShard(data, data->data().getLatestVersion(), moveInShard));
 				break;
 			}
@@ -9223,8 +9248,12 @@ ShardInfo* ShardInfo::newShard(StorageServer* data, const StorageServerShard& sh
 	return res;
 }
 
+static bool skipDeliveredToNotAssigned(Version version) {
+	const int64_t skipVersion = SERVER_KNOBS->SS_SKIP_DELIVERED_TO_NOT_ASSIGNED_VERSION;
+	return skipVersion != 0 && skipVersion == version;
+}
+
 void ShardInfo::addMutation(Version version, bool fromFetch, MutationRef const& mutation) {
-	ASSERT((void*)this);
 	ASSERT(keys.contains(mutation.param1));
 	if (adding) {
 		adding->addMutation(version, fromFetch, mutation);
@@ -9233,9 +9262,47 @@ void ShardInfo::addMutation(Version version, bool fromFetch, MutationRef const& 
 	} else if (readWrite) {
 		readWrite->addMutation(version, fromFetch, mutation, this->keys, readWrite->updateEagerReads);
 	} else if (mutation.type != MutationRef::ClearRange) {
-		TraceEvent(SevError, "DeliveredToNotAssigned").detail("Version", version).detail("Mutation", mutation);
-		ASSERT(false); // Mutation delivered to notAssigned shard!
+		const bool skip = skipDeliveredToNotAssigned(version);
+		// Unbounded fields: when skipping, the hex is the only record from which the mutation can be replayed by hand.
+		TraceEvent(skip ? SevWarnAlways : SevError, "DeliveredToNotAssigned")
+		    .setMaxFieldLength(-1)
+		    .setMaxEventLength(-1)
+		    .detail("Version", version)
+		    .detail("MutationType", mutation.type)
+		    .detail("KeyHex", mutation.param1.toHexString())
+		    .detail("ValueHex", mutation.param2.toHexString())
+		    .detail("Skipping", skip)
+		    .detail("SkipVersion", SERVER_KNOBS->SS_SKIP_DELIVERED_TO_NOT_ASSIGNED_VERSION);
+		ASSERT(skip);
 	}
+}
+
+TEST_CASE("/fdbserver/storageserver/deliveredToNotAssigned") {
+	auto setSkipVersion = [](int64_t version) {
+		const_cast<ServerKnobs*>(SERVER_KNOBS)->SS_SKIP_DELIVERED_TO_NOT_ASSIGNED_VERSION = version;
+	};
+	Reference<ShardInfo> shard(ShardInfo::newNotAssigned(KeyRangeRef("a"_sr, "z"_sr)));
+	MutationRef set(MutationRef::SetValue, "k"_sr, "v"_sr);
+	MutationRef clear(MutationRef::ClearRange, "k"_sr, "l"_sr);
+
+	// Default: nothing is dropped, and clears never assert.
+	ASSERT_EQ(SERVER_KNOBS->SS_SKIP_DELIVERED_TO_NOT_ASSIGNED_VERSION, 0);
+	ASSERT(!skipDeliveredToNotAssigned(1));
+	ASSERT(!skipDeliveredToNotAssigned(100));
+	shard->addMutation(100, false, clear);
+
+	// Only mutations at exactly the knob's version are dropped, however many there are.
+	setSkipVersion(100);
+	ASSERT(!skipDeliveredToNotAssigned(99));
+	ASSERT(!skipDeliveredToNotAssigned(101));
+	ASSERT(skipDeliveredToNotAssigned(100));
+	shard->addMutation(100, false, set);
+	shard->addMutation(100, false, set);
+	shard->addMutation(99, false, clear);
+
+	setSkipVersion(0);
+	ASSERT(!skipDeliveredToNotAssigned(100));
+	return Void();
 }
 
 Future<Void> restoreShards(StorageServer* data,
@@ -10276,6 +10343,35 @@ Future<Void> tssDelayForever() {
 	}
 }
 
+SpanContext readV6SpanContext(ArenaReader& reader) {
+	SpanContextMessage message;
+	reader >> message;
+	// Pre-OTEL writers used the second word as a sampling token. OTEL writers put the entire
+	// trace ID in the V6 record and reserve the all-zero ID for unsampled transactions.
+	const UID id = message.spanContext;
+	const bool sampled = reader.protocolVersion().hasOTELSpanContext() ? id.isValid() : id.second() != 0;
+	return SpanContext(id, 0, sampled ? TraceFlags::sampled : TraceFlags::unsampled);
+}
+
+TEST_CASE("/fdbserver/storageserver/readV6SpanContext") {
+	auto check = [](ProtocolVersion version, UID id, bool sampled) {
+		auto record = BinaryWriter::toValue(SpanContextMessage(id), AssumeVersion(version));
+		ArenaReader reader(record.arena(), record, AssumeVersion(version));
+		const SpanContext context = readV6SpanContext(reader);
+		ASSERT(context.traceID == id);
+		ASSERT(context.spanID == 0);
+		ASSERT(context.isSampled() == sampled);
+	};
+	const auto otel = ProtocolVersion::withOTELSpanContext();
+	check(otel, UID(0, 12345), true);
+	check(otel, UID(12345, 0), true);
+	check(otel, UID(), false);
+	const auto legacy = ProtocolVersion::withSpanContext();
+	check(legacy, UID(12345, 0), false);
+	check(legacy, UID(12345, 1), true);
+	return Void();
+}
+
 Future<Void> update(StorageServer* data, bool* pReceivedUpdate) {
 	double updateStart = g_network->timer();
 	double start{ 0 };
@@ -10389,7 +10485,7 @@ Future<Void> update(StorageServer* data, bool* pReceivedUpdate) {
 			}
 			data->ssVersionLockLatencyHistogram->sampleSeconds(now() - start);
 
-			start = now();
+			const double eagerReadsStart = g_network->timer_monotonic();
 			FetchInjectionInfo fii;
 			Reference<IReplayPeekCursor> cloneCursor2 = cursor->cloneNoMore();
 
@@ -10480,12 +10576,13 @@ Future<Void> update(StorageServer* data, bool* pReceivedUpdate) {
 				eager = UpdateEagerReadInfo(enableClearRangeEagerReads);
 				cloneCursor2 = cursor->cloneNoMore();
 			}
-			data->eagerReadsLatencyHistogram->sampleSeconds(now() - start);
+			const double eagerReadsDuration = g_network->timer_monotonic() - eagerReadsStart;
+			data->eagerReadsLatencyHistogram->sampleSeconds(eagerReadsDuration);
 
-			if (now() - start > 0.1) {
+			if (eagerReadsDuration > 0.1) {
 				TraceEvent("SSSlowTakeLock2", data->thisServerID)
 				    .detailf("From", "%016llx", debug_lastLoadBalanceResultEndpointToken)
-				    .detail("Duration", now() - start)
+				    .detail("Duration", eagerReadsDuration)
 				    .detail("Version", data->version.get());
 			}
 			data->updateEagerReads = &eager;
@@ -10549,14 +10646,8 @@ Future<Void> update(StorageServer* data, bool* pReceivedUpdate) {
 					cloneCursor2->setProtocolVersion(rd.protocolVersion());
 					spanContext.traceID = UID();
 				} else if (rd.protocolVersion().hasSpanContext() && SpanContextMessage::isNextIn(rd)) {
-					SpanContextMessage scm;
-					rd >> scm;
 					CODE_PROBE(true, "storageserveractor converting SpanContextMessage into OTEL SpanContext");
-					spanContext = SpanContext(UID(scm.spanContext.first(), scm.spanContext.second()),
-					                          0,
-					                          scm.spanContext.first() != 0 && scm.spanContext.second() != 0
-					                              ? TraceFlags::sampled
-					                              : TraceFlags::unsampled);
+					spanContext = readV6SpanContext(rd);
 				} else if (rd.protocolVersion().hasOTELSpanContext() && OTELSpanContextMessage::isNextIn(rd)) {
 					CODE_PROBE(true, "storageserveractor reading OTELSpanContextMessage");
 					OTELSpanContextMessage scm;
@@ -10791,10 +10882,11 @@ Future<bool> createSstFileForCheckpointShardBytesSample(StorageServer* data,
 				}
 				anyFileCreated = false;
 				sstWriter = newRocksDBSstFileWriter();
-				sstWriter->open(bytesSampleFile);
+				// Null when built without RocksDB.
 				if (sstWriter == nullptr) {
 					break;
 				}
+				sstWriter->open(bytesSampleFile);
 				ASSERT(!metaData.ranges.empty());
 				std::sort(metaData.ranges.begin(), metaData.ranges.end(), [](KeyRange a, KeyRange b) {
 					// Debug usage: make sure no overlapping between compared two ranges
@@ -11027,6 +11119,13 @@ Future<Void> updateStorage(StorageServer* data) {
 
 		Promise<Void> durableInProgress;
 		data->durableInProgress = durableInProgress.getFuture();
+		// Any other exit (e.g. a commit error) would otherwise destroy the promise unset, and update()'s please_reboot
+		// handler would get broken_promise from durableInProgress and kill the worker instead of rebooting the SS
+		ScopeExit sendDurableInProgressOnExit([&durableInProgress]() {
+			if (durableInProgress.canBeSet()) {
+				durableInProgress.send(Void());
+			}
+		});
 
 		Version startOldestVersion = data->storageVersion();
 		Version newOldestVersion = data->storageVersion();
@@ -12220,6 +12319,7 @@ Future<Void> metricsCore(StorageServer* self, StorageServerInterface ssi) {
 	    self->thisServerID.toString() + "/StorageMetrics",
 	    [self = self](TraceEvent& te) {
 		    te.detail("StorageEngine", self->storage.getKeyValueStoreType().toString());
+		    // if not WITH_ROCKSDB: "0.0.0"
 		    te.detail("RocksDBVersion", format("%d.%d.%d", FDB_ROCKSDB_MAJOR, FDB_ROCKSDB_MINOR, FDB_ROCKSDB_PATCH));
 		    te.detail("Tag", self->tag.toString());
 		    std::vector<int> rpr = self->readPriorityRanks;
@@ -12513,6 +12613,11 @@ Future<Void> serveWatchValueRequestsImpl(StorageServer* self, FutureStream<Watch
 					    span.context, metadata->key, latest, metadata->tags, options, VersionVector());
 					Future<Void> getValue = getValueQ(self, getReq);
 					GetValueReply reply = co_await getReq.reply.getFuture();
+					// GetValue reports errors in the reply, and an error reply's empty value would look like a change
+					if (reply.error.present()) {
+						CODE_PROBE(true, "watch case 5 GetValue returned an error");
+						throw reply.error.get();
+					}
 					metadata = self->getWatchMetadata(req.key.contents());
 
 					if (metadata.isValid() && reply.value != metadata->value) { // valSS != valMap
@@ -12754,6 +12859,7 @@ Future<Void> serveUpdateCommitCostRequests(StorageServer* self,
 			    .detail("LastUpdateTime", req.postTime);
 			self->busiestWriteTagContext.ratekeeperID = req.ratekeeperID;
 			self->busiestWriteTagContext.lastUpdateTime = -1;
+			self->busiestWriteTagContext.wasIdleLastUpdate = false;
 		}
 		// In case we received an old request/duplicate request, due to, e.g. network problem
 		ASSERT(req.postTime > 0);
@@ -12762,14 +12868,17 @@ Future<Void> serveUpdateCommitCostRequests(StorageServer* self,
 		}
 
 		self->busiestWriteTagContext.lastUpdateTime = req.postTime;
-		TraceEvent("BusiestWriteTag", self->thisServerID)
-		    .detail("Elapsed", req.elapsed)
-		    .detail("Tag", req.busiestTag)
-		    .detail("TagOps", req.opsSum)
-		    .detail("TagCost", req.costSum)
-		    .detail("TotalCost", req.totalWriteCosts)
-		    .detail("Reported", req.reported)
-		    .trackLatest(self->busiestWriteTagContext.busiestWriteTagTrackingKey);
+		if (req.reported || !self->busiestWriteTagContext.wasIdleLastUpdate) {
+			TraceEvent("BusiestWriteTag", self->thisServerID)
+			    .trackLatest(self->busiestWriteTagContext.busiestWriteTagTrackingKey)
+			    .detail("Elapsed", req.elapsed)
+			    .detail("Tag", req.busiestTag)
+			    .detail("TagOps", req.opsSum)
+			    .detail("TagCost", req.costSum)
+			    .detail("TotalCost", req.totalWriteCosts)
+			    .detail("Reported", req.reported);
+		}
+		self->busiestWriteTagContext.wasIdleLastUpdate = !req.reported;
 
 		req.reply.send(Void());
 	}
@@ -12801,9 +12910,7 @@ Future<Void> serveAuditStorageRequests(StorageServer* self, FutureStream<AuditSt
 			continue;
 		}
 		// Start the new audit task
-		if (req.getType() == AuditType::ValidateHA) {
-			self->actors.add(auditStorageShardReplicaQ(self, req));
-		} else if (req.getType() == AuditType::ValidateReplica) {
+		if (req.getType() == AuditType::ValidateHA || req.getType() == AuditType::ValidateReplica) {
 			self->actors.add(auditStorageShardReplicaQ(self, req));
 		} else if (req.getType() == AuditType::ValidateStorageServerShard) {
 			self->actors.add(auditStorageServerShardQ(self, req));

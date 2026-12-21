@@ -286,6 +286,10 @@ var (
 	ErrCdcProxyFailed = Error{Code: 1254}
 	// TLog CDC peek reply exceeds configured byte limit
 	ErrCdcTLogPeekReplyTooLarge = Error{Code: 1255}
+	// BulkLoad range is covered by a running backup or DR; stop it before loading
+	ErrBulkloadRangeUnderBackup = Error{Code: 1256}
+	// Backup or DR range is being bulkloaded; retry once the load finishes
+	ErrBackupRangeUnderBulkload = Error{Code: 1257}
 	// Platform error
 	ErrPlatformError = Error{Code: 1500}
 	// Large block allocation failed
@@ -342,6 +346,8 @@ var (
 	ErrRestMaxBaseCipherLen = Error{Code: 1532}
 	// Requested resource was not found
 	ErrResourceNotFound = Error{Code: 1533}
+	// HTTP request rejected because a precondition failed
+	ErrHTTPPreconditionFailed = Error{Code: 1534}
 	// Invalid API call
 	ErrClientInvalidOperation = Error{Code: 2000}
 	// Commit with incomplete read

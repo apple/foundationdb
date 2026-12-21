@@ -35,7 +35,7 @@ struct RollbackWorkload : FailureInjectionWorkload {
 	static constexpr auto NAME = "Rollback";
 
 	bool enableFailures = false, multiple = true, enabled;
-	double meanDelay = 20.0, clogDuration = clogDuration = 3.0, testDuration = 10.0;
+	double meanDelay = 20.0, clogDuration = 3.0, testDuration = 10.0;
 
 	RollbackWorkload(WorkloadContext const& wcx, NoOptions) : FailureInjectionWorkload(wcx) {}
 
@@ -57,17 +57,16 @@ struct RollbackWorkload : FailureInjectionWorkload {
 	Future<Void> setup(Database const& cx) override { return Void(); }
 	Future<Void> start(Database const& cx) override {
 		if (g_simulator == g_network && enabled) {
-			return timeout(reportErrors(rollbackFailureWorker(cx, this, meanDelay), "RollbackFailureWorkerError"),
-			               testDuration,
-			               Void());
+			return timeout(
+			    reportErrors(rollbackFailureWorker(cx, meanDelay), "RollbackFailureWorkerError"), testDuration, Void());
 		}
 		return Void();
 	}
 	Future<bool> check(Database const& cx) override { return true; }
 	void getMetrics(std::vector<PerfMetric>& m) override {}
 
-	Future<Void> simulateFailure(Database cx, RollbackWorkload* self) {
-		ServerDBInfo system = self->dbInfo->get();
+	Future<Void> simulateFailure(Database cx) {
+		ServerDBInfo system = dbInfo->get();
 		auto tlogs = system.logSystemConfig.allPresentLogs();
 
 		if (tlogs.empty() || system.client.commitProxies.empty()) {
@@ -95,39 +94,38 @@ struct RollbackWorkload : FailureInjectionWorkload {
 
 		for (int t = 0; t < tlogs.size(); t++) {
 			if (t != utIndex) {
-				g_simulator->clogPair(proxy.address().ip, tlogs[t].address().ip, self->clogDuration);
+				g_simulator->clogPair(proxy.address().ip, tlogs[t].address().ip, clogDuration);
 				// g_simulator->clogInterface( g_simulator->getProcess( system.tlogs[t].commit.getEndpoint() ),
 				// self->clogDuration, ClogAll );
 			}
 		}
 
 		// While the clogged machines are still clogged...
-		co_await delay(self->clogDuration / 3);
-		system = self->dbInfo->get();
+		co_await delay(clogDuration / 3);
+		system = dbInfo->get();
 
-		if (self->enableFailures) {
+		if (enableFailures) {
 			// Reboot the proxy and clog the unclogged tlog.
 			g_simulator->rebootProcess(g_simulator->getProcessByAddress(proxy.address()), ISimulator::KillType::Reboot);
-			g_simulator->clogInterface(uncloggedTLog.ip, self->clogDuration, ClogAll);
+			g_simulator->clogInterface(uncloggedTLog.ip, clogDuration, ClogAll);
 		} else {
 			// Alternatively, if we're not injecting machine failures, clog the proxy and the unclogged tlog.
-			g_simulator->clogInterface(proxy.address().ip, self->clogDuration, ClogAll);
-			g_simulator->clogInterface(uncloggedTLog.ip, self->clogDuration, ClogAll);
+			g_simulator->clogInterface(proxy.address().ip, clogDuration, ClogAll);
+			g_simulator->clogInterface(uncloggedTLog.ip, clogDuration, ClogAll);
 		}
 	}
 
-	Future<Void> rollbackFailureWorker(Database cx, RollbackWorkload* self, double delay) {
+	Future<Void> rollbackFailureWorker(Database cx, double delay) {
 		PromiseStream<Void> events;
-		if (self->multiple) {
+		if (multiple) {
 			double lastTime = now();
 			while (true) {
 				co_await poisson(&lastTime, delay);
-				co_await self->simulateFailure(cx, self);
+				co_await simulateFailure(cx);
 			}
 		} else {
-			co_await ::delay(deterministicRandom()->random01() *
-			                 std::max(0.0, self->testDuration - self->clogDuration * 13.0));
-			co_await self->simulateFailure(cx, self);
+			co_await ::delay(deterministicRandom()->random01() * std::max(0.0, testDuration - clogDuration * 13.0));
+			co_await simulateFailure(cx);
 		}
 	}
 };

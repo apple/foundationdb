@@ -927,9 +927,9 @@ void DDQueue::queueRelocation(RelocateShard rs, std::set<UID>& serversToLaunchFr
 		}
 
 		if (rd.keys.contains(rrs.keys)) {
-			if (foundActiveFetching)
+			if (foundActiveFetching) {
 				fetchingSourcesQueue.erase(fetchingSourcesItr);
-			else if (foundActiveRelocation) {
+			} else if (foundActiveRelocation) {
 				firstQueue->erase(firstRelocationItr);
 				for (int i = 1; i < rrs.src.size(); i++)
 					queue[rrs.src[i]].erase(rrs);
@@ -1168,7 +1168,7 @@ void DDQueue::launchQueuedWork(std::set<RelocateData, std::greater<RelocateData>
 		RelocateData rd(*it);
 		// A restored move can be held behind the pipeline gate while shard-encoded metadata is disabled.
 		// Restart DD before mutating the queue so the move is cancelled by the rollback path.
-		if (rd.isRestore() && !SERVER_KNOBS->SHARD_ENCODE_LOCATION_METADATA) {
+		if (rd.isRestore() && !ddEnabledState->shardEncodeLocationMetadata()) {
 			throw dd_config_changed();
 		}
 
@@ -1405,6 +1405,17 @@ void DDQueue::enqueueCancelledDataMove(UID dataMoveId, KeyRange range, const DDE
 	TraceEvent(SevInfo, "DDEnqueuedCancelledDataMove", this->distributorId)
 	    .detail("DataMoveID", dataMoveId)
 	    .detail("Range", range);
+}
+
+void DDQueue::dequeueDataMoveOnSuccess(UID dataMoveId, const KeyRangeRef& keys) {
+	auto move = dataMoves.rangeContaining(keys.begin);
+	if (move.range() != keys || move.value().id != dataMoveId || move.value().cancel.isValid()) {
+		return;
+	}
+	dataMoves.insert(keys, DDDataMove());
+	TraceEvent(SevVerbose, "DequeueDataMoveOnSuccess", distributorId)
+	    .detail("DataMoveID", dataMoveId)
+	    .detail("DataMoveRange", keys);
 }
 
 void DDQueue::refreshCounter() {
@@ -2001,6 +2012,9 @@ Future<Void> dataDistributionRelocator(DDQueue* self,
 				}
 
 				if (foundTeams && anyHealthy && !anyDestOverloaded) {
+					if (doBulkLoading) {
+						rd.bulkLoadTask.get().recordPlacementSuccess();
+					}
 					ASSERT(rd.completeDests.empty());
 					break;
 				}
@@ -2049,7 +2063,7 @@ Future<Void> dataDistributionRelocator(DDQueue* self,
 					    .detail("AnyDestOverloaded", anyDestOverloaded)
 					    .detail("NumOfTeamCollections", self->teamCollections.size())
 					    .detail("ConductingBulkLoad", doBulkLoading);
-					if (doBulkLoading && stuckCount == 50) {
+					if (doBulkLoading && rd.bulkLoadTask.get().recordPlacementMiss(stuckCount)) {
 						ASSERT(rd.bulkLoadTask.present());
 						TraceEvent(SevWarnAlways, "DDBulkLoadTaskStuck", self->distributorId)
 						    .detail("TraceID", rd.randomId)
@@ -2219,6 +2233,8 @@ Future<Void> dataDistributionRelocator(DDQueue* self,
 			TraceEvent ev(relocateShardInterval.severity, "RelocateShardHasDestination", distributorId);
 			RelocateDecision decision{ rd, destIds, extraIds, metrics, parentMetrics };
 			traceRelocateDecision(ev, relocateShardInterval.pairID, decision);
+			// Write the event now, when the destination is chosen, not when this scope ends after the data move.
+			ev.log();
 
 			self->serverCounter.increaseForTeam(rd.src, rd.reason, DDQueue::ServerCounter::LaunchedSource);
 			self->serverCounter.increaseForTeam(destIds, rd.reason, DDQueue::ServerCounter::LaunchedDest);
@@ -2312,14 +2328,7 @@ Future<Void> dataDistributionRelocator(DDQueue* self,
 						} else {
 							self->fetchKeysComplete.insert(rd);
 							if (ddEnabledState->shardEncodeLocationMetadata()) {
-								auto ranges = self->dataMoves.getAffectedRangesAfterInsertion(rd.keys);
-								if (ranges.size() == 1 && static_cast<KeyRange>(ranges[0]) == rd.keys &&
-								    ranges[0].value.id == rd.dataMoveId && !ranges[0].value.cancel.isValid()) {
-									self->dataMoves.insert(rd.keys, DDQueue::DDDataMove());
-									TraceEvent(SevVerbose, "DequeueDataMoveOnSuccess", self->distributorId)
-									    .detail("DataMoveID", rd.dataMoveId)
-									    .detail("DataMoveRange", rd.keys);
-								}
+								self->dequeueDataMoveOnSuccess(rd.dataMoveId, rd.keys);
 							}
 							break;
 						}
@@ -3363,6 +3372,28 @@ TEST_CASE("/DataDistribution/DDQueue/ServerCounterTrace") {
 		}
 	}
 	std::cout << "Finished.";
+}
+
+TEST_CASE("/DataDistribution/DDQueue/DequeueDataMoveOnSuccess") {
+	DDQueue queue;
+	const KeyRangeRef keys("b"_sr, "d"_sr);
+	const UID id(1, 1);
+	auto current = [&] { return queue.dataMoves.rangeContaining(keys.begin); };
+
+	queue.dataMoves.insert(keys, DDQueue::DDDataMove(id));
+	queue.dequeueDataMoveOnSuccess(UID(2, 2), keys);
+	queue.dequeueDataMoveOnSuccess(id, KeyRangeRef("b"_sr, "c"_sr));
+	ASSERT(current().range() == keys && current().value().id == id);
+
+	queue.dequeueDataMoveOnSuccess(id, keys);
+	ASSERT(!current().value().isValid());
+
+	DDQueue::DDDataMove cancelling(id);
+	cancelling.cancel = Never();
+	queue.dataMoves.insert(keys, cancelling);
+	queue.dequeueDataMoveOnSuccess(id, keys);
+	ASSERT(current().value().id == id && current().value().cancel.isValid());
+	co_return;
 }
 
 TEST_CASE("/DataDistribution/DDQueue/ReplacementPreservesPipelineCapacity") {

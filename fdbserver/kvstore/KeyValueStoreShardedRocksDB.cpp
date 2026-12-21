@@ -567,34 +567,10 @@ rocksdb::ExportImportFilesMetaData getMetaData(const CheckpointMetaData& checkpo
 	metaData.db_comparator_name = rocksCF.dbComparatorName;
 
 	for (const LiveFileMetaData& fileMetaData : rocksCF.sstFiles) {
-		rocksdb::LiveFileMetaData liveFileMetaData;
-		liveFileMetaData.relative_filename = fileMetaData.relative_filename;
-		liveFileMetaData.directory = fileMetaData.directory;
-		liveFileMetaData.file_number = fileMetaData.file_number;
-		liveFileMetaData.file_type = static_cast<rocksdb::FileType>(fileMetaData.file_type);
-		liveFileMetaData.size = fileMetaData.size;
-		liveFileMetaData.temperature = static_cast<rocksdb::Temperature>(fileMetaData.temperature);
-		liveFileMetaData.file_checksum = fileMetaData.file_checksum;
-		liveFileMetaData.file_checksum_func_name = fileMetaData.file_checksum_func_name;
-		liveFileMetaData.smallest_seqno = fileMetaData.smallest_seqno;
-		liveFileMetaData.largest_seqno = fileMetaData.largest_seqno;
-		liveFileMetaData.smallestkey = fileMetaData.smallestkey;
-		liveFileMetaData.largestkey = fileMetaData.largestkey;
-		liveFileMetaData.num_reads_sampled = fileMetaData.num_reads_sampled;
-		liveFileMetaData.being_compacted = fileMetaData.being_compacted;
-		liveFileMetaData.num_entries = fileMetaData.num_entries;
-		liveFileMetaData.num_deletions = fileMetaData.num_deletions;
-		liveFileMetaData.oldest_blob_file_number = fileMetaData.oldest_blob_file_number;
-		liveFileMetaData.oldest_ancester_time = fileMetaData.oldest_ancester_time;
-		liveFileMetaData.file_creation_time = fileMetaData.file_creation_time;
+		rocksdb::LiveFileMetaData liveFileMetaData = toRocksDBLiveFileMetaData(fileMetaData);
 		liveFileMetaData.smallest = fileMetaData.smallest;
 		liveFileMetaData.largest = fileMetaData.largest;
 		liveFileMetaData.file_type = rocksdb::kTableFile;
-		liveFileMetaData.epoch_number = fileMetaData.epoch_number;
-		liveFileMetaData.name = fileMetaData.name;
-		liveFileMetaData.db_path = fileMetaData.db_path;
-		liveFileMetaData.column_family_name = fileMetaData.column_family_name;
-		liveFileMetaData.level = fileMetaData.level;
 		metaData.files.push_back(liveFileMetaData);
 	}
 
@@ -606,33 +582,9 @@ void populateMetaData(CheckpointMetaData* checkpoint, const rocksdb::ExportImpor
 	if (metaData != nullptr) {
 		rocksCF.dbComparatorName = metaData->db_comparator_name;
 		for (const rocksdb::LiveFileMetaData& fileMetaData : metaData->files) {
-			LiveFileMetaData liveFileMetaData;
-			liveFileMetaData.relative_filename = fileMetaData.relative_filename;
-			liveFileMetaData.directory = fileMetaData.directory;
-			liveFileMetaData.file_number = fileMetaData.file_number;
-			liveFileMetaData.file_type = static_cast<int>(fileMetaData.file_type);
-			liveFileMetaData.size = fileMetaData.size;
-			liveFileMetaData.temperature = static_cast<uint8_t>(fileMetaData.temperature);
-			liveFileMetaData.file_checksum = fileMetaData.file_checksum;
-			liveFileMetaData.file_checksum_func_name = fileMetaData.file_checksum_func_name;
-			liveFileMetaData.smallest_seqno = fileMetaData.smallest_seqno;
-			liveFileMetaData.largest_seqno = fileMetaData.largest_seqno;
-			liveFileMetaData.smallestkey = fileMetaData.smallestkey;
-			liveFileMetaData.largestkey = fileMetaData.largestkey;
-			liveFileMetaData.num_reads_sampled = fileMetaData.num_reads_sampled;
-			liveFileMetaData.being_compacted = fileMetaData.being_compacted;
-			liveFileMetaData.num_entries = fileMetaData.num_entries;
-			liveFileMetaData.num_deletions = fileMetaData.num_deletions;
-			liveFileMetaData.oldest_blob_file_number = fileMetaData.oldest_blob_file_number;
-			liveFileMetaData.oldest_ancester_time = fileMetaData.oldest_ancester_time;
-			liveFileMetaData.file_creation_time = fileMetaData.file_creation_time;
+			LiveFileMetaData liveFileMetaData = fromRocksDBLiveFileMetaData(fileMetaData);
 			liveFileMetaData.smallest = fileMetaData.smallest;
 			liveFileMetaData.largest = fileMetaData.largest;
-			liveFileMetaData.epoch_number = fileMetaData.epoch_number;
-			liveFileMetaData.name = fileMetaData.name;
-			liveFileMetaData.db_path = fileMetaData.db_path;
-			liveFileMetaData.column_family_name = fileMetaData.column_family_name;
-			liveFileMetaData.level = fileMetaData.level;
 			rocksCF.sstFiles.push_back(liveFileMetaData);
 		}
 	}
@@ -730,6 +682,8 @@ rocksdb::DBOptions getOptions() {
 	options.max_open_files = SERVER_KNOBS->SHARDED_ROCKSDB_MAX_OPEN_FILES;
 	options.delete_obsolete_files_period_micros = SERVER_KNOBS->ROCKSDB_DELETE_OBSOLETE_FILE_PERIOD * 1000000;
 	options.max_total_wal_size = SERVER_KNOBS->ROCKSDB_MAX_TOTAL_WAL_SIZE;
+	// Preallocating WAL space for many simulated databases can exhaust the test tmpfs before the data is written.
+	options.allow_fallocate = !g_network->isSimulated();
 	options.max_subcompactions = SERVER_KNOBS->SHARDED_ROCKSDB_MAX_SUBCOMPACTIONS;
 	options.max_background_jobs = SERVER_KNOBS->SHARDED_ROCKSDB_MAX_BACKGROUND_JOBS;
 
@@ -1190,7 +1144,6 @@ public:
 					shard->db->GetColumnFamilyMetaData(shard->cf, &cfMetadata);
 					e.detail("NumFiles", cfMetadata.file_count);
 					numSstFiles += cfMetadata.file_count;
-					std::string levelProp;
 					int numLevels = 0;
 					for (auto it = cfMetadata.levels.begin(); it != cfMetadata.levels.end(); ++it) {
 						std::string propValue = "";
@@ -2577,7 +2530,7 @@ struct ShardedRocksDBKeyValueStore : IKeyValueStore {
 		}
 
 		void action(CommitAction& a) {
-			double commitBeginTime;
+			double commitBeginTime = 0;
 			if (a.sample) {
 				commitBeginTime = timer_monotonic();
 				latencyMetrics->writeActionQueueWait->sampleSeconds(commitBeginTime - a.startTime);
@@ -2948,7 +2901,8 @@ struct ShardedRocksDBKeyValueStore : IKeyValueStore {
 				while (i < fetchedRanges.size() && j < intendedRanges.size()) {
 					if (fetchedRanges[i].begin != intendedRanges[j].begin) {
 						break;
-					} else if (fetchedRanges[i] == intendedRanges[j]) {
+					}
+					if (fetchedRanges[i] == intendedRanges[j]) {
 						++i;
 						++j;
 					} else if (fetchedRanges[i].contains(intendedRanges[j])) {
@@ -4421,7 +4375,6 @@ TEST_CASE("noSim/ShardedRocksDBRangeOps/RemoveSplitRange") {
 	}
 	co_await kvStore->commit();
 
-	std::string key;
 	for (const auto& key : currentKeys) {
 		Optional<Value> val = co_await kvStore->readValue(key);
 		ASSERT(val.present());
@@ -4854,8 +4807,8 @@ Future<Void> testWrites(IKeyValueStore* kvStore, int writeCount) {
 
 			// Add random clear ranges.
 			if (deterministicRandom()->random01() < 0.1) {
-				std::string clearKey = format("key-%d", deterministicRandom()->randomInt(0, i + 1));
-				kvStore->clear({ key, key + "/" });
+				std::string clearKey = format("key-%6d", deterministicRandom()->randomInt(0, i + 1));
+				kvStore->clear({ clearKey, clearKey + "/" });
 			}
 
 			if (deterministicRandom()->random01() < 0.2) {

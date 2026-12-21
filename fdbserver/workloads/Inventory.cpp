@@ -52,7 +52,7 @@ struct InventoryTestWorkload : TestWorkload {
 		for (int c = 0; c < actorCount; c++) {
 			clients.push_back(timeout(
 			    inventoryTestClient(
-			        cx->clone(), this, actorCount / transactionsPerSecond, fractionWriteTransactions, productsPerWrite),
+			        cx->clone(), actorCount / transactionsPerSecond, fractionWriteTransactions, productsPerWrite),
 			    testDuration,
 			    Void()));
 		}
@@ -72,7 +72,7 @@ struct InventoryTestWorkload : TestWorkload {
 	Future<bool> check(Database const& cx) override {
 		if (clientId)
 			return true;
-		return inventoryTestCheck(cx->clone(), this);
+		return inventoryTestCheck(cx->clone());
 	}
 
 	void getMetrics(std::vector<PerfMetric>& m) override {
@@ -101,8 +101,8 @@ struct InventoryTestWorkload : TestWorkload {
 		// return s;
 	}
 
-	Future<bool> inventoryTestCheck(Database cx, InventoryTestWorkload* self) {
-		if (self->failures()) {
+	Future<bool> inventoryTestCheck(Database cx) {
+		if (failures()) {
 			TraceEvent(SevError, "TestFailure").detail("Reason", "There were client failures.");
 			co_return false;
 		}
@@ -110,24 +110,23 @@ struct InventoryTestWorkload : TestWorkload {
 		    TraceEvent(SevError, "TestFailure").detail("Reason", "Less than 90% desired transaction rate.");
 		    return false;
 		}*/
-		self->clients.clear();
+		clients.clear();
 
 		Transaction tr(cx);
 		while (true) {
 			Error err;
 			try {
 				RangeResult data = co_await tr.getRange(
-				    firstGreaterOrEqual(doubleToTestKey(0)), firstGreaterOrEqual(doubleToTestKey(1)), self->nProducts);
+				    firstGreaterOrEqual(doubleToTestKey(0)), firstGreaterOrEqual(doubleToTestKey(1)), nProducts);
 
 				std::map<Key, int> actualResults;
 				for (int i = 0; i < data.size(); i++)
 					actualResults[data[i].key] = atoi(data[i].value.toString().c_str());
-				for (auto i = self->minExpectedResults.begin(); i != self->minExpectedResults.end(); ++i)
+				for (auto i = minExpectedResults.begin(); i != minExpectedResults.end(); ++i)
 					actualResults[i->first];
 				bool error = false;
 				for (auto i = actualResults.begin(); i != actualResults.end(); ++i) {
-					if (i->second < self->minExpectedResults[i->first] ||
-					    i->second > self->maxExpectedResults[i->first]) {
+					if (i->second < minExpectedResults[i->first] || i->second > maxExpectedResults[i->first]) {
 						if (!error)
 							TraceEvent(SevError, "TestFailure").detail("Reason", "Incorrect results.");
 						error = true;
@@ -139,8 +138,8 @@ struct InventoryTestWorkload : TestWorkload {
 						    .detail("Key", printable(i->first))
 						    .detail("ActualValue", i->second)
 						    .detail("ActualValueString", str)
-						    .detail("MinExpected", self->minExpectedResults[i->first])
-						    .detail("MaxExpected", self->maxExpectedResults[i->first]);
+						    .detail("MinExpected", minExpectedResults[i->first])
+						    .detail("MaxExpected", maxExpectedResults[i->first]);
 					}
 				}
 				if (error)
@@ -161,7 +160,6 @@ struct InventoryTestWorkload : TestWorkload {
 	}
 
 	Future<Void> inventoryTestClient(Database cx,
-	                                 InventoryTestWorkload* self,
 	                                 double transactionDelay,
 	                                 double fractionWriteTransactions,
 	                                 int productsPerWrite) {
@@ -173,13 +171,13 @@ struct InventoryTestWorkload : TestWorkload {
 			if (deterministicRandom()->random01() < fractionWriteTransactions) {
 				std::set<Key> products;
 				for (int i = 0; i < productsPerWrite; i++)
-					products.insert(self->chooseProduct());
+					products.insert(chooseProduct());
 				for (auto p = products.begin(); p != products.end(); ++p)
-					self->maxExpectedResults[*p]++;
+					maxExpectedResults[*p]++;
 				while (1) {
 					std::vector<Future<Void>> todo;
 					for (auto p = products.begin(); p != products.end(); ++p)
-						todo.push_back(self->inventoryTestWrite(&tr, *p));
+						todo.push_back(inventoryTestWrite(&tr, *p));
 					Error err;
 					try {
 						try {
@@ -187,7 +185,7 @@ struct InventoryTestWorkload : TestWorkload {
 						} catch (Error& e) {
 							if (e.code() == error_code_actor_cancelled)
 								for (auto p = products.begin(); p != products.end(); ++p)
-									self->maxExpectedResults[*p]--;
+									maxExpectedResults[*p]--;
 							throw e;
 						}
 						co_await tr.commit();
@@ -196,17 +194,17 @@ struct InventoryTestWorkload : TestWorkload {
 						err = e;
 					}
 					co_await tr.onError(err);
-					++self->retries;
+					++retries;
 					for (auto p = products.begin(); p != products.end(); ++p)
-						self->maxExpectedResults[*p]++;
+						maxExpectedResults[*p]++;
 				}
 				for (auto p = products.begin(); p != products.end(); ++p)
-					self->minExpectedResults[*p]++;
+					minExpectedResults[*p]++;
 			} else {
 				while (true) {
 					Error err;
 					try {
-						Optional<Value> val = co_await tr.get(self->chooseProduct());
+						Optional<Value> val = co_await tr.get(chooseProduct());
 						break;
 					} catch (Error& e) {
 						err = e;
@@ -214,8 +212,8 @@ struct InventoryTestWorkload : TestWorkload {
 					co_await tr.onError(err);
 				}
 			}
-			self->totalLatency += now() - st;
-			++self->transactions;
+			totalLatency += now() - st;
+			++transactions;
 		}
 	}
 };
