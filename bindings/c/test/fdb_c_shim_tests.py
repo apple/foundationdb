@@ -16,7 +16,9 @@ DEFAULT_TEST_FILE = "CApiCorrectnessMultiThr.toml"
 IMPLIBSO_ERROR_CODE = -6  # SIGABORT
 CLIENT_CLEANUP_TIMEOUT_SEC = 5
 LEGACY_PRIMARY_TIMEOUT_SEC = 30
-LEGACY_PRIMARY_VERSIONS = ("7.2.9", "7.3.79", "7.4.8")
+# 7.4.8's x86_64 release links _dl_find_object@GLIBC_2.35 and can't load on
+# RHEL 9.6 based systems. 7.4.11 has the build fix (#14274) and the same client loader.
+LEGACY_PRIMARY_VERSIONS = ("7.2.9", "7.3.79", "7.4.11")
 
 
 def version_from_str(ver_str):
