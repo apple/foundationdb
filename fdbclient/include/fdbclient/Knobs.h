@@ -70,7 +70,7 @@ public:
 	bool DBCONTEXT_EAGER_PROXY_UPDATE;
 	double STATUS_IDLE_TIMEOUT;
 	double STATUS_TIMEOUT;
-	double GRPC_CTL_SERVICE_DEFAULT_TIMEOUT; // Default timeout for gRPC FDBCTL service requests
+	double GRPC_SERVICE_DEFAULT_TIMEOUT; // Default timeout for gRPC fdbgrpc service requests
 	bool SEND_ENTIRE_VERSION_VECTOR;
 
 	// wrong_shard_server sometimes comes from the only nonfailed server, so we need to avoid a fast spin
@@ -147,6 +147,7 @@ public:
 	int GET_RANGE_SHARD_LIMIT;
 	int WARM_RANGE_SHARD_LIMIT;
 	int STORAGE_METRICS_SHARD_LIMIT;
+	int STORAGE_METRICS_LARGE_RANGE_SHARD_LIMIT;
 	int SHARD_COUNT_LIMIT;
 	double STORAGE_METRICS_UNFAIR_SPLIT_LIMIT;
 	double STORAGE_METRICS_TOO_MANY_SHARDS_DELAY;
@@ -237,6 +238,7 @@ public:
 	int RESTORE_DISPATCH_ADDTASK_SIZE;
 	int RESTORE_DISPATCH_BATCH_SIZE;
 	int RESTORE_WRITE_TX_SIZE;
+	bool RESTORE_RANGE_READ_BEFORE_CLEAR; // clear a range-file restore span only if it holds keys
 	bool RESTORE_RANGE_DISABLE_RYW; // disable read-your-writes in the range-file restore write transactions
 	int RESTORE_PARTITIONED_BATCH_VERSION_SIZE;
 	int APPLY_MAX_LOCK_BYTES;

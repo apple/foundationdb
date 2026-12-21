@@ -92,7 +92,7 @@
 #include "flow/ChaosMetrics.h"
 #include "fdbrpc/SimulatorProcessInfo.h"
 #include "fdbclient/ThreadSafeTransaction.h"
-#include "fdbctl/ControlService.h"
+#include "fdbgrpc/ControlService.h"
 
 #ifdef __linux__
 #include <fcntl.h>
@@ -1090,12 +1090,7 @@ UpdateWorkerHealthRequest doPeerHealthCheck(const WorkerInterface& interf,
 		// If peer->lastLoggedTime == 0, we just started monitor this peer and haven't logged it once yet.
 		double lastLoggedTime = peer->lastLoggedTime <= 0.0 ? peer->lastConnectTime : peer->lastLoggedTime;
 
-		// .detail() arguments are evaluated by the caller even when the event is filtered out, and
-		// the addressInDbAnd*Dc() predicates each walk ServerDBInfo. This runs once per peer, every
-		// WORKER_HEALTH_MONITOR_INTERVAL, on every process, so guard the whole chain. suppressFor()
-		// does not help: suppression is applied when the event is logged, not when it is built.
-		TraceEvent peerHealthEvent(SevDebug, "PeerHealthMonitor");
-		if (peerHealthEvent.isEnabled()) {
+		if (TraceEvent peerHealthEvent(SevDebug, "PeerHealthMonitor"); peerHealthEvent.isEnabled()) {
 			peerHealthEvent.suppressFor(5.0)
 			    .detail("Peer", address)
 			    .detail("PeerAddress", address)
@@ -2038,7 +2033,7 @@ Future<Void> registerWorkerGrpcServices(UID id, Reference<IClusterConnectionReco
 
 	auto db = Database::createDatabase(ccr, ApiVersion::LATEST_VERSION);
 	Reference<IDatabase> idb = co_await safeThreadFutureToFuture(ThreadSafeDatabase::createFromExistingDatabase(db));
-	auto services = GrpcServer::ServiceList{ std::make_shared<fdbctl::ControlServiceImpl>(idb) };
+	auto services = GrpcServer::ServiceList{ std::make_shared<fdbgrpc::ControlServiceImpl>(idb) };
 	GrpcServer::instance()->registerRoleServices(UID(), services);
 	TraceEvent("WorkerGrpcServerStart").detail("Address", GrpcServer::instance()->getAddress());
 	co_await Future<Void>(Never());
