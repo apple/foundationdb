@@ -389,23 +389,23 @@ struct RangeLocking : TestWorkload {
 		return Standalone(KeyRangeRef(beginKey, endKey));
 	}
 
-	Future<Void> updateDBWithRandomOperations(RangeLocking* self, Database cx) {
-		self->kvOperations.clear();
+	Future<Void> updateDBWithRandomOperations(Database cx) {
+		kvOperations.clear();
 		int iterationCount = deterministicRandom()->randomInt(1, 10);
 		for (int i = 0; i < iterationCount; ++i) {
 			bool acceptedByDB = true;
 			if (deterministicRandom()->coinflip()) {
-				KeyValue kv = self->getRandomKeyValue();
+				KeyValue kv = getRandomKeyValue();
 				try {
-					co_await self->setKey(cx, kv.key, kv.value);
+					co_await setKey(cx, kv.key, kv.value);
 				} catch (Error& e) {
 					if (e.code() != error_code_transaction_rejected_range_locked) {
 						throw e;
 					}
 					acceptedByDB = false;
 				}
-				self->kvOperations.push_back(KVOperation(kv));
-				if (self->verboseLogging) {
+				kvOperations.push_back(KVOperation(kv));
+				if (verboseLogging) {
 					TraceEvent("RangeLockWorkLoadHistory")
 					    .detail("Ops", "SetKey")
 					    .detail("Key", kv.key)
@@ -413,17 +413,17 @@ struct RangeLocking : TestWorkload {
 					    .detail("Accepted", acceptedByDB);
 				}
 			} else {
-				KeyRange range = self->getRandomRange();
+				KeyRange range = getRandomRange();
 				try {
-					co_await self->clearRange(cx, range);
+					co_await clearRange(cx, range);
 				} catch (Error& e) {
 					if (e.code() != error_code_transaction_rejected_range_locked) {
 						throw e;
 					}
 					acceptedByDB = false;
 				}
-				self->kvOperations.push_back(KVOperation(range));
-				if (self->verboseLogging) {
+				kvOperations.push_back(KVOperation(range));
+				if (verboseLogging) {
 					TraceEvent("RangeLockWorkLoadHistory")
 					    .detail("Ops", "ClearRange")
 					    .detail("Range", range)
@@ -433,16 +433,16 @@ struct RangeLocking : TestWorkload {
 		}
 	}
 
-	Future<Void> updateLockMapWithRandomOperation(RangeLocking* self, Database cx) {
-		self->lockRangeOperations.clear();
+	Future<Void> updateLockMapWithRandomOperation(Database cx) {
+		lockRangeOperations.clear();
 		int iterationCount = deterministicRandom()->randomInt(1, 10);
 		for (int i = 0; i < iterationCount; ++i) {
-			KeyRange range = self->getRandomRange();
+			KeyRange range = getRandomRange();
 			bool lock = deterministicRandom()->coinflip();
 			if (lock) {
 				try {
-					co_await takeExclusiveReadLockOnRange(cx, range, self->rangeLockOwnerName);
-					if (self->verboseLogging) {
+					co_await takeExclusiveReadLockOnRange(cx, range, rangeLockOwnerName);
+					if (verboseLogging) {
 						TraceEvent("RangeLockWorkLoadHistory").detail("Ops", "Lock").detail("Range", range);
 					}
 				} catch (Error& e) {
@@ -458,8 +458,8 @@ struct RangeLocking : TestWorkload {
 				}
 			} else {
 				try {
-					co_await releaseExclusiveReadLockOnRange(cx, range, self->rangeLockOwnerName);
-					if (self->verboseLogging) {
+					co_await releaseExclusiveReadLockOnRange(cx, range, rangeLockOwnerName);
+					if (verboseLogging) {
 						TraceEvent("RangeLockWorkLoadHistory").detail("Ops", "Unlock").detail("Range", range);
 					}
 				} catch (Error& e) {
@@ -474,18 +474,18 @@ struct RangeLocking : TestWorkload {
 					continue; // Do not add the operation to lockRangeOperations.
 				}
 			}
-			self->lockRangeOperations.push_back(LockRangeOperation(range, lock));
+			lockRangeOperations.push_back(LockRangeOperation(range, lock));
 		}
 	}
 
-	bool operationRejectByLocking(RangeLocking* self, const KVOperation& kvOperation) {
+	bool operationRejectByLocking(const KVOperation& kvOperation) {
 		KeyRange rangeToCheck;
 		if (std::holds_alternative<KeyRange>(kvOperation.params)) {
 			rangeToCheck = std::get<KeyRange>(kvOperation.params);
 		} else {
 			rangeToCheck = singleKeyRange(std::get<KeyValue>(kvOperation.params).key);
 		}
-		for (auto lockRange : self->lockedRangeMap.intersectingRanges(rangeToCheck)) {
+		for (auto lockRange : lockedRangeMap.intersectingRanges(rangeToCheck)) {
 			if (lockRange.value()) {
 				return true;
 			}
@@ -493,39 +493,39 @@ struct RangeLocking : TestWorkload {
 		return false;
 	}
 
-	void updateInMemoryKVSStatus(RangeLocking* self) {
-		for (const auto& operation : self->kvOperations) {
-			if (self->operationRejectByLocking(self, operation)) {
+	void updateInMemoryKVSStatus() {
+		for (const auto& operation : kvOperations) {
+			if (operationRejectByLocking(operation)) {
 				continue;
 			}
 			if (std::holds_alternative<KeyValue>(operation.params)) {
 				Key key = std::get<KeyValue>(operation.params).key;
 				Value value = std::get<KeyValue>(operation.params).value;
-				self->kvs[key] = value;
+				kvs[key] = value;
 			} else {
 				KeyRange clearRange = std::get<KeyRange>(operation.params);
 				std::vector<Key> keysToClear;
-				for (const auto& [key, value] : self->kvs) {
+				for (const auto& [key, value] : kvs) {
 					if (clearRange.contains(key)) {
 						keysToClear.push_back(key);
 					}
 				}
 				for (const auto& key : keysToClear) {
-					self->kvs.erase(key);
+					kvs.erase(key);
 				}
 			}
 		}
 		return;
 	}
 
-	void updateInMemoryLockStatus(RangeLocking* self) {
-		for (const auto& operation : self->lockRangeOperations) {
-			self->lockedRangeMap.insert(operation.range, operation.lock);
+	void updateInMemoryLockStatus() {
+		for (const auto& operation : lockRangeOperations) {
+			lockedRangeMap.insert(operation.range, operation.lock);
 		}
 		return;
 	}
 
-	Future<std::map<Key, Value>> getKVSFromDB(RangeLocking* self, Database cx) {
+	Future<std::map<Key, Value>> getKVSFromDB(Database cx) {
 		std::map<Key, Value> kvsFromDB;
 		Key beginKey = normalKeys.begin;
 		Key endKey = normalKeys.end;
@@ -565,9 +565,9 @@ struct RangeLocking : TestWorkload {
 		co_return coalesceRangeList(ranges);
 	}
 
-	std::vector<KeyRange> getLockedRangesFromMemory(RangeLocking* self) {
+	std::vector<KeyRange> getLockedRangesFromMemory() {
 		std::vector<KeyRange> res;
-		for (auto range : self->lockedRangeMap.ranges()) {
+		for (auto range : lockedRangeMap.ranges()) {
 			if (range.value()) {
 				res.push_back(range.range());
 			}
@@ -575,38 +575,38 @@ struct RangeLocking : TestWorkload {
 		return coalesceRangeList(res);
 	}
 
-	Future<Void> checkKVCorrectness(RangeLocking* self, Database cx) {
+	Future<Void> checkKVCorrectness(Database cx) {
 		std::map<Key, Value> currentKvsInDB;
-		currentKvsInDB = co_await self->getKVSFromDB(self, cx);
+		currentKvsInDB = co_await getKVSFromDB(cx);
 		for (const auto& [key, value] : currentKvsInDB) {
-			if (self->kvs.find(key) == self->kvs.end()) {
+			if (kvs.find(key) == kvs.end()) {
 				TraceEvent(SevError, "RangeLockWorkLoadHistory")
 				    .detail("Ops", "CheckDBUniqueKey")
 				    .detail("Key", key)
 				    .detail("Value", value);
-				self->shouldExit = true;
+				shouldExit = true;
 				co_return;
-			} else if (self->kvs[key] != value) {
+			} else if (kvs[key] != value) {
 				TraceEvent(SevError, "RangeLockWorkLoadHistory")
 				    .detail("Ops", "CheckMismatchValue")
 				    .detail("Key", key)
-				    .detail("MemValue", self->kvs[key])
+				    .detail("MemValue", kvs[key])
 				    .detail("DBValue", value);
-				self->shouldExit = true;
+				shouldExit = true;
 				co_return;
 			}
 		}
-		for (const auto& [key, value] : self->kvs) {
+		for (const auto& [key, value] : kvs) {
 			if (currentKvsInDB.find(key) == currentKvsInDB.end()) {
 				TraceEvent(SevError, "RangeLockWorkLoadHistory")
 				    .detail("Ops", "CheckMemoryUniqueKey")
 				    .detail("Key", key)
 				    .detail("Value", value);
-				self->shouldExit = true;
+				shouldExit = true;
 				co_return;
 			}
 		}
-		if (self->verboseLogging) {
+		if (verboseLogging) {
 			TraceEvent e("RangeLockWorkLoadHistory");
 			e.setMaxEventLength(-1);
 			e.setMaxFieldLength(-1);
@@ -620,16 +620,16 @@ struct RangeLocking : TestWorkload {
 		}
 	}
 
-	Future<Void> checkLockCorrectness(RangeLocking* self, Database cx) {
+	Future<Void> checkLockCorrectness(Database cx) {
 		std::vector<KeyRange> currentLockRangesInDB;
-		currentLockRangesInDB = co_await self->getLockedRangesFromDB(cx);
-		std::vector<KeyRange> currentLockRangesInMemory = self->getLockedRangesFromMemory(self);
+		currentLockRangesInDB = co_await getLockedRangesFromDB(cx);
+		std::vector<KeyRange> currentLockRangesInMemory = getLockedRangesFromMemory();
 		for (int i = 0; i < currentLockRangesInDB.size(); i++) {
 			if (i >= currentLockRangesInMemory.size()) {
 				TraceEvent(SevError, "RangeLockWorkLoadHistory")
 				    .detail("Ops", "CheckDBUniqueLockedRange")
 				    .detail("Range", currentLockRangesInDB[i]);
-				self->shouldExit = true;
+				shouldExit = true;
 				co_return;
 			}
 			if (currentLockRangesInDB[i] != currentLockRangesInMemory[i]) {
@@ -637,7 +637,7 @@ struct RangeLocking : TestWorkload {
 				    .detail("Ops", "CheckMismatchLockedRange")
 				    .detail("RangeMemory", currentLockRangesInMemory[i])
 				    .detail("RangeDB", currentLockRangesInDB[i]);
-				self->shouldExit = true;
+				shouldExit = true;
 				co_return;
 			}
 		}
@@ -645,10 +645,10 @@ struct RangeLocking : TestWorkload {
 			TraceEvent(SevError, "RangeLockWorkLoadHistory")
 			    .detail("Ops", "CheckMemoryUniqueLockedRange")
 			    .detail("Key", currentLockRangesInMemory[i]);
-			self->shouldExit = true;
+			shouldExit = true;
 			co_return;
 		}
-		if (self->verboseLogging) {
+		if (verboseLogging) {
 			TraceEvent e("RangeLockWorkLoadHistory");
 			e.setMaxEventLength(-1);
 			e.setMaxFieldLength(-1);
@@ -661,40 +661,40 @@ struct RangeLocking : TestWorkload {
 		}
 	}
 
-	Future<Void> complexTest(RangeLocking* self, Database cx) {
+	Future<Void> complexTest(Database cx) {
 		int iterationCount = 100;
 		int iteration = 0;
 		while (true) {
-			if (iteration > iterationCount || self->shouldExit) {
+			if (iteration > iterationCount || shouldExit) {
 				break;
 			}
 			if (deterministicRandom()->coinflip()) {
-				co_await self->updateLockMapWithRandomOperation(self, cx);
-				self->updateInMemoryLockStatus(self);
+				co_await updateLockMapWithRandomOperation(cx);
+				updateInMemoryLockStatus();
 			}
 			TraceEvent("RangeLockWorkloadProgress")
 			    .detail("Iteration", iteration)
 			    .detail("IterationCount", iterationCount)
 			    .detail("Phase", "UpdateLock");
-			co_await self->checkLockCorrectness(self, cx);
+			co_await checkLockCorrectness(cx);
 			TraceEvent("RangeLockWorkloadProgress")
 			    .detail("Iteration", iteration)
 			    .detail("IterationCount", iterationCount)
 			    .detail("Phase", "CheckLockCorrectness");
 			if (deterministicRandom()->coinflip()) {
 				try {
-					co_await self->updateDBWithRandomOperations(self, cx);
-					self->updateInMemoryKVSStatus(self);
+					co_await updateDBWithRandomOperations(cx);
+					updateInMemoryKVSStatus();
 				} catch (Error& e) {
 					ASSERT(e.code() == error_code_transaction_rejected_range_locked);
-					self->kvOperations.clear();
+					kvOperations.clear();
 				}
 			}
 			TraceEvent("RangeLockWorkloadProgress")
 			    .detail("Iteration", iteration)
 			    .detail("IterationCount", iterationCount)
 			    .detail("Phase", "UpdateDB");
-			co_await self->checkKVCorrectness(self, cx);
+			co_await checkKVCorrectness(cx);
 			TraceEvent("RangeLockWorkloadProgress")
 			    .detail("Iteration", iteration)
 			    .detail("IterationCount", iterationCount)
@@ -708,7 +708,7 @@ struct RangeLocking : TestWorkload {
 			    .detail("Range", lockedRange)
 			    .detail("State", lockState.toString());
 		}
-		co_await releaseExclusiveReadLockByUser(cx, self->rangeLockOwnerName);
+		co_await releaseExclusiveReadLockByUser(cx, rangeLockOwnerName);
 		std::vector<std::pair<KeyRange, RangeLockState>> locks = co_await findExclusiveReadLockOnRange(cx, normalKeys);
 		for (const auto& [lockedRange, lockState] : locks) {
 			TraceEvent("RangeLockWorkloadProgress")
@@ -752,7 +752,7 @@ struct RangeLocking : TestWorkload {
 		return true;
 	}
 
-	Future<Void> testUnlockByUser(RangeLocking* self, Database cx) {
+	Future<Void> testUnlockByUser(Database cx) {
 		int i = 0;
 		int j = 0;
 		std::unordered_map<RangeLockOwnerName, std::vector<KeyRange>> rangeLocks;
@@ -768,7 +768,7 @@ struct RangeLocking : TestWorkload {
 			lockedRanges.clear();
 			for (; j < 2; j++) {
 				try {
-					rangeToLock = self->getRandomRange();
+					rangeToLock = getRandomRange();
 					co_await takeExclusiveReadLockOnRange(cx, rangeToLock, rangeLockOwnerName);
 					lockedRanges.push_back(rangeToLock);
 					TraceEvent("RangeLockWorkloadTestUnlockRangeByUser")
@@ -814,9 +814,9 @@ struct RangeLocking : TestWorkload {
 				    .detail("Ops", "Find locked user")
 				    .detail("User", candidates[i])
 				    .detail("LockCount", locksPerUser.size());
-				ASSERT(self->sameRangeList(coalesceRangeList(lockedRangeFromMetadata),
-				                           coalesceRangeList(rangeLocks[candidates[i]]),
-				                           candidates[i]));
+				ASSERT(sameRangeList(coalesceRangeList(lockedRangeFromMetadata),
+				                     coalesceRangeList(rangeLocks[candidates[i]]),
+				                     candidates[i]));
 			}
 		}
 		// The isolation assertions intentionally leave other owners locked.
@@ -836,8 +836,8 @@ struct RangeLocking : TestWorkload {
 		co_await testLogicalIdentity(cx);
 		co_await testOwnerRemoval(cx);
 		co_await testOwnerRemovalConflict(cx);
-		co_await complexTest(this, cx);
-		co_await testUnlockByUser(this, cx);
+		co_await complexTest(cx);
+		co_await testUnlockByUser(cx);
 	}
 };
 

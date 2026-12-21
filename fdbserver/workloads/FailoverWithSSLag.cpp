@@ -56,7 +56,7 @@ struct FailoverWithSSLagWorkload : TestWorkload {
 
 	Future<Void> start(Database const& cx) override {
 		if (enabled) {
-			return timeout(reportErrors(clogClient(this, cx), "FailoverWithSSLagError"), testDuration, Void());
+			return timeout(reportErrors(clogClient(cx), "FailoverWithSSLagError"), testDuration, Void());
 		}
 		return Void();
 	}
@@ -259,25 +259,25 @@ struct FailoverWithSSLagWorkload : TestWorkload {
 		}
 	}
 
-	Future<Void> clogClient(FailoverWithSSLagWorkload* self, Database cx) {
-		while (self->dbInfo->get().recoveryState < RecoveryState::FULLY_RECOVERED) {
-			co_await self->dbInfo->onChange();
+	Future<Void> clogClient(Database cx) {
+		while (dbInfo->get().recoveryState < RecoveryState::FULLY_RECOVERED) {
+			co_await dbInfo->onChange();
 		}
 
 		// Clog connections between remote tlogs and storage servers.
-		if (!self->findAndClogRemoteStorages(self->testDuration)) {
+		if (!findAndClogRemoteStorages(testDuration)) {
 			// Couldn't find remote tlogs/storage servers. Probably configuration will
 			// need to be adjusted.
-			self->testSuccess = false;
+			testSuccess = false;
 			co_return;
 		}
 
 		// Wait until the data center/storage server lag goes above the threshold.
-		co_await self->waitForRemoteDataCenterToLag(cx);
+		co_await waitForRemoteDataCenterToLag(cx);
 
 		// Initiate failover and verify that it doesn't complete until the data center/
 		// storage server lag gets below the threshold.
-		co_await self->doFailover(cx);
+		co_await doFailover(cx);
 	}
 };
 

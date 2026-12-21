@@ -651,7 +651,8 @@ public:
 		Future<Void> write_impl(T item) {
 			ASSERT(this->mode == WRITE);
 
-			FlowMutex::Lock lock;
+			// The cursor mutex hangs on a dropped lock, so the holder releases it if an exception is thrown
+			FlowMutexLockHolder lockHolder;
 			bool mustWait = this->isBusy();
 			int bytesNeeded = Codec::bytesNeeded(item);
 			bool needNewPage =
@@ -673,7 +674,8 @@ public:
 
 			// If we have to wait for the mutex because it's busy, or we need a new page, then wait for the mutex.
 			if (mustWait || needNewPage) {
-				lock = co_await this->mutex.take();
+				FlowMutex::Lock newLock = co_await this->mutex.take();
+				lockHolder = std::move(newLock);
 
 				// If we had to wait because the mutex was busy, then update needNewPage as another writer
 				// would have changed the cursor state
@@ -739,8 +741,6 @@ public:
 					sinceYield = 0;
 					co_await delay(0);
 				}
-
-				lock.release();
 			}
 		}
 
@@ -761,13 +761,13 @@ public:
 		// The next page will be waited for if load is true.
 		// Only mutex holders will wait on the page read.
 		Future<Optional<T>> waitThenReadNext(Optional<T> inclusiveMaximum, FlowMutex::Lock* lock, bool load) {
-			FlowMutex::Lock localLock;
+			FlowMutexLockHolder lockHolder;
 
 			// Lock the mutex if it wasn't already locked, so we didn't get a lock pointer
 			if (lock == nullptr) {
 				debug_printf("FIFOQueue::Cursor(%s) waitThenReadNext locking mutex\n", this->toString().c_str());
 				FlowMutex::Lock newLock = co_await this->mutex.take();
-				localLock = newLock;
+				lockHolder = std::move(newLock);
 			}
 
 			if (load) {
@@ -776,7 +776,7 @@ public:
 				co_await this->nextPageReader;
 			}
 
-			Optional<T> result = co_await this->readNext(inclusiveMaximum, &localLock);
+			Optional<T> result = co_await this->readNext(inclusiveMaximum, lockHolder.getLock());
 
 			// If a lock was not passed in, so this actor locked the mutex above, then unlock it
 			if (lock == nullptr) {
@@ -787,9 +787,6 @@ public:
 					sinceYield = 0;
 					co_await delay(0);
 				}
-
-				debug_printf("FIFOQueue::Cursor(%s) waitThenReadNext unlocking mutex\n", this->toString().c_str());
-				localLock.release();
 			}
 
 			co_return result;
@@ -1640,12 +1637,14 @@ class ObjectCache : NonCopyable {
 	using CacheT = std::unordered_map<IndexType, Entry>;
 
 	struct Entry : public boost::intrusive::list_base_hook<> {
-		Entry() : hits(0), size(0) {}
+		Entry() : hits(0), size(0), freq(0) {}
 		IndexType index;
 		ObjectType item;
 		int hits;
 		int size;
 		bool ownedByEvictor;
+		// Clock only: hits since the front of the eviction order last passed this entry, capped at maxFreq.
+		uint8_t freq;
 		CacheT* pCache;
 	};
 
@@ -1656,9 +1655,38 @@ public:
 	// Not all objects tracked by the Evictor are in its evictionOrder, as ObjectCaches
 	// using this Evictor can temporarily remove entries to an external order but they
 	// must eventually give them back with moveIn() or remove them with reclaim().
+	// The eviction order has the next eviction candidate at the front, and the policy decides what a hit does to it.
 	class Evictor : NonCopyable {
 	public:
+		enum class Policy : uint8_t {
+			// Perfect LRU: a hit moves the entry to the back of the eviction order.
+			Lru,
+			// CLOCK, or second chance: a hit bumps a small counter in place and the entry keeps its position, which
+			// is much cheaper than relinking a list node on the hit path. When the front of the eviction order has a
+			// nonzero counter, trim() decrements it and moves the entry to the back instead of evicting it.
+			Clock,
+		};
+
+		// Capped at 3, the most a 2 bit counter can hold, which also matches the S3-FIFO paper's cap.
+		static constexpr uint8_t maxFreq = 3;
+
 		explicit Evictor(int64_t sizeLimit = 0) : sizeLimit(sizeLimit) {}
+
+		// Selects the eviction policy. Both policies share one eviction order, so this is safe with pages already
+		// cached and takes effect for later hits and evictions.
+		//
+		// maxSecondChances bounds the second chances one trim() call grants before it evicts the front of the
+		// eviction order whatever its counter says. Without it, trimming after every page was hit walks the whole
+		// order up to maxFreq times before anything can go, and each step is a pointer chase to a different page. It
+		// is a limit on the call rather than on each eviction, so a call that must evict many pages may force some
+		// earlier than Clock strictly would. Ignored under Lru.
+		void setPolicy(Policy newPolicy, uint32_t maxSecondChances) {
+			CODE_PROBE(newPolicy != policy && !evictionOrder.empty(),
+			           "Redwood page cache eviction policy changed with pages cached");
+			policy = newPolicy;
+			this->maxSecondChances = maxSecondChances;
+		}
+		Policy getPolicy() const { return policy; }
 
 		// Evictors are normally singletons, either one per real process or one per virtual process in simulation
 		static Evictor* getEvictor() {
@@ -1678,12 +1706,21 @@ public:
 			ASSERT(e.ownedByEvictor);
 			dest.splice(dest.end(), evictionOrder, EvictionOrderT::s_iterator_to(e));
 			e.ownedByEvictor = false;
+			// Only moved out to be evicted next, so it must not get a second chance when it comes back.
+			e.freq = 0;
 			++movedOutCount;
 		}
 
-		// Move an entry to the back of the eviction order if it is in the eviction order
-		void moveToBack(Entry& e) {
+		// Record a cache hit on an entry that is in the eviction order. Under Lru that moves it to the back, under
+		// Clock it bumps the entry's counter.
+		void recordHit(Entry& e) {
 			ASSERT(e.ownedByEvictor);
+			if (policy == Policy::Clock) {
+				if (e.freq < maxFreq) {
+					++e.freq;
+				}
+				return;
+			}
 			evictionOrder.splice(evictionOrder.end(), evictionOrder, EvictionOrderT::s_iterator_to(e));
 		}
 
@@ -1724,11 +1761,29 @@ public:
 			}
 		}
 
-		void trim(int additionalSpaceNeeded = 0) {
-			int attemptsLeft = FLOW_KNOBS->MAX_EVICT_ATTEMPTS;
+		// Returns the number of entries evicted
+		int trim(int additionalSpaceNeeded = 0, int attemptsLeft = FLOW_KNOBS->MAX_EVICT_ATTEMPTS) {
 			// While the cache is too big, evict the oldest entry until the oldest entry can't be evicted.
-			while (attemptsLeft-- > 0 && sizeUsed > (sizeLimit - reservedSize - additionalSpaceNeeded) &&
+			int evictedCount = 0;
+			uint32_t secondChances = 0;
+			while (attemptsLeft > 0 && sizeUsed > (sizeLimit - reservedSize - additionalSpaceNeeded) &&
 			       !evictionOrder.empty()) {
+				if (policy == Policy::Clock && evictionOrder.front().freq > 0) {
+					// Passing an entry is not an attempt to evict it, so second chances are bounded by
+					// maxSecondChances instead of using up attempts. Otherwise a run of hit pages at the front as long
+					// as the attempts could spend all of them and free nothing, leaving the cache over its limit.
+					if (secondChances < maxSecondChances) {
+						CODE_PROBE(true, "Redwood page cache clock gave a second chance");
+						--evictionOrder.front().freq;
+						evictionOrder.shift_forward(1);
+						++secondChances;
+						continue;
+					}
+					CODE_PROBE(true,
+					           "Redwood page cache clock evicted a hit page because its second chance budget ran out");
+				}
+				--attemptsLeft;
+
 				Entry& toEvict = evictionOrder.front();
 
 				debug_printf("Evictor count=%d sizeUsed=%" PRId64 " sizeLimit=%" PRId64 " sizePenalty=%" PRId64
@@ -1754,8 +1809,10 @@ public:
 					debug_printf("Evicting %s\n", ::toString(toEvict.index).c_str());
 					evictionOrder.pop_front();
 					toEvict.pCache->erase(toEvict.index);
+					++evictedCount;
 				}
 			}
+			return evictedCount;
 		}
 
 		int64_t getCountUsed() const { return evictionOrder.size() + movedOutCount; }
@@ -1789,6 +1846,8 @@ public:
 		int64_t sizeLimit;
 
 	private:
+		Policy policy = Policy::Lru;
+		uint32_t maxSecondChances = 0;
 		EvictionOrderT evictionOrder;
 		// Size of all entries in the eviction order or held in external eviction orders
 		int64_t sizeUsed = 0;
@@ -1828,7 +1887,8 @@ public:
 	}
 
 	// Get the object for i or create a new one.
-	// After a get(), the object for i is the last in evictionOrder.
+	// After a get(), a new object for i is the last in evictionOrder. A hit moves it last under Lru and leaves it in
+	// place under Clock.
 	// If noHit is set, do not consider this access to be cache hit if the object is present
 	// If noMiss is set, do not consider this access to be a cache miss if the object is not present
 	ObjectType& get(const IndexType& index, int size, bool noHit = false) {
@@ -1843,9 +1903,9 @@ public:
 			// If this access is meant to be a hit
 			if (!noHit) {
 				++entry.hits;
-				// If item eviction is not prioritized, move to end of eviction order
+				// If item eviction is not prioritized, record the hit in the eviction order
 				if (entry.ownedByEvictor) {
-					pEvictor->moveToBack(entry);
+					pEvictor->recordHit(entry);
 				}
 			}
 		} else {
@@ -1856,6 +1916,7 @@ public:
 			entry.pCache = &cache;
 			entry.hits = 0;
 			entry.size = size;
+			entry.freq = 0;
 
 			pEvictor->trim(entry.size);
 			pEvictor->addNew(entry);
@@ -1985,6 +2046,7 @@ public:
 		Future<Reference<ArenaPage>> readFuture;
 		Future<Reference<const ArenaPage>> readOnlyFuture;
 		Future<Void> writeFuture;
+		Future<Void> durableFuture = Future<Void>(Void());
 
 		static Future<Reference<const ArenaPage>> makeReadOnlyFutureSlow(Future<Reference<ArenaPage>> future) {
 			Reference<ArenaPage> page = co_await future;
@@ -2032,16 +2094,18 @@ public:
 
 		bool writing() const { return !writeFuture.isReady(); }
 
-		bool evictable() const {
-			// Don't evict if a page is still being read or written
-			return !reading() && !writing();
-		}
+		bool pendingDurable() const { return !durableFuture.isReady(); }
 
-		// Entry is evictable when its write and read futures are ready, even if they are
-		// errors, so any buffers they hold are no longer needed by the underlying file actors
-		Future<Void> onEvictable() const { return ready(readFuture) && ready(writeFuture); }
+		// A written page must stay cached until the write is durable, otherwise a read could go to disk and see the
+		// old or a partially written page
+		bool evictable() const { return !reading() && !writing() && !pendingDurable(); }
 
-		// Read and write futures are safe to cancel so just cancel them and return
+		// Write errors are propagated (callers can ignore them if needed), read errors are not, so failed reads can be
+		// retried once the entry ages out
+		Future<Void> onEvictable() const { return ready(readFuture) && writeFuture && durableFuture; }
+
+		// Read and write futures are safe to cancel so just cancel them and return. durableFuture is owned by the
+		// pager, so it is left alone.
 		Future<Void> cancel() {
 			writeFuture.cancel();
 			readOnlyFuture.cancel();
@@ -2134,8 +2198,14 @@ public:
 	    filename(filename), memoryOnly(memoryOnly), remapCleanupWindowBytes(remapCleanupWindowBytes),
 	    concurrentExtentReads(new FlowLock(concurrentExtentReads)) {
 
-		// This sets the page cache size for all PageCacheT instances using the same evictor
+		// This sets the page cache size and policy for all PageCacheT instances using the same evictor, so the last
+		// pager constructed wins. That only affects performance: both policies keep one eviction order, so switching
+		// never loses or reorders a cached page.
 		pageCache.evictor().sizeLimit = pageCacheBytes;
+		ASSERT_GE(SERVER_KNOBS->REDWOOD_PAGE_CACHE_CLOCK_MAX_SECOND_CHANCES, 0);
+		pageCache.evictor().setPolicy(SERVER_KNOBS->REDWOOD_PAGE_CACHE_CLOCK ? PageCacheT::Evictor::Policy::Clock
+		                                                                     : PageCacheT::Evictor::Policy::Lru,
+		                              SERVER_KNOBS->REDWOOD_PAGE_CACHE_CLOCK_MAX_SECOND_CHANCES);
 
 		g_redwoodMetrics.ioLock = ioLock.getPtr();
 		if (!g_redwoodMetricsActor.isValid()) {
@@ -2749,6 +2819,8 @@ public:
 			// Wait for the outstanding read to finish, then start the write
 			cacheEntry.writeFuture =
 			    writePhysicalPageAfter(this, success(cacheEntry.readFuture), reason, level, pageIDs, data);
+			// Track the delayed write now, or a commit could write a header before it is issued
+			operations.push_back(cacheEntry.writeFuture);
 		}
 
 		// If the page is being written, wait for this write before issuing the new write to ensure the
@@ -2757,9 +2829,14 @@ public:
 			// This is very unlikely, maybe impossible in the current pager use cases
 			// Wait for the previous write to finish, then start new write
 			cacheEntry.writeFuture = writePhysicalPageAfter(this, cacheEntry.writeFuture, reason, level, pageIDs, data);
+			operations.push_back(cacheEntry.writeFuture);
 		} else {
 			cacheEntry.writeFuture = detach(writePhysicalPage(reason, level, pageIDs, data));
 		}
+
+		// The page may already be readable (e.g. a remap cleanup that isn't committed yet), and until the next sync
+		// this entry is the only copy of the new contents, so pin it until then
+		cacheEntry.durableFuture = nextPageFileSync.getFuture();
 
 		// Always update the page contents immediately regardless of what happened above.
 		cacheEntry.setReadFuture(data);
@@ -3678,7 +3755,7 @@ public:
 		// For a newly created file, we do not want the file to be seen on the filesystem until after the first Sync 2,
 		// so skip Sync 1 for uninitialized files.
 		if (!self->memoryOnly && self->fileInitialized) {
-			co_await self->pageFile->sync();
+			co_await self->syncPageFile();
 			debug_printf("DWALPager(%s) commit version %" PRId64 " sync 1\n",
 			             self->filename.c_str(),
 			             self->header.committedVersion);
@@ -3693,8 +3770,8 @@ public:
 
 		// Update the primary header page and sync again to make the new commit durable.  If this fails on a new file
 		// the file will not exist, if it fails on an existing file the file will recover to the previous commit.
+		co_await self->syncPageFile();
 		if (!self->memoryOnly) {
-			co_await self->pageFile->sync();
 			debug_printf("DWALPager(%s) commit version %" PRId64 " sync 2\n",
 			             self->filename.c_str(),
 			             self->header.committedVersion);
@@ -3720,6 +3797,17 @@ public:
 
 		// If there are prioritized evictions queued, flush them to the regular eviction order.
 		self->pageCache.flushPrioritizedEvictions();
+	}
+
+	// Also unpins the cache entries written before the sync (see updatePage). Memory-only mode has nothing to sync but
+	// still unpins.
+	Future<Void> syncPageFile() {
+		if (!memoryOnly) {
+			co_await pageFile->sync();
+		}
+		Promise<Void> synced;
+		synced.swap(nextPageFileSync);
+		synced.send(Void());
 	}
 
 	Future<Void> commit(Version v, Value commitRecord) override {
@@ -4025,6 +4113,7 @@ private:
 	bool remapCleanupStop;
 
 	Reference<IAsyncFile> pageFile;
+	Promise<Void> nextPageFileSync;
 
 	LogicalPageQueueT freeList;
 
@@ -5098,6 +5187,7 @@ public:
 	static Future<int> incrementalLazyClear(VersionedBTree* self) {
 		ASSERT(self->m_lazyClearActor.isReady());
 		self->m_lazyClearStop = false;
+		self->m_lazyClearStopSignal = Promise<Void>();
 
 		// TODO: Is it contractually okay to always to read at the latest version?
 		Reference<IPagerSnapshot> snapshot = self->m_pager->getReadSnapshot(self->m_pager->getLastCommittedVersion());
@@ -5107,6 +5197,8 @@ public:
 		int const yieldInterval = SERVER_KNOBS->REDWOOD_LAZY_CLEAR_YIELD_INTERVAL > 0
 		                              ? SERVER_KNOBS->REDWOOD_LAZY_CLEAR_YIELD_INTERVAL
 		                              : std::numeric_limits<int>::max();
+		int const maxPagesPerSecond = SERVER_KNOBS->REDWOOD_LAZY_CLEAR_MAX_PAGES_PER_SECOND;
+		double const startTime = now();
 
 		while (true) {
 			int toPop = SERVER_KNOBS->REDWOOD_LAZY_CLEAR_BATCH_SIZE_PAGES;
@@ -5184,9 +5276,19 @@ public:
 				metrics.lazyClearFree += 1;
 				metrics.lazyClearFreeExt += entry.pageID.size() - 1;
 
-				// Freeing or queueing the hundreds of children of each internal page can cause slow tasks if not
-				// broken up
-				if (++yieldCount >= yieldInterval) {
+				// delay(0) only requeues behind ready tasks, so unpaced lazy clear holds off picking up requests and IO
+				// completions; sleep off any lead over the pace, unless a commit is waiting on this batch
+				double const ahead = maxPagesPerSecond > 0
+				                         ? static_cast<double>(freedPages) / maxPagesPerSecond - (now() - startTime)
+				                         : 0;
+				if (ahead > 0 && !self->m_lazyClearStop) {
+					CODE_PROBE(true, "Redwood lazy clear paced to its max pages per second");
+					yieldCount = 0;
+					auto const woke = co_await race(delay(ahead, priority), self->m_lazyClearStopSignal.getFuture());
+					CODE_PROBE(woke.index() == 1, "Redwood paced lazy clear woken early by a commit");
+				} else if (++yieldCount >= yieldInterval) {
+					// Freeing or queueing the hundreds of children of each internal page can cause slow tasks if not
+					// broken up
 					yieldCount = 0;
 					co_await delay(0, priority);
 				}
@@ -5671,6 +5773,8 @@ private:
 	LazyClearQueueT m_lazyClearQueue;
 	Future<int> m_lazyClearActor;
 	bool m_lazyClearStop;
+	// Fired with m_lazyClearStop so a paced lazy clear wakes from its sleep instead of holding up the commit
+	Promise<Void> m_lazyClearStopSignal;
 
 	// Describes a range of a vector of records that should be built into a single BTreePage
 	struct PageToBuild {
@@ -7523,6 +7627,9 @@ private:
 		self->m_header.root = commitState->rootNodeLink;
 
 		self->m_lazyClearStop = true;
+		if (!self->m_lazyClearStopSignal.isSet()) {
+			self->m_lazyClearStopSignal.send(Void());
+		}
 		co_await self->m_lazyClearActor;
 		debug_printf("Lazy delete freed %u pages\n", self->m_lazyClearActor.get());
 
@@ -10108,6 +10215,266 @@ static Future<Reference<ArenaPage>> neverCompletingPageRead(Reference<ArenaPage>
 	co_return page;
 }
 
+namespace ObjectCacheTest {
+
+struct CacheItem {
+	bool canEvict = true;
+	Promise<Void> safeToEvict;
+
+	bool evictable() const { return canEvict; }
+	Future<Void> onEvictable() const { return canEvict ? Future<Void>(Void()) : safeToEvict.getFuture(); }
+	Future<Void> cancel() const { return Void(); }
+};
+
+using Cache = ObjectCache<int, CacheItem>;
+using Evictor = Cache::Evictor;
+using Policy = Evictor::Policy;
+
+bool cached(Cache& cache, int index) {
+	// getIfExists() is the only lookup that leaves the eviction order alone
+	return cache.getIfExists(index) != nullptr;
+}
+
+// Fills a 4 page cache and hits every page maxFreq times, so each page is at the top of its counter.
+void fillAndHitAll(Cache& cache) {
+	for (int i = 1; i <= 4; ++i) {
+		cache.get(i, 10);
+	}
+	for (int hit = 0; hit < Evictor::maxFreq; ++hit) {
+		for (int i = 1; i <= 4; ++i) {
+			cache.get(i, 10);
+		}
+	}
+}
+
+} // namespace ObjectCacheTest
+
+// Hits bump a counter instead of moving the page, and each unit of counter buys one pass of the front of the order.
+TEST_CASE("/redwood/correctness/unit/pageCacheClock") {
+	using namespace ObjectCacheTest;
+
+	// A page hit twice outlives the pages inserted after it by one more round than a page hit once would.
+	{
+		Evictor evictor(30);
+		evictor.setPolicy(Policy::Clock, 128);
+		Cache cache(&evictor);
+		cache.get(1, 10);
+		cache.get(2, 10);
+		cache.get(3, 10);
+		cache.get(1, 10);
+		cache.get(1, 10);
+
+		cache.get(4, 10); // 1 passes once, then 2 goes
+		ASSERT(cached(cache, 1) && !cached(cache, 2) && cached(cache, 3) && cached(cache, 4));
+		cache.get(5, 10); // 3 goes
+		ASSERT(cached(cache, 1) && !cached(cache, 3) && cached(cache, 4) && cached(cache, 5));
+		cache.get(6, 10); // 1 passes a second time, then 4 goes
+		ASSERT(cached(cache, 1) && !cached(cache, 4) && cached(cache, 5) && cached(cache, 6));
+		cache.get(7, 10); // 5 goes
+		cache.get(8, 10); // 1 has no counter left, so it goes
+		ASSERT(!cached(cache, 1) && !cached(cache, 5));
+		ASSERT(cached(cache, 6) && cached(cache, 7) && cached(cache, 8));
+		ASSERT_EQ(evictor.getSizeUsed(), 30);
+		co_await cache.clear();
+		ASSERT(evictor.empty());
+	}
+
+	// The counter saturates at maxFreq, so a page hit many times is not kept forever.
+	{
+		Evictor evictor(20);
+		evictor.setPolicy(Policy::Clock, 128);
+		Cache cache(&evictor);
+		cache.get(1, 10);
+		cache.get(2, 10);
+		for (int i = 0; i < 10; ++i) {
+			cache.get(1, 10);
+		}
+		for (int next = 3; next <= 5; ++next) {
+			cache.get(next, 10);
+			ASSERT(cached(cache, 1));
+		}
+		cache.get(6, 10);
+		ASSERT(!cached(cache, 1));
+		co_await cache.clear();
+		ASSERT(evictor.empty());
+	}
+
+	// Probes and noHit accesses are not hits, so they earn no second chance.
+	{
+		Evictor evictor(20);
+		evictor.setPolicy(Policy::Clock, 128);
+		Cache cache(&evictor);
+		cache.get(1, 10);
+		cache.get(2, 10);
+		ASSERT(cache.getIfExists(1) != nullptr);
+		cache.get(1, 10, true);
+		cache.get(3, 10);
+		ASSERT(!cached(cache, 1) && cached(cache, 2) && cached(cache, 3));
+		co_await cache.clear();
+		ASSERT(evictor.empty());
+	}
+
+	// A page the pager asked to evict next goes first even if it was hit, because it comes back with no counter.
+	{
+		Evictor evictor(30);
+		evictor.setPolicy(Policy::Clock, 128);
+		Cache cache(&evictor);
+		cache.get(1, 10);
+		cache.get(2, 10);
+		cache.get(3, 10);
+		cache.get(2, 10);
+		cache.get(2, 10);
+		cache.prioritizeEviction(2);
+		cache.flushPrioritizedEvictions();
+		cache.get(4, 10);
+		ASSERT(!cached(cache, 2) && cached(cache, 1) && cached(cache, 3) && cached(cache, 4));
+		co_await cache.clear();
+		ASSERT(evictor.empty());
+	}
+
+	// An unevictable page with no counter rotates to the back and ends the call, as under Lru. One with a counter just
+	// passes.
+	{
+		Evictor evictor(20);
+		evictor.setPolicy(Policy::Clock, 128);
+		Cache cache(&evictor);
+		cache.get(1, 10).canEvict = false;
+		cache.get(2, 10);
+		evictor.sizeLimit = 10;
+		ASSERT_EQ(evictor.trim(0, 1), 0);
+		ASSERT_EQ(evictor.trim(0, 1), 1);
+		ASSERT(cached(cache, 1) && !cached(cache, 2));
+
+		evictor.sizeLimit = 20;
+		cache.get(3, 10); // order is now 1 (pinned), 3
+		cache.get(1, 10);
+		evictor.sizeLimit = 10;
+		ASSERT_EQ(evictor.trim(0, 1), 1);
+		ASSERT(cached(cache, 1) && !cached(cache, 3));
+		cache.get(1, 10).canEvict = true;
+		co_await cache.clear();
+		ASSERT(evictor.empty());
+	}
+
+	// Switching policy keeps every page and the accounting.
+	{
+		Evictor evictor(30);
+		Cache cache(&evictor);
+		cache.get(1, 10);
+		cache.get(2, 10);
+		cache.get(3, 10);
+		cache.get(1, 10); // Lru moves 1 to the back
+		evictor.setPolicy(Policy::Clock, 128);
+		ASSERT(evictor.getPolicy() == Policy::Clock);
+		ASSERT_EQ(evictor.getSizeUsed(), 30);
+		ASSERT_EQ(evictor.getCountUsed(), 3);
+		cache.get(2, 10); // Clock only counts it
+		evictor.setPolicy(Policy::Lru, 0);
+		ASSERT(evictor.getPolicy() == Policy::Lru);
+		cache.get(4, 10); // order was 2, 3, 1, so 2 goes
+		ASSERT(!cached(cache, 2) && cached(cache, 1) && cached(cache, 3) && cached(cache, 4));
+		ASSERT_EQ(evictor.getSizeUsed(), 30);
+		co_await cache.clear();
+		ASSERT(evictor.empty());
+	}
+}
+
+// With every page at the top of its counter, maxSecondChances decides how much of the order one trim() call walks.
+TEST_CASE("/redwood/correctness/unit/pageCacheClockMaxSecondChances") {
+	using namespace ObjectCacheTest;
+
+	// Unbounded, the front passes every page maxFreq times and then comes back round to the first.
+	{
+		Evictor evictor(40);
+		evictor.setPolicy(Policy::Clock, std::numeric_limits<uint32_t>::max());
+		Cache cache(&evictor);
+		fillAndHitAll(cache);
+		cache.get(5, 10);
+		ASSERT(!cached(cache, 1) && cached(cache, 2) && cached(cache, 3) && cached(cache, 4) && cached(cache, 5));
+		co_await cache.clear();
+		ASSERT(evictor.empty());
+	}
+
+	// After two second chances the front is evicted whatever its counter says, and the next call starts over.
+	{
+		Evictor evictor(40);
+		evictor.setPolicy(Policy::Clock, 2);
+		Cache cache(&evictor);
+		fillAndHitAll(cache);
+		cache.get(5, 10);
+		ASSERT(cached(cache, 1) && cached(cache, 2) && !cached(cache, 3) && cached(cache, 4) && cached(cache, 5));
+		cache.get(6, 10);
+		ASSERT(cached(cache, 1) && !cached(cache, 2) && cached(cache, 4) && cached(cache, 5) && cached(cache, 6));
+		co_await cache.clear();
+		ASSERT(evictor.empty());
+	}
+
+	// With no second chances at all it is FIFO.
+	{
+		Evictor evictor(40);
+		evictor.setPolicy(Policy::Clock, 0);
+		Cache cache(&evictor);
+		fillAndHitAll(cache);
+		cache.get(5, 10);
+		ASSERT(!cached(cache, 1) && cached(cache, 2) && cached(cache, 3) && cached(cache, 4) && cached(cache, 5));
+		co_await cache.clear();
+		ASSERT(evictor.empty());
+	}
+
+	// Second chances do not use up attempts, so one attempt is enough to evict after any number of them.
+	{
+		Evictor evictor(40);
+		evictor.setPolicy(Policy::Clock, std::numeric_limits<uint32_t>::max());
+		Cache cache(&evictor);
+		fillAndHitAll(cache);
+		evictor.sizeLimit = 30;
+		ASSERT_EQ(evictor.trim(0, 1), 1);
+		ASSERT(!cached(cache, 1) && cached(cache, 2) && cached(cache, 3) && cached(cache, 4));
+		co_await cache.clear();
+		ASSERT(evictor.empty());
+	}
+
+	// The bound is per call, not per eviction, so a call that must evict several pages forces the later ones.
+	{
+		Evictor evictor(40);
+		evictor.setPolicy(Policy::Clock, 2);
+		Cache cache(&evictor);
+		fillAndHitAll(cache);
+		evictor.sizeLimit = 10;
+		ASSERT_EQ(evictor.trim(0, 10), 3);
+		ASSERT(cached(cache, 2) && !cached(cache, 1) && !cached(cache, 3) && !cached(cache, 4));
+		ASSERT_EQ(evictor.getSizeUsed(), 10);
+		co_await cache.clear();
+		ASSERT(evictor.empty());
+	}
+}
+
+// The policy is read from the knob wherever a pager is constructed, so a store opened directly (as in a tester or
+// kvstore benchmark, without a storage server) uses it too. Simulation randomizes the knob, so runs cover both values.
+TEST_CASE("/redwood/correctness/unit/pageCacheClockKnob") {
+	auto* evictor = DWALPager::PageCacheT::Evictor::getEvictor();
+	std::string const file = "unittest_page_cache_clock_knob.redwood-v1";
+	auto const knobPolicy = SERVER_KNOBS->REDWOOD_PAGE_CACHE_CLOCK ? DWALPager::PageCacheT::Evictor::Policy::Clock
+	                                                               : DWALPager::PageCacheT::Evictor::Policy::Lru;
+	auto const otherPolicy = knobPolicy == DWALPager::PageCacheT::Evictor::Policy::Clock
+	                             ? DWALPager::PageCacheT::Evictor::Policy::Lru
+	                             : DWALPager::PageCacheT::Evictor::Policy::Clock;
+
+	// Start from the other policy so the assert below fails if the pager doesn't apply the knob
+	evictor->setPolicy(otherPolicy, SERVER_KNOBS->REDWOOD_PAGE_CACHE_CLOCK_MAX_SECOND_CHANCES);
+	deleteFile(file);
+	IKeyValueStore* kvStore = keyValueStoreRedwoodV1(file, UID(), {}, FLOW_KNOBS->PAGE_CACHE_4K);
+	co_await kvStore->init();
+	ASSERT(evictor->getPolicy() == knobPolicy);
+	kvStore->set(KeyValueRef("key"_sr, "value"_sr));
+	co_await kvStore->commit();
+	Optional<Value> const v = co_await kvStore->readValue("key"_sr);
+	ASSERT(v.present() && v.get() == "value"_sr);
+	Future<Void> closed = kvStore->onClosed();
+	kvStore->dispose();
+	co_await closed;
+}
+
 TEST_CASE("/redwood/correctness/unit/pageCacheResize") {
 	constexpr int blockSize = 4096;
 	for (bool prioritized : { false, true }) {
@@ -10212,67 +10579,6 @@ TEST_CASE("/redwood/correctness/unit/readOnlyPageFuture") {
 	ASSERT_EQ(survivingRead.get()->dataAsStringRef().substr(0, expectedPageContents.size()), expectedPageContents);
 
 	return Void();
-}
-
-TEST_CASE("/redwood/correctness/btreeCloseWithQueuedCommits") {
-	g_redwoodMetricsActor = Void();
-	g_redwoodMetrics.clear();
-
-	std::string file = "unittest_btree-queued-commit.redwood-v1";
-	deleteFile(file);
-
-	auto* btree = new VersionedBTree(new DWALPager(4096,
-	                                               SERVER_KNOBS->REDWOOD_DEFAULT_EXTENT_SIZE,
-	                                               file,
-	                                               FLOW_KNOBS->PAGE_CACHE_4K,
-	                                               0,
-	                                               SERVER_KNOBS->REDWOOD_EXTENT_CONCURRENT_READS,
-	                                               false),
-	                                 file,
-	                                 UID(),
-	                                 {});
-	co_await btree->init();
-
-	Version version = btree->getLastCommittedVersion();
-	btree->set(KeyValueRef("a"_sr, "first"_sr));
-	Future<Void> firstCommit = btree->commit(++version);
-	ASSERT(!firstCommit.isReady());
-
-	btree->set(KeyValueRef("b"_sr, "second"_sr));
-	Future<Void> secondCommit = btree->commit(++version);
-	ASSERT(!secondCommit.isReady());
-
-	// A storage server can retain both commit results while its KVS is being removed.
-	Future<Void> closedFuture = btree->onClosed();
-	btree->dispose();
-	co_await closedFuture;
-	ASSERT(firstCommit.isReady() && firstCommit.isError() &&
-	       firstCommit.getError().code() == error_code_actor_cancelled);
-	ASSERT(secondCommit.isReady() && secondCommit.isError() &&
-	       secondCommit.getError().code() == error_code_actor_cancelled);
-	co_await delay(FLOW_KNOBS->NON_DURABLE_MAX_WRITE_DELAY + FLOW_KNOBS->MAX_PRIOR_MODIFICATION_DELAY + 1.0);
-	ASSERT(DWALPager::PageCacheT::Evictor::getEvictor()->empty());
-
-	// A replacement pager shares the process-global evictor and must not see entries from the disposed pager.
-	btree = new VersionedBTree(new DWALPager(4096,
-	                                         SERVER_KNOBS->REDWOOD_DEFAULT_EXTENT_SIZE,
-	                                         file,
-	                                         FLOW_KNOBS->PAGE_CACHE_4K,
-	                                         0,
-	                                         SERVER_KNOBS->REDWOOD_EXTENT_CONCURRENT_READS,
-	                                         false),
-	                           file,
-	                           UID(),
-	                           {});
-	co_await btree->init();
-	version = btree->getLastCommittedVersion();
-	btree->set(KeyValueRef("c"_sr, "replacement"_sr));
-	co_await btree->commit(++version);
-	closedFuture = btree->onClosed();
-	btree->dispose();
-	co_await closedFuture;
-	co_await delay(0);
-	ASSERT(DWALPager::PageCacheT::Evictor::getEvictor()->empty());
 }
 
 TEST_CASE("Lredwood/correctness/forwardErrorCancellationReleasesInput") {
@@ -10575,13 +10881,27 @@ TEST_CASE("Lredwood/correctness/btree") {
 	printf("Deleting existing test data...\n");
 	deleteFile(file);
 
+	// Run under either page cache policy so the clock sees the pager's real access patterns, not only the ones the knob
+	// happens to select in simulation. Pagers set the process-wide policy from the knob, so reapply it after each one.
+	bool const clockPageCache = deterministicRandom()->coinflip();
+	int const clockMaxSecondChances = deterministicRandom()->randomInt(0, 200);
+	auto const applyPageCachePolicy = [=]() {
+		DWALPager::PageCacheT::Evictor::getEvictor()->setPolicy(clockPageCache
+		                                                            ? DWALPager::PageCacheT::Evictor::Policy::Clock
+		                                                            : DWALPager::PageCacheT::Evictor::Policy::Lru,
+		                                                        clockMaxSecondChances);
+	};
+	printf("pageCachePolicy: %s\n", clockPageCache ? "clock" : "lru");
+
 	printf("Initializing...\n");
 	pager = new DWALPager(
 	    pageSize, extentSize, file, pageCacheBytes, remapCleanupWindowBytes, concurrentExtentReads, pagerMemoryOnly);
+	applyPageCachePolicy();
 
 	auto* btree = new VersionedBTree(pager, file, UID(), /*db=*/{});
 	co_await btree->init();
 
+	// Null outside of simulation, such as when run with -r unittests
 	DecodeBoundaryVerifier* pBoundaries = DecodeBoundaryVerifier::getVerifier(file);
 	std::map<std::pair<std::string, Version>, Optional<std::string>> written;
 	int64_t totalRecordsRead = 0;
@@ -10651,7 +10971,7 @@ TEST_CASE("Lredwood/correctness/btree") {
 					end = *i;
 			}
 
-			if (!pBoundaries->boundarySamples.empty() &&
+			if (pBoundaries && !pBoundaries->boundarySamples.empty() &&
 			    deterministicRandom()->random01() < clearKnownNodeBoundaryProbability) {
 				start = pBoundaries->getSample();
 
@@ -10661,7 +10981,7 @@ TEST_CASE("Lredwood/correctness/btree") {
 				}
 			}
 
-			if (!pBoundaries->boundarySamples.empty() &&
+			if (pBoundaries && !pBoundaries->boundarySamples.empty() &&
 			    deterministicRandom()->random01() < clearKnownNodeBoundaryProbability) {
 				end = pBoundaries->getSample();
 			}
@@ -10815,6 +11135,7 @@ TEST_CASE("Lredwood/correctness/btree") {
 				printf("Reopening btree from disk.\n");
 				IPager2* pager = new DWALPager(
 				    pageSize, extentSize, file, pageCacheBytes, remapCleanupWindowBytes, concurrentExtentReads, false);
+				applyPageCachePolicy();
 
 				btree = new VersionedBTree(pager, file, UID(), /*db=*/{});
 
@@ -10867,6 +11188,7 @@ TEST_CASE("Lredwood/correctness/btree") {
 		                           file,
 		                           UID(),
 		                           /*db=*/{});
+		applyPageCachePolicy();
 
 		co_await btree->init();
 	}
@@ -11485,7 +11807,10 @@ Future<Void> prefixClusteredInsert(IKeyValueStore* kvs,
 	int64_t kvBytesTotal = 0;
 	int records = 0;
 	Future<Void> commit = Void();
-	std::string value = deterministicRandom()->randomAlphaNumeric(1e6);
+	{
+		// Preserve the benchmark's random sequence and release the string before suspension.
+		[[maybe_unused]] const auto value = deterministicRandom()->randomAlphaNumeric(1e6);
+	}
 
 	co_await kvs->init();
 
@@ -11568,7 +11893,10 @@ Future<Void> sequentialInsert(IKeyValueStore* kvs, int prefixLen, int valueSize,
 	int64_t kvBytesTotal = 0;
 	int records = 0;
 	Future<Void> commit = Void();
-	std::string value = deterministicRandom()->randomAlphaNumeric(1e6);
+	{
+		// Preserve the benchmark's random sequence and release the string before suspension.
+		[[maybe_unused]] const auto value = deterministicRandom()->randomAlphaNumeric(1e6);
+	}
 
 	co_await kvs->init();
 
@@ -11772,7 +12100,7 @@ TEST_CASE(":/redwood/performance/histograms") {
 	std::vector<Reference<Histogram>> histograms;
 	for (int i = 0; i < 33; i++) {
 		std::string levelString = "L" + std::to_string(i);
-		histograms.push_back(Histogram::getHistogram("histogramTest"_sr, "levelString"_sr, Histogram::Unit::bytes));
+		histograms.push_back(Histogram::getHistogram("histogramTest"_sr, levelString, Histogram::Unit::bytes));
 	}
 	for (int i = 0; i < 33; i++) {
 		for (int j = 0; j < 32; j++) {

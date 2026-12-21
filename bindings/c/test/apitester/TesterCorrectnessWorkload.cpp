@@ -160,7 +160,6 @@ private:
 		    [keysWithSelectors, results](auto ctx) {
 			    auto futures = std::make_shared<std::vector<fdb::Future>>();
 			    for (const auto& keyWithSelector : *keysWithSelectors) {
-				    auto key = keyWithSelector.first;
 				    auto selector = keyWithSelector.second;
 				    futures->push_back(ctx->tx().getKey(selector, false));
 			    }

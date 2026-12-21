@@ -70,22 +70,20 @@ struct MiniCycleWorkload : TestWorkload {
 	}
 
 	Future<Void> start(Database const& cx) override { return Void(); }
-	Future<bool> check(Database const& cx) override { return _check(cx->clone(), this); }
+	Future<bool> check(Database const& cx) override { return _check(cx->clone()); }
 
-	Future<bool> _check(Database cx, MiniCycleWorkload* self) {
+	Future<bool> _check(Database cx) {
 		std::vector<Future<Void>> cycleClients;
-		cycleClients.reserve(self->clientCount > 0 ? self->clientCount : 0);
-		for (int c = 0; c < self->clientCount; c++) {
+		cycleClients.reserve(clientCount > 0 ? clientCount : 0);
+		for (int c = 0; c < clientCount; c++) {
 			cycleClients.push_back(
-			    timeout(self->cycleClient(cx->clone(), self, self->actorCount / self->transactionsPerSecond),
-			            self->testDuration,
-			            Void()));
+			    timeout(cycleClient(cx->clone(), actorCount / transactionsPerSecond), testDuration, Void()));
 		}
 
-		Future<Void> end = delay(self->testDuration);
+		Future<Void> end = delay(testDuration);
 		bool ok = true;
 		while (true) {
-			auto choice = co_await race(self->_checkCycle(cx->clone(), self, ok), end);
+			auto choice = co_await race(_checkCycle(cx->clone(), ok), end);
 			if (choice.index() == 0) {
 				bool ret = std::get<0>(choice);
 
@@ -108,15 +106,15 @@ struct MiniCycleWorkload : TestWorkload {
 		cycleClients.clear();
 
 		printf("Beginning full cycle check...");
-		bool ret = co_await self->_checkCycle(cx->clone(), self, ok);
+		bool ret = co_await _checkCycle(cx->clone(), ok);
 		co_return ret;
 	}
 
-	Future<bool> _checkCycle(Database cx, MiniCycleWorkload* self, bool ok) {
+	Future<bool> _checkCycle(Database cx, bool ok) {
 		std::vector<Future<bool>> checkClients;
-		checkClients.reserve(self->clientCount > 0 ? self->clientCount : 0);
-		for (int c = 0; c < self->clientCount; c++)
-			checkClients.push_back(self->cycleCheckClient(cx->clone(), self, ok));
+		checkClients.reserve(clientCount > 0 ? clientCount : 0);
+		for (int c = 0; c < clientCount; c++)
+			checkClients.push_back(cycleCheckClient(cx->clone(), ok));
 		bool ret = co_await allTrue(checkClients);
 
 		// Check for errors in the cycle clients
@@ -168,17 +166,16 @@ struct MiniCycleWorkload : TestWorkload {
 		    .detailf("From", "%016llx", debug_lastLoadBalanceResultEndpointToken);
 	}
 
-	Future<Void> cycleClient(Database cx, MiniCycleWorkload* self, double delay) {
+	Future<Void> cycleClient(Database cx, double delay) {
 		double lastTime = now();
 		try {
 			while (true) {
 				co_await poisson(&lastTime, delay);
 
 				double tstart = now();
-				int r =
-				    deterministicRandom()->randomInt(self->beginKey(self->clientId), self->endKey(self->clientId) - 1);
+				int r = deterministicRandom()->randomInt(beginKey(clientId), endKey(clientId) - 1);
 				Transaction tr(cx);
-				if (deterministicRandom()->random01() >= self->traceParentProbability) {
+				if (deterministicRandom()->random01() >= traceParentProbability) {
 					Span span("MiniCycleClient"_loc);
 					TraceEvent("MiniCycleTracingTransaction", span.context.traceID).log();
 					tr.setOption(FDBTransactionOptions::SPAN_PARENT,
@@ -188,23 +185,23 @@ struct MiniCycleWorkload : TestWorkload {
 					Error err;
 					try {
 						// Reverse next and next^2 node
-						Optional<Value> v = co_await tr.get(self->key(r));
+						Optional<Value> v = co_await tr.get(key(r));
 						if (!v.present())
-							self->badRead("KeyR", r, tr);
-						int r2 = self->fromValue(v.get());
-						Optional<Value> v2 = co_await tr.get(self->key(r2));
+							badRead("KeyR", r, tr);
+						int r2 = fromValue(v.get());
+						Optional<Value> v2 = co_await tr.get(key(r2));
 						if (!v2.present())
-							self->badRead("KeyR2", r2, tr);
-						int r3 = self->fromValue(v2.get());
-						Optional<Value> v3 = co_await tr.get(self->key(r3));
+							badRead("KeyR2", r2, tr);
+						int r3 = fromValue(v2.get());
+						Optional<Value> v3 = co_await tr.get(key(r3));
 						if (!v3.present())
-							self->badRead("KeyR3", r3, tr);
-						int r4 = self->fromValue(v3.get());
+							badRead("KeyR3", r3, tr);
+						int r4 = fromValue(v3.get());
 
-						tr.clear(self->key(r)); //< Shouldn't have an effect, but will break with wrong ordering
-						tr.set(self->key(r), self->value(r3));
-						tr.set(self->key(r2), self->value(r4));
-						tr.set(self->key(r3), self->value(r2));
+						tr.clear(key(r)); //< Shouldn't have an effect, but will break with wrong ordering
+						tr.set(key(r), value(r3));
+						tr.set(key(r2), value(r4));
+						tr.set(key(r3), value(r2));
 						// TraceEvent("CyclicTest").detail("Key", self->key(r).toString()).detail("Value", self->value(r3).toString());
 						// TraceEvent("CyclicTest").detail("Key", self->key(r2).toString()).detail("Value", self->value(r4).toString());
 						// TraceEvent("CyclicTest").detail("Key", self->key(r3).toString()).detail("Value", self->value(r2).toString());
@@ -216,14 +213,14 @@ struct MiniCycleWorkload : TestWorkload {
 						err = e;
 					}
 					if (err.code() == error_code_transaction_too_old)
-						++self->tooOldRetries;
+						++tooOldRetries;
 					else if (err.code() == error_code_not_committed)
-						++self->commitFailedRetries;
+						++commitFailedRetries;
 					co_await tr.onError(err);
-					++self->retries;
+					++retries;
 				}
-				++self->transactions;
-				self->totalLatency += now() - tstart;
+				++transactions;
+				totalLatency += now() - tstart;
 			}
 		} catch (Error& e) {
 			TraceEvent(SevError, "MiniCycleClient").error(e);
@@ -308,24 +305,22 @@ struct MiniCycleWorkload : TestWorkload {
 		}
 		return true;
 	}
-	Future<bool> cycleCheckClient(Database cx, MiniCycleWorkload* self, bool ok) {
-		if (self->transactions.getMetric().value() < self->testDuration * self->minExpectedTransactionsPerSecond) {
+	Future<bool> cycleCheckClient(Database cx, bool ok) {
+		if (transactions.getMetric().value() < testDuration * minExpectedTransactionsPerSecond) {
 			TraceEvent(SevWarnAlways, "TestFailure")
 			    .detail("Reason", "Rate below desired rate")
 			    .detail("File", __FILE__)
-			    .detail(
-			        "Details",
-			        format("%.2f",
-			               self->transactions.getMetric().value() / (self->transactionsPerSecond * self->testDuration)))
-			    .detail("TransactionsAchieved", self->transactions.getMetric().value())
-			    .detail("MinTransactionsExpected", self->testDuration * self->minExpectedTransactionsPerSecond)
-			    .detail("TransactionGoal", self->transactionsPerSecond * self->testDuration);
+			    .detail("Details",
+			            format("%.2f", transactions.getMetric().value() / (transactionsPerSecond * testDuration)))
+			    .detail("TransactionsAchieved", transactions.getMetric().value())
+			    .detail("MinTransactionsExpected", testDuration * minExpectedTransactionsPerSecond)
+			    .detail("TransactionGoal", transactionsPerSecond * testDuration);
 			ok = false;
 		}
 
 		// One client checks the validity of the cycle at a time
-		co_await self->checkLock.take();
-		FlowLock::Releaser releaser(self->checkLock);
+		co_await checkLock.take();
+		FlowLock::Releaser releaser(checkLock);
 
 		Transaction tr(cx);
 		int retryCount = 0;
@@ -333,11 +328,11 @@ struct MiniCycleWorkload : TestWorkload {
 			Error err;
 			try {
 				Version v = co_await tr.getReadVersion();
-				RangeResult data = co_await tr.getRange(
-				    firstGreaterOrEqual(doubleToTestKey(self->beginKey(self->clientId), self->keyPrefix)),
-				    firstGreaterOrEqual(doubleToTestKey(self->endKey(self->clientId), self->keyPrefix)),
-				    self->cycleSize(self->clientId) + 1);
-				ok = self->cycleCheckData(data, v, self->clientId) && ok;
+				RangeResult data =
+				    co_await tr.getRange(firstGreaterOrEqual(doubleToTestKey(beginKey(clientId), keyPrefix)),
+				                         firstGreaterOrEqual(doubleToTestKey(endKey(clientId), keyPrefix)),
+				                         cycleSize(clientId) + 1);
+				ok = cycleCheckData(data, v, clientId) && ok;
 				break;
 			} catch (Error& e) {
 				err = e;
