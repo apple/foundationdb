@@ -144,3 +144,8 @@ timeout = 3600
     # unlocked instead.
     performValidation = false
     expectRestoreFailure = true
+
+    [[test.workload]]
+    testName = 'Status'
+    testDuration = 1500.0
+    requestsPerSecond = 2.0

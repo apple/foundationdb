@@ -207,6 +207,17 @@ Future<UID> bulkLoadCommandActor(Database cx, std::vector<StringRef> tokens) {
 		if (progress.errorTasks > 0) {
 			fmt::println("");
 			fmt::println("WARNING: {} tasks in error state", progress.errorTasks);
+			for (const auto& errorTask : progress.errorTaskDetails) {
+				fmt::println(" Task {}: {}, {} restarts",
+				             errorTask.taskId.toString(),
+				             errorTask.range.toString(),
+				             errorTask.restartCount);
+			}
+			if (progress.errorTasks > static_cast<int>(progress.errorTaskDetails.size())) {
+				fmt::println(" ... and {} more",
+				             progress.errorTasks - static_cast<int>(progress.errorTaskDetails.size()));
+			}
+			fmt::println("The cause is not stored with the task; search the trace log for the task id.");
 		}
 
 		co_return UID();

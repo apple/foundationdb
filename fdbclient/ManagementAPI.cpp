@@ -3594,6 +3594,17 @@ Future<Optional<BulkDumpProgress>> getBulkDumpProgress(Database cx) {
 
 	progress.elapsedSeconds = currentTime - progress.startTime;
 
+	ReadYourWritesTransaction sizeTr(cx);
+	try {
+		sizeTr.setOption(FDBTransactionOptions::LOCK_AWARE);
+		progress.estimatedTotalBytes = co_await sizeTr.getEstimatedRangeSizeBytes(progress.jobRange);
+	} catch (Error& e) {
+		if (e.code() == error_code_actor_cancelled) {
+			throw;
+		}
+		// Leave the estimate unset; progress is still reported without a percentage.
+	}
+
 	co_return progress;
 }
 
@@ -3607,7 +3618,8 @@ Future<Optional<BulkLoadProgress>> getBulkLoadProgress(Database cx) {
 		try {
 			tr.setOption(FDBTransactionOptions::READ_SYSTEM_KEYS);
 			tr.setOption(FDBTransactionOptions::LOCK_AWARE);
-			Optional<BulkLoadJobState> runningJob = co_await getRunningBulkLoadJob(cx);
+			// A restore holds the database locked, which is when progress is wanted most.
+			Optional<BulkLoadJobState> runningJob = co_await getRunningBulkLoadJob(cx, /*lockAware=*/true);
 			if (!runningJob.present()) {
 				co_return Optional<BulkLoadProgress>();
 			}
@@ -3662,25 +3674,19 @@ Future<Optional<BulkLoadProgress>> getBulkLoadProgress(Database cx) {
 			}
 			BulkLoadTaskState taskState = decodeBulkLoadTaskState(rangeResult[i].value);
 
+			double phaseStart = 0;
 			switch (taskState.phase) {
 			case BulkLoadPhase::Submitted:
 				progress.submittedTasks++;
+				phaseStart = taskState.submitTime;
 				break;
 			case BulkLoadPhase::Triggered:
 				progress.triggeredTasks++;
+				phaseStart = taskState.triggerTime;
 				break;
 			case BulkLoadPhase::Running:
 				progress.runningTasks++;
-				if (taskState.startTime > 0 &&
-				    (currentTime - taskState.startTime) > BULK_TASK_STALL_THRESHOLD_SECONDS) {
-					BulkLoadStalledTask stalledTask;
-					stalledTask.taskId = taskState.getTaskId();
-					stalledTask.range = taskState.getRange();
-					stalledTask.stalledSeconds = currentTime - taskState.startTime;
-					stalledTask.restartCount = taskState.restartCount;
-					// TODO: Get storage server ID and last error when available
-					progress.stalledTasks.push_back(stalledTask);
-				}
+				phaseStart = taskState.startTime;
 				break;
 			case BulkLoadPhase::Complete:
 			case BulkLoadPhase::Acknowledged:
@@ -3689,9 +3695,27 @@ Future<Optional<BulkLoadProgress>> getBulkLoadProgress(Database cx) {
 				break;
 			case BulkLoadPhase::Error:
 				progress.errorTasks++;
+				if (static_cast<int>(progress.errorTaskDetails.size()) < BULK_PROGRESS_MAX_ERROR_TASKS) {
+					BulkLoadErrorTask errorTask;
+					errorTask.taskId = taskState.getTaskId();
+					errorTask.range = taskState.getRange();
+					errorTask.restartCount = taskState.restartCount;
+					progress.errorTaskDetails.push_back(errorTask);
+				}
 				break;
 			default:
 				break;
+			}
+
+			if (phaseStart > 0 && (currentTime - phaseStart) > BULK_TASK_STALL_THRESHOLD_SECONDS) {
+				BulkLoadStalledTask stalledTask;
+				stalledTask.taskId = taskState.getTaskId();
+				stalledTask.range = taskState.getRange();
+				stalledTask.phase = taskState.phase;
+				stalledTask.stalledSeconds = currentTime - phaseStart;
+				stalledTask.restartCount = taskState.restartCount;
+				// TODO: Get storage server ID and last error when available
+				progress.stalledTasks.push_back(stalledTask);
 			}
 
 			progress.totalBytes += taskState.getTotalBytes();
