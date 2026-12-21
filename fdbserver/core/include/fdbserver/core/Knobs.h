@@ -487,6 +487,8 @@ public:
 	bool DD_BULKDUMP_USE_REMOTE_REGION; // dump from the remote region instead of the primary. The dumping server
 	                                    // uploads the files, so its region must reach the destination. Ignored
 	                                    // with usable_regions == 1, where the remote holds no storage servers.
+	double DD_BULKDUMP_NO_TARGET_REPLICA_FAIL_SEC; // fail a job whose ranges skipped for lacking a replica in the
+	                                               // dumping DC have not dropped in number for this long. 0 disables.
 	int SS_SERVE_BULKDUMP_PARALLELISM; // the number of bulk dump tasks that can concurrently happen at a SS
 	int64_t SS_BULKDUMP_BATCH_BYTES; // the max bytes when SS creates a batch to dump
 	int SS_BULKLOAD_GETRANGE_BATCH_SIZE; // the max number of keys to scan before do context switch
@@ -839,6 +841,10 @@ public:
 	double CC_CLASS_DELAY;
 	double WAIT_FOR_GOOD_RECRUITMENT_DELAY;
 	double WAIT_FOR_GOOD_REMOTE_RECRUITMENT_DELAY;
+	// If true, a process waiting WAIT_FOR_GOOD_RECRUITMENT_DELAY or WAIT_FOR_GOOD_REMOTE_RECRUITMENT_DELAY before
+	// running for leader learns the current leader from the coordinators meanwhile, so it can register with it
+	// without waiting for the delay to expire.
+	bool MONITOR_LEADER_DURING_CANDIDACY_DELAY;
 	double ATTEMPT_RECRUITMENT_DELAY;
 	double WAIT_FOR_DISTRIBUTOR_JOIN_DELAY;
 	double WAIT_FOR_RATEKEEPER_JOIN_DELAY;
@@ -1335,6 +1341,8 @@ public:
 	                                  // queue is empty
 	int REDWOOD_LAZY_CLEAR_MAX_PAGES; // Maximum number of pages to free before ending a lazy clear cycle, unless the
 	                                  // queue is empty
+	int REDWOOD_LAZY_CLEAR_YIELD_INTERVAL; // Yield after this many processed lazy clear pages to break up slow tasks,
+	                                       // or never if 0
 	int64_t REDWOOD_REMAP_CLEANUP_WINDOW_BYTES; // Total size of remapped pages to keep before being removed by
 	                                            // remap cleanup
 	double REDWOOD_REMAP_CLEANUP_TOLERANCE_RATIO; // Maximum ratio of the remap cleanup window that remap cleanup is
@@ -1343,6 +1351,11 @@ public:
 	double REDWOOD_METRICS_INTERVAL;
 	double REDWOOD_HISTOGRAM_INTERVAL;
 	bool REDWOOD_EVICT_UPDATED_PAGES; // Whether to prioritize eviction of updated pages from cache.
+	// Yield after this many delta-size estimation steps in splitPages and weighted page builds.
+	int REDWOOD_COMMIT_SUBTREE_RECORD_OPS_PER_YIELD;
+	// Yield after this many heavy commit-path ops: page reads/writes, in-place updates, page splits and recursion
+	// launches. 0 disables page op counting.
+	int REDWOOD_COMMIT_SUBTREE_PAGE_OPS_PER_YIELD;
 	int REDWOOD_DECODECACHE_REUSE_MIN_HEIGHT; // Minimum height for which to keep and reuse page decode caches
 	int REDWOOD_NODE_MAX_UNBALANCE; // Maximum imbalance in a node before it should be rebuilt instead of updated
 

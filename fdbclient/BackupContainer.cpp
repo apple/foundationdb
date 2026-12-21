@@ -223,6 +223,7 @@ std::string BackupDescription::toJSON() const {
 		JsonBuilderObject snapshotDoc;
 		snapshotDoc.setKey("Start", formatVersion(m.beginVersion));
 		snapshotDoc.setKey("End", formatVersion(m.endVersion));
+		snapshotDoc.setKey("Type", m.isBulkDump() ? "bulkdump" : "rangefile");
 		snapshotDoc.setKey("Restorable", m.restorable.orDefault(false));
 		snapshotDoc.setKey("TotalBytes", m.totalSize);
 		snapshotDoc.setKey("PercentageExpired", m.expiredPct(expiredEndVersion));

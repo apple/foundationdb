@@ -32,19 +32,24 @@
 #include "fdbclient/ManagementAPI.h"
 #include "fdbclient/NativeAPI.h"
 #include "fdbclient/ReadYourWrites.h"
+#include "fdbserver/core/QuietDatabase.h"
 #include "fdbserver/tester/workloads.h"
+#include "BackupSteps.h"
 #include "flow/flow.h"
+
+inline constexpr double validateRestoreAuditRetrySeconds = 600.0;
 
 // Runs an audit_storage ValidateRestore audit over `range` and waits for it to complete. The audit compares `range`
 // of the live database with its copy under validateRestoreLogKeys.begin, as written by a restore with that add-prefix,
 // at a single version, so both sides must be quiescent. Throws audit_storage_failed if the audit finds a difference
 // (phase Error), and timed_out if it does not finish in time. An audit that fails without a verdict (phase Failed:
 // the data distributor gave up reaching storage servers during recoveries or failures) is run again until
-// `retryBudgetSeconds` have passed.
+// `retryBudgetSeconds` have passed. `completedState`, when set, receives the state of the audit that completed.
 inline Future<Void> runValidateRestoreAudit(Database cx,
                                             KeyRange range,
                                             AuditWaitOptions options = AuditWaitOptions(),
-                                            double retryBudgetSeconds = 600.0) {
+                                            double retryBudgetSeconds = validateRestoreAuditRetrySeconds,
+                                            AuditStorageState* completedState = nullptr) {
 	double firstAttemptTime = now();
 	if (options.traceContext.empty()) {
 		options.traceContext = "ValidateRestoreAudit";
@@ -53,6 +58,9 @@ inline Future<Void> runValidateRestoreAudit(Database cx,
 		AuditStorageState state =
 		    co_await auditStorageAndWait(cx, range, AuditType::ValidateRestore, KeyValueStoreType::END, options);
 		if (state.getPhase() == AuditPhase::Complete) {
+			if (completedState) {
+				*completedState = state;
+			}
 			co_return;
 		}
 		if (state.getPhase() == AuditPhase::Failed && now() - firstAttemptTime < retryBudgetSeconds) {
@@ -69,6 +77,144 @@ inline Future<Void> runValidateRestoreAudit(Database cx,
 		    .detail("Phase", static_cast<int>(state.getPhase()))
 		    .detail("Error", state.error);
 		throw audit_storage_failed();
+	}
+}
+
+// The content fingerprint of a key range, as computed by an audit_storage RangeDigest audit (design/range-digest.md).
+// Equal digests mean equal key-value sets, whatever the shard layout of either side.
+struct RangeDigestResult {
+	std::string digest;
+	int64_t kvCount = 0;
+	int64_t byteCount = 0;
+
+	bool operator==(RangeDigestResult const& other) const {
+		return digest == other.digest && kvCount == other.kvCount && byteCount == other.byteCount;
+	}
+};
+
+// Waits for data distribution to go idle (nothing in flight, nothing queued). A RangeDigest requires it: each storage
+// server folds at its own read version and the combine assumes every key-value is folded exactly once, so a shard in
+// flight can be counted by both the losing and the gaining server or by neither (design/range-digest.md,
+// "Precondition: quiescence"). A restore does not wait for it, and writing the restored data typically makes data
+// distribution split and move shards. Returns false when `timeoutSeconds` has passed, so the caller can decline to
+// digest a moving cluster. The deadline is checked between probes: a probe has no deadline of its own (finding the data
+// distributor's worker waits without one), so a probe that never completes is stopped only by the caller's own timeout.
+inline Future<bool> waitForQuiescentDataDistribution(Database cx,
+                                                     Reference<AsyncVar<ServerDBInfo> const> dbInfo,
+                                                     double timeoutSeconds,
+                                                     const char* traceContext) {
+	double start = now();
+	while (now() - start < timeoutSeconds) {
+		Error err;
+		try {
+			int64_t inFlight = co_await getDataInFlight(cx, dbInfo);
+			int64_t queueSize = co_await getDataDistributionQueueSize(cx, dbInfo, /*reportInFlight=*/true);
+			if (inFlight == 0 && queueSize == 0) {
+				TraceEvent("DataDistributionQuiesced").detail("Context", traceContext).detail("Elapsed", now() - start);
+				co_return true;
+			}
+		} catch (Error& e) {
+			err = e;
+		}
+		if (err.code() == error_code_actor_cancelled) {
+			throw err;
+		}
+		if (err.code() != invalid_error_code) {
+			// These metrics come from per-worker event logs, so they throw (attribute_not_found when a server's worker
+			// cannot be found, timed_out when it does not answer) exactly while the cluster is churning. Not being able
+			// to observe quiescence is not evidence of it: keep polling and let the timeout be the only exit.
+			TraceEvent(SevInfo, "DataDistributionQuiescenceProbeFailed")
+			    .error(err)
+			    .detail("Context", traceContext)
+			    .detail("Elapsed", now() - start);
+		}
+		co_await delay(1.0);
+	}
+	TraceEvent(SevWarn, "DataDistributionQuiescenceTimeout")
+	    .detail("Context", traceContext)
+	    .detail("Timeout", timeoutSeconds);
+	co_return false;
+}
+
+// Computes the RangeDigest of `range` at a single version, so the range must be quiescent for the result to be
+// comparable with another. An audit that fails, or is cancelled or superseded while the data distributor or the
+// cluster recovers, is run again up to `maxAuditRetries` times; timed_out is not retried, since it means an audit
+// that was scheduled stopped making progress.
+inline Future<RangeDigestResult> runRangeDigestAudit(Database cx,
+                                                     KeyRange range,
+                                                     AuditWaitOptions options = AuditWaitOptions(),
+                                                     int maxAuditRetries = 10) {
+	if (options.traceContext.empty()) {
+		options.traceContext = "RangeDigestAudit";
+	}
+	for (int attempt = 1;; ++attempt) {
+		Error err;
+		try {
+			AuditStorageState state =
+			    co_await auditStorageAndWait(cx, range, AuditType::RangeDigest, KeyValueStoreType::END, options);
+			if (state.getPhase() == AuditPhase::Complete) {
+				RangeDigestResult result;
+				result.digest = state.digest;
+				result.kvCount = state.kvCount;
+				result.byteCount = state.byteCount;
+				co_return result;
+			}
+			TraceEvent(SevWarn, "RangeDigestAuditPhaseFailed")
+			    .detail("AuditID", state.id)
+			    .detail("Range", range)
+			    .detail("Phase", static_cast<int>(state.getPhase()))
+			    .detail("Error", state.error);
+			err = audit_storage_failed();
+		} catch (Error& e) {
+			err = e;
+		}
+		if (err.code() == error_code_actor_cancelled) {
+			throw err;
+		}
+		bool retryable = err.code() == error_code_audit_storage_failed ||
+		                 err.code() == error_code_persist_new_audit_metadata_error ||
+		                 err.code() == error_code_audit_storage_cancelled ||
+		                 err.code() == error_code_audit_storage_task_outdated;
+		if (!retryable || attempt > maxAuditRetries) {
+			throw err;
+		}
+		TraceEvent(SevWarn, "RangeDigestAuditRetry")
+		    .error(err)
+		    .detail("Range", range)
+		    .detail("Attempt", attempt)
+		    .detail("MaxRetries", maxAuditRetries);
+		co_await delay(std::min(10.0, 2.0 * attempt));
+	}
+}
+
+// Digests each of `ranges` in turn (see runRangeDigestAudit); the results are in the order of `ranges`.
+inline Future<std::vector<RangeDigestResult>> digestRanges(Database cx,
+                                                           Standalone<VectorRef<KeyRangeRef>> ranges,
+                                                           AuditWaitOptions options = AuditWaitOptions()) {
+	std::vector<RangeDigestResult> results;
+	for (auto const& r : ranges) {
+		results.push_back(co_await runRangeDigestAudit(cx, r, options));
+	}
+	co_return results;
+}
+
+// Throws restore_error if the digest of any range of `ranges` differs between `before` and `after`, which were taken
+// by digestRanges over the same ranges.
+inline void verifyDigestsEqual(Standalone<VectorRef<KeyRangeRef>> const& ranges,
+                               std::vector<RangeDigestResult> const& before,
+                               std::vector<RangeDigestResult> const& after) {
+	ASSERT(before.size() == ranges.size() && after.size() == ranges.size());
+	for (int i = 0; i < ranges.size(); ++i) {
+		if (!(before[i] == after[i])) {
+			TraceEvent(SevWarnAlways, "RangeDigestMismatch")
+			    .detail("Range", BackupSteps::describeRange(ranges[i]))
+			    .detail("BeforeKVCount", before[i].kvCount)
+			    .detail("AfterKVCount", after[i].kvCount)
+			    .detail("BeforeBytes", before[i].byteCount)
+			    .detail("AfterBytes", after[i].byteCount)
+			    .detail("DigestsEqual", before[i].digest == after[i].digest);
+			throw restore_error();
+		}
 	}
 }
 
@@ -103,6 +249,12 @@ struct PendingValidationClaim : NonCopyable {
 	~PendingValidationClaim() { release(); }
 };
 
+// Where validateAgainstPrefixedRestore spent its time.
+struct ValidationTimings {
+	double restoreSeconds = 0.0;
+	double auditSeconds = 0.0;
+};
+
 // How validateAgainstPrefixedRestore labels its trace events.
 struct ValidationTraceOptions {
 	// Prepended to the event names (ValidateRestoreStart, ValidateRestoreVersions, ValidateRestoreDone), so each
@@ -112,7 +264,39 @@ struct ValidationTraceOptions {
 	// Also read the backup's description before the restore and trace its maximum restorable version next to the
 	// version that was restored.
 	bool traceRestorableVersions = false;
+	// Receives the restore and audit durations when set; must outlive the call.
+	ValidationTimings* timings = nullptr;
+	// Receives the completed state of each range's audit when set; must outlive the call.
+	std::vector<AuditStorageState>* audits = nullptr;
+	// Reads the validation restore's status after it completes, which traces its FileRestoreProgress (exact bytes
+	// written and file block counts; the restore configuration is not readable from a workload).
+	bool traceRestoreProgress = false;
+	// After the audits pass, clears the validation prefix and checks that nothing is left, still holding the
+	// RestoreValidationGate so that no other validation can start writing the prefix in between. The copy is kept
+	// when an audit fails.
+	bool clearWhenDone = false;
+	// The backup system the validated backup was made with.
+	BackupSteps::BackupVersion version = BackupSteps::BackupVersion::V1;
 };
+
+// Clears the validation prefix, the destination of validation restores.
+inline Future<Void> clearValidationRestoreData(Database cx) {
+	return runRYWTransaction(cx, [](Reference<ReadYourWritesTransaction> tr) -> Future<Void> {
+		tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+		tr->setOption(FDBTransactionOptions::LOCK_AWARE);
+		tr->clear(validateRestoreLogKeys);
+		return Void();
+	});
+}
+
+// Throws operation_failed if anything is left under the validation prefix.
+inline Future<Void> verifyValidationRestoreDataCleared(Database cx) {
+	Optional<Key> left = co_await BackupSteps::firstKeyIn(cx, validateRestoreLogKeys);
+	if (left.present()) {
+		TraceEvent(SevWarnAlways, "ValidationRestoreDataNotCleared").detail("FirstKey", left.get());
+		throw operation_failed();
+	}
+}
 
 // Restores the latest version of the backup in `container` under the validation prefix, which it clears first, and
 // audits it against the live data, one `backupRanges` entry at a time. The data must be quiescent and covered by the
@@ -123,6 +307,9 @@ inline Future<Void> validateAgainstPrefixedRestore(Database cx,
                                                    Standalone<VectorRef<KeyRangeRef>> backupRanges,
                                                    Key backupTag,
                                                    ValidationTraceOptions trace = ValidationTraceOptions()) {
+	if (trace.timings) {
+		*trace.timings = ValidationTimings();
+	}
 	const std::string startEvent = trace.eventPrefix + "ValidateRestoreStart";
 	const std::string versionsEvent = trace.eventPrefix + "ValidateRestoreVersions";
 	const std::string doneEvent = trace.eventPrefix + "ValidateRestoreDone";
@@ -132,12 +319,7 @@ inline Future<Void> validateAgainstPrefixedRestore(Database cx,
 	Standalone<StringRef> validationTag(backupTag.toString() + "_validate");
 	// Start from an empty prefix, so that a key the restore failed to write cannot be masked by a row left by an
 	// earlier validation.
-	co_await runRYWTransaction(cx, [](Reference<ReadYourWritesTransaction> tr) -> Future<Void> {
-		tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-		tr->setOption(FDBTransactionOptions::LOCK_AWARE);
-		tr->clear(validateRestoreLogKeys);
-		return Void();
-	});
+	co_await clearValidationRestoreData(cx);
 	TraceEvent(startEvent.c_str(), trace.id).detail("Tag", printable(backupTag));
 	Version maxRestorable = -1;
 	if (trace.traceRestorableVersions) {
@@ -148,35 +330,49 @@ inline Future<Void> validateAgainstPrefixedRestore(Database cx,
 		                             ->describeBackup();
 		maxRestorable = desc.maxRestorableVersion.present() ? desc.maxRestorableVersion.get() : -1;
 	}
-	Version restoredVersion = co_await backupAgent->restore(cx,
-	                                                        cx,
-	                                                        validationTag,
-	                                                        KeyRef(container->getURL()),
-	                                                        container->getProxy(),
-	                                                        backupRanges,
-	                                                        WaitForComplete::True,
-	                                                        ::invalidVersion,
-	                                                        Verbose::True,
-	                                                        prefix,
-	                                                        Key(),
-	                                                        LockDB::False,
-	                                                        UnlockDB::False,
-	                                                        OnlyApplyMutationLogs::False,
-	                                                        InconsistentSnapshotOnly::False,
-	                                                        ::invalidVersion,
-	                                                        container->getEncryptionKeyFileName());
+	double restoreStart = now();
+	BackupSteps::RestoreSpec spec = BackupSteps::prefixedRestoreSpec(
+	    container, validationTag, backupRanges, prefix, container->getEncryptionKeyFileName());
+	Version restoredVersion = co_await BackupSteps::restoreBackup(cx, backupAgent, trace.version, spec);
 	if (trace.traceRestorableVersions) {
 		TraceEvent(versionsEvent.c_str(), trace.id)
 		    .detail("Tag", printable(backupTag))
 		    .detail("RestoredVersion", restoredVersion)
 		    .detail("MaxRestorable", maxRestorable);
 	}
+	double auditStart = now();
+	if (trace.timings) {
+		trace.timings->restoreSeconds = auditStart - restoreStart;
+	}
+	if (trace.traceRestoreProgress) {
+		try {
+			co_await backupAgent->restoreStatus(cx, validationTag);
+		} catch (Error& e) {
+			if (e.code() == error_code_actor_cancelled) {
+				throw;
+			}
+			// Diagnostic only.
+			TraceEvent(SevWarn, (trace.eventPrefix + "ValidateRestoreStatusFailed").c_str(), trace.id).error(e);
+		}
+	}
 	for (const auto& range : backupRanges) {
 		// The audit only covers user keys.
 		KeyRangeRef userRange = range & normalKeys;
 		if (!userRange.empty()) {
-			co_await runValidateRestoreAudit(cx, userRange);
+			AuditStorageState completed;
+			co_await runValidateRestoreAudit(
+			    cx, userRange, AuditWaitOptions(), validateRestoreAuditRetrySeconds, &completed);
+			if (trace.audits) {
+				trace.audits->push_back(completed);
+			}
 		}
+	}
+	if (trace.timings) {
+		trace.timings->auditSeconds = now() - auditStart;
+	}
+	if (trace.clearWhenDone) {
+		co_await clearValidationRestoreData(cx);
+		co_await verifyValidationRestoreDataCleared(cx);
 	}
 	TraceEvent(doneEvent.c_str(), trace.id).detail("Tag", printable(backupTag));
 }
@@ -281,10 +477,13 @@ struct QuiescentValidation {
 
 	// Lets the differential backup `tag` catch up with the quiescent version, so that discontinuing it keeps all the
 	// data. Does nothing when validation is off.
-	Future<Void> waitForBackupToCover(Database cx, FileBackupAgent* agent, std::string tag) {
+	Future<Void> waitForBackupToCover(Database cx,
+	                                  FileBackupAgent* agent,
+	                                  std::string tag,
+	                                  double maxWaitSeconds = 600.0) {
 		if (enabled) {
 			Version target = co_await quiescentVersion;
-			co_await waitForRestorableVersion(cx, agent, tag, target);
+			co_await waitForRestorableVersion(cx, agent, tag, target, maxWaitSeconds);
 		}
 	}
 };

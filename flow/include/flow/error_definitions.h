@@ -171,7 +171,9 @@ ERROR( finish_move_keys_too_many_retries, 1252, "finishMoveKeys exceeded retry l
 ERROR( start_move_keys_too_many_retries, 1253, "startMoveKeys exceeded retry limit" )
 ERROR( cdc_proxy_failed, 1254, "Cluster recovery terminating because a CDCProxy failed" )
 ERROR( cdc_tlog_peek_reply_too_large, 1255, "TLog CDC peek reply exceeds configured byte limit" )
-ERROR( range_lock_disabled, 1256, "Range locking is not enabled on this cluster" )
+ERROR( bulkload_range_under_backup, 1256, "BulkLoad range is covered by a running backup or DR; stop it before loading" )
+ERROR( backup_range_under_bulkload, 1257, "Backup or DR range is being bulkloaded; retry once the load finishes" )
+ERROR( range_lock_disabled, 1258, "Range locking is not enabled on this cluster" )
 
 // 15xx Platform errors
 ERROR( platform_error, 1500, "Platform error" )
@@ -203,6 +205,7 @@ ERROR( rest_unsupported_protocol, 1530, "Unsupported REST protocol")
 ERROR( rest_malformed_response, 1531, "Malformed REST response")
 ERROR( rest_max_base_cipher_len, 1532, "Max BaseCipher length violation")
 ERROR( resource_not_found, 1533, "Requested resource was not found" )
+ERROR( http_precondition_failed, 1534, "HTTP request rejected because a precondition failed" )
 
 // 2xxx Attempt (presumably by a _client_) to do something illegal.  If an error is known to
 // be internally caused, it should be 41xx
