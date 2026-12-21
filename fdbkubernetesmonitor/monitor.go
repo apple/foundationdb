@@ -48,7 +48,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"k8s.io/apimachinery/pkg/api/equality"
-	"k8s.io/utils/pointer"
 )
 
 const (
@@ -339,7 +338,7 @@ func (monitor *monitor) readConfiguration(ctx context.Context) (*api.ProcessConf
 		// In case that the process is isolated we don't want to start the servers and we should terminate the running fdbserver
 		// instances.
 		if monitor.processIsIsolated(ctx) {
-			configuration.RunServers = pointer.Bool(false)
+			configuration.RunServers = new(false)
 		}
 	}
 
@@ -726,9 +725,9 @@ func (monitor *monitor) watchConfiguration(ctx context.Context, watcher *fsnotif
 			}
 
 			monitor.logger.Info("Detected event on monitor conf file or cluster file", "event", event)
-			if event.Op&fsnotify.Write == fsnotify.Write || event.Op&fsnotify.Create == fsnotify.Create {
+			if event.Has(fsnotify.Write) || event.Has(fsnotify.Create) {
 				monitor.handleFileChange(ctx, event.Name)
-			} else if event.Op&fsnotify.Remove == fsnotify.Remove {
+			} else if event.Has(fsnotify.Remove) {
 				err := addWatcher(event.Name, watcher)
 				if err != nil {
 					panic(err)
