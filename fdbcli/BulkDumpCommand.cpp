@@ -158,19 +158,22 @@ Future<UID> bulkDumpCommandActor(Database cx, std::vector<StringRef> tokens) {
 		fmt::println(" Range: {}{}", progress.jobRange.toString(), ownerSuffix);
 		fmt::println("");
 		fmt::println("Progress:");
-		int runningTasks = progress.totalTasks - progress.completeTasks - progress.errorTasks;
 		if (progress.totalTasks > 0) {
-			fmt::println(" Tasks: {}/{} complete ({:.1f}%)  |  {} running{}",
+			// Entries of the range map, not DD tasks: the total is unknown until the whole range has been dumped.
+			fmt::println(" Batches: {} complete  |  {} ranges pending{}",
 			             progress.completeTasks,
-			             progress.totalTasks,
-			             progress.progressPercent(),
-			             runningTasks > 0 ? runningTasks : 0,
+			             progress.runningTasks,
 			             progress.errorTasks > 0 ? fmt::format(", {} error", progress.errorTasks) : "");
 		}
 
-		fmt::println(" Bytes: {}", formatBytesProgress(progress.completedBytes, {}));
+		if (progress.estimatedTotalBytes >= 0) {
+			fmt::println(" Bytes: {} (total is a sampled estimate)",
+			             formatBytesProgress(progress.completedBytes, progress.estimatedTotalBytes));
+		} else {
+			fmt::println(" Bytes: {}", formatBytesProgress(progress.completedBytes, {}));
+		}
 
-		printProgressMetrics(progress.avgBytesPerSecond(), {}, progress.elapsedSeconds);
+		printProgressMetrics(progress.avgBytesPerSecond(), progress.etaSeconds(), progress.elapsedSeconds);
 
 		if (progress.errorTasks > 0) {
 			fmt::println("");
