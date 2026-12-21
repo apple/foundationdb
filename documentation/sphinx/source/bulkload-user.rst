@@ -115,7 +115,7 @@ Type :command:`help bulkdump` on the :command:`fdbcli` command-line to see the :
 
     fdb> help bulkdump
 
-    bulkdump [mode|dump|status|cancel] [ARGs]
+    bulkdump [mode|dump|status|cancel|pause|resume] [ARGs]
 
     Bulkdump commands.
 
@@ -125,6 +125,10 @@ Type :command:`help bulkdump` on the :command:`fdbcli` command-line to see the :
      a local directory OR blobstore url to dump SST files to.
     To get status: bulkdump status
     To cancel current bulkdump job: bulkdump cancel <JOBID>
+    To pause a bulkdump job: bulkdump pause <JOBID>
+     No further tasks are dispatched. Tasks already dispatched run to
+     completion, so the job quiesces once that work drains.
+    To resume a paused bulkdump job: bulkdump resume <JOBID>
 
 
 To use the :command:`BulkDump` facility, you must first enable it as follows::
@@ -164,7 +168,7 @@ Type :command:`help bulkload` for usage::
 
     fdb> help bulkload
 
-    bulkload [mode|load|status|cancel|history] [ARGs]
+    bulkload [mode|load|status|cancel|pause|resume|history] [ARGs]
 
     Bulkload commands.
 
@@ -175,6 +179,10 @@ Type :command:`help bulkload` for usage::
      blobstore url to load SST files from.
     To get status: bulkload status
     To cancel current bulkload job: bulkload cancel <JOBID>
+    To pause a bulkload job: bulkload pause <JOBID>
+     No further tasks are dispatched. Tasks already dispatched run to completion,
+     so the job quiesces once that work drains. The job range lock stays held.
+    To resume a paused bulkload job: bulkload resume <JOBID>
     To print bulkload job history: bulkload history
     To clear history: bulkload history clear [all|id]
 

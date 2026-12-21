@@ -59,23 +59,18 @@ disable_audit_storage_final_replica_check_in_sim = true
 # Since the machineCount is large, this test produces more trace events to complete
 max_trace_lines = 5000000
 
-# Force many small shards so the job has many tasks: a pause has to be observable with work still
-# outstanding, and 1000 keys in a handful of shards would leave no mid-flight window to pause in.
+# Force many small shards so the job has many tasks and a pause lands with work still outstanding.
 min_shard_bytes = 10000
 
-# Stop DD coalescing the small shards straight back together; paired with min_shard_bytes this is
-# the same recipe DDPipelineSaturation and ShardEncodeRollback use to force many small shards.
+# Stop DD coalescing the small shards straight back together (same recipe as DDPipelineSaturation and
+# ShardEncodeRollback).
 shard_bytes_per_sqrt_bytes = 0
 
-# Serialize dispatch. With parallelism 1 the dispatch pass spends most of its life blocked on the
-# limiter, which is exactly where a pause consulted only once per pass would be ignored -- so this is
-# what makes the regression this test guards against observable rather than lucky.
+# Serialize dispatch so the dispatch pass spends most of its life blocked on the limiter, which is where
+# a pause read only once per pass would be missed.
 dd_bulkdump_parallelism = 1
 
-# Make each dump task slow rather than making more of them. The mid-flight window needs the job to
-# last; forcing tiny shards achieved that only by making data distribution split, assign and move
-# hundreds of them, and that churn -- not the bulkdump work -- was most of the trace volume, which
-# then tripped MAX_TRACE_LINES. Draining a shard in small batches stretches the job with no moves.
+# Stretch the job with small dump batches rather than more shards, which would add data-move trace volume.
 ss_bulkdump_batch_bytes = 2000
 ss_serve_bulkdump_parallelism = 1
 
@@ -91,24 +86,18 @@ timeout = 7200
     bulkLoadTransportMethod = 1
     jobSubmitTimeout = 600.0
 
-    # Pause the job mid-flight, require that no further task is admitted while paused, that work
-    # already dispatched still finishes, and that resume restarts admission. See probePauseResume.
+    # Pause mid-flight, require that no task is admitted while paused and that resume restarts
+    # admission. See probePauseResume.
     testPauseResume = true
-    # Enough keys that the range splits into several shards, hence several dump tasks.
-    # Sized so that outstanding work is guaranteed by construction rather than caught by luck. At
-    # ~76 tasks the probe raced the job to completion and failed on 3 of 10 Joshua seeds with
-    # BulkDumpingPauseProbeNeverDispatched; with hundreds of tasks the job cannot finish inside the
-    # probe window, so the mid-flight precondition stops being a coin flip. Hence slow/.
+    # Hundreds of tasks, so the job cannot finish before the probe pauses it; this is why the test is in slow/.
     dataKeyCount = 60000
-    # Must exceed the dispatch parallelism, which a buggified run re-randomises to 1-5 regardless of
-    # the dd_bulkdump_parallelism set above, so that the drain cannot consume every outstanding task.
-    # Pause once this many tasks have been dispatched: early, with most of the job still ahead.
+    # Pause once this many tasks have been dispatched: early, with most of the job still ahead. Keep it
+    # above the dispatch parallelism so the in-flight drain cannot consume every outstanding task.
     minAdmissionsToProbe = 5
     pauseProbeTimeout = 1800.0
 
-    # The workload otherwise coinflips between the full keyspace and a random subrange. A random
-    # subrange of a 1000-key dataset can hold almost no data and so produce too few tasks for a
-    # mid-flight pause to exist at all; pin the full keyspace so the job always has work to pause.
+    # The workload otherwise coinflips between the full keyspace and a random subrange, which can hold
+    # too little data for a pause to land mid-flight.
     targetFullKeyspace = true
 
     # The dump is the subject here; the load half would only lengthen the run.

@@ -405,16 +405,12 @@ Future<Optional<BulkDumpOwnerInfo>> getBulkDumpOwner(Database cx, UID jobId);
 Future<Void> setBulkLoadOwner(Database cx, UID jobId, BulkDumpOwnerInfo ownerInfo);
 Future<Optional<BulkDumpOwnerInfo>> getBulkLoadOwner(Database cx, UID jobId);
 
-// Operator control over a running bulk job. isBulkDump selects the bulkdump or bulkload namespace.
-// An absent control record is returned as an empty Optional and means no control has been applied.
-Future<Optional<BulkJobControlState>> getBulkJobControl(Database cx, UID jobId, bool isBulkDump);
+// isBulkDump selects the bulkdump or bulkload control namespace. An absent record means not paused.
+Future<bool> isBulkJobPaused(Database cx, UID jobId, bool isBulkDump);
 
-// Set the paused flag without discarding other control fields. The caller is responsible for checking
-// that the job exists: a record written for an unknown job id would never be read or cleaned up.
-Future<Void> setBulkJobPaused(Database cx, UID jobId, bool paused, bool isBulkDump);
-
-// Number of tasks data distribution has dispatched for a bulkdump job. Zero if none yet.
-Future<int64_t> getBulkDumpAdmittedCount(Database cx, UID jobId);
+// Returns false, writing nothing, if jobId is not the live job. The liveness read shares the write's transaction, so
+// a concurrent job finalization conflicts instead of leaving a record that is never cleaned up.
+Future<bool> setBulkJobPaused(Database cx, UID jobId, bool paused, bool isBulkDump);
 
 // ==================== End Progress Tracking ====================
 

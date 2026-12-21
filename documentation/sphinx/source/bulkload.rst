@@ -39,6 +39,7 @@ FDBCLI provides following interfaces to do the operations:
 3. Enable the feature: bulkload mode on \| off // "bulkload mode" command prints the current value (on or off) of the mode
 4. Check status: bulkload status // Shows current running job information
 5. View history: bulkload history // Shows completed job history
+6. Pause or resume a job: bulkload pause (JobID) \| bulkload resume (JobID) // A paused job dispatches no new tasks, but keeps its range lock. Tasks already dispatched run to completion. The pause is stored under ``\xff/bulkLoadControl/`` and cleared when the job completes, errors, or is cancelled; an older data distributor ignores it.
 
 For detailed usage examples and quickstart guide, see :doc:`bulkload-user`.
 

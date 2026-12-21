@@ -1180,23 +1180,16 @@ BulkLoadJobState createBulkLoadJob(const UID& dumpJobIdToLoad,
                                    const std::string& jobRoot,
                                    const BulkLoadTransportMethod& transportMethod);
 
-// Operator control over a running bulkdump or bulkload job, shared by both paths. An absent control key
-// means no control has been applied, so every default here must mean "behave as if this did not exist".
+// Operator control over a running bulkdump or bulkload job. Every default must mean "no control applied",
+// because the record is absent for jobs no operator has touched.
 struct BulkJobControlState {
 	constexpr static FileIdentifier file_identifier = 1384512;
 
-	// While paused, data distribution admits no new tasks for the job. Tasks already admitted run to
-	// completion, so a pause takes effect over the drain time of the work in flight, not immediately.
+	// While paused, data distribution admits no new tasks; tasks already admitted run to completion.
 	bool paused = false;
 
-	// Wall-clock time by which the job should aim to finish; zero means unpaced. Absolute rather than a
-	// duration because there is no reliable job start time to measure a duration from: only the backup
-	// path writes an owner record carrying submitTime, a job submitted through fdbcli has none, and
-	// BulkDumpState::getSubmitTime() returns now(). Whoever applies the target resolves it against its
-	// own clock instead.
-	//
-	// NOT YET ENFORCED: defined now so the persisted format does not have to change again when admission
-	// pacing lands, but nothing reads it and no command sets it.
+	// Absolute wall-clock time by which the job should aim to finish; zero means unpaced. Reserved so the
+	// persisted format need not change when admission pacing lands: nothing reads or sets it yet.
 	double targetEndTime = 0;
 
 	BulkJobControlState() = default;

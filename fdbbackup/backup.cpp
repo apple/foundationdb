@@ -2255,9 +2255,8 @@ Future<Void> changeBackupResumed(Database db, bool pause) {
 		co_await backupAgent.changePause(db, pause);
 		printf("All backup agents have been %s.\n", pause ? "paused" : "resumed");
 
-		// Pausing the agents writes the task bucket pause key and backupPausedKey. A bulkdump snapshot is
-		// dispatched by data distribution, which reads neither, so the snapshot would keep running while
-		// the backup driving it reports paused.
+		// Data distribution dispatches the bulkdump snapshot and does not read the agents' pause keys, so the
+		// snapshot would otherwise keep running while its backup reports paused.
 		Optional<BulkDumpState> bulkDumpJob = co_await getSubmittedBulkDumpJob(db);
 		if (bulkDumpJob.present() && bulkDumpJob.get().isValid()) {
 			UID jobId = bulkDumpJob.get().getJobId();
@@ -2283,7 +2282,7 @@ Future<Void> changeBackupResumed(Database db, bool pause) {
 			}
 		}
 
-		// A bulkload job has no ownership link back to a backup, so there is nothing to carry the pause to.
+		// A bulkload job has no owner link to a backup, so the pause cannot be carried over.
 		if (pause && (co_await getBulkLoadMode(db)) == 1) {
 			fprintf(stderr,
 			        "WARNING: bulkload mode is enabled. Pausing backup agents does not pause a bulkload "

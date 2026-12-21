@@ -123,7 +123,11 @@ Future<bool> monitorBulkDumpJobCompletion(Database cx, UID jobId, double timeout
 			}
 
 			if (now() - lastProgressTime > timeoutDuration) {
-				co_return false; // No progress within the window
+				// A paused job makes no progress by design, so it must not exhaust the window.
+				if (!co_await isBulkJobPaused(cx, jobId, /*isBulkDump=*/true)) {
+					co_return false; // No progress within the window
+				}
+				lastProgressTime = now();
 			}
 
 			co_await delay(pollInterval);
@@ -993,7 +997,11 @@ Future<bool> monitorBulkLoadJobCompletionWithProgress(Database cx,
 		}
 
 		if (now() - lastProgressTime > timeoutDuration) {
-			co_return false; // No progress within the window
+			// A paused job makes no progress by design, so it must not exhaust the window.
+			if (!co_await isBulkJobPaused(cx, jobId, /*isBulkDump=*/false)) {
+				co_return false; // No progress within the window
+			}
+			lastProgressTime = now();
 		}
 
 		co_await delay(pollInterval);

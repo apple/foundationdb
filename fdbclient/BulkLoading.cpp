@@ -346,9 +346,7 @@ TEST_CASE("/bulkload/manifest/checksumRoundTrip") {
 	return Void();
 }
 
-// The control record is absent for every job that predates it and for every job no operator has touched,
-// so a default-constructed record has to be indistinguishable from "no control applied". If either
-// default changes, data distribution starts pausing or throttling jobs nobody asked it to.
+// A job with no control record must behave exactly like a default-constructed one.
 TEST_CASE("/bulkjobcontrol/defaultsMeanNoControl") {
 	const BulkJobControlState control;
 	ASSERT(!control.isPaused());
@@ -371,8 +369,7 @@ TEST_CASE("/bulkjobcontrol/roundTrip") {
 	ASSERT(decoded.hasTargetEndTime());
 	ASSERT_EQ(decoded.targetEndTime, 3600.5);
 
-	// Pause and the target end time are set by separate commands, so neither may ride on the other: a
-	// paused job with no target and an unpaused job with one both have to survive a round trip.
+	// Pause and target end time are set independently, so each must round-trip without the other.
 	BulkJobControlState pausedOnly;
 	pausedOnly.paused = true;
 	const BulkJobControlState decodedPausedOnly = decodeBulkJobControlState(bulkJobControlStateValue(pausedOnly));

@@ -478,6 +478,16 @@ public:
 	// cluster. Reset per DD generation, which is intended: a new DD should report the current state once.
 	std::unordered_set<UID> reportedErrorBulkLoadTasks;
 
+	// Last read of a job's paused flag. The dispatch loops consult it per task, so reads are rate-limited
+	// to bound both the load on the control key and how long a pause or resume can go unnoticed.
+	struct BulkJobPauseCache {
+		UID jobId;
+		bool paused = false;
+		Optional<double> readAt;
+	};
+	BulkJobPauseCache bulkDumpPauseCache;
+	BulkJobPauseCache bulkLoadPauseCache;
+
 	bool bulkDumpEnabled = false;
 	ParallelismLimitor bulkDumpParallelismLimitor;
 	std::string folder;
@@ -1635,21 +1645,18 @@ Future<Void> eraseBulkLoadTask(Reference<DataDistributor> self, KeyRange taskRan
 	}
 }
 
-Future<bool> bulkJobIsPaused(Database cx, UID jobId, bool isBulkDump) {
-	Optional<BulkJobControlState> control = co_await getBulkJobControl(cx, jobId, isBulkDump);
-	co_return control.present() && control.get().isPaused();
-}
-
-// Only durable witness that a task was handed out: task metadata and progress describe what exists,
-// not what has started. Atomic add to stay off the read-modify-write path.
-Future<Void> recordBulkDumpAdmission(Database cx, UID jobId) {
+// Test witness for the BulkDumping workload, written in simulation only. Task metadata records what exists and
+// progress counts every non-complete entry as running, so neither shows whether a task has been dispatched.
+Future<Void> recordBulkJobAdmission(Database cx, Key admittedKey) {
 	Transaction tr(cx);
+	int64_t one = 1;
+	Value delta = StringRef(reinterpret_cast<const uint8_t*>(&one), sizeof(one));
 	while (true) {
 		Error err;
 		try {
 			tr.setOption(FDBTransactionOptions::LOCK_AWARE);
 			tr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-			tr.atomicOp(bulkDumpAdmittedKeyFor(jobId), "\x01\x00\x00\x00\x00\x00\x00\x00"_sr, MutationRef::AddValue);
+			tr.atomicOp(admittedKey, delta, MutationRef::AddValue);
 			co_await tr.commit();
 			co_return;
 		} catch (Error& e) {
@@ -1657,6 +1664,18 @@ Future<Void> recordBulkDumpAdmission(Database cx, UID jobId) {
 		}
 		co_await tr.onError(err);
 	}
+}
+
+Future<bool> bulkJobIsPaused(Reference<DataDistributor> self, UID jobId, bool isBulkDump) {
+	constexpr double maxStalenessSec = 1.0;
+	auto& cache = isBulkDump ? self->bulkDumpPauseCache : self->bulkLoadPauseCache;
+	if (!cache.readAt.present() || cache.jobId != jobId || now() - cache.readAt.get() > maxStalenessSec) {
+		bool paused = co_await isBulkJobPaused(self->txnProcessor->context(), jobId, isBulkDump);
+		cache.jobId = jobId;
+		cache.paused = paused;
+		cache.readAt = now();
+	}
+	co_return cache.paused;
 }
 
 Future<Void> scheduleBulkLoadTasks(Reference<DataDistributor> self) {
@@ -1704,18 +1723,20 @@ Future<Void> scheduleBulkLoadTasks(Reference<DataDistributor> self) {
 						}
 						co_await self->bulkLoadEngineParallelismLimitor.waitUntilCounterChanged();
 					}
-					// A paused job admits nothing new; tasks already handed to the engine run to completion,
-					// so the job drains rather than stopping on the spot. Read per task and after the
-					// limiter wait: this pass walks every task and blocks on that limiter, so it lasts
-					// about as long as the job, and anything read before the wait would miss a pause that
-					// arrives during it. A task with no owning job cannot be paused.
+					// A paused job admits no new task. Only Submitted is gated: Triggered and Running tasks are
+					// already admitted and may need re-dispatch here to drain.
 					UID taskJobId = bulkLoadTaskState.getJobId();
-					if (taskJobId.isValid() && co_await bulkJobIsPaused(cx, taskJobId, /*isBulkDump=*/false)) {
+					if (bulkLoadTaskState.phase == BulkLoadPhase::Submitted && taskJobId.isValid() &&
+					    co_await bulkJobIsPaused(self, taskJobId, /*isBulkDump=*/false)) {
 						TraceEvent(SevInfo, "DDBulkLoadTaskJobPaused", self->ddId)
 						    .suppressFor(60.0)
 						    .detail("JobId", taskJobId)
 						    .detail("NotAdmittedRange", bulkLoadTaskState.getRange());
 						continue;
+					}
+					if (g_network->isSimulated() && bulkLoadTaskState.phase == BulkLoadPhase::Submitted &&
+					    taskJobId.isValid()) {
+						co_await recordBulkJobAdmission(cx, bulkLoadAdmittedKeyFor(taskJobId));
 					}
 					TraceEvent(bulkLoadVerboseEventSev(), "DDBulkLoadTaskSchedule", self->ddId)
 					    .detail("Range", bulkLoadTaskState.getRange())
@@ -2219,6 +2240,7 @@ Future<Void> moveErrorBulkLoadJobToHistory(Reference<DataDistributor> self, std:
 			co_await addBulkLoadJobToHistory(&tr, currentJobState);
 			co_await releaseExclusiveReadLockOnRange(&tr, jobRange, rangeLockNameForBulkLoad);
 			tr.clear(bulkLoadControlKeyFor(jobId));
+			tr.clear(bulkLoadAdmittedKeyFor(jobId));
 			co_await tr.commit();
 			break;
 		} catch (Error& e) {
@@ -2558,6 +2580,7 @@ Future<Void> finalizeBulkLoadJob(Reference<DataDistributor> self) {
 				co_await addBulkLoadJobToHistory(&tr, jobState);
 				co_await releaseExclusiveReadLockOnRange(&tr, jobState.getJobRange(), rangeLockNameForBulkLoad);
 				tr.clear(bulkLoadControlKeyFor(jobState.getJobId()));
+				tr.clear(bulkLoadAdmittedKeyFor(jobState.getJobId()));
 			} else {
 				co_await krmSetRange(&tr, bulkLoadJobPrefix, jobCompleteRange, bulkLoadJobValue(jobState));
 			}
@@ -2938,11 +2961,9 @@ Future<Void> scheduleBulkDumpJob(Reference<DataDistributor> self) {
 						}
 						co_await self->bulkDumpParallelismLimitor.waitUntilCounterChanged();
 					}
-					// One call of this function walks the whole remaining job and blocks on the limiter as it
-					// goes, so it can run for as long as the job does: a pause has to be read here, inside
-					// the dispatch loop and after the limiter wait, or it would not take effect until the
-					// job had finished. One point get per admitted shard task, against dumping a shard.
-					if (co_await bulkJobIsPaused(cx, jobId, /*isBulkDump=*/true)) {
+					// Read per task, after the limiter wait: this pass blocks on the limiter and lasts about as
+					// long as the job, so a once-per-pass read would miss a pause until the job finished.
+					if (co_await bulkJobIsPaused(self, jobId, /*isBulkDump=*/true)) {
 						TraceEvent(SevInfo, "DDBulkDumpJobScheduleJobPaused", self->ddId)
 						    .suppressFor(60.0)
 						    .detail("JobId", jobId)
@@ -2960,7 +2981,9 @@ Future<Void> scheduleBulkDumpJob(Reference<DataDistributor> self) {
 					    .detail("TaskJobID", bulkDumpState.getJobId())
 					    .detail("TaskRange", taskRange)
 					    .detail("TaskID", task.bulkDumpState.getTaskId());
-					co_await recordBulkDumpAdmission(cx, jobId);
+					if (g_network->isSimulated()) {
+						co_await recordBulkJobAdmission(cx, bulkDumpAdmittedKeyFor(jobId));
+					}
 					actors.push_back(doBulkDumpTask(self, task.targetServer, task.bulkDumpState, task.checksumServers));
 				}
 				beginKey = rangeLocations.back().range.end;
@@ -2976,8 +2999,11 @@ Future<Void> scheduleBulkDumpJob(Reference<DataDistributor> self) {
 		co_await tr.onError(err);
 	}
 	co_await waitForAll(actors);
-	if (self->bulkDumpJobManager.skipTracker.shouldFail(
-	        skippedRanges.size(), now(), SERVER_KNOBS->DD_BULKDUMP_NO_TARGET_REPLICA_FAIL_SEC)) {
+	if (pausedMidPass) {
+		// The cut-short pass has a partial skipped count, and a pause must not count toward the failure window.
+		self->bulkDumpJobManager.skipTracker = BulkDumpSkipTracker();
+	} else if (self->bulkDumpJobManager.skipTracker.shouldFail(
+	               skippedRanges.size(), now(), SERVER_KNOBS->DD_BULKDUMP_NO_TARGET_REPLICA_FAIL_SEC)) {
 		TraceEvent(SevWarnAlways, "DDBulkDumpNoServerInTargetDcTimeout", self->ddId)
 		    .detail("JobID", jobId)
 		    .detail("TargetDcId", self->bulkDumpTargetDcId())
@@ -3147,25 +3173,9 @@ Future<Void> getBulkLoadJobManifestData(Reference<DataDistributor> self) {
 	ASSERT(!self->bulkDumpJobManager.taskManifestMap.empty());
 }
 
-Future<Optional<BulkDumpState>> getAliveBulkDumpJob(Database cx) {
-	Transaction tr(cx);
-	Optional<BulkDumpState> res;
-	while (true) {
-		Error err;
-		try {
-			res = co_await getSubmittedBulkDumpJob(&tr);
-			break;
-		} catch (Error& e) {
-			err = e;
-		}
-		co_await tr.onError(err);
-	}
-	co_return res;
-}
-
 Future<Void> bulkDumpManager(Reference<DataDistributor> self) {
 	Database cx = self->txnProcessor->context();
-	Optional<BulkDumpState> job = co_await getAliveBulkDumpJob(cx);
+	Optional<BulkDumpState> job = co_await getSubmittedBulkDumpJob(cx);
 	if (!job.present()) {
 		co_return;
 	}
@@ -3200,10 +3210,10 @@ Future<Void> bulkDumpManager(Reference<DataDistributor> self) {
 			// through bulkdump_task_outdated.
 			TraceEvent(SevWarnAlways, "DDBulkDumpJobFailed", self->ddId).suppressFor(60.0).detail("JobId", jobId);
 		} else {
-			// Cheap outer guard only: do not start a whole dispatch pass while already paused. A pause
-			// arriving mid-pass is caught inside the dispatch loop, which is the real enforcement point.
-			if (co_await bulkJobIsPaused(cx, jobId, /*isBulkDump=*/true)) {
+			// Only avoids starting a pass while paused; a pause arriving mid-pass is caught in the dispatch loop.
+			if (co_await isBulkJobPaused(cx, jobId, /*isBulkDump=*/true)) {
 				TraceEvent(SevInfo, "DDBulkDumpManagerJobPaused", self->ddId).suppressFor(60.0).detail("JobId", jobId);
+				self->bulkDumpJobManager.skipTracker = BulkDumpSkipTracker();
 				co_await delay(SERVER_KNOBS->DD_BULKDUMP_SCHEDULE_MIN_INTERVAL_SEC);
 				continue;
 			}

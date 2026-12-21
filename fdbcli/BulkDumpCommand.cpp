@@ -130,13 +130,10 @@ Future<UID> bulkDumpCommandActor(Database cx, std::vector<StringRef> tokens) {
 			co_return UID();
 		}
 		UID jobId = validateBulkJobId(tokens[2], usage);
-		// A control record written for a job that is not running would never be read and never cleaned up.
-		Optional<BulkDumpState> liveJob = co_await getSubmittedBulkDumpJob(cx);
-		if (!liveJob.present() || !liveJob.get().isValid() || liveJob.get().getJobId() != jobId) {
+		if (!co_await setBulkJobPaused(cx, jobId, pause, /*isBulkDump=*/true)) {
 			fmt::println("No bulkdump job {} is running.", jobId.toString());
 			co_return UID();
 		}
-		co_await setBulkJobPaused(cx, jobId, pause, /*isBulkDump=*/true);
 		if (pause) {
 			fmt::println("Job {} is paused. Tasks already dispatched will run to completion, so the job keeps "
 			             "making progress until that work drains.",
@@ -184,6 +181,10 @@ Future<UID> bulkDumpCommandActor(Database cx, std::vector<StringRef> tokens) {
 		std::string ownerSuffix = co_await getBulkOwnerSuffix(cx, progress.jobId, true);
 
 		fmt::println(" Range: {}{}", progress.jobRange.toString(), ownerSuffix);
+		if (co_await isBulkJobPaused(cx, progress.jobId, /*isBulkDump=*/true)) {
+			fmt::println(" State: PAUSED, no new tasks are dispatched; run 'bulkdump resume {}'",
+			             progress.jobId.toString());
+		}
 		fmt::println("");
 		fmt::println("Progress:");
 		int runningTasks = progress.totalTasks - progress.completeTasks - progress.errorTasks;
