@@ -130,6 +130,9 @@ S3BlobStoreEndpoint::BlobKnobs::BlobKnobs() {
 	sdk_auth = false;
 	enable_object_integrity_check = CLIENT_KNOBS->BLOBSTORE_ENABLE_OBJECT_INTEGRITY_CHECK;
 	global_connection_pool = CLIENT_KNOBS->BLOBSTORE_GLOBAL_CONNECTION_POOL;
+	aws_v4_header = CLIENT_KNOBS->HTTP_REQUEST_AWS_V4_HEADER;
+	overwrite_via_delete = 0;
+	round_robin_connect = 0;
 }
 
 bool S3BlobStoreEndpoint::BlobKnobs::set(StringRef name, int value) {
@@ -173,6 +176,9 @@ bool S3BlobStoreEndpoint::BlobKnobs::set(StringRef name, int value) {
 	TRY_PARAM(sdk_auth, sa);
 	TRY_PARAM(enable_object_integrity_check, eoic);
 	TRY_PARAM(global_connection_pool, gcp);
+	TRY_PARAM(aws_v4_header, v4);
+	TRY_PARAM(overwrite_via_delete, ovd);
+	TRY_PARAM(round_robin_connect, rrc);
 #undef TRY_PARAM
 	return false;
 }
@@ -215,6 +221,9 @@ std::string S3BlobStoreEndpoint::BlobKnobs::getURLParameters() const {
 	_CHECK_PARAM(global_connection_pool, gcp);
 	_CHECK_PARAM(max_delay_retryable_error, dre);
 	_CHECK_PARAM(max_delay_connection_failed, dcf);
+	_CHECK_PARAM(aws_v4_header, v4);
+	_CHECK_PARAM(overwrite_via_delete, ovd);
+	_CHECK_PARAM(round_robin_connect, rrc);
 #undef _CHECK_PARAM
 	return r;
 }
@@ -422,7 +431,7 @@ Reference<S3BlobStoreEndpoint> S3BlobStoreEndpoint::fromString(const std::string
 			creds = S3BlobStoreEndpoint::Credentials{ key.toString(), secret.toString(), securityToken.toString() };
 		}
 
-		if (region.empty() && CLIENT_KNOBS->HTTP_REQUEST_AWS_V4_HEADER) {
+		if (region.empty() && knobs.aws_v4_header) {
 			throw std::string(
 			    "Failed to get region from host or parameter in url, region is required for aws v4 signature");
 		}
@@ -862,6 +871,64 @@ Future<Void> S3BlobStoreEndpoint::updateSecret() {
 	return updateSecret_impl(Reference<S3BlobStoreEndpoint>::addRef(this));
 }
 
+// Picks the next of the resolved addresses for host:service in rotation, as an alternative to
+// INetworkConnections::pickOneAddress, which picks uniformly at random. With few long-lived connections to a name that
+// resolves to one address per backend, random choice can leave a backend with no connection at all.
+//
+// Uses the same address family preference as pickOneAddress. Addresses are sorted because a resolver may return the
+// same records in a different order each time, which would otherwise break the rotation. The counter is kept per
+// host:service and starts at a random offset so separate processes don't all begin on the same backend.
+//
+// Precondition: resolved is not empty. Runs on the network thread, which serializes access to the counters.
+static NetworkAddress pickRoundRobinAddress(const std::string& host,
+                                            const std::string& service,
+                                            const std::vector<NetworkAddress>& resolved) {
+	ASSERT(!resolved.empty());
+	std::vector<NetworkAddress> v4, v6;
+	for (const NetworkAddress& a : resolved) {
+		(a.isV6() ? v6 : v4).push_back(a);
+	}
+	std::vector<NetworkAddress>& candidates =
+	    (!v4.empty() && FLOW_KNOBS->RESOLVE_PREFER_IPV4_ADDR) ? v4 : (!v6.empty() ? v6 : v4);
+	std::sort(candidates.begin(), candidates.end());
+
+	// The position of the next pick. It is reduced modulo the candidate count on use because the count can change
+	// between resolutions.
+	static std::unordered_map<std::string, size_t> nextIndex;
+	const std::string key = host + ":" + service;
+	auto it = nextIndex.find(key);
+	if (it == nextIndex.end()) {
+		it = nextIndex.emplace(key, deterministicRandom()->randomInt(0, (int)candidates.size())).first;
+	}
+	const size_t index = it->second % candidates.size();
+	it->second = (index + 1) % candidates.size();
+	return candidates[index];
+}
+
+// Opens a connection to host:service using pickRoundRobinAddress. DNS is still resolved for every new connection, so
+// backends that come and go are picked up.
+ACTOR static Future<Reference<IConnection>> connectRoundRobin(std::string host, std::string service, bool isTLS) {
+	state std::vector<NetworkAddress> resolved = wait(INetworkConnections::net()->resolveTCPEndpoint(host, service));
+	state NetworkAddress addr = pickRoundRobinAddress(host, service, resolved);
+	addr.fromHostname = true;
+	if (isTLS) {
+		addr.flags = NetworkAddress::FLAG_TLS;
+	}
+	TraceEvent("BlobStoreRoundRobinConnect")
+	    .suppressFor(60)
+	    .detail("Host", host)
+	    .detail("Address", addr)
+	    .detail("Resolved", resolved.size());
+
+	// Send the hostname for SNI on TLS, as INetworkConnections::connect does.
+	if (addr.isTLS()) {
+		Reference<IConnection> tlsConn = wait(INetworkConnections::net()->connectExternalWithHostname(addr, host));
+		return tlsConn;
+	}
+	Reference<IConnection> plainConn = wait(INetworkConnections::net()->connectExternal(addr));
+	return plainConn;
+}
+
 ACTOR Future<S3BlobStoreEndpoint::ReusableConnection> connect_impl(Reference<S3BlobStoreEndpoint> b,
                                                                    bool* reusingConn) {
 	// First try to get a connection from the pool
@@ -911,6 +978,8 @@ ACTOR Future<S3BlobStoreEndpoint::ReusableConnection> connect_impl(Reference<S3B
 			Reference<IConnection> _conn = wait(INetworkConnections::net()->connect(host, service, false));
 			conn = _conn;
 		}
+	} else if (b->knobs.round_robin_connect) {
+		wait(store(conn, connectRoundRobin(host, service, isTLS)));
 	} else {
 		wait(store(conn, INetworkConnections::net()->connect(host, service, isTLS)));
 	}
@@ -1020,7 +1089,7 @@ void setHeaders(Reference<S3BlobStoreEndpoint> bstore, Reference<HTTP::OutgoingR
 	// refreshed when a new connection is established and setAuthHeaders() would need the updated secret.
 	if (bstore->credentials.present() && !bstore->credentials.get().securityToken.empty())
 		req->data.headers["x-amz-security-token"] = bstore->credentials.get().securityToken;
-	if (CLIENT_KNOBS->HTTP_REQUEST_AWS_V4_HEADER) {
+	if (bstore->knobs.aws_v4_header) {
 		bstore->setV4AuthHeaders(req->verb, req->resource, req->data.headers);
 	} else {
 		bstore->setAuthHeaders(req->verb, req->resource, req->data.headers);
@@ -1029,8 +1098,7 @@ void setHeaders(Reference<S3BlobStoreEndpoint> bstore, Reference<HTTP::OutgoingR
 
 std::string getCanonicalURI(Reference<S3BlobStoreEndpoint> bstore, Reference<HTTP::OutgoingRequest> req) {
 	std::vector<std::string> queryParameters;
-	std::string canonicalURI =
-	    awsCanonicalURI(req->resource, queryParameters, CLIENT_KNOBS->HTTP_REQUEST_AWS_V4_HEADER);
+	std::string canonicalURI = awsCanonicalURI(req->resource, queryParameters, bstore->knobs.aws_v4_header);
 	if (!queryParameters.empty()) {
 		canonicalURI += "?";
 		// Use raw ampersands when joining query parameters
@@ -1205,7 +1273,7 @@ ACTOR Future<Reference<HTTP::IncomingResponse>> doRequest_impl(Reference<S3BlobS
 					    .detail("OriginalResource", resource)
 					    .detail("DryrunResource", dryrunRequest->resource)
 					    .detail("Bucket", bucket)
-					    .detail("V4", CLIENT_KNOBS->HTTP_REQUEST_AWS_V4_HEADER)
+					    .detail("V4", bstore->knobs.aws_v4_header)
 					    .log();
 					wait(bstore->requestRate->getAllowance(1));
 					Future<Reference<HTTP::IncomingResponse>> dryrunResponse = HTTP::doRequest(
@@ -1408,6 +1476,11 @@ ACTOR Future<Reference<HTTP::IncomingResponse>> doRequest_impl(Reference<S3BlobS
 
 			if (r && r->code == 401)
 				throw http_auth_failed();
+
+			// A 412 Precondition Failed gets its own error only for URLs that set overwrite_via_delete, so other URLs
+			// keep reporting a generic HTTP failure.
+			if (r && r->code == 412 && bstore->knobs.overwrite_via_delete)
+				throw http_precondition_failed();
 
 			// Recognize and throw specific errors
 			if (err.present()) {
@@ -2732,6 +2805,114 @@ static Reference<S3BlobStoreEndpoint> openTestEndpoint(const std::string& extraP
 	    &parameters);
 }
 
+TEST_CASE("/backup/s3/roundRobinConnect/defaultsOff") {
+	Reference<S3BlobStoreEndpoint> s3 = openTestEndpoint("");
+	ASSERT_EQ(s3->knobs.round_robin_connect, 0);
+	// A default value is not written back into the resource URL.
+	ASSERT(s3->knobs.getURLParameters().find("rrc") == std::string::npos);
+	return Void();
+}
+
+TEST_CASE("/backup/s3/roundRobinConnect/urlParameter") {
+	Reference<S3BlobStoreEndpoint> s3 = openTestEndpoint("&rrc=1");
+	ASSERT_EQ(s3->knobs.round_robin_connect, 1);
+	ASSERT(s3->knobs.getURLParameters().find("rrc=1") != std::string::npos);
+
+	// The long name is accepted too, and the setting survives a round trip through the resource URL.
+	s3 = openTestEndpoint("&round_robin_connect=1");
+	ASSERT_EQ(s3->knobs.round_robin_connect, 1);
+	std::string url = s3->getResourceURL("resource_name", "bucket=bucket_name");
+	ASSERT(url.find("rrc=1") != std::string::npos);
+	return Void();
+}
+
+// Consecutive picks visit every address once per round and then repeat the same sequence.
+TEST_CASE("/backup/s3/roundRobinConnect/cyclesThroughAllAddresses") {
+	std::vector<NetworkAddress> resolved;
+	for (int i = 1; i <= 3; ++i) {
+		resolved.push_back(NetworkAddress::parse("10.0.0." + std::to_string(i) + ":443"));
+	}
+	const std::string host = "cycles.test.invalid";
+
+	std::vector<NetworkAddress> firstRound;
+	firstRound.reserve(resolved.size());
+	for (size_t i = 0; i < resolved.size(); ++i) {
+		firstRound.push_back(pickRoundRobinAddress(host, "443", resolved));
+	}
+	// Each address was chosen exactly once, whatever the random starting offset was.
+	std::vector<NetworkAddress> sorted = firstRound;
+	std::sort(sorted.begin(), sorted.end());
+	ASSERT(sorted == resolved);
+
+	for (int round = 0; round < 3; ++round) {
+		for (size_t i = 0; i < resolved.size(); ++i) {
+			ASSERT(pickRoundRobinAddress(host, "443", resolved) == firstRound[i]);
+		}
+	}
+	return Void();
+}
+
+// The resolver may return the records in any order. The rotation must not depend on it.
+TEST_CASE("/backup/s3/roundRobinConnect/independentOfResolutionOrder") {
+	std::vector<NetworkAddress> resolved;
+	for (int i = 1; i <= 4; ++i) {
+		resolved.push_back(NetworkAddress::parse("10.0.1." + std::to_string(i) + ":443"));
+	}
+	const std::string host = "order.test.invalid";
+
+	std::vector<NetworkAddress> expected;
+	expected.reserve(resolved.size());
+	for (size_t i = 0; i < resolved.size(); ++i) {
+		expected.push_back(pickRoundRobinAddress(host, "443", resolved));
+	}
+	for (int round = 0; round < 10; ++round) {
+		std::vector<NetworkAddress> shuffled = resolved;
+		deterministicRandom()->randomShuffle(shuffled);
+		for (size_t i = 0; i < shuffled.size(); ++i) {
+			ASSERT(pickRoundRobinAddress(host, "443", shuffled) == expected[i]);
+		}
+	}
+	return Void();
+}
+
+// A single address is always chosen, and picking for one name doesn't advance the rotation of another.
+TEST_CASE("/backup/s3/roundRobinConnect/singleAddressAndIndependentCounters") {
+	const NetworkAddress only = NetworkAddress::parse("10.0.2.1:443");
+	for (int i = 0; i < 5; ++i) {
+		ASSERT(pickRoundRobinAddress("single.test.invalid", "443", { only }) == only);
+	}
+
+	std::vector<NetworkAddress> resolved = { NetworkAddress::parse("10.0.3.1:443"),
+		                                     NetworkAddress::parse("10.0.3.2:443") };
+	NetworkAddress first = pickRoundRobinAddress("a.test.invalid", "443", resolved);
+	for (int i = 0; i < 7; ++i) {
+		pickRoundRobinAddress("b.test.invalid", "443", resolved);
+	}
+	ASSERT(pickRoundRobinAddress("a.test.invalid", "443", resolved) != first);
+	return Void();
+}
+
+// Same family preference as pickOneAddress: IPv6 unless RESOLVE_PREFER_IPV4_ADDR, and never a mix.
+TEST_CASE("/backup/s3/roundRobinConnect/addressFamilyPreference") {
+	std::vector<NetworkAddress> mixed = { NetworkAddress::parse("10.0.4.1:443"),
+		                                  NetworkAddress::parse("10.0.4.2:443"),
+		                                  NetworkAddress::parse("[2001:db8::1]:443"),
+		                                  NetworkAddress::parse("[2001:db8::2]:443") };
+	for (int i = 0; i < 8; ++i) {
+		ASSERT_EQ(pickRoundRobinAddress("family.test.invalid", "443", mixed).isV6(),
+		          !FLOW_KNOBS->RESOLVE_PREFER_IPV4_ADDR);
+	}
+
+	// Without an address of the preferred family, the other family is used.
+	std::vector<NetworkAddress> onlyV4 = { NetworkAddress::parse("10.0.5.1:443"),
+		                                   NetworkAddress::parse("10.0.5.2:443") };
+	std::vector<NetworkAddress> onlyV6 = { NetworkAddress::parse("[2001:db8::3]:443"),
+		                                   NetworkAddress::parse("[2001:db8::4]:443") };
+	ASSERT(!pickRoundRobinAddress("familyv4.test.invalid", "443", onlyV4).isV6());
+	ASSERT(pickRoundRobinAddress("familyv6.test.invalid", "443", onlyV6).isV6());
+	return Void();
+}
+
 // Returns the x-amz-server-side-encryption header an upload would send, with the knob set to knobValue.
 static std::string sseHeaderForUpload(const std::string& knobValue, const std::string& extraParams) {
 	auto& g_knobs = IKnobCollection::getMutableGlobalKnobCollection();
@@ -2780,6 +2961,28 @@ TEST_CASE("/backup/s3/sse/emptyValueRejected") {
 	return Void();
 }
 
+TEST_CASE("/backup/s3/overwriteViaDelete/offByDefault") {
+	ASSERT_EQ(openTestEndpoint("")->knobs.overwrite_via_delete, 0);
+	return Void();
+}
+
+TEST_CASE("/backup/s3/overwriteViaDelete/setByURL") {
+	ASSERT_EQ(openTestEndpoint("&overwrite_via_delete=1")->knobs.overwrite_via_delete, 1);
+	return Void();
+}
+
+TEST_CASE("/backup/s3/overwriteViaDelete/setByShortName") {
+	ASSERT_EQ(openTestEndpoint("&ovd=1")->knobs.overwrite_via_delete, 1);
+	return Void();
+}
+
+TEST_CASE("/backup/s3/overwriteViaDelete/keptInResourceURL") {
+	std::string url =
+	    openTestEndpoint("&overwrite_via_delete=1")->getResourceURL("resource_name", "bucket=bucket_name");
+	ASSERT(url.find("ovd=1") != std::string::npos);
+	return Void();
+}
+
 TEST_CASE("/backup/s3/proxy/defaultsToPassedProxy") {
 	Reference<S3BlobStoreEndpoint> s3 = openTestEndpoint("", std::string("agent-proxy.example.com:3128"));
 	ASSERT_EQ(s3->proxyHost.orDefault(""), std::string("agent-proxy.example.com"));
@@ -2823,5 +3026,26 @@ TEST_CASE("/backup/s3/proxy/invalidValueRejected") {
 	} catch (Error& e) {
 		ASSERT_EQ(e.code(), error_code_backup_invalid_url);
 	}
+	return Void();
+}
+
+// The URL's v4 parameter, not the HTTP_REQUEST_AWS_V4_HEADER knob, decides how requests are signed.
+TEST_CASE("/backup/s3/v4/urlOverridesKnob") {
+	const bool v4 = !CLIENT_KNOBS->HTTP_REQUEST_AWS_V4_HEADER;
+	std::string resource;
+	std::string error;
+	S3BlobStoreEndpoint::ParametersT parameters;
+	Reference<S3BlobStoreEndpoint> s3 = S3BlobStoreEndpoint::fromString(
+	    format("blobstore://key:secret@127.0.0.1:9000/resource_name?bucket=bucket_name&region=test_region&v4=%d", v4),
+	    {},
+	    &resource,
+	    &error,
+	    &parameters);
+	Reference<HTTP::OutgoingRequest> req = makeReference<HTTP::OutgoingRequest>();
+	req->verb = "GET";
+	req->resource = "/bucket_name/object";
+	req->data.headers["Host"] = "127.0.0.1";
+	setHeaders(s3, req);
+	ASSERT(req->data.headers["Authorization"].starts_with(v4 ? "AWS4-HMAC-SHA256 " : "AWS key:"));
 	return Void();
 }

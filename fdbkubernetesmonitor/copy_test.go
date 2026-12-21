@@ -20,13 +20,62 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
+
+var _ = Describe("Restoring deleted files", func() {
+	It("should copy a removed binary directory again", func() {
+		inputDir := GinkgoT().TempDir()
+		outputDir := GinkgoT().TempDir()
+		inputPath := path.Join(inputDir, "fdbserver")
+		Expect(os.WriteFile(inputPath, []byte("fdbserver"), 0700)).To(Succeed())
+		copyDetails := map[string]string{inputPath: path.Join("bin", "7.3.10", "fdbserver")}
+		Expect(copyFiles(GinkgoLogr, outputDir, copyDetails, nil)).To(Succeed())
+
+		oldDelay := restoreDelay
+		restoreDelay = 50 * time.Millisecond
+		DeferCleanup(func() { restoreDelay = oldDelay })
+
+		binaryDir := path.Join(outputDir, "bin", "7.3.10")
+		binaryPath := path.Join(binaryDir, "fdbserver")
+		waitForRestore := func() {
+			Eventually(func() error {
+				_, err := os.Stat(binaryPath)
+				return err
+			}).WithTimeout(10 * time.Second).Should(Succeed())
+			// Give the watcher the chance to add the watch again.
+			time.Sleep(300 * time.Millisecond)
+		}
+
+		// Remove the directory before the watcher starts, otherwise it can fail due to a race
+		// with the watcher startup check which restores missing files right away,
+		// *just* before this tries to rmdir the empty directory.
+		Expect(os.RemoveAll(binaryDir)).To(Succeed())
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- restoreDeletedFiles(ctx, GinkgoLogr, outputDir, copyDetails, nil) }()
+		// Registered after the restoreDelay cleanup so it runs first, stopping the watcher even if the spec fails.
+		DeferCleanup(func() {
+			cancel()
+			Eventually(done).Should(Receive(BeNil()))
+		})
+		waitForRestore()
+
+		// Remove twice to make sure the watch is re-established after the directory was restored.
+		for range 2 {
+			Expect(os.RemoveAll(binaryDir)).To(Succeed())
+			waitForRestore()
+		}
+	})
+})
 
 var _ = Describe("Testing the copy methods", func() {
 	When("getting the copy details", func() {
