@@ -66,14 +66,14 @@ struct RyowCorrectnessWorkload : ApiWorkload {
 		opsPerTransaction = getOption(options, "opsPerTransaction"_sr, 50);
 	}
 
-	Future<Void> performSetup(Database cx, RyowCorrectnessWorkload* self) {
+	Future<Void> performSetupImpl(Database cx) {
 		std::vector<TransactionType> types;
 		types.push_back(READ_YOUR_WRITES);
 
-		co_await self->chooseTransactionFactory(cx, types);
+		co_await chooseTransactionFactory(cx, types);
 	}
 
-	Future<Void> performSetup(Database const& cx) override { return performSetup(cx, this); }
+	Future<Void> performSetup(Database const& cx) override { return performSetupImpl(cx); }
 
 	// Generates a random sequence of operations to perform in a single transaction
 	std::vector<Operation> generateOperationSequence(Standalone<VectorRef<KeyValueRef>> const& data) {
@@ -220,8 +220,7 @@ struct RyowCorrectnessWorkload : ApiWorkload {
 
 	// Applies a sequence of operations to the database and returns the results
 	Future<std::vector<RangeResult>> applySequenceToDatabase(Reference<TransactionWrapper> transaction,
-	                                                         std::vector<Operation> sequence,
-	                                                         RyowCorrectnessWorkload* self) {
+	                                                         std::vector<Operation> sequence) {
 		bool dontUpdateResults = false;
 		std::vector<RangeResult> results;
 		while (true) {
@@ -235,7 +234,7 @@ struct RyowCorrectnessWorkload : ApiWorkload {
 					} else if (op.type == Operation::GET) {
 						Optional<Value> val = co_await transaction->get(op.beginKey);
 						if (!dontUpdateResults)
-							self->pushKVPair(results, op.beginKey, val);
+							pushKVPair(results, op.beginKey, val);
 					} else if (op.type == Operation::GET_RANGE) {
 						KeyRangeRef range(op.beginKey, op.endKey);
 						RangeResult result = co_await transaction->getRange(range, op.limit, op.reverse);
@@ -249,7 +248,7 @@ struct RyowCorrectnessWorkload : ApiWorkload {
 					} else if (op.type == Operation::GET_KEY) {
 						Key key = co_await transaction->getKey(op.beginSelector);
 						if (!dontUpdateResults)
-							self->pushKVPair(results, key, Value());
+							pushKVPair(results, key, Value());
 					} else if (op.type == Operation::CLEAR) {
 						transaction->clear(op.beginKey);
 					} else if (op.type == Operation::CLEAR_RANGE) {
@@ -325,22 +324,22 @@ struct RyowCorrectnessWorkload : ApiWorkload {
 	}
 
 	// Execute transactions with multiple random operations each
-	Future<Void> performTest(Database cx, Standalone<VectorRef<KeyValueRef>> data, RyowCorrectnessWorkload* self) {
+	Future<Void> performTestImpl(Database cx, Standalone<VectorRef<KeyValueRef>> data) {
 		while (true) {
-			Reference<TransactionWrapper> transaction = self->createTransaction();
-			std::vector<Operation> sequence = self->generateOperationSequence(data);
-			std::vector<RangeResult> storeResults = self->applySequenceToStore(sequence);
-			std::vector<RangeResult> dbResults = co_await self->applySequenceToDatabase(transaction, sequence, self);
+			Reference<TransactionWrapper> transaction = createTransaction();
+			std::vector<Operation> sequence = generateOperationSequence(data);
+			std::vector<RangeResult> storeResults = applySequenceToStore(sequence);
+			std::vector<RangeResult> dbResults = co_await applySequenceToDatabase(transaction, sequence);
 
 			Version readVersion = co_await transaction->getReadVersion();
 
-			bool result = self->compareResults(dbResults, storeResults, sequence, readVersion);
+			bool result = compareResults(dbResults, storeResults, sequence, readVersion);
 			if (!result)
-				self->testFailure("Transaction results did not match");
+				testFailure("Transaction results did not match");
 
-			bool result2 = co_await self->compareDatabaseToMemory();
+			bool result2 = co_await compareDatabaseToMemory();
 			if (result && !result2)
-				self->testFailure("Database contents did not match");
+				testFailure("Database contents did not match");
 
 			if (!result || !result2)
 				co_return;
@@ -348,7 +347,7 @@ struct RyowCorrectnessWorkload : ApiWorkload {
 	}
 
 	Future<Void> performTest(Database const& cx, Standalone<VectorRef<KeyValueRef>> const& data) override {
-		return ::success(timeout(performTest(cx, data, this), duration));
+		return ::success(timeout(performTestImpl(cx, data), duration));
 	}
 
 	void getMetrics(std::vector<PerfMetric>& m) override {}

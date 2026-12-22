@@ -25,6 +25,8 @@ import (
 	"path"
 	"sync"
 	"sync/atomic"
+	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/apple/foundationdb/fdbkubernetesmonitor/api"
@@ -104,19 +106,19 @@ var _ = Describe("Testing FDB Kubernetes monitor", func() {
 			}
 
 			var wg sync.WaitGroup
-			for i := 0; i < 4; i++ {
+			for range 4 {
 				wg.Add(2)
 				go func() {
 					defer wg.Done()
 					defer GinkgoRecover()
-					for j := 0; j < 200; j++ {
+					for range 200 {
 						Expect(mon.updateCustomEnvironmentFromNodeMetadata(context.Background())).To(Succeed())
 					}
 				}()
 				go func() {
 					defer wg.Done()
 					defer GinkgoRecover()
-					for j := 0; j < 200; j++ {
+					for range 200 {
 						Expect(mon.copyCustomEnvironment()).To(HaveKeyWithValue("testing", "testing"))
 					}
 				}()
@@ -427,6 +429,12 @@ var _ = Describe("Testing FDB Kubernetes monitor", func() {
 				},
 			}
 			Expect(currentVersion.IsProtocolCompatible(unreadyVersion)).To(BeFalse())
+			// Registered last so it runs first: a retry may still be updating the annotations, which reads
+			// sharedBinaryDir, after the spec observed the accepted configuration.
+			DeferCleanup(func() {
+				cancel()
+				mon.binaryRetries.Wait()
+			})
 		})
 
 		When("the binary appears later", func() {
@@ -536,3 +544,19 @@ var _ = Describe("Testing FDB Kubernetes monitor", func() {
 		})
 	})
 })
+
+func TestShutdownBeforeClusterFileCreation(t *testing.T) {
+	clusterFile := path.Join(t.TempDir(), "fdb.cluster")
+	synctest.Test(t, func(t *testing.T) {
+		g := NewWithT(t)
+		mon := &monitor{}
+		done := make(chan bool, 1)
+		result := make(chan bool, 1)
+		go func() { result <- mon.waitForClusterFile(clusterFile, done) }()
+		synctest.Wait()
+		g.Expect(result).NotTo(Receive())
+		done <- true
+		synctest.Wait()
+		g.Expect(result).To(Receive(BeFalse()))
+	})
+}

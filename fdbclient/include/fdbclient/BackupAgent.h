@@ -936,7 +936,10 @@ public:
 	}
 
 	// Mutation log type: 0 - DEFAULT (backup v1), 1 = PARTITIONED_LOG, 2 = RANGE_PARTITIONED_LOG.
+	// Read through getMutationLogType() so backups created before this field retain their log mode.
 	KeyBackedProperty<MutationLogType> mutationLogType() { return configSpace.pack(__FUNCTION__sr); }
+	Future<MutationLogType> getMutationLogType(Reference<ReadYourWritesTransaction> tr,
+	                                           Snapshot snapshot = Snapshot::False);
 
 	// Set to true if only requesting incremental backup without base snapshot.
 	KeyBackedProperty<bool> incrementalBackupOnly() { return configSpace.pack(__FUNCTION__sr); }
@@ -953,7 +956,7 @@ public:
 	// Original BulkDump mode before backup enabled it - used to restore state after completion/crash
 	KeyBackedProperty<int> originalBulkDumpMode() { return configSpace.pack(__FUNCTION__sr); }
 
-	// BulkDump job ID - stored when BulkDump snapshot completes, used by BulkLoad restore
+	// BulkDump job ID - stored when the BulkDump job is submitted or attached to, so it is known while the job runs
 	KeyBackedProperty<std::string> bulkDumpJobId() { return configSpace.pack(__FUNCTION__sr); }
 
 	// BulkDump total bytes - stored when BulkDump snapshot completes
@@ -982,7 +985,7 @@ public:
 		tr->setOption(FDBTransactionOptions::READ_LOCK_AWARE);
 		auto lastLog = latestLogEndVersion().get(tr);
 		auto firstSnapshot = firstSnapshotEndVersion().get(tr);
-		auto mutLogType = mutationLogType().get(tr);
+		auto mutLogType = getMutationLogType(tr);
 		auto workerVersion = latestBackupWorkerSavedVersion().get(tr);
 		auto incrementalBackup = incrementalBackupOnly().get(tr);
 		auto snapMode = snapshotMode().get(tr);
@@ -990,8 +993,7 @@ public:
 		return map(success(lastLog) && success(firstSnapshot) && success(mutLogType) && success(workerVersion) &&
 		               success(incrementalBackup) && success(snapMode) && success(bulkDumpSnapshot),
 		           [=](Void) -> Optional<Version> {
-			           MutationLogType mutationLogType =
-			               mutLogType.get().present() ? mutLogType.get().get() : MutationLogType::DEFAULT;
+			           MutationLogType mutationLogType = mutLogType.get();
 			           // The latest log greater than the oldest snapshot is the restorable version
 			           Optional<Version> logVersion =
 			               mutationLogType == MutationLogType::PARTITIONED_LOG ? workerVersion.get() : lastLog.get();

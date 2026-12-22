@@ -63,7 +63,7 @@ struct SSCheckpointRestoreWorkload : TestWorkload {
 		if (!enabled) {
 			return Void();
 		}
-		return _start(this, cx);
+		return _start(cx);
 	}
 
 	void disableFailureInjectionWorkloads(std::set<std::string>& out) const override {
@@ -71,7 +71,7 @@ struct SSCheckpointRestoreWorkload : TestWorkload {
 		out.insert("Attrition");
 	}
 
-	Future<Void> _start(SSCheckpointRestoreWorkload* self, Database cx) {
+	Future<Void> _start(Database cx) {
 		Key key = "TestKey"_sr;
 		Key endKey = "TestKey0"_sr;
 		Value oldValue = "TestValue"_sr;
@@ -80,7 +80,7 @@ struct SSCheckpointRestoreWorkload : TestWorkload {
 
 		TraceEvent("TestCheckpointRestoreBegin");
 		co_await setDDMode(cx, 0);
-		Version version = co_await self->writeAndVerify(self, cx, key, oldValue);
+		Version version = co_await writeAndVerify(cx, key, oldValue);
 
 		TraceEvent("TestCreatingCheckpoint").detail("Range", testRange);
 		// Create checkpoint.
@@ -201,10 +201,7 @@ struct SSCheckpointRestoreWorkload : TestWorkload {
 		co_await setDDMode(cx, 1);
 	}
 
-	Future<Void> readAndVerify(SSCheckpointRestoreWorkload* self,
-	                           Database cx,
-	                           Key key,
-	                           ErrorOr<Optional<Value>> expectedValue) {
+	Future<Void> readAndVerify(Database cx, Key key, ErrorOr<Optional<Value>> expectedValue) {
 		Transaction tr(cx);
 
 		while (true) {
@@ -213,7 +210,7 @@ struct SSCheckpointRestoreWorkload : TestWorkload {
 				Optional<Value> res = co_await timeoutError(tr.get(key), 30.0);
 				const bool equal = !expectedValue.isError() && res == expectedValue.get();
 				if (!equal) {
-					self->validationFailed(expectedValue, ErrorOr<Optional<Value>>(res));
+					validationFailed(expectedValue, ErrorOr<Optional<Value>>(res));
 				}
 				break;
 			} catch (Error& e) {
@@ -226,7 +223,7 @@ struct SSCheckpointRestoreWorkload : TestWorkload {
 		}
 	}
 
-	Future<Version> writeAndVerify(SSCheckpointRestoreWorkload* self, Database cx, Key key, Optional<Value> value) {
+	Future<Version> writeAndVerify(Database cx, Key key, Optional<Value> value) {
 		Transaction tr(cx);
 		Version version{ 0 };
 		while (true) {
@@ -246,7 +243,7 @@ struct SSCheckpointRestoreWorkload : TestWorkload {
 			co_await tr.onError(err);
 		}
 
-		co_await self->readAndVerify(self, cx, key, value);
+		co_await readAndVerify(cx, key, value);
 
 		co_return version;
 	}

@@ -26,7 +26,7 @@ import (
 	"strconv"
 	"strings"
 
-	"k8s.io/utils/pointer"
+	"k8s.io/utils/ptr"
 )
 
 // ProcessConfiguration models the configuration for starting a FoundationDB
@@ -196,7 +196,7 @@ func (configuration *ProcessConfiguration) ShouldUseSharedBinary() bool {
 		return false
 	}
 
-	return pointer.BoolDeref(configuration.UseSharedBinary, false)
+	return ptr.Deref(configuration.UseSharedBinary, false)
 }
 
 // ShouldRunServers returns true if RunServers is unset or set to true.
@@ -205,5 +205,5 @@ func (configuration *ProcessConfiguration) ShouldRunServers() bool {
 		return false
 	}
 
-	return pointer.BoolDeref(configuration.RunServers, true)
+	return ptr.Deref(configuration.RunServers, true)
 }

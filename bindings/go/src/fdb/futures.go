@@ -23,7 +23,7 @@
 package fdb
 
 //  #cgo LDFLAGS: -lfdb_c -lm
-//  #define FDB_API_VERSION 800
+//  #define FDB_API_VERSION 900
 //  #include <foundationdb/fdb_c.h>
 //  #include <string.h>
 //
@@ -449,8 +449,12 @@ func (f *futureStringSlice) Get() ([]string, error) {
 
 	ret := make([]string, int(count))
 
+	// The C client does not align this array for pointers, so copy each element
+	// into an aligned variable before using it.
+	var str *C.char
 	for i := 0; i < int(count); i++ {
-		ret[i] = C.GoString((*C.char)(*(**C.char)(unsafe.Pointer(uintptr(unsafe.Pointer(strings)) + uintptr(i*8)))))
+		C.memcpy(unsafe.Pointer(&str), unsafe.Pointer(uintptr(unsafe.Pointer(strings))+uintptr(i)*unsafe.Sizeof(str)), C.size_t(unsafe.Sizeof(str)))
+		ret[i] = C.GoString(str)
 	}
 
 	return ret, nil

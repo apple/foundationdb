@@ -48,7 +48,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"k8s.io/apimachinery/pkg/api/equality"
-	"k8s.io/utils/pointer"
 )
 
 const (
@@ -128,6 +127,10 @@ type monitor struct {
 	// binaryRetryCancel cancels the running retry for a configuration whose binary was not ready. It may be
 	// non-nil after the retry has finished, cancelling it is then a no-op. Access is guarded by mutex.
 	binaryRetryCancel context.CancelFunc
+
+	// binaryRetries tracks the running retry goroutines. They keep running briefly after being cancelled,
+	// e.g. to finish  updating the annotations, so this allows waiting until they have stopped.
+	binaryRetries sync.WaitGroup
 
 	// binaryRetryBackoff returns the wait time before the given retry attempt. If nil getBinaryRetryBackoff is used.
 	// This is used to overwrite the default retry mechanism in unit-tests.
@@ -335,7 +338,7 @@ func (monitor *monitor) readConfiguration(ctx context.Context) (*api.ProcessConf
 		// In case that the process is isolated we don't want to start the servers and we should terminate the running fdbserver
 		// instances.
 		if monitor.processIsIsolated(ctx) {
-			configuration.RunServers = pointer.Bool(false)
+			configuration.RunServers = new(false)
 		}
 	}
 
@@ -410,7 +413,7 @@ func (monitor *monitor) startBinaryRetry(ctx context.Context) {
 		backoff = getBinaryRetryBackoff
 	}
 
-	go func() {
+	monitor.binaryRetries.Go(func() {
 		defer cancel()
 
 		for attempt := 1; ; attempt++ {
@@ -430,7 +433,7 @@ func (monitor *monitor) startBinaryRetry(ctx context.Context) {
 
 			return
 		}
-	}()
+	})
 }
 
 // getBinaryRetryBackoff returns the wait time before the given binary retry attempt, starting at 1. It uses
@@ -722,9 +725,9 @@ func (monitor *monitor) watchConfiguration(ctx context.Context, watcher *fsnotif
 			}
 
 			monitor.logger.Info("Detected event on monitor conf file or cluster file", "event", event)
-			if event.Op&fsnotify.Write == fsnotify.Write || event.Op&fsnotify.Create == fsnotify.Create {
+			if event.Has(fsnotify.Write) || event.Has(fsnotify.Create) {
 				monitor.handleFileChange(ctx, event.Name)
-			} else if event.Op&fsnotify.Remove == fsnotify.Remove {
+			} else if event.Has(fsnotify.Remove) {
 				err := addWatcher(event.Name, watcher)
 				if err != nil {
 					panic(err)
@@ -836,26 +839,30 @@ func (monitor *monitor) run(ctx context.Context) {
 	}(watcher)
 	go func() { monitor.watchConfiguration(ctx, watcher) }()
 
-	// The cluster file will be created and managed by the fdbserver processes, so we have to wait until the fdbserver
-	// processes have been started. Except for the initial cluster creation this file should be present as soon as the
-	// monitor starts the processes.
-	for {
-		_, err = os.Stat(fdbClusterFilePath)
-		if errors.Is(err, os.ErrNotExist) {
-			monitor.logger.Info("waiting for file to be created", "path", fdbClusterFilePath)
-			time.Sleep(5 * time.Second)
-			continue
-		}
-
-		monitor.logger.Info("adding watch for file", "path", fdbClusterFilePath)
-		err = watcher.Add(fdbClusterFilePath)
-		if err != nil {
-			panic(err)
-		}
-		break
+	if !monitor.waitForClusterFile(fdbClusterFilePath, done) {
+		return
 	}
-
+	monitor.logger.Info("adding watch for file", "path", fdbClusterFilePath)
+	if err := watcher.Add(fdbClusterFilePath); err != nil {
+		panic(err)
+	}
 	<-done
+}
+
+// During initial cluster creation, fdbserver may shut down before it writes the cluster file.
+// Wait for shutdown completion rather than context cancellation to honor the Pod's shutdown delay.
+func (monitor *monitor) waitForClusterFile(clusterFile string, done <-chan bool) bool {
+	for {
+		if _, err := os.Stat(clusterFile); !errors.Is(err, os.ErrNotExist) {
+			return true
+		}
+		monitor.logger.Info("waiting for file to be created", "path", clusterFile)
+		select {
+		case <-done:
+			return false
+		case <-time.After(5 * time.Second):
+		}
+	}
 }
 
 // watchPodTimestamps watches the timestamp feed to reload the configuration.

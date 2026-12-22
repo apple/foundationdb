@@ -25,13 +25,14 @@ package fdb_test
 import (
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/apple/foundationdb/bindings/go/src/fdb"
 	"github.com/apple/foundationdb/bindings/go/src/fdb/subspace"
 )
 
-const API_VERSION int = 800
+const API_VERSION int = 900
 
 func ExampleOpenDefault() {
 	var err error
@@ -430,4 +431,30 @@ func ExampleDatabase_GetClientStatus() {
 	// Do work here
 
 	// Output:
+}
+
+// The client returns the address array unaligned, which used to fail the race
+// detector's pointer checks.
+func TestLocalityGetAddressesForKey(t *testing.T) {
+	fdb.MustAPIVersion(API_VERSION)
+	db := fdb.MustOpenDefault()
+
+	_, err := db.Transact(func(tr fdb.Transaction) (interface{}, error) {
+		addresses, err := tr.LocalityGetAddressesForKey(fdb.Key("locality")).Get()
+		if err != nil {
+			return nil, err
+		}
+		if len(addresses) == 0 {
+			t.Error("expected at least one address")
+		}
+		for _, address := range addresses {
+			if !strings.Contains(address, ".") {
+				t.Errorf("unexpected address %q", address)
+			}
+		}
+		return nil, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 }

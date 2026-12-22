@@ -188,26 +188,25 @@ struct AsyncFileReadWorkload : public AsyncFileWorkload {
 
 	Future<Void> setup(Database const& cx) override {
 		if (enabled)
-			return _setup(this);
+			return _setup();
 
 		return Void();
 	}
 
-	Future<Void> _setup(AsyncFileReadWorkload* self) {
+	Future<Void> _setup() {
 		// Allow only 4K aligned reads if doing unbuffered IO
-		if (self->unbufferedIO && self->readSize % AsyncFileWorkload::_PAGE_SIZE != 0)
-			self->readSize = std::max(AsyncFileWorkload::_PAGE_SIZE,
-			                          self->readSize - self->readSize % AsyncFileWorkload::_PAGE_SIZE);
+		if (unbufferedIO && readSize % AsyncFileWorkload::_PAGE_SIZE != 0)
+			readSize = std::max(AsyncFileWorkload::_PAGE_SIZE, readSize - readSize % AsyncFileWorkload::_PAGE_SIZE);
 
 		// Allocate the read buffers
-		for (int i = 0; i < self->numParallelReads; i++)
-			self->readBuffers.push_back(self->allocateBuffer(self->readSize));
+		for (int i = 0; i < numParallelReads; i++)
+			readBuffers.push_back(allocateBuffer(readSize));
 
-		co_await self->openFile(
-		    self, IAsyncFile::OPEN_CREATE | IAsyncFile::OPEN_READWRITE, 0666, self->fileSize, self->fileSize != 0);
+		co_await openFile(
+		    IAsyncFile::OPEN_CREATE | IAsyncFile::OPEN_READWRITE, 0666, this->fileSize, this->fileSize != 0);
 
-		int64_t fileSize = co_await self->fileHandle->file->size();
-		self->fileSize = fileSize;
+		int64_t fileSize = co_await fileHandle->file->size();
+		this->fileSize = fileSize;
 	}
 
 	Future<Void> start(Database const& cx) override {
@@ -221,7 +220,7 @@ struct AsyncFileReadWorkload : public AsyncFileWorkload {
 		StatisticsState statState;
 		customSystemMonitor("AsyncFile Metrics", &statState);
 
-		co_await timeout(runReadTest(this), testDuration, Void());
+		co_await timeout(runReadTest(), testDuration, Void());
 
 		SystemStatistics stats = customSystemMonitor("AsyncFile Metrics", &statState);
 		averageCpuUtilization = stats.processCPUSeconds / stats.elapsed;
@@ -265,51 +264,50 @@ struct AsyncFileReadWorkload : public AsyncFileWorkload {
 		}
 	}
 
-	Future<Void> runReadTest(AsyncFileReadWorkload* self) {
-		if (self->unbatched) {
-			self->ioLog = new IOLog();
+	Future<Void> runReadTest() {
+		if (unbatched) {
+			ioLog = new IOLog();
 
 			std::vector<Future<Void>> readers;
 
-			readers.reserve(self->numParallelReads);
-			for (int i = 0; i < self->numParallelReads; i++)
-				readers.push_back(readLoop(i, self->fixedRate / self->numParallelReads));
+			readers.reserve(numParallelReads);
+			for (int i = 0; i < numParallelReads; i++)
+				readers.push_back(readLoop(i, fixedRate / numParallelReads));
 			co_await waitForAll(readers);
 
-			delete self->ioLog;
+			delete ioLog;
 			co_return;
 		}
 
-		int64_t offset = self->fileSize;
+		int64_t offset = fileSize;
 		while (true) {
 			// Read consecutive chunks of the file using different actors
-			for (int i = 0; i < self->numParallelReads; i++) {
-				if (self->sequential) {
-					offset += self->readSize;
+			for (int i = 0; i < numParallelReads; i++) {
+				if (sequential) {
+					offset += readSize;
 
 					// If the file is exhausted, start over at the beginning
-					if (offset >= self->fileSize)
+					if (offset >= fileSize)
 						offset = 0;
-				} else if (self->unbufferedIO) {
-					offset = (int64_t)(deterministicRandom()->random01() * (self->fileSize - 1) /
-					                   AsyncFileWorkload::_PAGE_SIZE) *
-					         AsyncFileWorkload::_PAGE_SIZE;
+				} else if (unbufferedIO) {
+					offset =
+					    (int64_t)(deterministicRandom()->random01() * (fileSize - 1) / AsyncFileWorkload::_PAGE_SIZE) *
+					    AsyncFileWorkload::_PAGE_SIZE;
 				} else {
-					offset = (int64_t)(deterministicRandom()->random01() * (self->fileSize - 1));
+					offset = (int64_t)(deterministicRandom()->random01() * (fileSize - 1));
 				}
 
 				// Perform the read.  Don't allow it to be cancelled (because the underlying IO may not be cancellable)
 				// and don't allow objects that the read uses to be deleted
-				self->readFutures.push_back(uncancellable(holdWhile(
-				    self->fileHandle,
-				    holdWhile(self->readBuffers[i],
-				              self->fileHandle->file->read(self->readBuffers[i]->buffer, self->readSize, offset)))));
+				readFutures.push_back(uncancellable(holdWhile(
+				    fileHandle,
+				    holdWhile(readBuffers[i], fileHandle->file->read(readBuffers[i]->buffer, readSize, offset)))));
 			}
 
-			co_await waitForAll(self->readFutures);
-			self->bytesRead += static_cast<int64_t>(self->readSize) * self->numParallelReads;
+			co_await waitForAll(readFutures);
+			bytesRead += static_cast<int64_t>(readSize) * numParallelReads;
 
-			self->readFutures.clear();
+			readFutures.clear();
 
 			co_await delay(0);
 		}

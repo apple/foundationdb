@@ -24,6 +24,7 @@
 #include "flow/OTELMetrics.h"
 #include "flow/TDMetric.h"
 #include "flow/Trace.h"
+#include "flow/UnitTest.h"
 #include "flow/flow.h"
 #include "flow/network.h"
 #include <string>
@@ -148,14 +149,19 @@ public:
 		double last_interval = now();
 
 		while (true) {
-			TraceEvent te(traceEventName.c_str(), traceEventID);
-			te.detail("Elapsed", now() - last_interval);
+			// A TraceEvent is written when it is destroyed, and a coroutine's locals live until the end of their scope,
+			// across co_await. So the event must go out of scope before the delay: otherwise each event is written one
+			// interval after its counters were read, with that later time, and its values are an interval stale.
+			{
+				TraceEvent te(traceEventName.c_str(), traceEventID);
+				te.detail("Elapsed", now() - last_interval);
 
-			counters->logToTraceEvent(te);
-			decorator(te);
+				counters->logToTraceEvent(te);
+				decorator(te);
 
-			if (!trackLatestName.empty()) {
-				te.trackLatest(traceEventHolder->trackingKey);
+				if (!trackLatestName.empty()) {
+					te.trackLatest(traceEventHolder->trackingKey);
+				}
 			}
 
 			last_interval = now();
@@ -296,26 +302,29 @@ void LatencySample::logSample() {
 			createOtelGauge(p999id, name + "p99_9", p99_9);
 			break;
 		}
-		case MetricsDataModel::STATSD: {
-			std::vector<std::pair<std::string, std::string>> statsd_attributes{ { "ip", ip_str },
-				                                                                { "port", port_str } };
-			auto median_gauge =
-			    createStatsdMessage(name + "p50", StatsDMetric::GAUGE, std::to_string(p50) /*, statsd_attributes*/);
-			auto p90_gauge =
-			    createStatsdMessage(name + "p90", StatsDMetric::GAUGE, std::to_string(p90) /*, statsd_attributes*/);
-			auto p95_gauge =
-			    createStatsdMessage(name + "p95", StatsDMetric::GAUGE, std::to_string(p95) /*, statsd_attributes*/);
-			auto p99_gauge =
-			    createStatsdMessage(name + "p99", StatsDMetric::GAUGE, std::to_string(p99) /*, statsd_attributes*/);
-			auto p999_gauge =
-			    createStatsdMessage(name + "p99.9", StatsDMetric::GAUGE, std::to_string(p99_9) /*, statsd_attributes*/);
-			break;
-		}
+		case MetricsDataModel::STATSD:
 		case MetricsDataModel::NONE:
-		default: {
-		}
+		default:
+			break;
 		}
 	}
 	sketch.clear();
 	sampleEmit = now();
+}
+
+// traceCounters must write each event, and update the latest-event cache, as soon as it reads the counters, not after
+// waiting for the next interval; otherwise every event carries values that are one interval old.
+TEST_CASE("/fdbrpc/Stats/traceCounters/writesEventBeforeWaiting") {
+	CounterCollection cc("TraceCountersTest");
+	Counter counter("Count", cc);
+	counter += 5;
+	std::string trackingKey = "TraceCountersTest/" + deterministicRandom()->randomUniqueID().toString();
+	Future<Void> logger = cc.traceCounters("TraceCountersTest", UID(), 3600.0, trackingKey);
+
+	co_await delay(1.0);
+
+	TraceEventFields latest = latestEventCache.get(trackingKey);
+	ASSERT(latest.size() > 0);
+	std::string count;
+	ASSERT(latest.tryGetValue("Count", count));
 }
