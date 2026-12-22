@@ -48,6 +48,11 @@ enum ComparisonType { TSS_COMPARISON, REPLICA_COMPARISON };
 
 enum RequiredReplicas { BEST_EFFORT = -2, ALL_REPLICAS = -1 };
 
+// A replica that returns one of these errors has not caught up to the read version
+inline bool isReplicaBehindError(int errorCode) {
+	return errorCode == error_code_process_behind || errorCode == error_code_future_version;
+}
+
 struct ModelHolder : NonCopyable, public ReferenceCounted<ModelHolder> {
 	QueueModel* model;
 	bool released;
@@ -311,7 +316,7 @@ Future<Void> replicaComparison(Req req,
 			}
 		} else if (!srcLB.present() || !srcLB.get().error.present()) {
 			// Verify that the other SS servers in the team have the same data.
-			std::vector<uint64_t> candidates;
+			state std::vector<uint64_t> candidates;
 			// candidates includes all healthy SS endpoints in the team except the one we already
 			// have a response from
 			for (int i = 0; i < ssTeam->size(); i++) {
@@ -340,11 +345,11 @@ Future<Void> replicaComparison(Req req,
 				}
 			}
 			state std::vector<Future<Optional<ErrorOr<Resp>>>> restOfTeamFutures;
-			restOfTeamFutures.reserve(numReplicaToRead);
-			// Randomly select numReplicaToRead SSes to read from
+			restOfTeamFutures.reserve(candidates.size());
+			// Randomly select numReplicaToRead SSes to read from, keeping the rest as replacements
 			deterministicRandom()->randomShuffle(candidates);
-			candidates.erase(candidates.begin() + numReplicaToRead, candidates.end());
-			std::unordered_set<uint64_t> ssToRead(candidates.begin(), candidates.end());
+			std::unordered_set<uint64_t> ssToRead(candidates.begin(), candidates.begin() + numReplicaToRead);
+			state int nextCandidate = numReplicaToRead;
 
 			for (int i = 0; i < ssTeam->size(); i++) {
 				RequestStream<Req, P> const* si = &ssTeam->get(i, channel);
@@ -361,12 +366,17 @@ Future<Void> replicaComparison(Req req,
 
 			wait(waitForAllReady(restOfTeamFutures));
 
-			int numError = 0;
-			int numMismatch = 0;
-			int numFetchReplicaTimeout = 0;
-			int replicaErrorCode = error_code_success;
-			int successfulReplies = 0;
-			for (Future<Optional<ErrorOr<Resp>>> f : restOfTeamFutures) {
+			state int numError = 0;
+			state int numMismatch = 0;
+			state int numFetchReplicaTimeout = 0;
+			state int numBehind = 0;
+			state int replicaErrorCode = error_code_success;
+			state int successfulReplies = 0;
+			state int replyIndex = 0;
+			for (; replyIndex < restOfTeamFutures.size(); replyIndex++) {
+				wait(ready(restOfTeamFutures[replyIndex]));
+				Future<Optional<ErrorOr<Resp>>> f = restOfTeamFutures[replyIndex];
+				const int prevBehind = numBehind;
 				if (!f.isReady()) {
 					ASSERT(requiredReplicas > 0);
 					continue;
@@ -380,6 +390,7 @@ Future<Void> replicaComparison(Req req,
 				} else if (f.get().get().isError()) {
 					numError++;
 					replicaErrorCode = f.get().get().getError().code();
+					numBehind += isReplicaBehindError(replicaErrorCode);
 				} else {
 					Optional<LoadBalancedReply> fLB = getLoadBalancedReply(&f.get().get().get());
 
@@ -390,6 +401,7 @@ Future<Void> replicaComparison(Req req,
 						if (fLB.get().error.present()) {
 							numError++;
 							replicaErrorCode = fLB.get().error.get().code();
+							numBehind += isReplicaBehindError(replicaErrorCode);
 						} else {
 							if (!TSS_doCompare(
 							        src.get(),
@@ -423,13 +435,26 @@ Future<Void> replicaComparison(Req req,
 					    .detail("SSError", error_code_wrong_shard_server);
 					throw wrong_shard_server();
 				}
+
+				// A replica that is behind the read version is replaced by another candidate, as if it had failed
+				if (numBehind > prevBehind && requiredReplicas > 0 && nextCandidate < candidates.size()) {
+					for (int i = 0; i < ssTeam->size(); i++) {
+						RequestStream<Req, P> const* si = &ssTeam->get(i, channel);
+						if (si->getEndpoint().token.first() == candidates[nextCandidate]) {
+							resetReply(req);
+							restOfTeamFutures.push_back(
+							    timeout(errorOr(si->getReply(req)), FLOW_KNOBS->LOAD_BALANCE_FETCH_REPLICA_TIMEOUT));
+						}
+					}
+					nextCandidate++;
+				}
 			}
 
 			if (numMismatch) {
 				throw storage_replica_comparison_error();
 			} else if (((numError || numFetchReplicaTimeout) && (requiredReplicas == ALL_REPLICAS)) ||
 			           (successfulReplies != requiredReplicas && requiredReplicas > 0 &&
-			            restOfTeamFutures.size() >= requiredReplicas)) {
+			            (int)candidates.size() - numBehind >= requiredReplicas)) {
 				const char* type = numError ? "ReplicaComparisonReadError" : "ReplicaComparisonTimeoutError";
 				TraceEvent(SevWarnAlways, type)
 				    .detail("TeamSize", restOfTeamFutures.size() + 1)
@@ -439,6 +464,12 @@ Future<Void> replicaComparison(Req req,
 
 				throw Error((requiredReplicas == ALL_REPLICAS) ? replicaErrorCode
 				                                               : error_code_unreachable_storage_replica);
+			} else if (numBehind && successfulReplies < requiredReplicas) {
+				TraceEvent(SevWarn, "ReplicaComparisonSkippedBehindReplica")
+				    .suppressFor(1.0)
+				    .detail("RequiredReplies", requiredReplicas)
+				    .detail("SuccessfulReplies", successfulReplies)
+				    .detail("BehindReplicas", numBehind);
 			}
 		}
 	}
