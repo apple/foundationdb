@@ -206,24 +206,27 @@ func startAndSyncCache(ctx context.Context, logger logr.Logger, internalCache ca
 	synced := make(chan bool, 1)
 	go func() { synced <- internalCache.WaitForCacheSync(syncCtx) }()
 
-	var ready, delayed bool
-	select {
-	case ready = <-synced:
-	case <-time.After(10 * time.Second):
-		delayed = true
-		logger.Info("Waiting for Kubernetes cache sync before starting fdbserver", "elapsed", time.Since(started))
-		ready = <-synced
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	delayed := false
+	for {
+		select {
+		case ready := <-synced:
+			if err := context.Cause(syncCtx); err != nil {
+				return err
+			}
+			if !ready {
+				return fmt.Errorf("failed to synchronize Kubernetes cache")
+			}
+			if delayed {
+				logger.Info("Kubernetes cache synchronized", "elapsed", time.Since(started))
+			}
+			return nil
+		case <-ticker.C:
+			delayed = true
+			logger.Info("Waiting for Kubernetes cache sync before starting fdbserver", "elapsed", time.Since(started))
+		}
 	}
-	if err := context.Cause(syncCtx); err != nil {
-		return err
-	}
-	if !ready {
-		return fmt.Errorf("failed to synchronize Kubernetes cache")
-	}
-	if delayed {
-		logger.Info("Kubernetes cache synchronized", "elapsed", time.Since(started))
-	}
-	return nil
 }
 
 // getPodMetadata returns a copy of the pod metadata.
