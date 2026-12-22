@@ -51,6 +51,10 @@
  *    - Enables testing with blobstore:// URLs
  *    - Original hardcodes file:// URLs
  *
+ * 6. Optional Overwrite Rejection:
+ *    - Accepts rejectOverwrites parameter (defaults to false)
+ *    - Makes the mock S3 reject a write that would replace an existing object with different content
+ *
  * WHY A SEPARATE WORKLOAD?
  *
  * S3/blobstore backups have fundamentally different timing and consistency
@@ -145,6 +149,9 @@ struct BackupS3BlobCorrectnessWorkload : TestWorkload {
 	// performValidation: if true, validates backup by restoring with prefix and running audit_storage validate_restore
 	// This must happen BEFORE clearing the database so we can compare original vs restored data
 	bool performValidation;
+	// expectSameLocationRejection: assert a second tag cannot start on the same blobstore URL while the
+	// backup runs. The rejection prints to stderr, so the toml must lower StderrSeverity.
+	bool expectSameLocationRejection;
 	// expectRestoreFailure: the bulkload restore is expected NOT to complete, so the workload asserts the
 	// failure is reported and recovered from rather than that the data arrived.
 	bool expectRestoreFailure;
@@ -152,6 +159,10 @@ struct BackupS3BlobCorrectnessWorkload : TestWorkload {
 	// Chaos testing options
 	bool enableChaos;
 	double errorRate, throttleRate, delayRate, corruptionRate, maxDelay;
+
+	// rejectOverwrites: the mock S3 rejects a write that would replace an existing object with different content, as
+	// a proxy in front of S3 might. Only the metadata under properties/ is expected to be rewritten.
+	bool rejectOverwrites;
 
 	// This workload is not compatible with RandomRangeLock workload because they will race in locked range
 	void disableFailureInjectionWorkloads(std::set<std::string>& out) const override {
@@ -206,6 +217,7 @@ struct BackupS3BlobCorrectnessWorkload : TestWorkload {
 		// performValidation: Validates backup by comparing original data vs restored data
 		// Uses audit_storage validate_restore - must happen BEFORE clearing database
 		performValidation = getOption(options, "performValidation"_sr, false);
+		expectSameLocationRejection = getOption(options, "expectSameLocationRejection"_sr, false);
 		// Mutually exclusive with performValidation, whose audit compares restored contents that by
 		// definition do not exist when the restore is expected to fail.
 		expectRestoreFailure = getOption(options, "expectRestoreFailure"_sr, false);
@@ -218,6 +230,7 @@ struct BackupS3BlobCorrectnessWorkload : TestWorkload {
 		delayRate = getOption(options, "delayRate"_sr, 0.0);
 		corruptionRate = getOption(options, "corruptionRate"_sr, 0.0);
 		maxDelay = getOption(options, "maxDelay"_sr, 0.0);
+		rejectOverwrites = getOption(options, "rejectOverwrites"_sr, false);
 
 		std::vector<std::string> restorePrefixesToInclude =
 		    getOption(options, "restorePrefixesToInclude"_sr, std::vector<std::string>());
@@ -323,6 +336,7 @@ struct BackupS3BlobCorrectnessWorkload : TestWorkload {
 				    .detail("Address", "127.0.0.1:8080")
 				    .detail("ClientId", self->clientId);
 			}
+			setMockS3RejectOverwrites(self->rejectOverwrites);
 		}
 
 		// Keys planted outside the backup ranges, each holding SENTINEL_BEFORE_BACKUP. Once the backup has
@@ -367,7 +381,13 @@ struct BackupS3BlobCorrectnessWorkload : TestWorkload {
 		return _start(cx);
 	}
 
-	Future<bool> check(Database const& cx) override { return true; }
+	Future<bool> check(Database const& cx) override {
+		// The mock outlives this test, so do not leave it rejecting overwrites for the next one.
+		if (clientId == 0) {
+			setMockS3RejectOverwrites(false);
+		}
+		return true;
+	}
 
 	void getMetrics(std::vector<PerfMetric>& m) override {}
 
@@ -442,6 +462,67 @@ struct BackupS3BlobCorrectnessWorkload : TestWorkload {
 			}
 
 			co_await delay(5.0);
+		}
+	}
+
+	// While tag is running, a backup on another tag to the same URL must be refused. Reading tag's state in the
+	// submitting transaction keeps the expectation exact if the backup finishes concurrently.
+	Future<Void> probeSameLocationRejection(FileBackupAgent* backupAgent,
+	                                        Database cx,
+	                                        Key tag,
+	                                        Standalone<VectorRef<KeyRangeRef>> backupRanges,
+	                                        UID randomID) {
+		auto tr = makeReference<ReadYourWritesTransaction>(cx);
+		while (true) {
+			Error err;
+			try {
+				tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+				tr->setOption(FDBTransactionOptions::LOCK_AWARE);
+				Optional<UidAndAbortedFlagT> uidFlag = co_await makeBackupTag(tag.toString()).get(tr);
+				EBackupState state = EBackupState::STATE_NEVERRAN;
+				if (uidFlag.present()) {
+					state = co_await BackupConfig(uidFlag.get().first)
+					            .stateEnum()
+					            .getD(tr, Snapshot::False, EBackupState::STATE_NEVERRAN);
+				}
+				if (!FileBackupAgent::isRunnable(state)) {
+					TraceEvent("BS3BCW_SameLocationProbeSkipped", randomID)
+					    .detail("Tag", printable(tag))
+					    .detail("State", BackupAgentBase::getStateText(state));
+					co_return;
+				}
+
+				Error rejected;
+				try {
+					co_await backupAgent->submitBackup(tr,
+					                                   StringRef(backupURL),
+					                                   {},
+					                                   initSnapshotInterval,
+					                                   snapshotInterval,
+					                                   tag.toString() + "_urlreject",
+					                                   backupRanges,
+					                                   StopWhenDone::True,
+					                                   MutationLogType::DEFAULT,
+					                                   IncrementalBackupOnly::False,
+					                                   {},
+					                                   0,
+					                                   snapshotMode);
+				} catch (Error& e) {
+					if (e.code() != error_code_backup_error) {
+						throw;
+					}
+					rejected = e;
+				}
+				TraceEvent("BS3BCW_SameLocationRejection", randomID)
+				    .error(rejected)
+				    .detail("Tag", printable(tag))
+				    .detail("Accepted", rejected.code() == error_code_success);
+				ASSERT(rejected.code() == error_code_backup_error);
+				co_return;
+			} catch (Error& e) {
+				err = e;
+			}
+			co_await tr->onError(err);
 		}
 	}
 
@@ -587,6 +668,11 @@ struct BackupS3BlobCorrectnessWorkload : TestWorkload {
 			TraceEvent("BS3BCW_DoBackupSubmitBackupException", randomID).error(e).detail("Tag", printable(tag));
 			if (e.code() != error_code_backup_unneeded && e.code() != error_code_backup_duplicate)
 				throw;
+		}
+
+		// A file:// URL gets a unique directory per submit, so only a blobstore URL can be shared.
+		if (expectSameLocationRejection && isBlobstoreUrl(backupContainer)) {
+			co_await probeSameLocationRejection(backupAgent, cx, tag, backupRanges, randomID);
 		}
 
 		submitted.send(Void());

@@ -112,6 +112,8 @@ std::string ResponseBase<T>::getCodeDescription() {
 		return "Not Acceptable";
 	} else if (code == HTTP_STATUS_CODE_TIMEOUT) {
 		return "Timeout";
+	} else if (code == HTTP_STATUS_CODE_PRECONDITION_FAILED) {
+		return "Precondition Failed";
 	} else if (code == HTTP_STATUS_CODE_TOO_MANY_REQUESTS) {
 		return "Too Many Requests";
 	} else if (code == HTTP_STATUS_CODE_INTERNAL_SERVER_ERROR) {
@@ -871,6 +873,7 @@ Future<Void> sendProxyConnectRequest(Reference<IConnection> conn, std::string re
 
 			// Log the delay then wait.
 			event.detail("RetryDelay", delay);
+			event.log();
 			co_await ::delay(delay);
 		} else {
 			// We can't retry, so throw something.
