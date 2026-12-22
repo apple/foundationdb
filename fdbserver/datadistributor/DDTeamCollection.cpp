@@ -3828,6 +3828,7 @@ public:
 					e.detail("IsUnhealthy", it->second.isUnhealthy());
 					e.detail("Locality", it->second.locality.toString());
 				}
+				e.log();
 
 				server++;
 				if (++traceEventsPrinted % SERVER_KNOBS->DD_TEAMS_INFO_PRINT_YIELD_COUNT == 0) {
