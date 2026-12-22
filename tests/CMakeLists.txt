@@ -285,6 +285,7 @@ if(WITH_PYTHON)
     endif()
     add_fdb_test(TEST_FILES fast/PhysicalShardMove.toml IGNORE)
     add_fdb_test(TEST_FILES fast/StorageServerCheckpointRestore.toml IGNORE)
+    add_fdb_test(TEST_FILES fast/FetchKeysSstIngestion.toml)
 
     # Mock DD Tests
     add_fdb_test(TEST_FILES fast/IDDTxnProcessorMoveKeys.toml IGNORE)
@@ -298,6 +299,7 @@ if(WITH_PYTHON)
     add_fdb_test(TEST_FILES noSim/PerfShardedRocksDBTest.toml IGNORE)
     add_fdb_test(TEST_FILES fast/PhysicalShardMove.toml IGNORE)
     add_fdb_test(TEST_FILES fast/StorageServerCheckpointRestore.toml IGNORE)
+    add_fdb_test(TEST_FILES fast/FetchKeysSstIngestion.toml IGNORE)
     add_fdb_test(TEST_FILES rare/PerpetualWiggleStorageMigration.toml IGNORE)
 
     # Mock DD Tests

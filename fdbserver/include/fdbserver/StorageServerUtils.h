@@ -26,6 +26,9 @@
 #include "flow/flow.h"
 #include "fdbclient/StorageCheckpoint.h"
 
+// The folder, inside a storage server's folder, that holds the pending SST files of its running fetches.
+inline const std::string serverFetchKeysSstFolder = "fetchKeysSstFiles";
+
 enum class MoveInPhase : std::int8_t {
 	Pending = 0,
 	Fetching = 1,
