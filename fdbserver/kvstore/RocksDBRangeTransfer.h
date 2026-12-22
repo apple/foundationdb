@@ -42,7 +42,8 @@
 namespace RocksDBRangeTransfer {
 
 // Deletes SST files that only have keys in [range.begin, range.end). Does not delete level-0 files, or files that also
-// have keys outside the range.
+// have keys outside the range. Deleting a file can bring back keys whose deletes were in it, so the caller must then
+// delete any key left in the range.
 rocksdb::Status deleteFilesInRange(rocksdb::DB* db, rocksdb::ColumnFamilyHandle* cf, KeyRangeRef range, UID id);
 
 // RocksDB lets us plug in our own SstPartitioner. During every compaction that writes files to level 1, 2, ..., n (not

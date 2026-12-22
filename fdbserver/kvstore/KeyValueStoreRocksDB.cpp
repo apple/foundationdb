@@ -1383,8 +1383,36 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 			ThreadReturnPromise<Void> done;
 		};
 
+		// Deleting files can bring back keys that were already deleted. For example, the old value of key "apple" is
+		// in a file that is only partly inside the range, so that file stays. The later delete of "apple" is in a file
+		// fully inside the range, so that file is deleted. Then "apple" has its old value again. So after deleting the
+		// files, this deletes any key left in the range. Usually there is none, and nothing is written.
+		rocksdb::Status deleteKeysBroughtBack(KeyRangeRef range) {
+			rocksdb::ReadOptions readOptions = sharedState->getReadOptions();
+			readOptions.fill_cache = false;
+			auto beginSlice = toSlice(range.begin);
+			auto endSlice = toSlice(range.end);
+			readOptions.iterate_lower_bound = &beginSlice;
+			readOptions.iterate_upper_bound = &endSlice;
+			auto cursor = std::unique_ptr<rocksdb::Iterator>(db->NewIterator(readOptions, cf));
+			cursor->Seek(beginSlice);
+			if (!cursor->status().ok() || !cursor->Valid()) {
+				return cursor->status();
+			}
+			CODE_PROBE(true, "Deleting the files of a range brought back deleted keys, so they were deleted again");
+			TraceEvent("RocksDBDeleteFilesInRangeKeysBroughtBack", id).detail("Range", range);
+			rocksdb::WriteOptions options;
+			options.sync = !SERVER_KNOBS->ROCKSDB_UNSAFE_AUTO_FSYNC;
+			rocksdb::Status s = db->DeleteRange(options, cf, beginSlice, endSlice);
+			readIterPool->update();
+			return s;
+		}
+
 		void action(DeleteFilesInRangeAction& a) {
 			rocksdb::Status s = RocksDBRangeTransfer::deleteFilesInRange(db, cf, a.range, id);
+			if (s.ok()) {
+				s = deleteKeysBroughtBack(a.range);
+			}
 			if (!s.ok()) {
 				logRocksDBError(id, s, "DeleteFilesInRange");
 				a.done.sendError(statusToError(s));
