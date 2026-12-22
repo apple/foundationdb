@@ -642,9 +642,10 @@ struct FetchKeysSstIngestionWorkload : TestWorkload {
 	}
 
 	Future<Void> periodicVerifier(Database cx) {
+		const std::vector<KeyRange> allData{ dataKeys };
 		while (true) {
 			co_await delay(verifyInterval * (0.5 + deterministicRandom()->random01()));
-			co_await verify(cx, { dataKeys });
+			co_await verify(cx, allData);
 		}
 	}
 
@@ -803,7 +804,8 @@ struct FetchKeysSstIngestionWorkload : TestWorkload {
 
 	Future<std::vector<KeyRange>> moveToNewTeam(Database cx, std::vector<StorageServerInterface> servers) {
 		const KeyRange keys = randomRange();
-		co_await moveRange(cx, keys, randomTeam(servers, {}));
+		const std::vector<UID> team = randomTeam(servers, {});
+		co_await moveRange(cx, keys, team);
 		co_return std::vector<KeyRange>{ keys };
 	}
 
@@ -816,7 +818,8 @@ struct FetchKeysSstIngestionWorkload : TestWorkload {
 			co_return std::vector<KeyRange>();
 		}
 		const KeyRange keys = KeyRangeRef(begin, end);
-		co_await moveRange(cx, keys, randomTeam(servers, {}));
+		const std::vector<UID> team = randomTeam(servers, {});
+		co_await moveRange(cx, keys, team);
 		co_return std::vector<KeyRange>{ keys };
 	}
 
@@ -849,7 +852,8 @@ struct FetchKeysSstIngestionWorkload : TestWorkload {
 		co_await moveRange(cx, inner, randomTeam(servers, outerTeam));
 		// Give the outer team time to delete the inner range's files before the neighbors are checked.
 		co_await delay(deterministicRandom()->random01() * 10.0);
-		co_await verify(cx, { outer });
+		const std::vector<KeyRange> outerRange{ outer };
+		co_await verify(cx, outerRange);
 		if (deterministicRandom()->coinflip()) {
 			co_await moveRange(cx, inner, outerTeam);
 		}
@@ -904,7 +908,9 @@ struct FetchKeysSstIngestionWorkload : TestWorkload {
 		// Disjoint ranges between sorted random cut points.
 		std::vector<int> cuts;
 		const int moves = deterministicRandom()->randomInt(2, 6);
-		for (int i = 0; i < 2 * moves; ++i) {
+		const int cutCount = 2 * moves;
+		cuts.reserve(cutCount);
+		for (int i = 0; i < cutCount; ++i) {
 			cuts.push_back(deterministicRandom()->randomInt(0, nodeCount + 1));
 		}
 		std::sort(cuts.begin(), cuts.end());
@@ -975,6 +981,7 @@ struct FetchKeysSstIngestionWorkload : TestWorkload {
 			oldDDMode = co_await setDDMode(cx, 0);
 		}
 		std::vector<Future<Void>> writers;
+		writers.reserve(writerCount);
 		for (int w = 0; w < writerCount; ++w) {
 			writers.push_back(writer(cx, w));
 		}
@@ -1068,7 +1075,8 @@ struct FetchKeysSstIngestionWorkload : TestWorkload {
 	}
 
 	Future<bool> checkAll(Database cx) {
-		co_await verify(cx, { dataKeys });
+		const std::vector<KeyRange> allData{ dataKeys };
+		co_await verify(cx, allData);
 		if (checkPendingSstFiles) {
 			co_await checkPendingSstFilesRemoved();
 		}
