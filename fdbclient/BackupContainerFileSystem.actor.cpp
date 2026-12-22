@@ -35,8 +35,17 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <memory>
 
 #include "flow/actorcompiler.h" // This must be the last #include.
+
+// Reads can keep writing into the buffer after cancellation, e.g. an eio read already running on a worker thread
+static Future<int> readUncancellable(Reference<IAsyncFile> f,
+                                     std::shared_ptr<std::string> buf,
+                                     int64_t offset,
+                                     int length) {
+	return uncancellable(holdWhile(buf, holdWhile(f, f->read(buf->data() + offset, length, offset))));
+}
 
 class BackupContainerFileSystemImpl {
 public:
@@ -76,19 +85,18 @@ public:
 		// chunked reads guard against an unexpectedly large manifest overflowing the int length that read() takes.
 		// TODO (optimization): the whole manifest is loaded into memory before parsing. Explore if a streaming JSON
 		// parser would avoid this.
-		state std::string buf;
-		buf.resize(size);
+		state std::shared_ptr<std::string> buf = std::make_shared<std::string>(size, '\0');
 		state int64_t offset = 0;
 		state int toRead;
 		while (offset < size) {
 			toRead = static_cast<int>(std::min<int64_t>(CLIENT_KNOBS->BACKUP_MANIFEST_CHUNK_SIZE, size - offset));
-			int r = wait(f->read((uint8_t*)buf.data() + offset, toRead, offset));
+			int r = wait(readUncancellable(f, buf, offset, toRead));
 			if (r != toRead)
 				throw restore_corrupted_data();
 			offset += r;
 		}
 		json_spirit::mValue json;
-		if (!json_spirit::read_string(buf, json)) {
+		if (!json_spirit::read_string(*buf, json)) {
 			fprintf(stderr,
 			        "ERROR: Failed to read data. Verify that backup and restore encryption keys match (if provided) or "
 			        "the data is corrupted.\n");
@@ -541,12 +549,12 @@ public:
 		try {
 			state Reference<IAsyncFile> f = wait(bc->readFile(BackupContainerFileSystem::encryptionMetadataFileName()));
 			state int64_t size = wait(f->size());
-			state std::string content;
-			content.resize(size);
-			wait(success(uncancellable(holdWhile(f, f->read((uint8_t*)content.data(), size, 0)))));
+			state std::shared_ptr<std::string> content = std::make_shared<std::string>(size, '\0');
+			int bytesRead = wait(readUncancellable(f, content, 0, size));
+			content->resize(bytesRead);
 
 			json_spirit::mValue json;
-			if (json_spirit::read_string(content, json) && json.type() == json_spirit::obj_type) {
+			if (json_spirit::read_string(*content, json) && json.type() == json_spirit::obj_type) {
 				auto& obj = json.get_obj();
 
 				// Both fields must be present with correct types.
@@ -590,6 +598,9 @@ public:
 				throw file_corrupt();
 			}
 		} catch (Error& e) {
+			if (e.code() == error_code_actor_cancelled) {
+				throw;
+			}
 			if (e.code() == error_code_file_not_found) {
 				// File may not be present for older backups, return encryption disabled.
 				TraceEvent(SevWarn, "BackupContainerEncryptionMetadataNotFound")
@@ -1773,12 +1784,11 @@ ACTOR static Future<Optional<Version>> readVersionProperty(Reference<BackupConta
 	try {
 		state Reference<IAsyncFile> f = wait(bc->readFile(path));
 		state int64_t size = wait(f->size());
-		state std::string s;
-		s.resize(size);
-		int rs = wait(f->read((uint8_t*)s.data(), size, 0));
+		state std::shared_ptr<std::string> s = std::make_shared<std::string>(size, '\0');
+		int rs = wait(readUncancellable(f, s, 0, size));
 		Version v;
 		int len;
-		if (rs == size && sscanf(s.c_str(), "%" SCNd64 "%n", &v, &len) == 1 && len == size)
+		if (rs == size && sscanf(s->c_str(), "%" SCNd64 "%n", &v, &len) == 1 && len == size)
 			return v;
 
 		TraceEvent(SevWarn, "BackupContainerInvalidProperty").detail("URL", bc->getURL()).detail("Path", path);
@@ -2241,6 +2251,32 @@ TEST_CASE("/backup/containers/localdir/encryptedDescribeWithoutBlockSize") {
 	ASSERT_EQ(desc.encryptionBlockSize, 4096);
 	ASSERT_EQ(c->getEncryptionBlockSize(), 4096);
 	wait(c->deleteContainer());
+	return Void();
+}
+
+TEST_CASE("/backup/containers/localdir/cancelledEncryptionMetadataRead") {
+	state std::string url = fmt::format("file://{}/fdb_backups/{:x}", params.getDataDir(), timer_int());
+	state Reference<BackupContainerFileSystem> c =
+	    IBackupContainer::openContainer(url, {}, {}, 0).castTo<BackupContainerFileSystem>();
+	state std::string json = "{\"is_encryption_enabled\":true,\"encryption_block_size\":4096}";
+	state std::string untouched(json.size(), 'Z');
+	state std::vector<std::string> probes;
+	state Future<std::pair<bool, int>> read;
+	state int i = 0;
+	wait(c->create());
+	wait(c->writeEntireFile("properties/encryption_metadata", json));
+	for (; i < 100; ++i) {
+		read = BackupContainerFileSystemImpl::readEncryptionMetadata(c);
+		wait(success(read) || delay(deterministicRandom()->random01() * 0.02));
+		if (read.isReady()) {
+			continue;
+		}
+		read.cancel();
+		// Reallocate the freed read buffer so a late write from the cancelled read lands in a probe
+		probes.emplace_back(json.size(), 'Z');
+		wait(delay(0.5));
+		ASSERT(probes.back() == untouched);
+	}
 	return Void();
 }
 
