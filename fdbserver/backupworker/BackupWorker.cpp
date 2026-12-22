@@ -381,12 +381,12 @@ struct BackupData {
 			changedTrigger.trigger();
 	}
 
-	static Future<Void> _waitAllInfoReady(BackupData* self) {
+	Future<Void> waitAllInfoReady() {
 		std::vector<Future<Void>> all;
-		for (auto it = self->backups.begin(); it != self->backups.end();) {
+		for (auto it = backups.begin(); it != backups.end();) {
 			if (it->second.stopped) {
-				TraceEvent("BackupWorkerRemoveStoppedContainer", self->myId).detail("BackupId", it->first);
-				it = self->backups.erase(it);
+				TraceEvent("BackupWorkerRemoveStoppedContainer", myId).detail("BackupId", it->first);
+				it = backups.erase(it);
 				continue;
 			}
 
@@ -395,8 +395,6 @@ struct BackupData {
 		}
 		co_await waitForAll(all);
 	}
-
-	Future<Void> waitAllInfoReady() { return _waitAllInfoReady(this); }
 
 	bool isAllInfoReady() const {
 		for (const auto& [uid, info] : backups) {
