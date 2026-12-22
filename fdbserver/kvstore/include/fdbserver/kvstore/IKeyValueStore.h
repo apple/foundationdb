@@ -87,10 +87,7 @@ public:
 		if (rangeRef.empty()) {
 			co_return;
 		}
-		// Akanksha: Remove the existing key range before replacing it with new data.
-		// Akanksha: Calls RocksDBKeyValueStore::clear.
 		clear(rangeRef);
-		// Akanksha: Go through block pairs (data) and now insert them one by one into the store.
 		for (KeyValueRef const* kvItr = data.begin(); kvItr != data.end(); kvItr++) {
 			set(*kvItr);
 			if (++sinceYield > 1000) {
