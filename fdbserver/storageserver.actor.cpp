@@ -5873,6 +5873,10 @@ ACTOR Future<Void> auditRestoreQ(StorageServer* data, AuditStorageRequest req) {
 				    wait(fetchSourceAndRestoredData(data, rangeToRead, version, limit, limitBytes));
 				state int64_t readBytes = pages.first.expectedSize() + pages.second.expectedSize();
 
+				// The restored copy is only kept stable while the audit runs; afterwards the caller may clear or
+				// rewrite it, which a task that arrives late would report as corruption. Checking after the reads
+				// means any difference found below was read while the audit was still running.
+				wait(checkAuditRunning(data->cx, req.getType(), req.id));
 				state RestoreBatchComparison batch = compareRestoreBatch(rangeToRead, pages.first, pages.second);
 				TraceEvent("SSAuditRestoreCompareEnd", data->thisServerID)
 				    .detail("AuditID", req.id)
@@ -5956,6 +5960,11 @@ ACTOR Future<Void> auditRestoreQ(StorageServer* data, AuditStorageRequest req) {
 	} catch (Error& e) {
 		if (e.code() == error_code_actor_cancelled) {
 			throw e;
+		}
+		// The audit is over or taken over: reply to DD and exit without recording a result.
+		if (e.code() == error_code_audit_storage_cancelled || e.code() == error_code_audit_storage_task_outdated) {
+			req.reply.sendError(e);
+			return Void();
 		}
 		// Send retryable errors back to DD so it can retry with correct SS
 		if (e.code() == error_code_wrong_shard_server) {

@@ -444,6 +444,59 @@ ACTOR Future<Void> persistAuditState(Database cx,
 	return Void();
 }
 
+// `ddEnabled` only matters when `lock` is given.
+ACTOR static Future<Void> checkAuditRunningImpl(Database cx,
+                                                AuditType type,
+                                                UID auditId,
+                                                Optional<UID> ddId,
+                                                Optional<MoveKeyLockInfo> lock,
+                                                bool ddEnabled) {
+	state Transaction tr(cx);
+	loop {
+		try {
+			tr.setOption(FDBTransactionOptions::PRIORITY_SYSTEM_IMMEDIATE);
+			tr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+			tr.setOption(FDBTransactionOptions::LOCK_AWARE);
+			if (lock.present()) {
+				wait(checkMoveKeysLockForAudit(&tr, lock.get(), ddEnabled, false));
+			}
+			Optional<Value> res = wait(tr.get(auditKey(type, auditId)));
+			if (!res.present()) {
+				throw audit_storage_cancelled();
+			}
+			const AuditStorageState auditState = decodeAuditStorageState(res.get());
+			if (auditState.getPhase() != AuditPhase::Running || (ddId.present() && auditState.ddId != ddId.get())) {
+				TraceEvent(SevInfo, "AuditUtilAuditNoLongerRunning", auditId)
+				    .detail("AuditType", type)
+				    .detail("AuditPhase", auditState.getPhase())
+				    .detail("AuditDDID", auditState.ddId)
+				    .detail("CallerDDID", ddId);
+				throw audit_storage_task_outdated();
+			}
+			return Void();
+		} catch (Error& e) {
+			if (e.code() == error_code_audit_storage_cancelled || e.code() == error_code_audit_storage_task_outdated ||
+			    e.code() == error_code_movekeys_conflict) {
+				throw;
+			}
+			wait(tr.onError(e));
+		}
+	}
+}
+
+Future<Void> checkAuditRunning(Database cx, AuditType type, UID auditId) {
+	return checkAuditRunningImpl(cx, type, auditId, Optional<UID>(), Optional<MoveKeyLockInfo>(), true);
+}
+
+Future<Void> checkAuditRunningUnderLock(Database cx,
+                                        AuditType type,
+                                        UID auditId,
+                                        UID ddId,
+                                        MoveKeyLockInfo lock,
+                                        bool ddEnabled) {
+	return checkAuditRunningImpl(cx, type, auditId, ddId, lock, ddEnabled);
+}
+
 ACTOR Future<AuditStorageState> getAuditState(Database cx, AuditType type, UID id) {
 	state Transaction tr(cx);
 	state Optional<Value> res;
