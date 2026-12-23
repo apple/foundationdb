@@ -28,6 +28,7 @@
 #include "fdbserver/Knobs.h"
 #include "fdbserver/workloads/workloads.actor.h"
 #include "fdbserver/workloads/BackupRangeSpec.h"
+#include "fdbserver/workloads/BackupSteps.h"
 #include "flow/actorcompiler.h" // This must be the last #include.
 
 struct SubmitBackupWorkload : TestWorkload {
@@ -75,21 +76,16 @@ struct SubmitBackupWorkload : TestWorkload {
 		}
 
 		try {
-			wait(self->backupAgent.submitBackup(cx,
-			                                    self->backupDir,
-			                                    {},
-			                                    self->initSnapshotInterval,
-			                                    self->snapshotInterval,
-			                                    self->tag.toString(),
-			                                    backupRanges,
-			                                    true,
-			                                    self->stopWhenDone,
-			                                    MutationLogType::DEFAULT,
-			                                    self->incremental,
-			                                    self->encryptionKeyFileName,
-			                                    self->encryptionKeyFileName.present() ? DEFAULT_ENCRYPTION_BLOCK_SIZE
-			                                                                          : 0,
-			                                    /*blobManifestUrl=*/{}));
+			BackupSteps::SubmitSpec spec;
+			spec.backupDir = self->backupDir;
+			spec.tag = self->tag;
+			spec.ranges = backupRanges;
+			spec.initSnapshotInterval = self->initSnapshotInterval;
+			spec.snapshotInterval = self->snapshotInterval;
+			spec.stopWhenDone = self->stopWhenDone;
+			spec.incremental = self->incremental;
+			spec.encryptionKeyFileName = self->encryptionKeyFileName;
+			wait(BackupSteps::submitBackup(cx, &self->backupAgent, spec));
 		} catch (Error& e) {
 			TraceEvent("BackupSubmitError").error(e);
 			if (e.code() != error_code_backup_duplicate) {

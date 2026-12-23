@@ -105,9 +105,12 @@ struct ValidateBackupWorkload : TestWorkload {
 	Future<Void> _start(Database cx) {
 		// An in-place restore in the same test waits for the pending validations, so it cannot overwrite the data under
 		// audit.
-		PendingValidationClaim::add();
-		PendingValidationClaim claim(true);
-		Future<Version> quiescentVersion = readVersionAfter(cx, validateAfter);
+		QuiescentValidation validation;
+		validation.enabled = true;
+		validation.validateAfter = validateAfter;
+		validation.claim();
+		PendingValidationClaim claim = validation.takeClaim();
+		validation.begin(cx);
 		co_await delay(delayFor);
 
 		Reference<IBackupContainer> container;
@@ -127,9 +130,9 @@ struct ValidateBackupWorkload : TestWorkload {
 
 		// Discontinuing a restorable backup completes it at whatever its log copy has reached, so it must first
 		// cover everything written before the quiescent version.
-		Version target = co_await quiescentVersion;
+		Version target = co_await validation.quiescentVersion;
 		double waitStart = now();
-		co_await waitForRestorableVersion(cx, &backupAgent, tag.toString(), target, maxWaitSeconds);
+		co_await validation.waitForBackupToCover(cx, &backupAgent, tag.toString(), maxWaitSeconds);
 		waitForRestorableSeconds = now() - waitStart;
 
 		if (discontinue && state == EBackupState::STATE_RUNNING_DIFFERENTIAL) {

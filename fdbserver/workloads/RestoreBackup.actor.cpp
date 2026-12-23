@@ -202,23 +202,15 @@ struct RestoreBackupWorkload : TestWorkload {
 		}
 
 		state double restoreStart = now();
-		wait(success(self->backupAgent.restore(cx,
-		                                       cx,
-		                                       self->tag,
-		                                       Key(self->backupContainer->getURL()),
-		                                       self->backupContainer->getProxy(),
-		                                       ranges,
-		                                       WaitForComplete::True,
-		                                       ::invalidVersion,
-		                                       Verbose::True,
-		                                       self->addPrefix,
-		                                       self->removePrefix,
-		                                       LockDB(inPlace),
-		                                       UnlockDB(LockDB(inPlace)),
-		                                       OnlyApplyMutationLogs::False,
-		                                       InconsistentSnapshotOnly::False,
-		                                       ::invalidVersion,
-		                                       self->encryptionKeyFileName)));
+		state BackupSteps::RestoreSpec spec;
+		spec.tag = self->tag;
+		spec.container = self->backupContainer;
+		spec.ranges = ranges;
+		spec.addPrefix = self->addPrefix;
+		spec.removePrefix = self->removePrefix;
+		spec.lockDB = LockDB(inPlace);
+		spec.encryptionKeyFileName = self->encryptionKeyFileName;
+		wait(success(BackupSteps::restoreBackup(cx, &self->backupAgent, spec)));
 		self->restoreDuration = now() - restoreStart;
 
 		return Void();
