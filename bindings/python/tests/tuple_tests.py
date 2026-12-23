@@ -21,6 +21,7 @@
 
 
 import ctypes
+import functools
 import random
 import struct
 import unicodedata
@@ -142,7 +143,7 @@ def equalEnough(t1, t2):
 
 def tupleTest(N=10000):
     someTuples = [randomTuple() for i in range(N)]
-    a = sorted(someTuples, cmp=compare)
+    a = sorted(someTuples, key=functools.cmp_to_key(compare))
     b = sorted(someTuples, key=pack)
 
     if not a == b:
