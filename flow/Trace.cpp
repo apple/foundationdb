@@ -984,74 +984,15 @@ std::string getTraceFormatExtension() {
 BaseTraceEvent::State::State(Severity severity) noexcept
   : value((g_network == nullptr || FLOW_KNOBS->MIN_TRACE_SEVERITY <= severity) ? Type::ENABLED : Type::DISABLED) {}
 
-BaseTraceEvent::BaseTraceEvent() : enabled(), initialized(true), logged(true) {
-	//  fprintf(stderr, "[%s:%d](%s) init BaseTraceEvent [%p] \n", __FILE_NAME__, __LINE__, __FUNCTION__,
-	//          this);
+BaseTraceEvent::BaseTraceEvent() {
+	writeState.finish();
 }
+
 BaseTraceEvent::BaseTraceEvent(Severity severity, const char* type, UID id)
-  : enabled(severity), initialized(false), logged(false), severity(severity), type(type), id(id) {
-	//  fprintf(stderr, "[%s:%d](%s) init BaseTraceEvent [%p] type: %s \n", __FILE_NAME__, __LINE__, __FUNCTION__,
-	//          this, type);
-}
+  : enabled(severity), severity(severity), type(type), id(id) {}
 
-BaseTraceEvent::BaseTraceEvent(BaseTraceEvent&& ev) {
-	//  fprintf(stderr, "[%s:%d](%s) move BaseTraceEvent [%p] type: %s \n", __FILE_NAME__, __LINE__, __FUNCTION__,
-	//          this, ev.type);
-	enabled = std::move(ev.enabled);
-	err = ev.err;
-	fields = std::move(ev.fields);
-	id = ev.id;
-	initialized = ev.initialized;
-	logged = ev.logged;
-	maxEventLength = ev.maxEventLength;
-	maxFieldLength = ev.maxFieldLength;
-	severity = ev.severity;
-	tmpEventMetric = std::move(ev.tmpEventMetric);
-	trackingKey = ev.trackingKey;
-	type = ev.type;
-	timeIndex = ev.timeIndex;
-	auditFile = ev.auditFile;
-
-	for (int i = 0; i < NUM_MAJOR_LEVELS_OF_EVENTS; i++) {
-		eventCounts[i] = ev.eventCounts[i];
-	}
-
-	networkThread = ev.networkThread;
-
-	ev.initialized = true;
-	ev.logged = true;
-}
-
-BaseTraceEvent& BaseTraceEvent::operator=(BaseTraceEvent&& ev) {
-	//  fprintf(stderr, "[%s:%d](%s) operator= BaseTraceEvent [%p] type: %s \n", __FILE_NAME__, __LINE__, __FUNCTION__,
-	//          this, ev.type);
-	// Note: still broken if ev and this are the same memory address.
-	enabled = std::move(ev.enabled);
-	err = ev.err;
-	fields = std::move(ev.fields);
-	id = ev.id;
-	initialized = ev.initialized;
-	logged = ev.logged;
-	maxEventLength = ev.maxEventLength;
-	maxFieldLength = ev.maxFieldLength;
-	severity = ev.severity;
-	tmpEventMetric = std::move(ev.tmpEventMetric);
-	trackingKey = ev.trackingKey;
-	type = ev.type;
-	timeIndex = ev.timeIndex;
-	auditFile = ev.auditFile;
-
-	for (int i = 0; i < NUM_MAJOR_LEVELS_OF_EVENTS; i++) {
-		eventCounts[i] = ev.eventCounts[i];
-	}
-
-	networkThread = ev.networkThread;
-
-	ev.initialized = true;
-	ev.logged = true;
-
-	return *this;
-}
+BaseTraceEvent::BaseTraceEvent(BaseTraceEvent&&) = default;
+BaseTraceEvent& BaseTraceEvent::operator=(BaseTraceEvent&&) = default;
 
 void retrieveTraceLogIssues(std::set<std::string>& out) {
 	return g_traceLog.retrieveTraceLogIssues(out);
@@ -1123,12 +1064,12 @@ void BaseTraceEvent::init(TraceInterval& interval) {
 }
 
 BaseTraceEvent::State BaseTraceEvent::init() {
-	ASSERT(!logged);
-	if (initialized) {
+	ASSERT(!writeState.finished());
+	if (writeState.initialized()) {
 		return enabled;
 	}
 
-	initialized = true;
+	writeState.initialize();
 	ASSERT(*type != '\0');
 
 	++g_allocation_tracing_disabled;
@@ -1201,9 +1142,9 @@ BaseTraceEvent::State BaseTraceEvent::init() {
 
 BaseTraceEvent& BaseTraceEvent::errorUnsuppressed(class Error const& error) {
 	if (enabled) {
-		ASSERT(!logged);
+		ASSERT(!writeState.finished());
 		err = error;
-		if (initialized) {
+		if (writeState.initialized()) {
 			if (error.isInjectedFault()) {
 				detail("ErrorIsInjectedFault", true);
 				if (severity == SevError)
@@ -1226,8 +1167,8 @@ BaseTraceEvent& TraceEvent::error(class Error const& error) {
 		if (error.code() != error_code_actor_cancelled) {
 			BaseTraceEvent::errorUnsuppressed(error);
 		} else {
-			ASSERT(!logged);
-			if (initialized) {
+			ASSERT(!writeState.finished());
+			if (writeState.initialized()) {
 				TraceEvent(g_network && g_network->isSimulated() ? SevError : SevWarnAlways,
 				           std::string(TRACE_EVENT_INVALID_SUPPRESSION).append(type).c_str())
 				    .suppressFor(5);
@@ -1331,7 +1272,7 @@ BaseTraceEvent& BaseTraceEvent::detailfNoMetric(std::string&& key, const char* v
 }
 
 BaseTraceEvent& BaseTraceEvent::trackLatest(const std::string& trackingKey) {
-	ASSERT(!logged);
+	ASSERT(!writeState.finished());
 	this->trackingKey = trackingKey;
 	ASSERT(!this->trackingKey.empty() && this->trackingKey[0] != '/' && this->trackingKey[0] != '\\');
 	return *this;
@@ -1339,7 +1280,7 @@ BaseTraceEvent& BaseTraceEvent::trackLatest(const std::string& trackingKey) {
 
 BaseTraceEvent& TraceEvent::sample(double sampleRate, bool logSampleRate) {
 	if (enabled) {
-		if (initialized) {
+		if (writeState.initialized()) {
 			TraceEvent(g_network && g_network->isSimulated() ? SevError : SevWarnAlways,
 			           std::string(TRACE_EVENT_INVALID_SUPPRESSION).append(type).c_str())
 			    .suppressFor(5);
@@ -1358,9 +1299,9 @@ BaseTraceEvent& TraceEvent::sample(double sampleRate, bool logSampleRate) {
 }
 
 BaseTraceEvent& TraceEvent::suppressFor(double duration, bool logSuppressedEventCount) {
-	ASSERT(!logged);
+	ASSERT(!writeState.finished());
 	if (enabled.isSuppressible()) {
-		if (initialized) {
+		if (writeState.initialized()) {
 			TraceEvent(g_network && g_network->isSimulated() ? SevError : SevWarnAlways,
 			           std::string(TRACE_EVENT_INVALID_SUPPRESSION).append(type).c_str())
 			    .suppressFor(5);
@@ -1392,7 +1333,7 @@ BaseTraceEvent& BaseTraceEvent::setErrorKind(ErrorKind errorKind) {
 }
 
 BaseTraceEvent& BaseTraceEvent::setMaxFieldLength(int maxFieldLength) {
-	ASSERT(!logged);
+	ASSERT(!writeState.finished());
 	if (maxFieldLength == 0) {
 		this->maxFieldLength = FLOW_KNOBS ? FLOW_KNOBS->MAX_TRACE_FIELD_LENGTH : 495;
 	} else {
@@ -1423,7 +1364,7 @@ int BaseTraceEvent::getMaxFieldLength() const {
 }
 
 BaseTraceEvent& BaseTraceEvent::setMaxEventLength(int maxEventLength) {
-	ASSERT(!logged);
+	ASSERT(!writeState.finished());
 	if (maxEventLength == 0) {
 		this->maxEventLength = FLOW_KNOBS ? FLOW_KNOBS->MAX_TRACE_EVENT_LENGTH : 4000;
 	} else {
@@ -1453,14 +1394,14 @@ unsigned long BaseTraceEvent::CountEventsLoggedAt(Severity sev) {
 }
 
 BaseTraceEvent& BaseTraceEvent::backtrace(const std::string& prefix) {
-	ASSERT(!logged);
+	ASSERT(!writeState.finished());
 	if (this->severity == SevError || !enabled)
 		return *this; // We'll backtrace this later in ~TraceEvent
 	return detail(prefix + "Backtrace", platform::get_backtrace());
 }
 
 void BaseTraceEvent::writeEvent() {
-	if (!logged) {
+	if (!writeState.finished()) {
 		init();
 		++g_allocation_tracing_disabled;
 		try {
@@ -1533,7 +1474,7 @@ void BaseTraceEvent::writeEvent() {
 		}
 		//    fprintf(stderr, "[%s:%d](%s) [%p] reset [%s]\n", __FILE_NAME__, __LINE__, __FUNCTION__, this, type);
 		tmpEventMetric.reset();
-		logged = true;
+		writeState.finish();
 		--g_allocation_tracing_disabled;
 	}
 }
@@ -1976,6 +1917,45 @@ std::string traceableStringToString(const char* value, size_t S) {
 // correct outcome
 static_assert("InvalidToken"_audit, "Either AuditedEvent has a bug or whitelisting for this event type has changed");
 static_assert(!"nvalidToken"_audit, "AuditedEvent has a bug");
+
+TEST_CASE("/flow/Trace/moveErrorKind") {
+	// Inspect the deferred update without emitting a SevError in simulation.
+	struct Event : TraceEvent {
+		using TraceEvent::errorKind;
+		using TraceEvent::errorKindIndex;
+		using TraceEvent::TraceEvent;
+	};
+
+	Event source(SevError, "TraceMoveErrorKind");
+	source.setErrorKind(ErrorKind::DiskIssue);
+	Event constructed(std::move(source));
+	ASSERT(constructed.errorKind == ErrorKind::DiskIssue);
+	constructed.detail("Example", 1);
+	constructed.setErrorKind(ErrorKind::BugDetected);
+	constructed.disable();
+
+	Event assigned;
+	assigned = std::move(constructed);
+	ASSERT(assigned.errorKind == ErrorKind::BugDetected);
+	ASSERT(assigned.errorKindIndex >= 0);
+	ASSERT(assigned.getFields()[assigned.errorKindIndex].first == "ErrorKind");
+	return Void();
+}
+
+TEST_CASE("/flow/Trace/movePendingWrite") {
+	TraceEvent::setNetworkThread();
+	auto before = TraceEvent::CountEventsLoggedAt(SevInfo);
+	{
+		TraceEvent source("TraceMovePendingWrite");
+		source.detail("Example", 1);
+		TraceEvent constructed(std::move(source));
+		TraceEvent assigned("TraceMoveOverwritten");
+		assigned = std::move(constructed);
+		ASSERT_EQ(assigned.getFields().getInt("Example"), 1);
+	}
+	ASSERT_EQ(TraceEvent::CountEventsLoggedAt(SevInfo), before + 1);
+	return Void();
+}
 
 TEST_CASE("/flow/Trace/trackLatestBypassesSuppression") {
 	// trackLatest() called before the first detail() should still get its fields into
