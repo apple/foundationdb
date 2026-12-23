@@ -27,6 +27,7 @@
 #include "fdbclient/BackupContainerFileSystem.h"
 #include "fdbserver/Knobs.h"
 #include "fdbserver/workloads/workloads.actor.h"
+#include "fdbserver/workloads/BackupRangeSpec.h"
 #include "flow/actorcompiler.h" // This must be the last #include.
 
 struct SubmitBackupWorkload : TestWorkload {
@@ -42,6 +43,8 @@ struct SubmitBackupWorkload : TestWorkload {
 	StopWhenDone stopWhenDone{ false };
 	IncrementalBackupOnly incremental{ false };
 	Optional<std::string> encryptionKeyFileName;
+	// The ranges to back up (`backupRanges`, or the one range of `backupRangePrefix`); the default ranges when unset.
+	Optional<Standalone<VectorRef<KeyRangeRef>>> requestedRanges;
 
 	SubmitBackupWorkload(WorkloadContext const& wcx) : TestWorkload(wcx) {
 		backupDir = getOption(options, "backupDir"_sr, "file://simfdb/backups/"_sr);
@@ -51,6 +54,7 @@ struct SubmitBackupWorkload : TestWorkload {
 		snapshotInterval = getOption(options, "snapshotInterval"_sr, 1e8);
 		stopWhenDone.set(getOption(options, "stopWhenDone"_sr, true));
 		incremental.set(getOption(options, "incremental"_sr, false));
+		requestedRanges = BackupRangeSpec::readOptionalRanges(options, "backupRanges"_sr, "backupRangePrefix"_sr);
 
 		if (getOption(options, "encrypted"_sr, deterministicRandom()->random01() < 0.5)) {
 			encryptionKeyFileName = "simfdb/" + getTestEncryptionFileName();
@@ -60,7 +64,11 @@ struct SubmitBackupWorkload : TestWorkload {
 	ACTOR static Future<Void> _start(SubmitBackupWorkload* self, Database cx) {
 		wait(delay(self->delayFor));
 		state Standalone<VectorRef<KeyRangeRef>> backupRanges;
-		addDefaultBackupRanges(backupRanges);
+		if (self->requestedRanges.present()) {
+			backupRanges = self->requestedRanges.get();
+		} else {
+			addDefaultBackupRanges(backupRanges);
+		}
 
 		if (self->encryptionKeyFileName.present()) {
 			wait(BackupContainerFileSystem::createTestEncryptionKeyFile(self->encryptionKeyFileName.get()));

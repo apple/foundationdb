@@ -1,0 +1,67 @@
+# Two backups of the same range ('cy/', a Cycle ring written before the backups start) made at the same time while another Cycle
+# ring ('other/') is written: backup A is given as a list of ranges and backup B as a prefix. CompareBackups restores both to one version inside both restorable windows, A under the
+# validation prefix and B under its own prefix, and the storage servers compare the two copies with a ValidateRestore
+# audit. Any difference fails the test, and so does comparing nothing.
+
+testClass = "Backup"
+[configuration]
+allowDefaultTenant = false
+
+[[test]]
+testTitle = 'WriteRing'
+clearAfterTest = false
+simBackupAgents = 'BackupToFile'
+runConsistencyCheck = false
+
+    [[test.workload]]
+    testName = 'Cycle'
+    nodeCount = 3000
+    transactionsPerSecond = 100.0
+    testDuration = 1.0
+    keyPrefix = 'cy/'
+
+[[test]]
+testTitle = 'SubmitBackups'
+clearAfterTest = false
+simBackupAgents = 'BackupToFile'
+runConsistencyCheck = false
+
+    [[test.workload]]
+    testName = 'Cycle'
+    nodeCount = 1000
+    transactionsPerSecond = 1000.0
+    testDuration = 10.0
+    keyPrefix = 'other/'
+
+    [[test.workload]]
+    testName = 'SubmitBackup'
+    tag = 'rangesA'
+    backupDir = 'file://simfdb/backups/rangesA/'
+    delayFor = 0
+    stopWhenDone = false
+    encrypted = false
+    backupRanges = 'cy/:cy0'
+
+    [[test.workload]]
+    testName = 'SubmitBackup'
+    tag = 'prefixB'
+    backupDir = 'file://simfdb/backups/prefixB/'
+    delayFor = 0
+    stopWhenDone = false
+    encrypted = false
+    backupRangePrefix = 'cy/'
+
+[[test]]
+testTitle = 'CompareBackupsAAndB'
+clearAfterTest = false
+simBackupAgents = 'BackupToFile'
+runConsistencyCheck = false
+
+    # Both backups are still running: they are restored to a version inside both windows and the copies must be identical.
+    [[test.workload]]
+    testName = 'CompareBackups'
+    backupDirA = 'file://simfdb/backups/rangesA/'
+    backupDirB = 'file://simfdb/backups/prefixB/'
+    rangePrefix = 'cy/'
+    # A snapshot can take a long time under the clogging of the simulation.
+    waitRestorableSeconds = 3000.0
