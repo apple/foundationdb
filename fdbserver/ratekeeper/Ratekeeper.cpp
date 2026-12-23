@@ -592,6 +592,19 @@ static std::string getIgnoredZonesReasons(
 	return !ignoredZoneReasons.empty() ? ignoredZoneReasons : "None";
 }
 
+static constexpr int64_t tlogSpringBytes(int64_t scaledTarget, int64_t scaledSpring, int64_t target) {
+	// Start with the storage-server spring cap to leave room for writes when disk space limits the target.
+	const auto diskSpring = std::min(scaledSpring, target / 5);
+	// Keep target - spring (the MVCC write budget) within the allowance before the disk cap.
+	const auto scaledWriteBudget = std::max<int64_t>(0, scaledTarget - scaledSpring);
+	return std::max({ int64_t{ 1 }, diskSpring, target - scaledWriteBudget });
+}
+
+static_assert(375 - tlogSpringBytes(2400, 400, 375) == 300);
+static_assert(1400 - tlogSpringBytes(1400, 300, 1400) == 1100);
+static_assert(1390 - tlogSpringBytes(1400, 300, 1390) == 1100);
+static_assert(tlogSpringBytes(0, 0, 1) == 1);
+
 void Ratekeeper::updateRate(RatekeeperLimits* limits) {
 	double actualTps = smoothReleasedTransactions.smoothRate();
 	actualTpsMetric = (int64_t)actualTps;
@@ -913,11 +926,10 @@ void Ratekeeper::updateRate(RatekeeperLimits* limits) {
 		worstFreeSpaceTLog = std::min(worstFreeSpaceTLog, std::max(availableAboveMinBytes, int64_t{ 0 }));
 
 		const auto scaledSpringBytes = static_cast<int64_t>(limits->logSpringBytes * diskBudgetRatio);
-		const auto springBytes =
-		    std::max(int64_t{ 1 }, std::min(std::max(int64_t{ 1 }, scaledSpringBytes), availableAboveMinBytes));
 		const auto scaledTargetBytes = static_cast<int64_t>(limits->logTargetBytes * diskBudgetRatio);
 		const auto targetBytes =
 		    std::max(int64_t{ 1 }, std::min(std::max(int64_t{ 1 }, scaledTargetBytes), availableAboveMinBytes));
+		const auto springBytes = tlogSpringBytes(scaledTargetBytes, scaledSpringBytes, targetBytes);
 
 		CODE_PROBE(diskBudgetRatio < 1.0, "Ratekeeper tlog disk budget ratio below one");
 		if (targetBytes != limits->logTargetBytes) {
