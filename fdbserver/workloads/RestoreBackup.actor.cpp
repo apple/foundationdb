@@ -18,6 +18,8 @@
  * limitations under the License.
  */
 
+#include <algorithm>
+
 #include "fdbclient/DatabaseConfiguration.h"
 #include "fdbclient/FDBTypes.h"
 #include "fdbclient/ManagementAPI.actor.h"
@@ -29,6 +31,7 @@
 #include "fdbclient/BackupContainerFileSystem.h"
 #include "fdbserver/Knobs.h"
 #include "fdbserver/workloads/workloads.actor.h"
+#include "fdbserver/workloads/BackupRangeSpec.h"
 #include "flow/actorcompiler.h" // This must be the last #include.
 
 struct RestoreBackupWorkload : TestWorkload {
@@ -41,6 +44,11 @@ struct RestoreBackupWorkload : TestWorkload {
 	double delayFor;
 	StopWhenDone stopWhenDone{ false };
 	Optional<std::string> encryptionKeyFileName;
+	// A subset of the backup's ranges to restore; the whole backup when unset.
+	Optional<Standalone<VectorRef<KeyRangeRef>>> restoreRanges;
+	Key addPrefix;
+	Key removePrefix;
+	UID backupUID;
 	// The extra describeBackup() call is skipped in simulation so existing seeds are unaffected.
 	bool reportBackupMetrics;
 	std::vector<PerfMetric> backupMetrics;
@@ -52,6 +60,9 @@ struct RestoreBackupWorkload : TestWorkload {
 		tag = getOption(options, "tag"_sr, "default"_sr);
 		delayFor = getOption(options, "delayFor"_sr, 10.0);
 		stopWhenDone.set(getOption(options, "stopWhenDone"_sr, false));
+		restoreRanges = BackupRangeSpec::readOptionalRanges(options, "restoreRanges"_sr, "restoreRangePrefix"_sr);
+		addPrefix = BackupRangeSpec::readKeyOption(options, "addPrefix"_sr);
+		removePrefix = BackupRangeSpec::readKeyOption(options, "removePrefix"_sr);
 		reportBackupMetrics = getOption(options, "reportBackupMetrics"_sr, !g_network->isSimulated());
 
 		std::string keyFileName = "simfdb/" + getTestEncryptionFileName();
@@ -65,7 +76,6 @@ struct RestoreBackupWorkload : TestWorkload {
 
 	ACTOR static Future<Void> waitOnBackup(RestoreBackupWorkload* self, Database cx) {
 		state Version waitForVersion;
-		state UID backupUID;
 		state Transaction tr(cx);
 		loop {
 			try {
@@ -77,7 +87,7 @@ struct RestoreBackupWorkload : TestWorkload {
 			}
 		}
 		EBackupState backupState = wait(self->backupAgent.waitBackup(
-		    cx, self->tag.toString(), self->stopWhenDone, &self->backupContainer, &backupUID));
+		    cx, self->tag.toString(), self->stopWhenDone, &self->backupContainer, &self->backupUID));
 		if (backupState == EBackupState::STATE_COMPLETED) {
 			return Void();
 		} else if (backupState == EBackupState::STATE_RUNNING_DIFFERENTIAL) {
@@ -112,7 +122,8 @@ struct RestoreBackupWorkload : TestWorkload {
 
 	static double versionsToSeconds(Version v) { return double(v) / SERVER_KNOBS->VERSIONS_PER_SECOND; }
 
-	// Records metrics about the backup being restored. The snapshot is the restorable one with the greatest
+	// Records metrics about the backup being restored, which describe the whole backup even when restoreRanges
+	// selects a subset. The snapshot is the restorable one with the greatest
 	// endVersion, which is the snapshot a restore to the latest restorable version uses.
 	ACTOR static Future<Void> describeBackupMetrics(RestoreBackupWorkload* self) {
 		BackupDescription desc = wait(self->backupContainer->describeBackup());
@@ -148,13 +159,12 @@ struct RestoreBackupWorkload : TestWorkload {
 		return Void();
 	}
 
-	ACTOR static Future<Void> clearDatabase(Database cx) {
+	ACTOR static Future<Void> clearRanges(Database cx, Standalone<VectorRef<KeyRangeRef>> ranges) {
 		state Transaction tr(cx);
 		loop {
 			try {
 				tr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-				tr.clear(normalKeys);
-				for (auto& r : getSystemBackupRanges()) {
+				for (auto const& r : ranges) {
 					tr.clear(r);
 				}
 				wait(tr.commit());
@@ -163,6 +173,51 @@ struct RestoreBackupWorkload : TestWorkload {
 				wait(tr.onError(e));
 			}
 		}
+	}
+
+	static std::string describeRange(KeyRangeRef const& r) { return printable(r.begin) + ":" + printable(r.end); }
+
+	static std::string describeRanges(std::vector<KeyRange> const& ranges) {
+		std::string result;
+		for (auto const& r : ranges) {
+			result += (result.empty() ? "" : ";") + describeRange(r);
+		}
+		return result;
+	}
+
+	// Returns the ranges to restore: restoreRanges if set, else the ranges the backup covers. Every restoreRanges
+	// entry must lie within one backup range: submitBackup coalesces them, so a range spanning two is not covered.
+	ACTOR static Future<Standalone<VectorRef<KeyRangeRef>>> getRangesToRestore(RestoreBackupWorkload* self,
+	                                                                           Database cx) {
+		state std::vector<KeyRange> backupRanges =
+		    wait(BackupConfig(self->backupUID).backupRanges().getOrThrow(cx.getReference()));
+		state Standalone<VectorRef<KeyRangeRef>> ranges;
+		if (self->restoreRanges.present()) {
+			for (auto const& r : self->restoreRanges.get()) {
+				bool covered = std::any_of(
+				    backupRanges.begin(), backupRanges.end(), [&](KeyRange const& b) { return b.contains(r); });
+				if (!covered) {
+					TraceEvent(SevWarnAlways, "RestoreRangeNotInBackup")
+					    .detail("RestoreRange", describeRange(r))
+					    .detail("BackupRanges", describeRanges(backupRanges));
+					throw restore_error();
+				}
+				ranges.push_back_deep(ranges.arena(), r);
+			}
+		} else {
+			for (auto const& r : backupRanges) {
+				ranges.push_back_deep(ranges.arena(), r);
+			}
+		}
+		for (auto const& r : ranges) {
+			if (!r.begin.startsWith(self->removePrefix) || !r.end.startsWith(self->removePrefix)) {
+				TraceEvent(SevWarnAlways, "RestoreRangeOutsideRemovePrefix")
+				    .detail("RestoreRange", describeRange(r))
+				    .detail("RemovePrefix", self->removePrefix);
+				throw restore_error();
+			}
+		}
+		return ranges;
 	}
 
 	ACTOR static Future<Void> _start(RestoreBackupWorkload* self, Database cx) {
@@ -179,7 +234,14 @@ struct RestoreBackupWorkload : TestWorkload {
 				TraceEvent(SevWarn, "RestoreBackupDescribeFailed").error(e);
 			}
 		}
-		wait(clearDatabase(cx));
+		state Standalone<VectorRef<KeyRangeRef>> ranges = wait(getRangesToRestore(self, cx));
+		// An in-place restore overwrites live keys: it clears exactly the ranges it restores and takes the database
+		// lock. With a prefix change the destination must already be empty, so nothing is cleared and the restore
+		// must not block other clients or restores.
+		state bool inPlace = self->addPrefix.empty() && self->removePrefix.empty();
+		if (inPlace) {
+			wait(clearRanges(cx, ranges));
+		}
 
 		state double restoreStart = now();
 		wait(success(self->backupAgent.restore(cx,
@@ -187,13 +249,14 @@ struct RestoreBackupWorkload : TestWorkload {
 		                                       self->tag,
 		                                       Key(self->backupContainer->getURL()),
 		                                       self->backupContainer->getProxy(),
+		                                       ranges,
 		                                       WaitForComplete::True,
 		                                       ::invalidVersion,
 		                                       Verbose::True,
-		                                       KeyRange(),
-		                                       Key(),
-		                                       Key(),
-		                                       LockDB::True,
+		                                       self->addPrefix,
+		                                       self->removePrefix,
+		                                       LockDB(inPlace),
+		                                       UnlockDB(LockDB(inPlace)),
 		                                       OnlyApplyMutationLogs::False,
 		                                       InconsistentSnapshotOnly::False,
 		                                       ::invalidVersion,
