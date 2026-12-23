@@ -4470,6 +4470,25 @@ static inline Severity auditRestoreVerboseEventSev() {
 	return SERVER_KNOBS->ENABLE_AUDIT_VERBOSE_TRACE ? SevInfo : SevDebug;
 }
 
+// Errors a read of the data an audit compares can fail with because of the timing or load of the read (a lagging
+// replica, an overloaded server or proxy, throttling), not because of the data. Reading again succeeds. Anything
+// else is a finding about the audit and is reported as its result.
+static bool auditReadCanRetry(const Error& e) {
+	switch (e.code()) {
+	case error_code_future_version:
+	case error_code_transaction_too_old:
+	case error_code_server_overloaded:
+	case error_code_process_behind:
+	case error_code_grv_proxy_memory_limit_exceeded:
+	case error_code_tag_throttled:
+	case error_code_batch_transaction_throttled:
+	case error_code_transaction_throttled_hot_shard:
+		return true;
+	default:
+		return false;
+	}
+}
+
 // Adapt the byte budget of one validate_restore comparison batch (AIMD). See
 // AUDIT_RESTORE_BATCH_BYTE_LIMIT for why a fixed size does not work.
 //
@@ -4708,8 +4727,10 @@ std::vector<std::string> compareSourceAndRestoredData(UID thisServerID,
 		errors.push_back(error);
 	}
 
-	// Check for any remaining restored keys that don't have matching source keys
-	if (errors.empty() && restoredIdx < restoredReply.data.size() && !restoredReply.more) {
+	// Check for any remaining restored keys that don't have matching source keys. As with missing source keys
+	// above, this is only conclusive once the source has no more data either: a source read can come back short
+	// with more=true (the storage reply limit ends it) while the restored read is already complete.
+	if (errors.empty() && restoredIdx < restoredReply.data.size() && !sourceReply.more && !restoredReply.more) {
 		// Extra keys found in restored data - treat as validation error
 		std::string error = format("Extra key(s) in restored data, first extra key: %s",
 		                           Traceable<StringRef>::toString(restoredReply.data[restoredIdx].key).c_str());
@@ -4816,8 +4837,15 @@ Future<Void> auditRestoreQ(StorageServer* data, AuditStorageRequest req) {
 
 					errors.clear();
 
-					// Use current durable version for reading
-					version = data->version.get();
+					// Read at a fresh cluster version rather than this server's own. A server that lags can have a
+					// version older than data committed before the audit started (e.g. the restore being
+					// validated), which would then look missing.
+					{
+						Transaction versionTr(data->cx);
+						versionTr.setOption(FDBTransactionOptions::READ_LOCK_AWARE);
+						Version readVersion = co_await versionTr.getReadVersion();
+						version = readVersion;
+					}
 
 					// Fetch both source and restored data
 					std::pair<GetKeyValuesReply, GetKeyValuesReply> replyPair =
@@ -4827,6 +4855,11 @@ Future<Void> auditRestoreQ(StorageServer* data, AuditStorageRequest req) {
 
 					readBytes = sourceReply.data.expectedSize() + restoredReply.data.expectedSize();
 					validatedBytes += readBytes;
+
+					// The restored copy is only kept stable while the audit runs; afterwards the caller may clear or
+					// rewrite it, which a task that arrives late would report as corruption. Checking after the reads
+					// means any difference found below was read while the audit was still running.
+					co_await checkAuditRunning(data->cx, req.getType(), req.id);
 
 					// FAST-PATH: Detect completely empty sides early and fail immediately.
 					// This prevents iterating through millions of keys when one side is empty.
@@ -4939,9 +4972,7 @@ Future<Void> auditRestoreQ(StorageServer* data, AuditStorageRequest req) {
 				}
 				// Handle errors outside catch — co_await not allowed in handlers
 				if (nonRetryableError.isValid() && nonRetryableError.code() != error_code_success) {
-					if (nonRetryableError.code() == error_code_future_version ||
-					    nonRetryableError.code() == error_code_transaction_too_old ||
-					    nonRetryableError.code() == error_code_server_overloaded) {
+					if (auditReadCanRetry(nonRetryableError)) {
 						// This batch is retried from the same start key, so undo its partial accounting.
 						numValidatedKeys = batchStartValidatedKeys;
 						validatedBytes = batchStartValidatedBytes;
@@ -5177,9 +5208,7 @@ Future<Void> auditRangeDigestQ(StorageServer* data, AuditStorageRequest req) {
 				}
 				// co_await is not allowed inside a catch handler; handle retry here.
 				if (nonRetryableError.isValid() && nonRetryableError.code() != error_code_success) {
-					if (nonRetryableError.code() == error_code_future_version ||
-					    nonRetryableError.code() == error_code_transaction_too_old ||
-					    nonRetryableError.code() == error_code_server_overloaded) {
+					if (auditReadCanRetry(nonRetryableError)) {
 						// This batch is retried from the same start key, so undo its partial fold.
 						digest = batchStartDigest;
 						kvCount = batchStartKvCount;

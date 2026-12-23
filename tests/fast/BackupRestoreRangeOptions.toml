@@ -1,0 +1,274 @@
+# Two concurrent v1 backups with distinct tags and containers over three Cycle rings: backup A covers 'cy/' and
+# 'cy2/' (backupRanges), backup B covers only 'cy/' (backupRangePrefix). The ring 'other/' is in no backup.
+#
+# Restore A with restoreRangePrefix = 'cy/', a strict subset of its ranges: it must clear and restore just 'cy/', so
+# 'cy2/' and 'other/' must survive. Then restore B with no restore options: a default restore must clear and restore
+# only its backup's own ranges, so 'cy2/' and 'other/' must survive again. The restores run after the writers stop and
+# each ring is an independent cycle, so every ring is checked with the Cycle invariant.
+#
+# Before either restore, ValidateBackup checks backup B against the live data (a prefixed restore plus a ValidateRestore
+# audit, no in-place restore). The writers have stopped before it starts; it reads its quiescent version
+# validateAfter seconds into its test, well after the Cycle end time (Cycle can still land commits shortly after it).
+# The validation copy is cleared after the audit; the workload fails if any of it remains.
+#
+# Before that, CompareBackups restores both backups to the same version inside both restorable windows, each under its own
+# prefix, and has the storage servers compare the two copies with a ValidateRestore audit (the first copy under the
+# validation prefix followed by the second's prefix); a second run of it compares a random key range (rangeBytes) picked from
+# backup A and restored from both.
+#
+# Backup A is also restored from its container (useExistingBackup) once no backup is logging: 'cy2/' to the latest
+# restorable version, with a RangeDigest before the clear and after the restore (verifyDigest), a random run of its range files
+# (restoreRandomBytes) the same way, and 'cy2/' to the middle of
+# the restorable window (targetVersionFraction, checked against the window), where the Cycle
+# invariant must hold.
+
+testClass = "Backup"
+
+[[test]]
+testTitle = 'SubmitBackups'
+clearAfterTest = false
+simBackupAgents = 'BackupToFile'
+runConsistencyCheck = false
+
+    [[test.workload]]
+    testName = 'Cycle'
+    nodeCount = 3000
+    transactionsPerSecond = 3000.0
+    testDuration = 10.0
+    keyPrefix = 'cy/'
+
+    [[test.workload]]
+    testName = 'Cycle'
+    nodeCount = 1000
+    transactionsPerSecond = 1000.0
+    testDuration = 10.0
+    keyPrefix = 'cy2/'
+
+    [[test.workload]]
+    testName = 'Cycle'
+    nodeCount = 1000
+    transactionsPerSecond = 1000.0
+    testDuration = 10.0
+    keyPrefix = 'other/'
+
+    [[test.workload]]
+    testName = 'SubmitBackup'
+    tag = 'rangesA'
+    backupDir = 'file://simfdb/backups/rangesA/'
+    delayFor = 0
+    stopWhenDone = false
+    encrypted = false
+    backupRanges = 'cy/:cy0;cy2/:cy20'
+
+    [[test.workload]]
+    testName = 'SubmitBackup'
+    tag = 'prefixB'
+    backupDir = 'file://simfdb/backups/prefixB/'
+    delayFor = 0
+    stopWhenDone = false
+    encrypted = false
+    backupRangePrefix = 'cy/'
+
+[[test]]
+testTitle = 'CompareBackupsAAndB'
+clearAfterTest = false
+simBackupAgents = 'BackupToFile'
+runConsistencyCheck = false
+
+    # Both backups cover 'cy/' and are still running: they are restored to a version inside both windows and the copies must
+    # be identical.
+    [[test.workload]]
+    testName = 'CompareBackups'
+    backupDirA = 'file://simfdb/backups/rangesA/'
+    backupDirB = 'file://simfdb/backups/prefixB/'
+    rangePrefix = 'cy/'
+    # A snapshot can take a long time under the clogging of the simulation.
+    waitRestorableSeconds = 3000.0
+
+[[test]]
+testTitle = 'CompareBackupsRandomRange'
+clearAfterTest = false
+simBackupAgents = 'BackupToFile'
+runConsistencyCheck = false
+
+    # A random run of range files inside 'cy/' is picked from backup A and the same key range is restored from both backups and compared.
+    [[test.workload]]
+    testName = 'CompareBackups'
+    backupDirA = 'file://simfdb/backups/rangesA/'
+    backupDirB = 'file://simfdb/backups/prefixB/'
+    rangePrefix = 'cy/'
+    rangeBytes = 1
+    rangeSeed = 11
+    waitRestorableSeconds = 3000.0
+
+[[test]]
+testTitle = 'ValidateBackupB'
+clearAfterTest = false
+simBackupAgents = 'BackupToFile'
+runConsistencyCheck = false
+
+    [[test.workload]]
+    testName = 'ValidateBackup'
+    tag = 'prefixB'
+    delayFor = 0
+    # Backup B keeps running through the validation, so that RestoreBackupBDefault below still restores it after the
+    # restore of backup A has been captured by its log, as in the test without this step.
+    discontinue = false
+    validateAfter = 20.0
+    clearValidationData = true
+    settleSeconds = 30.0
+
+[[test]]
+testTitle = 'RestoreSubsetOfBackupA'
+clearAfterTest = false
+simBackupAgents = 'BackupToFile'
+runConsistencyCheck = false
+
+    [[test.workload]]
+    testName = 'RestoreBackup'
+    tag = 'rangesA'
+    delayFor = 0
+    restoreRangePrefix = 'cy/'
+    # The restored 'cy/' must have the digest of the live 'cy/' it replaces.
+    verifyDigest = true
+
+[[test]]
+testTitle = 'VerifyAfterRestoreA'
+checkOnly = true
+# Without this the tester clears the database after the check, and the clear is also captured by backup B.
+clearAfterTest = false
+
+    [[test.workload]]
+    testName = 'Cycle'
+    nodeCount = 3000
+    keyPrefix = 'cy/'
+
+    [[test.workload]]
+    testName = 'Cycle'
+    nodeCount = 1000
+    keyPrefix = 'cy2/'
+
+    [[test.workload]]
+    testName = 'Cycle'
+    nodeCount = 1000
+    keyPrefix = 'other/'
+
+[[test]]
+testTitle = 'RestoreBackupBDefault'
+clearAfterTest = false
+simBackupAgents = 'BackupToFile'
+runConsistencyCheck = false
+
+    [[test.workload]]
+    testName = 'RestoreBackup'
+    tag = 'prefixB'
+    delayFor = 0
+
+[[test]]
+testTitle = 'VerifyCycles'
+checkOnly = true
+# Without this the tester clears the database after the check.
+clearAfterTest = false
+
+    [[test.workload]]
+    testName = 'Cycle'
+    nodeCount = 3000
+    keyPrefix = 'cy/'
+
+    [[test.workload]]
+    testName = 'Cycle'
+    nodeCount = 1000
+    keyPrefix = 'cy2/'
+
+    [[test.workload]]
+    testName = 'Cycle'
+    nodeCount = 1000
+    keyPrefix = 'other/'
+
+[[test]]
+testTitle = 'RestoreAFromItsContainer'
+clearAfterTest = false
+simBackupAgents = 'BackupToFile'
+runConsistencyCheck = false
+
+    [[test.workload]]
+    testName = 'RestoreBackup'
+    tag = 'existingA'
+    backupDir = 'file://simfdb/backups/rangesA/'
+    useExistingBackup = true
+    delayFor = 0
+    restoreRangePrefix = 'cy2/'
+    verifyDigest = true
+
+[[test]]
+testTitle = 'VerifyAfterExistingRestore'
+checkOnly = true
+clearAfterTest = false
+
+    [[test.workload]]
+    testName = 'Cycle'
+    nodeCount = 3000
+    keyPrefix = 'cy/'
+
+    [[test.workload]]
+    testName = 'Cycle'
+    nodeCount = 1000
+    keyPrefix = 'cy2/'
+
+    [[test.workload]]
+    testName = 'Cycle'
+    nodeCount = 1000
+    keyPrefix = 'other/'
+
+[[test]]
+testTitle = 'RestoreARandomRangeFromItsContainer'
+clearAfterTest = false
+simBackupAgents = 'BackupToFile'
+runConsistencyCheck = false
+
+    # A random run of range files of 'cy2/' (the smallest that holds restoreRandomBytes), restored in place at the latest version; the digest of the
+    # picked range must be the same before and after.
+    [[test.workload]]
+    testName = 'RestoreBackup'
+    tag = 'randomA'
+    backupDir = 'file://simfdb/backups/rangesA/'
+    useExistingBackup = true
+    delayFor = 0
+    restoreRangePrefix = 'cy2/'
+    restoreRandomBytes = 1
+    restoreRandomSeed = 5
+    verifyDigest = true
+
+[[test]]
+testTitle = 'RestoreAToMiddleOfItsWindow'
+clearAfterTest = false
+simBackupAgents = 'BackupToFile'
+runConsistencyCheck = false
+
+    [[test.workload]]
+    testName = 'RestoreBackup'
+    tag = 'middleA'
+    backupDir = 'file://simfdb/backups/rangesA/'
+    useExistingBackup = true
+    delayFor = 0
+    restoreRangePrefix = 'cy2/'
+    targetVersionFraction = 0.5
+
+[[test]]
+testTitle = 'VerifyAfterMiddleRestore'
+checkOnly = true
+
+    [[test.workload]]
+    testName = 'Cycle'
+    nodeCount = 3000
+    keyPrefix = 'cy/'
+
+    [[test.workload]]
+    testName = 'Cycle'
+    nodeCount = 1000
+    keyPrefix = 'cy2/'
+
+    [[test.workload]]
+    testName = 'Cycle'
+    nodeCount = 1000
+    keyPrefix = 'other/'

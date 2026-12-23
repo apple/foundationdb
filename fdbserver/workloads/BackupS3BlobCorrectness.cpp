@@ -97,6 +97,8 @@
 #include "fdbserver/tester/workloads.h"
 #include "fdbserver/tester/TestEncryptionUtils.h"
 #include "BulkSetup.h"
+#include "MultiBackupRanges.h"
+#include "ValidateRestoreAudit.h"
 #include "fdbserver/mocks3/MockS3Server.h"
 #include "fdbserver/mocks3/MockS3ServerChaos.h"
 #include "flow/IRandom.h"
@@ -133,6 +135,11 @@ struct BackupS3BlobCorrectnessWorkload : TestWorkload {
 	bool shareLogRange;
 	bool shouldSkipRestoreRanges;
 	bool defaultBackup;
+	QuiescentValidation validation;
+	// -1 for a standalone backup; otherwise this instance's index in a multi-backup scenario (see MultiBackupRanges.h).
+	int multiBackupIndex;
+	// An instance beyond the scenario's active backup count does nothing.
+	bool multiBackupIdle = false;
 	Optional<std::string> encryptionKeyFileName;
 
 	// S3-specific additions
@@ -201,6 +208,24 @@ struct BackupS3BlobCorrectnessWorkload : TestWorkload {
 		allowPauses = getOption(options, "allowPauses"_sr, true);
 		shareLogRange = getOption(options, "shareLogRange"_sr, false);
 		defaultBackup = getOption(options, "defaultBackup"_sr, false);
+		validation.configure(options, restoreAfter);
+		multiBackupIndex = getOption(options, "multiBackupIndex"_sr, -1);
+		MultiBackupRanges::Scenario multiBackupScenario = MultiBackupRanges::scenarioFor(sharedRandomNumber);
+		int multiBackupCount = MultiBackupRanges::activeBackupCount(sharedRandomNumber);
+		if (multiBackupIndex >= 0) {
+			ASSERT(multiBackupIndex < MultiBackupRanges::MAX_BACKUPS);
+			multiBackupIdle = multiBackupIndex >= multiBackupCount;
+			// A peer backup may still be running when this one finishes, so the log range can legitimately be shared.
+			shareLogRange = true;
+			performRestore = performRestore && !multiBackupIdle &&
+			                 MultiBackupRanges::shouldRestore(multiBackupScenario, multiBackupIndex, multiBackupCount);
+			TraceEvent("BS3BCW_MultiBackup")
+			    .detail("Index", multiBackupIndex)
+			    .detail("ActiveBackups", multiBackupCount)
+			    .detail("Idle", multiBackupIdle)
+			    .detail("Scenario", MultiBackupRanges::toString(multiBackupScenario))
+			    .detail("PerformRestore", performRestore);
+		}
 
 		// S3-specific options
 		backupURL = getOption(options, "backupURL"_sr, "file://simfdb/backups/"_sr).toString();
@@ -245,7 +270,11 @@ struct BackupS3BlobCorrectnessWorkload : TestWorkload {
 
 		TraceEvent("BS3BCW_ClientId").detail("Id", wcx.clientId);
 
-		if (backupRangesCount <= 0) {
+		if (multiBackupIndex >= 0) {
+			// An idle instance still needs non-empty ranges to construct; reuse the last active backup's.
+			MultiBackupRanges::addRanges(
+			    multiBackupScenario, std::min(multiBackupIndex, multiBackupCount - 1), multiBackupCount, backupRanges);
+		} else if (backupRangesCount <= 0) {
 			backupRanges.push_back_deep(backupRanges.arena(), normalKeys);
 		} else {
 			// Add backup ranges
@@ -263,7 +292,8 @@ struct BackupS3BlobCorrectnessWorkload : TestWorkload {
 			}
 		}
 
-		if (shouldSkipRestoreRanges && backupRangesCount > 1) {
+		// Multi-backup scenarios restore every range: skipping one could leave nothing to restore.
+		if (shouldSkipRestoreRanges && backupRangesCount > 1 && multiBackupIndex < 0) {
 			skippedRestoreRanges.push_back(backupRanges[deterministicRandom()->randomInt(0, backupRanges.size())]);
 		}
 
@@ -291,7 +321,7 @@ struct BackupS3BlobCorrectnessWorkload : TestWorkload {
 	}
 
 	Future<Void> setup(Database const& cx) override {
-		if (clientId != 0) {
+		if (clientId != 0 || multiBackupIdle) {
 			return Void();
 		}
 		return _setup(cx, this);
@@ -301,7 +331,8 @@ struct BackupS3BlobCorrectnessWorkload : TestWorkload {
 		// S3-specific: Register MockS3Server or MockS3ServerChaos for blobstore URLs in simulation
 		// Only client 0 registers the server to avoid duplicates
 		// Persistence is automatically enabled in registration
-		if (self->clientId == 0 && self->backupURL.rfind("blobstore://", 0) == 0 &&
+		// With several backup workloads sharing one mock server, only index 0 registers it.
+		if (self->clientId == 0 && self->multiBackupIndex <= 0 && self->backupURL.rfind("blobstore://", 0) == 0 &&
 		    (self->backupURL.find("127.0.0.1") != std::string::npos ||
 		     self->backupURL.find("localhost") != std::string::npos) &&
 		    g_network->isSimulated()) {
@@ -375,9 +406,10 @@ struct BackupS3BlobCorrectnessWorkload : TestWorkload {
 	Future<Void> start(Database const& cx) override {
 		// Only client 0 runs backup/restore operations
 		// Other clients do nothing - the test harness waits for all clients to complete
-		if (clientId != 0) {
+		if (clientId != 0 || multiBackupIdle) {
 			return Void();
 		}
+		validation.claim();
 		return _start(cx);
 	}
 
@@ -689,6 +721,20 @@ struct BackupS3BlobCorrectnessWorkload : TestWorkload {
 			}
 		}
 
+		// A differential backup only completes once it is discontinued, so end the log copy at the requested time.
+		if (stopDifferentialDelay) {
+			co_await stopDifferentialFuture;
+			TraceEvent("BS3BCW_DoBackupStopDifferential", randomID).detail("Tag", printable(tag));
+			// A discontinued backup stops at the version its log copy has reached, so let it catch up first.
+			co_await validation.waitForBackupToCover(cx, backupAgent, tag.toString());
+			try {
+				co_await backupAgent->discontinueBackup(cx, tag);
+			} catch (Error& e) {
+				if (e.code() != error_code_backup_unneeded && e.code() != error_code_backup_duplicate)
+					throw;
+			}
+		}
+
 		TraceEvent("BS3BCW_DoBackupWaitToDiscontinue", randomID)
 		    .detail("Tag", printable(tag))
 		    .detail("DifferentialAfter", stopDifferentialDelay);
@@ -732,6 +778,9 @@ struct BackupS3BlobCorrectnessWorkload : TestWorkload {
 
 	Future<Void> _start(Database cx) {
 		FileBackupAgent backupAgent;
+		PendingValidationClaim validationClaim = validation.takeClaim();
+		validation.begin(cx);
+		Future<Void> startValidation = delay(validation.validateAfter);
 		Future<Void> stopDifferentialBackup = delay(stopDifferentialAfter);
 
 		TraceEvent("BS3BCW_Arguments")
@@ -790,6 +839,26 @@ struct BackupS3BlobCorrectnessWorkload : TestWorkload {
 				             Promise<Void>());
 			}
 
+			if (validation.enabled) {
+				co_await b;
+				// Validation compares against the live data, so wait until the workloads writing it have finished.
+				co_await startValidation;
+				KeyBackedTag keyBackedTag = makeBackupTag(backupTag.toString());
+				UidAndAbortedFlagT uidFlag = co_await keyBackedTag.getOrThrow(cx.getReference());
+				Reference<IBackupContainer> validationContainer =
+				    co_await BackupConfig(uidFlag.first).backupContainer().getD(cx.getReference());
+				if (validationContainer) {
+					co_await waitForRestorable(validationContainer, 150);
+					co_await validateAgainstPrefixedRestore(cx,
+					                                        &backupAgent,
+					                                        validationContainer,
+					                                        backupRanges,
+					                                        backupTag,
+					                                        ValidationTraceOptions{ "BS3BCW_", UID(), false });
+				}
+				validationClaim.release();
+			}
+
 			if (performRestore) {
 				// Adaptive timing: Wait for backup to complete, then wait additional time
 				// This ensures the backup metadata is written before restore starts
@@ -817,6 +886,9 @@ struct BackupS3BlobCorrectnessWorkload : TestWorkload {
 				// Increased timeout for complex multi-region configs
 				if (lastBackupContainer) {
 					co_await waitForRestorable(lastBackupContainer, 150);
+
+					// Other backups' validation restores read the live data this restore is about to overwrite.
+					co_await RestoreValidationGate::waitUntilNonePending();
 
 					// Generate a lock UID for the entire clear+restore operation
 					UID lockUID = deterministicRandom()->randomUniqueID();
@@ -1006,83 +1078,19 @@ struct BackupS3BlobCorrectnessWorkload : TestWorkload {
 						TraceEvent("BS3BCW_ValidationStep4_AuditStarting")
 						    .detail("Comparing", "BulkLoad-restored (normalKeys) vs traditional-restored (prefix)");
 
-						Reference<IClusterConnectionRecord> clusterFile = cx->getConnectionRecord();
-						UID auditId;
-						int auditRetryCount = 0;
-						int maxAuditRetries = 5;
-
-						Error auditError;
-						while (true) {
-							Error err;
-							try {
-								UID scheduleResult = co_await timeoutError(auditStorage(clusterFile,
-								                                                        normalKeys,
-								                                                        AuditType::ValidateRestore,
-								                                                        KeyValueStoreType::END,
-								                                                        300.0),
-								                                           60.0);
-								auditId = scheduleResult;
-								break;
-							} catch (Error& e) {
-								err = e;
-							}
-							auditError = err;
-							if (auditError.code() == error_code_timed_out ||
-							    auditError.code() == error_code_audit_storage_failed) {
-								auditRetryCount++;
-								if (auditRetryCount < maxAuditRetries) {
-									TraceEvent(SevWarn, "BS3BCW_ValidationAuditRetry")
-									    .error(auditError)
-									    .detail("RetryCount", auditRetryCount);
-									co_await delay(2.0 * auditRetryCount);
-									continue;
-								}
-							}
-							throw auditError;
-						}
-
-						TraceEvent("BS3BCW_ValidationAuditScheduled").detail("AuditID", auditId);
-
-						// Monitor audit progress
-						double auditStartTime = now();
-						double maxAuditWaitTime = 300.0;
-						AuditPhase finalPhase = AuditPhase::Invalid;
-
-						while (true) {
-							co_await delay(5.0);
-
-							std::vector<AuditStorageState> auditStates =
-							    co_await getAuditStates(cx, AuditType::ValidateRestore, true);
-
-							for (const auto& auditState : auditStates) {
-								if (auditState.id == auditId) {
-									if (auditState.getPhase() == AuditPhase::Complete) {
-										finalPhase = AuditPhase::Complete;
-										break;
-									} else if (auditState.getPhase() == AuditPhase::Error ||
-									           auditState.getPhase() == AuditPhase::Failed) {
-										TraceEvent(SevError, "BS3BCW_ValidationAuditFailed")
-										    .detail("AuditID", auditId)
-										    .detail("Phase", (int)auditState.getPhase())
-										    .detail("Error", auditState.error)
-										    .detail(
-										        "Meaning",
-										        "BulkLoad restore produced different data than traditional restore!");
-										throw audit_storage_failed();
-									}
-								}
-							}
-
-							if (finalPhase == AuditPhase::Complete) {
-								break;
-							}
-
-							if (now() - auditStartTime > maxAuditWaitTime) {
-								TraceEvent(SevError, "BS3BCW_ValidationAuditTimeout")
-								    .detail("AuditID", auditId)
-								    .detail("ElapsedTime", now() - auditStartTime);
-								throw timed_out();
-							}
+						AuditWaitOptions auditOptions;
+						auditOptions.traceContext = "BS3BCW_ValidationStep4";
+						AuditStorageState auditState = co_await auditStorageAndWait(
+						    cx, normalKeys, AuditType::ValidateRestore, KeyValueStoreType::END, auditOptions);
+						UID auditId = auditState.id;
+						if (auditState.getPhase() != AuditPhase::Complete) {
+							TraceEvent(SevError, "BS3BCW_ValidationAuditFailed")
+							    .detail("AuditID", auditId)
+							    .detail("Phase", static_cast<int>(auditState.getPhase()))
+							    .detail("Error", auditState.error)
+							    .detail("Meaning",
+							            "BulkLoad restore produced different data than traditional restore!");
+							throw audit_storage_failed();
 						}
 
 						TraceEvent("BS3BCW_ValidationAuditComplete")
