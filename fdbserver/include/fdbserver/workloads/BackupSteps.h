@@ -336,6 +336,7 @@ struct SubmitSpec {
 	int initSnapshotInterval = 0;
 	int snapshotInterval = 1e8;
 	StopWhenDone stopWhenDone{ true };
+	MutationLogType mutationLogType = MutationLogType::DEFAULT;
 	IncrementalBackupOnly incremental{ false };
 	Optional<std::string> encryptionKeyFileName;
 };
@@ -350,7 +351,7 @@ inline Future<Void> submitBackup(Database cx, FileBackupAgent* agent, SubmitSpec
 	                             spec.ranges,
 	                             /*encryptionEnabled=*/true,
 	                             spec.stopWhenDone,
-	                             MutationLogType::DEFAULT,
+	                             spec.mutationLogType,
 	                             spec.incremental,
 	                             spec.encryptionKeyFileName,
 	                             spec.encryptionKeyFileName.present() ? DEFAULT_ENCRYPTION_BLOCK_SIZE : 0,

@@ -3867,7 +3867,90 @@ struct BackupSnapshotManifest : BackupTaskFuncBase {
 	static constexpr uint32_t version = 1;
 	static struct {
 		static TaskParam<Version> endVersion() { return __FUNCTION__sr; }
+		static TaskParam<bool> foundLogGap() { return __FUNCTION__sr; }
 	} Params;
+
+	// Returns true if describeBackup says the snapshot isn't restorable, which today means a gap in its logs.
+	// Returns false if (a) no gap found, (b) on error, or (c) when no next snapshot will start.
+	ACTOR static Future<bool> findLogGap(Database cx,
+	                                     BackupConfig config,
+	                                     Reference<IBackupContainer> bc,
+	                                     Version beginVersion,
+	                                     Version endVersion) {
+		// A single-version snapshot needs no logs.
+		if (beginVersion == endVersion) {
+			return false;
+		}
+		state Reference<ReadYourWritesTransaction> tr(new ReadYourWritesTransaction(cx));
+		state double startTime = now();
+		state MutationLogType logType = MutationLogType::DEFAULT;
+		state KeyBackedProperty<Version> savedLogEndKey = config.latestLogEndVersion();
+		state bool stopWhenDone = false;
+		state Optional<Version> savedLogEnd;
+		try {
+			loop {
+				try {
+					tr->reset();
+					tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+					tr->setOption(FDBTransactionOptions::LOCK_AWARE);
+					wait(store(logType, config.mutationLogType().getD(tr, Snapshot::False, MutationLogType::DEFAULT)));
+					break;
+				} catch (Error& e) {
+					wait(tr->onError(e));
+				}
+			}
+			if (logType == MutationLogType::PARTITIONED_LOG) {
+				savedLogEndKey = config.latestBackupWorkerSavedVersion();
+			}
+			// Wait until the logs through the newest range file are all written.
+			// Without this, a log still being written is mistaken for a gap.
+			loop {
+				loop {
+					try {
+						tr->reset();
+						tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+						tr->setOption(FDBTransactionOptions::LOCK_AWARE);
+						wait(store(stopWhenDone, config.stopWhenDone().getD(tr, Snapshot::False, false)) &&
+						     store(savedLogEnd, savedLogEndKey.get(tr)));
+						break;
+					} catch (Error& e) {
+						wait(tr->onError(e));
+					}
+				}
+				// If this is set, it means there's no next snapshot we need to worry about speeding up.
+				// In certain cases (e.g. `fdbbackup discontinue` was run), this also prevents waiting forever.
+				if (stopWhenDone) {
+					return false;
+				}
+				if (savedLogEnd.orDefault(0) > endVersion) {
+					break;
+				}
+				wait(delay(CLIENT_KNOBS->BACKUP_POLL_PROGRESS_SECONDS));
+			}
+			BackupDescription desc = wait(bc->describeBackup(/*deepScan=*/false, invalidVersion));
+			// The manifest this task just wrote. Snapshots don't overlap, so its versions are unique.
+			auto snapshot =
+			    std::find_if(desc.snapshots.begin(), desc.snapshots.end(), [&](const KeyspaceSnapshotFile& s) {
+				    return s.beginVersion == beginVersion && s.endVersion == endVersion;
+			    });
+			bool found = snapshot != desc.snapshots.end();
+			bool hasGap = found && !snapshot->restorable.orDefault(true);
+			TraceEvent(hasGap ? SevWarnAlways : (found ? SevInfo : SevWarn), "FileBackupSnapshotLogCheck")
+			    .detail("BackupUID", config.getUid())
+			    .detail("BeginVersion", beginVersion)
+			    .detail("EndVersion", endVersion)
+			    .detail("WaitedSeconds", now() - startTime)
+			    .detail("SnapshotFound", found)
+			    .detail("HasGap", hasGap);
+			return hasGap;
+		} catch (Error& e) {
+			if (e.code() == error_code_actor_cancelled) {
+				throw;
+			}
+			TraceEvent(SevWarn, "FileBackupSnapshotLogCheck").error(e).detail("BackupUID", config.getUid());
+		}
+		return false;
+	}
 
 	ACTOR static Future<Void> _execute(Database cx,
 	                                   Reference<TaskBucket> taskBucket,
@@ -3973,6 +4056,9 @@ struct BackupSnapshotManifest : BackupTaskFuncBase {
 		    .detail("EndVersion", maxVer)
 		    .detail("TotalBytes", totalBytes);
 
+		bool foundLogGap = wait(findLogGap(cx, config, bc, minVer, maxVer));
+		Params.foundLogGap().set(task, foundLogGap);
+
 		return Void();
 	}
 
@@ -4012,10 +4098,13 @@ struct BackupSnapshotManifest : BackupTaskFuncBase {
 		if (restorableVersion.present() && backupState != EBackupState::STATE_RUNNING_DIFFERENTIAL)
 			config.stateEnum().set(tr, EBackupState::STATE_RUNNING_DIFFERENTIAL);
 
-		// Unless we are to stop, start the next snapshot using the default interval
+		// Unless we are to stop, start the next snapshot. After a gap, run it at full speed
 		Reference<TaskFuture> snapshotDoneFuture = task->getDoneFuture(futureBucket);
 		if (!stopWhenDone) {
-			wait(config.initNewSnapshot(tr) &&
+			// 0 = full speed as it hands out every range at once
+			// -1 = use the regular interval.
+			int64_t intervalSeconds = Params.foundLogGap().getOrDefault(task, false) ? 0 : -1;
+			wait(config.initNewSnapshot(tr, intervalSeconds) &&
 			     success(BackupSnapshotDispatchTask::addTask(
 			         tr, taskBucket, task, 1, TaskCompletionKey::signal(snapshotDoneFuture))));
 		} else {
