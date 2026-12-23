@@ -14,6 +14,8 @@ FoundationDB supports language bindings for application development using the or
 
 * :doc:`data-modeling` explains recommended techniques for representing application data in the key-value store.
 
+* :doc:`glossary` defines common FoundationDB architecture, transaction, and data-modeling terms.
+
 * :doc:`client-testing` Explains how one can use workloads to test client code.
 
 * :doc:`api-general` contains information on FoundationDB clients applicable across all language bindings.
@@ -38,6 +40,7 @@ FoundationDB supports language bindings for application development using the or
     downloads
     developer-guide
     data-modeling
+    glossary
     client-testing
     api-general
     transaction-tagging
