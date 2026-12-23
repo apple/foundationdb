@@ -25,6 +25,8 @@ import (
 	"path"
 	"sync"
 	"sync/atomic"
+	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/apple/foundationdb/fdbkubernetesmonitor/api"
@@ -542,3 +544,19 @@ var _ = Describe("Testing FDB Kubernetes monitor", func() {
 		})
 	})
 })
+
+func TestShutdownBeforeClusterFileCreation(t *testing.T) {
+	clusterFile := path.Join(t.TempDir(), "fdb.cluster")
+	synctest.Test(t, func(t *testing.T) {
+		g := NewWithT(t)
+		mon := &monitor{}
+		done := make(chan bool, 1)
+		result := make(chan bool, 1)
+		go func() { result <- mon.waitForClusterFile(clusterFile, done) }()
+		synctest.Wait()
+		g.Expect(result).NotTo(Receive())
+		done <- true
+		synctest.Wait()
+		g.Expect(result).To(Receive(BeFalse()))
+	})
+}
