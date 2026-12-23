@@ -29,6 +29,8 @@
 #include "fdbserver/Knobs.h"
 #include "fdbserver/workloads/workloads.actor.h"
 #include "fdbserver/workloads/BulkSetup.actor.h"
+#include "fdbserver/workloads/MultiBackupRanges.h"
+#include "fdbserver/workloads/ValidateRestoreAudit.h"
 #include "flow/IRandom.h"
 #include "flow/actorcompiler.h" // This must be the last #include.
 
@@ -45,11 +47,28 @@ struct BackupAndRestoreCorrectnessWorkload : TestWorkload {
 	std::vector<KeyRange> skippedRestoreRanges;
 	Standalone<VectorRef<KeyRangeRef>> restoreRanges;
 	static int backupAgentRequests;
+	// Validation restores share a single destination prefix, so they run one at a time, and the in-place restore
+	// (which overwrites the live data they compare against) waits for all of them. State is process-wide: all
+	// instances of a test run in the same tester.
+	static inline FlowLock validationLock{ 1 };
+	static inline Reference<AsyncVar<int>> validationsPending = makeReference<AsyncVar<int>>(0);
 	LockDB locked{ false };
 	bool allowPauses;
 	bool shareLogRange;
 	bool shouldSkipRestoreRanges;
 	bool defaultBackup;
+	// Restore the backup under the validation prefix and compare it with the live data before the in-place restore.
+	// Only valid when the data is quiescent and the backup captured all of it.
+	bool validateRestoredData;
+	// Earliest time (from workload start) at which the backup is validated; defaults to restoreAfter.
+	double validateAfter;
+	// Read version taken after the data has been written; backups being validated must cover it.
+	Future<Version> quiescentVersion;
+	bool countedAsPendingValidation = false;
+	// -1 for a standalone backup; otherwise this instance's index in a multi-backup scenario (see MultiBackupRanges.h).
+	int multiBackupIndex;
+	// An instance beyond the scenario's active backup count does nothing.
+	bool multiBackupIdle = false;
 	Optional<std::string> encryptionKeyFileName;
 
 	// This workload is not compatible with RandomRangeLock workload because they will race in locked range
@@ -88,6 +107,25 @@ struct BackupAndRestoreCorrectnessWorkload : TestWorkload {
 		allowPauses = getOption(options, "allowPauses"_sr, true);
 		shareLogRange = getOption(options, "shareLogRange"_sr, false);
 		defaultBackup = getOption(options, "defaultBackup"_sr, false);
+		validateRestoredData = getOption(options, "validateRestoredData"_sr, false);
+		validateAfter = getOption(options, "validateAfter"_sr, restoreAfter);
+		multiBackupIndex = getOption(options, "multiBackupIndex"_sr, -1);
+		MultiBackupRanges::Scenario multiBackupScenario = MultiBackupRanges::scenarioFor(sharedRandomNumber);
+		int multiBackupCount = MultiBackupRanges::activeBackupCount(sharedRandomNumber);
+		if (multiBackupIndex >= 0) {
+			ASSERT(multiBackupIndex < MultiBackupRanges::MAX_BACKUPS);
+			multiBackupIdle = multiBackupIndex >= multiBackupCount;
+			// A peer backup may still be running when this one finishes, so the log range can legitimately be shared.
+			shareLogRange = true;
+			performRestore = performRestore && !multiBackupIdle &&
+			                 MultiBackupRanges::shouldRestore(multiBackupScenario, multiBackupIndex, multiBackupCount);
+			TraceEvent("BARW_MultiBackup")
+			    .detail("Index", multiBackupIndex)
+			    .detail("ActiveBackups", multiBackupCount)
+			    .detail("Idle", multiBackupIdle)
+			    .detail("Scenario", MultiBackupRanges::toString(multiBackupScenario))
+			    .detail("PerformRestore", performRestore);
+		}
 
 		std::vector<std::string> restorePrefixesToInclude =
 		    getOption(options, "restorePrefixesToInclude"_sr, std::vector<std::string>());
@@ -100,7 +138,11 @@ struct BackupAndRestoreCorrectnessWorkload : TestWorkload {
 		TraceEvent("BARW_ClientId").detail("Id", wcx.clientId);
 		UID randomID = nondeterministicRandom()->randomUniqueID();
 		TraceEvent("BARW_PerformRestore", randomID).detail("Value", performRestore);
-		if (defaultBackup) {
+		if (multiBackupIndex >= 0) {
+			// An idle instance still needs non-empty ranges to construct; reuse the last active backup's.
+			MultiBackupRanges::addRanges(
+			    multiBackupScenario, std::min(multiBackupIndex, multiBackupCount - 1), multiBackupCount, backupRanges);
+		} else if (defaultBackup) {
 			addDefaultBackupRanges(backupRanges);
 		} else if (shareLogRange) {
 			bool beforePrefix = sharedRandomNumber & 1;
@@ -177,7 +219,7 @@ struct BackupAndRestoreCorrectnessWorkload : TestWorkload {
 	}
 
 	Future<Void> setup(Database const& cx) override {
-		if (clientId != 0) {
+		if (clientId != 0 || multiBackupIdle) {
 			return Void();
 		}
 
@@ -232,7 +274,7 @@ struct BackupAndRestoreCorrectnessWorkload : TestWorkload {
 	}
 
 	Future<Void> start(Database const& cx) override {
-		if (clientId != 0)
+		if (clientId != 0 || multiBackupIdle)
 			return Void();
 
 		TraceEvent(SevInfo, "BARW_Param").detail("Locked", locked);
@@ -248,11 +290,18 @@ struct BackupAndRestoreCorrectnessWorkload : TestWorkload {
 		TraceEvent(SevInfo, "BARW_Param").detail("AgentRequest", agentRequest);
 		TraceEvent(SevInfo, "BARW_Param").detail("Encrypted", encryptionKeyFileName.present());
 
+		// Counted here and not in the constructor: a workload that is constructed but never started (the test is set up
+		// again after an early failure) would otherwise keep the in-place restore waiting forever.
+		if (validateRestoredData) {
+			countedAsPendingValidation = true;
+			validationsPending->set(validationsPending->get() + 1);
+		}
+
 		return _start(cx, this);
 	}
 
 	Future<bool> check(Database const& cx) override {
-		if (clientId != 0)
+		if (clientId != 0 || multiBackupIdle)
 			return true;
 		else
 			return _check(cx, this);
@@ -369,6 +418,12 @@ struct BackupAndRestoreCorrectnessWorkload : TestWorkload {
 			TraceEvent("BARW_DoBackupWaitToDiscontinue", randomID)
 			    .detail("Tag", printable(tag))
 			    .detail("DifferentialAfter", stopDifferentialDelay);
+
+			// A discontinued backup stops at the version its log copy has reached, so let it catch up first.
+			if (self->validateRestoredData) {
+				Version target = wait(self->quiescentVersion);
+				wait(waitForRestorableVersion(cx, backupAgent, tag.toString(), target));
+			}
 
 			try {
 				if (BUGGIFY) {
@@ -564,9 +619,91 @@ struct BackupAndRestoreCorrectnessWorkload : TestWorkload {
 		return Void();
 	}
 
+	ACTOR static Future<Void> validateAgainstPrefixedRestore(BackupAndRestoreCorrectnessWorkload* self,
+	                                                         Database cx,
+	                                                         FileBackupAgent* backupAgent,
+	                                                         Reference<IBackupContainer> container,
+	                                                         UID randomID) {
+		state Key prefix = validateRestoreLogKeys.begin;
+		state Standalone<StringRef> validationTag(self->backupTag.toString() + "_validate");
+		wait(waitForAuditsToSettle(cx));
+		TraceEvent("BARW_ValidateRestoreStart", randomID).detail("Tag", printable(self->backupTag));
+		// Latest restorable version: the data is quiescent, so it must equal the live data.
+		state Reference<IBackupContainer> reopened =
+		    IBackupContainer::openContainer(container->getURL(),
+		                                    container->getProxy(),
+		                                    container->getEncryptionKeyFileName(),
+		                                    container->getEncryptionBlockSize());
+		state BackupDescription desc = wait(reopened->describeBackup());
+		state Version restoredVersion = wait(backupAgent->restore(cx,
+		                                                          cx,
+		                                                          validationTag,
+		                                                          KeyRef(container->getURL()),
+		                                                          container->getProxy(),
+		                                                          self->backupRanges,
+		                                                          WaitForComplete::True,
+		                                                          ::invalidVersion,
+		                                                          Verbose::True,
+		                                                          prefix,
+		                                                          Key(),
+		                                                          LockDB::False,
+		                                                          UnlockDB::False,
+		                                                          OnlyApplyMutationLogs::False,
+		                                                          InconsistentSnapshotOnly::False,
+		                                                          ::invalidVersion,
+		                                                          container->getEncryptionKeyFileName()));
+		TraceEvent("BARW_ValidateRestoreVersions", randomID)
+		    .detail("Tag", printable(self->backupTag))
+		    .detail("RestoredVersion", restoredVersion)
+		    .detail("MaxRestorable", desc.maxRestorableVersion.present() ? desc.maxRestorableVersion.get() : -1);
+		state int rangeIndex = 0;
+		for (; rangeIndex < self->backupRanges.size(); ++rangeIndex) {
+			// The audit only covers user keys.
+			state KeyRangeRef userRange = self->backupRanges[rangeIndex] & normalKeys;
+			if (!userRange.empty()) {
+				wait(runValidateRestoreAudit(cx, userRange));
+			}
+		}
+		// The prefix is left in place: a data distributor can re-dispatch an audit after it was reported complete,
+		// and that audit would read a cleared prefix as an empty baseline. Rows left by earlier validations equal the
+		// live data, so they cause no false failures, but they can hide a key that a later restore of an overlapping
+		// range failed to write.
+		TraceEvent("BARW_ValidateRestoreDone", randomID).detail("Tag", printable(self->backupTag));
+		return Void();
+	}
+
+	ACTOR static Future<Void> validateUnderLock(BackupAndRestoreCorrectnessWorkload* self,
+	                                            Database cx,
+	                                            FileBackupAgent* backupAgent,
+	                                            Reference<IBackupContainer> container,
+	                                            UID randomID) {
+		wait(validationLock.take());
+		state FlowLock::Releaser releaser(validationLock);
+		wait(validateAgainstPrefixedRestore(self, cx, backupAgent, container, randomID));
+		return Void();
+	}
+
+	// Releases this instance's claim on the pending-validation count on every exit path, so a failed instance cannot
+	// leave the in-place restore waiting forever.
+	struct PendingValidationClaim : NonCopyable {
+		bool held;
+		explicit PendingValidationClaim(bool held) : held(held) {}
+		void release() {
+			if (held) {
+				held = false;
+				validationsPending->set(validationsPending->get() - 1);
+			}
+		}
+		~PendingValidationClaim() { release(); }
+	};
+
 	ACTOR static Future<Void> _start(Database cx, BackupAndRestoreCorrectnessWorkload* self) {
 		state FileBackupAgent backupAgent;
 		state Future<Void> extraBackup;
+		state PendingValidationClaim validationClaim(self->countedAsPendingValidation);
+		if (self->validateRestoredData) {
+			self->quiescentVersion = readVersionAfter(cx, self->validateAfter);
+		}
 		state DatabaseConfiguration config = wait(getDatabaseConfiguration(cx));
 		TraceEvent("BARW_Arguments")
 		    .detail("BackupTag", printable(self->backupTag))
@@ -592,6 +729,7 @@ struct BackupAndRestoreCorrectnessWorkload : TestWorkload {
 
 		try {
 			state Future<Void> startRestore = delay(self->restoreAfter);
+			state Future<Void> startValidation = delay(self->validateAfter);
 
 			// backup
 			wait(delay(self->backupAfter));
@@ -639,6 +777,15 @@ struct BackupAndRestoreCorrectnessWorkload : TestWorkload {
 			state Reference<IBackupContainer> lastBackupContainer =
 			    wait(BackupConfig(logUid).backupContainer().getD(cx.getReference()));
 
+			if (self->validateRestoredData) {
+				// Validation runs as soon as this backup is done, possibly while other backups are still running.
+				wait(startValidation);
+				if (lastBackupContainer) {
+					wait(validateUnderLock(self, cx, &backupAgent, lastBackupContainer, randomID));
+				}
+				validationClaim.release();
+			}
+
 			// Occasionally start yet another backup that might still be running when we restore
 			if (!self->locked && BUGGIFY) {
 				TraceEvent("BARW_SubmitBackup2", randomID).detail("Tag", printable(self->backupTag));
@@ -670,6 +817,11 @@ struct BackupAndRestoreCorrectnessWorkload : TestWorkload {
 				                                                 lastBackupContainer->getEncryptionKeyFileName(),
 				                                                 lastBackupContainer->getEncryptionBlockSize());
 				state BackupDescription desc = wait(container->describeBackup());
+
+				while (self->validationsPending->get() > 0) {
+					wait(self->validationsPending->onChange());
+				}
+				wait(waitForAuditsToSettle(cx));
 
 				if (deterministicRandom()->random01() < 0.5) {
 					wait(attemptDirtyRestore(self,
