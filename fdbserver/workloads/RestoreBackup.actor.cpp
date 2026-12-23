@@ -20,9 +20,7 @@
 
 #include <algorithm>
 
-#include "fdbclient/DatabaseConfiguration.h"
 #include "fdbclient/FDBTypes.h"
-#include "fdbclient/ManagementAPI.actor.h"
 #include "fdbclient/ReadYourWrites.h"
 #include "fdbclient/SystemData.h"
 #include "fdbrpc/simulator.h"
@@ -221,7 +219,6 @@ struct RestoreBackupWorkload : TestWorkload {
 	}
 
 	ACTOR static Future<Void> _start(RestoreBackupWorkload* self, Database cx) {
-		state DatabaseConfiguration config = wait(getDatabaseConfiguration(cx));
 		wait(delay(self->delayFor));
 		wait(waitOnBackup(self, cx));
 		if (self->reportBackupMetrics) {
