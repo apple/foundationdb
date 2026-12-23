@@ -1061,6 +1061,18 @@ void ServerKnobs::initialize(Randomize randomize, ClientKnobs* clientKnobs, IsSi
 	init( AUDIT_DATAMOVE_POST_CHECK,                           false ); if ( isSimulated ) AUDIT_DATAMOVE_POST_CHECK = true;
 	init( AUDIT_DATAMOVE_POST_CHECK_RETRY_COUNT_MAX,              50 );
 	init( AUDIT_STORAGE_RATE_PER_SERVER_MAX,                    50e6 ); // per second
+	init( AUDIT_RESTORE_BATCH_KEY_LIMIT,                      100000 );
+	// Max bytes one validate_restore comparison batch fetches from each side. This is an upper bound, not the
+	// size used: the actual budget moves between AUDIT_RESTORE_BATCH_BYTE_LIMIT_MIN and this value, halving
+	// whenever a read fails and growing back on success (see nextAuditBatchBytes).
+	//
+	// It adapts because the real constraint is a deadline, not a size: a batch reads at a pinned version that
+	// expires after MAX_READ_TRANSACTION_LIFE_VERSIONS, so what a server can fetch in one go depends on current
+	// load, and overshooting fails with transaction_too_old and is re-read from the start.
+	init( AUDIT_RESTORE_BATCH_BYTE_LIMIT,                        4e6 ); if( randomize && BUGGIFY ) AUDIT_RESTORE_BATCH_BYTE_LIMIT = 80000;
+	// Smallest the adaptive batch above may shrink to, so a run of failed reads cannot leave the audit crawling
+	// through tiny batches.
+	init( AUDIT_RESTORE_BATCH_BYTE_LIMIT_MIN,                  256e3 ); if( randomize && BUGGIFY ) AUDIT_RESTORE_BATCH_BYTE_LIMIT_MIN = 1000;
 	init( ENABLE_AUDIT_VERBOSE_TRACE,                          false );
 	init( LOGGING_STORAGE_COMMIT_WHEN_IO_TIMEOUT,               true );
 	init( LOGGING_RECENT_STORAGE_COMMIT_SIZE,                     20 );
