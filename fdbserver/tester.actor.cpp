@@ -640,20 +640,69 @@ ACTOR Future<Void> databaseWarmer(Database cx) {
 	}
 }
 
-// Tries indefinitely to commit a simple, self conflicting transaction
-ACTOR Future<Void> pingDatabase(Database cx) {
+// Progress of one liveness ping. Owned by the caller so that it can still be read after the ping's timeout cancels it.
+struct PingState {
+	int attempts = 0;
+	const char* phase = "grv";
+	double attemptStart = 0;
+	// Durations of the phases of the latest attempt.
+	double grvSeconds = 0;
+	double readSeconds = 0;
+	double commitSeconds = 0;
+	Key key;
+};
+
+// The storage servers the client's location cache holds for `key`; empty until the key's location has been looked up.
+// It does no I/O, so it answers even while the cluster is not.
+std::string cachedStorageAddresses(Database cx, KeyRef key) {
+	std::string list;
+	Optional<KeyRangeLocationInfo> location = cx->getCachedLocation(TenantInfo(), key);
+	if (location.present()) {
+		for (int i = 0; i < location.get().locations->size(); ++i) {
+			list += (i ? "," : "") + location.get().locations->getInterface(i).address().toString();
+		}
+	}
+	return list;
+}
+
+// Tries indefinitely to commit a simple, self conflicting transaction. The phases are timed separately, and a ping
+// error also traces which storage servers hold its key, so a failed ping shows where it stalled.
+ACTOR Future<Void> pingDatabase(Database cx, PingState* ping) {
 	state Transaction tr(cx);
+	state double afterGrv;
+	state double afterRead;
 	loop {
+		ping->phase = "grv";
+		ping->key = Key(StringRef("/Liveness/" + deterministicRandom()->randomUniqueID().toString()));
+		ping->attemptStart = now();
+		ping->grvSeconds = ping->readSeconds = ping->commitSeconds = 0;
+		++ping->attempts;
+
 		try {
 			tr.setOption(FDBTransactionOptions::PRIORITY_SYSTEM_IMMEDIATE);
 			tr.setOption(FDBTransactionOptions::LOCK_AWARE);
-			Optional<Value> v =
-			    wait(tr.get(StringRef("/Liveness/" + deterministicRandom()->randomUniqueID().toString())));
+			wait(success(tr.getReadVersion()));
+			afterGrv = now();
+			ping->grvSeconds = afterGrv - ping->attemptStart;
+			ping->phase = "read";
+			Optional<Value> v = wait(tr.get(ping->key));
+			afterRead = now();
+			ping->readSeconds = afterRead - afterGrv;
+			ping->phase = "commit";
 			tr.makeSelfConflicting();
 			wait(tr.commit());
+			ping->commitSeconds = now() - afterRead;
 			return Void();
 		} catch (Error& e) {
-			TraceEvent("PingingDatabaseTransactionError").error(e);
+			TraceEvent("PingingDatabaseTransactionError")
+			    .error(e)
+			    .detail("Phase", ping->phase)
+			    .detail("Key", ping->key)
+			    .detail("Attempt", ping->attempts)
+			    .detail("AttemptSeconds", now() - ping->attemptStart)
+			    .detail("StorageAddresses", cachedStorageAddresses(cx, ping->key));
+			// A stall in the back-off is not a stall of the phase that failed.
+			ping->phase = "retry";
 			wait(tr.onError(e));
 		}
 	}
@@ -665,20 +714,35 @@ ACTOR Future<Void> testDatabaseLiveness(Database cx,
                                         double startDelay = 0.0) {
 	wait(delay(startDelay));
 	loop {
+		state PingState ping;
+
 		try {
 			state double start = now();
 			auto traceMsg = "PingingDatabaseLiveness_" + context;
 			TraceEvent(traceMsg.c_str()).log();
-			wait(timeoutError(pingDatabase(cx), databasePingDelay));
+			wait(timeoutError(pingDatabase(cx, &ping), databasePingDelay));
 			double pingTime = now() - start;
 			ASSERT(pingTime > 0);
-			TraceEvent(("PingingDatabaseLivenessDone_" + context).c_str()).detail("TimeTaken", pingTime);
+			TraceEvent(("PingingDatabaseLivenessDone_" + context).c_str())
+			    .detail("TimeTaken", pingTime)
+			    .detail("Attempts", ping.attempts)
+			    .detail("GrvSeconds", ping.grvSeconds)
+			    .detail("ReadSeconds", ping.readSeconds)
+			    .detail("CommitSeconds", ping.commitSeconds);
 			wait(delay(databasePingDelay - pingTime));
 		} catch (Error& e) {
-			if (e.code() != error_code_actor_cancelled)
-				TraceEvent(SevError, ("PingingDatabaseLivenessError_" + context).c_str())
-				    .error(e)
-				    .detail("PingDelay", databasePingDelay);
+			if (e.code() != error_code_actor_cancelled) {
+				// The event keeps the pointer to its type name until it is logged, past the end of this statement.
+				std::string errorType = "PingingDatabaseLivenessError_" + context;
+				TraceEvent event(SevError, errorType.c_str());
+				event.error(e).detail("PingDelay", databasePingDelay);
+				if (ping.attempts > 0) {
+					event.detail("Phase", ping.phase)
+					    .detail("Attempts", ping.attempts)
+					    .detail("AttemptSeconds", now() - ping.attemptStart)
+					    .detail("StorageAddresses", cachedStorageAddresses(cx, ping.key));
+				}
+			}
 			throw;
 		}
 	}
