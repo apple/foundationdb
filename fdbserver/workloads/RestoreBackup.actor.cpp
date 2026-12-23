@@ -51,6 +51,8 @@ struct RestoreBackupWorkload : TestWorkload {
 	// The extra describeBackup() call is skipped in simulation so existing seeds are unaffected.
 	bool reportBackupMetrics;
 	std::vector<PerfMetric> backupMetrics;
+	// Fail unless the backup is completed and has nothing registered with the cluster before the restore starts.
+	bool requireBackupStopped;
 	Optional<double> restoreDuration;
 	Optional<double> snapshotMB;
 
@@ -59,6 +61,7 @@ struct RestoreBackupWorkload : TestWorkload {
 		tag = getOption(options, "tag"_sr, "default"_sr);
 		delayFor = getOption(options, "delayFor"_sr, 10.0);
 		stopWhenDone.set(getOption(options, "stopWhenDone"_sr, false));
+		requireBackupStopped = getOption(options, "requireBackupStopped"_sr, true);
 		restoreRanges = BackupRangeSpec::readOptionalRanges(options, "restoreRanges"_sr, "restoreRangePrefix"_sr);
 		addPrefix = BackupRangeSpec::readKeyOption(options, "addPrefix"_sr);
 		removePrefix = BackupRangeSpec::readKeyOption(options, "removePrefix"_sr);
@@ -99,7 +102,9 @@ struct RestoreBackupWorkload : TestWorkload {
 				            desc.contiguousLogEnd.present() ? desc.contiguousLogEnd.get() : invalidVersion)
 				    .detail("TargetVersion", waitForVersion);
 				if (desc.contiguousLogEnd.present() && desc.contiguousLogEnd.get() >= waitForVersion) {
-					wait(BackupSteps::discontinueBackup(cx, &self->backupAgent, self->tag));
+					state double stopStart = now();
+					wait(BackupSteps::stopBackup(cx, &self->backupAgent, self->tag));
+					self->backupMetrics.emplace_back("Backup stop wait (s)", now() - stopStart, Averaged::False);
 					return Void();
 				}
 				wait(delay(5.0));
@@ -161,6 +166,39 @@ struct RestoreBackupWorkload : TestWorkload {
 		}
 	}
 
+	// A restore must not share the cluster with backup work: a registered mutation log would copy the restore's own
+	// writes into the log keyspace.
+	ACTOR static Future<Void> confirmBackupStopped(RestoreBackupWorkload* self, Database cx) {
+		BackupSteps::BackupStopReport report = wait(BackupSteps::checkBackupStopped(cx, self->backupUID));
+		if (!report.stopped()) {
+			TraceEvent(self->requireBackupStopped ? SevWarnAlways : SevWarn, "RestoreBackupBackupNotStopped")
+			    .detail("Tag", self->tag)
+			    .detail("OwnRecordLeft", report.ownRecordLeft)
+			    .detail("OtherBackups", report.otherBackups)
+			    .detail("LogRangesLeft", report.logRangesLeft)
+			    .detail("LogDataLeft", report.logDataLeft);
+			if (self->requireBackupStopped) {
+				throw backup_error();
+			}
+		}
+		return Void();
+	}
+
+	// The ranges must be quiescent: a write between the clear and this check fails the restore.
+	ACTOR static Future<Void> checkRangesEmpty(Database cx, Standalone<VectorRef<KeyRangeRef>> ranges) {
+		state int i = 0;
+		for (; i < ranges.size(); ++i) {
+			Optional<Key> first = wait(BackupSteps::firstKeyIn(cx, ranges[i]));
+			if (first.present()) {
+				TraceEvent(SevWarnAlways, "RestoreBackupRangeNotCleared")
+				    .detail("Range", BackupSteps::describeRange(ranges[i]))
+				    .detail("FirstKey", first.get());
+				throw restore_error();
+			}
+		}
+		return Void();
+	}
+
 	// Returns the ranges to restore: restoreRanges if set, else the ranges the backup covers. Every restoreRanges
 	// entry must lie within one backup range: submitBackup coalesces them, so a range spanning two is not covered.
 	ACTOR static Future<Standalone<VectorRef<KeyRangeRef>>> getRangesToRestore(RestoreBackupWorkload* self,
@@ -182,6 +220,7 @@ struct RestoreBackupWorkload : TestWorkload {
 	ACTOR static Future<Void> _start(RestoreBackupWorkload* self, Database cx) {
 		wait(delay(self->delayFor));
 		wait(waitOnBackup(self, cx));
+		wait(confirmBackupStopped(self, cx));
 		if (self->reportBackupMetrics) {
 			try {
 				wait(describeBackupMetrics(self));
@@ -199,6 +238,7 @@ struct RestoreBackupWorkload : TestWorkload {
 		state bool inPlace = self->addPrefix.empty() && self->removePrefix.empty();
 		if (inPlace) {
 			wait(clearRanges(cx, ranges));
+			wait(checkRangesEmpty(cx, ranges));
 		}
 
 		TraceEvent("RestoreBackupStart")
