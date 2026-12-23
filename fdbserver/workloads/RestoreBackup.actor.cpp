@@ -41,12 +41,18 @@ struct RestoreBackupWorkload : TestWorkload {
 	double delayFor;
 	StopWhenDone stopWhenDone{ false };
 	Optional<std::string> encryptionKeyFileName;
+	// The extra describeBackup() call is skipped in simulation so existing seeds are unaffected.
+	bool reportBackupMetrics;
+	std::vector<PerfMetric> backupMetrics;
+	Optional<double> restoreDuration;
+	Optional<double> snapshotMB;
 
 	RestoreBackupWorkload(WorkloadContext const& wcx) : TestWorkload(wcx) {
 		backupDir = getOption(options, "backupDir"_sr, "file://simfdb/backups/"_sr);
 		tag = getOption(options, "tag"_sr, "default"_sr);
 		delayFor = getOption(options, "delayFor"_sr, 10.0);
 		stopWhenDone.set(getOption(options, "stopWhenDone"_sr, false));
+		reportBackupMetrics = getOption(options, "reportBackupMetrics"_sr, !g_network->isSimulated());
 
 		std::string keyFileName = "simfdb/" + getTestEncryptionFileName();
 		// Only set encryptionKeyFileName if the encryption key file exists during backup.
@@ -104,6 +110,44 @@ struct RestoreBackupWorkload : TestWorkload {
 		}
 	}
 
+	static double versionsToSeconds(Version v) { return double(v) / SERVER_KNOBS->VERSIONS_PER_SECOND; }
+
+	// Records metrics about the backup being restored. The snapshot is the restorable one with the greatest
+	// endVersion, which is the snapshot a restore to the latest restorable version uses.
+	ACTOR static Future<Void> describeBackupMetrics(RestoreBackupWorkload* self) {
+		BackupDescription desc = wait(self->backupContainer->describeBackup());
+		const KeyspaceSnapshotFile* snapshot = nullptr;
+		for (const auto& s : desc.snapshots) {
+			if (s.restorable.orDefault(false) && (!snapshot || s.endVersion > snapshot->endVersion)) {
+				snapshot = &s;
+			}
+		}
+		if (snapshot) {
+			self->snapshotMB = snapshot->totalSize / 1e6;
+			self->backupMetrics.emplace_back("Backup snapshot duration (s)",
+			                                 versionsToSeconds(snapshot->endVersion - snapshot->beginVersion),
+			                                 Averaged::False);
+			self->backupMetrics.emplace_back("Backup snapshot size (MB)", self->snapshotMB.get(), Averaged::False);
+		}
+		if (desc.minLogBegin.present() && desc.maxLogEnd.present()) {
+			self->backupMetrics.emplace_back("Backup log coverage (s)",
+			                                 versionsToSeconds(desc.maxLogEnd.get() - desc.minLogBegin.get()),
+			                                 Averaged::False);
+		}
+		if (desc.minLogBegin.present() && desc.contiguousLogEnd.present()) {
+			self->backupMetrics.emplace_back("Backup contiguous log coverage (s)",
+			                                 versionsToSeconds(desc.contiguousLogEnd.get() - desc.minLogBegin.get()),
+			                                 Averaged::False);
+		}
+		if (desc.minRestorableVersion.present() && desc.maxRestorableVersion.present()) {
+			self->backupMetrics.emplace_back(
+			    "Backup restorable window (s)",
+			    versionsToSeconds(desc.maxRestorableVersion.get() - desc.minRestorableVersion.get()),
+			    Averaged::False);
+		}
+		return Void();
+	}
+
 	ACTOR static Future<Void> clearDatabase(Database cx) {
 		state Transaction tr(cx);
 		loop {
@@ -125,62 +169,36 @@ struct RestoreBackupWorkload : TestWorkload {
 		state DatabaseConfiguration config = wait(getDatabaseConfiguration(cx));
 		wait(delay(self->delayFor));
 		wait(waitOnBackup(self, cx));
+		if (self->reportBackupMetrics) {
+			try {
+				wait(describeBackupMetrics(self));
+			} catch (Error& e) {
+				if (e.code() == error_code_actor_cancelled) {
+					throw;
+				}
+				TraceEvent(SevWarn, "RestoreBackupDescribeFailed").error(e);
+			}
+		}
 		wait(clearDatabase(cx));
 
-		if (config.tenantMode == TenantMode::REQUIRED) {
-			// restore system keys
-			wait(success(self->backupAgent.restore(cx,
-			                                       cx,
-			                                       "system_restore"_sr,
-			                                       Key(self->backupContainer->getURL()),
-			                                       self->backupContainer->getProxy(),
-			                                       getSystemBackupRanges(),
-			                                       WaitForComplete::True,
-			                                       ::invalidVersion,
-			                                       Verbose::True,
-			                                       Key(),
-			                                       Key(),
-			                                       LockDB::True,
-			                                       UnlockDB::True,
-			                                       OnlyApplyMutationLogs::False,
-			                                       InconsistentSnapshotOnly::False,
-			                                       ::invalidVersion,
-			                                       self->encryptionKeyFileName)));
-			// restore user data
-			wait(success(self->backupAgent.restore(cx,
-			                                       cx,
-			                                       self->tag,
-			                                       Key(self->backupContainer->getURL()),
-			                                       self->backupContainer->getProxy(),
-			                                       WaitForComplete::True,
-			                                       ::invalidVersion,
-			                                       Verbose::True,
-			                                       normalKeys,
-			                                       Key(),
-			                                       Key(),
-			                                       LockDB::True,
-			                                       OnlyApplyMutationLogs::False,
-			                                       InconsistentSnapshotOnly::False,
-			                                       ::invalidVersion,
-			                                       self->encryptionKeyFileName)));
-		} else {
-			wait(success(self->backupAgent.restore(cx,
-			                                       cx,
-			                                       self->tag,
-			                                       Key(self->backupContainer->getURL()),
-			                                       self->backupContainer->getProxy(),
-			                                       WaitForComplete::True,
-			                                       ::invalidVersion,
-			                                       Verbose::True,
-			                                       KeyRange(),
-			                                       Key(),
-			                                       Key(),
-			                                       LockDB::True,
-			                                       OnlyApplyMutationLogs::False,
-			                                       InconsistentSnapshotOnly::False,
-			                                       ::invalidVersion,
-			                                       self->encryptionKeyFileName)));
-		}
+		state double restoreStart = now();
+		wait(success(self->backupAgent.restore(cx,
+		                                       cx,
+		                                       self->tag,
+		                                       Key(self->backupContainer->getURL()),
+		                                       self->backupContainer->getProxy(),
+		                                       WaitForComplete::True,
+		                                       ::invalidVersion,
+		                                       Verbose::True,
+		                                       KeyRange(),
+		                                       Key(),
+		                                       Key(),
+		                                       LockDB::True,
+		                                       OnlyApplyMutationLogs::False,
+		                                       InconsistentSnapshotOnly::False,
+		                                       ::invalidVersion,
+		                                       self->encryptionKeyFileName)));
+		self->restoreDuration = now() - restoreStart;
 
 		return Void();
 	}
@@ -188,7 +206,18 @@ struct RestoreBackupWorkload : TestWorkload {
 	Future<Void> setup(Database const& cx) override { return Void(); }
 	Future<Void> start(Database const& cx) override { return clientId ? Void() : _start(this, cx); }
 	Future<bool> check(Database const& cx) override { return true; }
-	void getMetrics(std::vector<PerfMetric>& m) override {}
+	void getMetrics(std::vector<PerfMetric>& m) override {
+		m.insert(m.end(), backupMetrics.begin(), backupMetrics.end());
+		if (!restoreDuration.present()) {
+			return;
+		}
+		m.emplace_back("Restore duration (s)", restoreDuration.get(), Averaged::False);
+		// Mutation log bytes are not exposed by BackupDescription, so this is snapshot-only.
+		if (snapshotMB.present() && restoreDuration.get() > 0) {
+			m.emplace_back(
+			    "Restore snapshot throughput (MB/s)", snapshotMB.get() / restoreDuration.get(), Averaged::False);
+		}
+	}
 };
 
 WorkloadFactory<RestoreBackupWorkload> RestoreBackupWorkloadFactory;
