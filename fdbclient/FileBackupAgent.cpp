@@ -8918,6 +8918,9 @@ public:
 							bdDoc.setKey("ErrorTasks", bdProgress.errorTasks);
 							bdDoc.setKey("ProgressPercent", bdProgress.progressPercent());
 							bdDoc.setKey("CompletedBytes", bdProgress.completedBytes);
+							if (bdProgress.estimatedTotalBytes >= 0) {
+								bdDoc.setKey("EstimatedTotalBytes", bdProgress.estimatedTotalBytes);
+							}
 							bdDoc.setKey("AvgBytesPerSecond", bdProgress.avgBytesPerSecond());
 							bdDoc.setKey("ElapsedSeconds", bdProgress.elapsedSeconds);
 
@@ -9098,14 +9101,16 @@ public:
 							statusText += "\nBulkDump Snapshot:\n";
 							if (bulkDumpProgressOpt.present()) {
 								BulkDumpProgress bdProgress = bulkDumpProgressOpt.get();
-								statusText += format(" Tasks: %d/%d complete (%.1f%%)\n",
+								statusText += format(" Batches: %d complete, %d ranges pending\n",
 								                     bdProgress.completeTasks,
-								                     bdProgress.totalTasks,
-								                     bdProgress.progressPercent());
-								// Empty Optional, not {}: {} picks the int64_t overload and prints a "/ 0" total.
+								                     bdProgress.runningTasks);
 								statusText +=
 								    format(" Bytes: %s\n",
-								           formatBytesProgress(bdProgress.completedBytes, Optional<int64_t>()).c_str());
+								           formatBytesProgress(bdProgress.completedBytes,
+								                               bdProgress.estimatedTotalBytes >= 0
+								                                   ? Optional<int64_t>(bdProgress.estimatedTotalBytes)
+								                                   : Optional<int64_t>())
+								               .c_str());
 
 								double throughput = bdProgress.avgBytesPerSecond();
 								if (throughput > 0) {

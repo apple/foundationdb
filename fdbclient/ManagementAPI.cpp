@@ -3557,6 +3557,17 @@ Future<Optional<BulkDumpProgress>> getBulkDumpProgress(Database cx) {
 
 	progress.elapsedSeconds = currentTime - progress.startTime;
 
+	ReadYourWritesTransaction sizeTr(cx);
+	try {
+		sizeTr.setOption(FDBTransactionOptions::LOCK_AWARE);
+		progress.estimatedTotalBytes = co_await sizeTr.getEstimatedRangeSizeBytes(progress.jobRange);
+	} catch (Error& e) {
+		if (e.code() == error_code_actor_cancelled) {
+			throw;
+		}
+		// Leave the estimate unset; progress is still reported without a percentage.
+	}
+
 	co_return progress;
 }
 
