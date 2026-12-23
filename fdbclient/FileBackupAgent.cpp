@@ -266,6 +266,20 @@ Key FileBackupAgent::getPauseKey() {
 	return backupAgent.taskBucket->getPauseKey();
 }
 
+Future<bool> FileBackupAgent::isBackupUnderBulkLoadJob(Reference<ReadYourWritesTransaction> tr,
+                                                       MutationLogType mutationLogType,
+                                                       Standalone<VectorRef<KeyRangeRef>> ranges) {
+	if (mutationLogType != MutationLogType::DEFAULT) {
+		co_return co_await isRangeUnderBulkLoadJob(tr, normalKeys);
+	}
+	for (const auto& range : ranges) {
+		if (co_await isRangeUnderBulkLoadJob(tr, range)) {
+			co_return true;
+		}
+	}
+	co_return false;
+}
+
 Future<std::vector<KeyBackedTag>> TagUidMap::getAll_impl(TagUidMap* tagsMap,
                                                          Reference<ReadYourWritesTransaction> tr,
                                                          Snapshot snapshot) {
@@ -4473,7 +4487,23 @@ struct BulkLoadRestoreTaskFunc : RestoreTaskFuncBase {
 				    .detail("BulkLoadJobId", bulkLoadJob.getJobId());
 
 				// Submit BulkLoad job (must be lockAware since DB is locked during restore)
-				co_await submitBulkLoadJob(cx, bulkLoadJob, true /* lockAware */);
+				bool underBackup = false;
+				try {
+					co_await submitBulkLoadJob(cx, bulkLoadJob, true /* lockAware */);
+				} catch (Error& e) {
+					if (e.code() != error_code_bulkload_range_under_backup) {
+						throw;
+					}
+					underBackup = true;
+				}
+				if (underBackup) {
+					// A retry fails the same way while the backup runs, and the restore holds the database lock.
+					co_await abortBulkLoadRestore(
+					    cx,
+					    restore,
+					    "A backup or DR covers the restore range; stop it, or restore with --mode rangefile");
+					throw restore_bulkload_failed();
+				}
 
 				TraceEvent("BulkLoadRestoreJobSubmitted")
 				    .detail("RestoreUID", restore.getUid())
@@ -7420,6 +7450,12 @@ public:
 			if (backupRange.value()) {
 				normalizedRanges.push_back(KeyRange(KeyRangeRef(backupRange.range().begin, backupRange.range().end)));
 			}
+		}
+
+		// A load commits no mutations, so a backup starting under it would never log the loaded data.
+		if (co_await FileBackupAgent::isBackupUnderBulkLoadJob(tr, mutationLogType, backupRanges)) {
+			TraceEvent(SevWarnAlways, "FBA_SubmitBackupBulkLoadRunning").detail("TagName", tagName);
+			throw backup_range_under_bulkload();
 		}
 
 		// A bulkdump job carries exactly one key range and the cluster admits one bulk job at a time, so
