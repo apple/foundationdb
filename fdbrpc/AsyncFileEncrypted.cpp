@@ -141,15 +141,6 @@ public:
 		}
 		co_await self->file->sync();
 	}
-
-	static Future<Void> zeroRange(AsyncFileEncrypted* self, int64_t offset, int64_t length) {
-		ASSERT(self->mode == AsyncFileEncrypted::Mode::APPEND_ONLY);
-		// TODO: Could optimize this
-		Arena arena;
-		auto zeroes = new (arena) unsigned char[length];
-		memset(zeroes, 0, length);
-		co_await uncancellable(holdWhile(arena, self->write(zeroes, length, offset)));
-	}
 };
 
 AsyncFileEncrypted::AsyncFileEncrypted(Reference<IAsyncFile> file,
@@ -204,7 +195,12 @@ Future<Void> AsyncFileEncrypted::write(void const* data, int length, int64_t off
 }
 
 Future<Void> AsyncFileEncrypted::zeroRange(int64_t offset, int64_t length) {
-	return AsyncFileEncryptedImpl::zeroRange(this, offset, length);
+	ASSERT(mode == Mode::APPEND_ONLY);
+	// TODO: Could optimize this
+	Arena arena;
+	auto zeroes = new (arena) unsigned char[length];
+	memset(zeroes, 0, length);
+	co_await uncancellable(holdWhile(arena, write(zeroes, length, offset)));
 }
 
 Future<Void> AsyncFileEncrypted::truncate(int64_t size) {
