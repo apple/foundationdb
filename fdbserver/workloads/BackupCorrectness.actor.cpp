@@ -722,7 +722,7 @@ struct BackupAndRestoreCorrectnessWorkload : TestWorkload {
 				                                                 lastBackupContainer->getEncryptionBlockSize());
 				state BackupDescription desc = wait(container->describeBackup());
 
-				wait(waitForValidationsToFinish(cx));
+				wait(RestoreValidationGate::waitUntilNonePending());
 
 				if (deterministicRandom()->random01() < 0.5) {
 					wait(attemptDirtyRestore(self,
