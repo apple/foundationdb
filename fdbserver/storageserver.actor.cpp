@@ -1665,6 +1665,18 @@ public:
 
 	FlowLock serveAuditStorageParallelismLock;
 
+	// Serializes ValidateStorageServerShard audits against each other. They drive
+	// shardAssignmentHistory / trackShardAssignmentMinVersion, single-instance state on this server
+	// (startTrackShardAssignment() ASSERTs tracking is off), so two concurrent ssshard audits corrupt
+	// each other's view of which ranges moved. Exclusion must not depend on
+	// SERVE_AUDIT_STORAGE_PARALLELISM. Held only by ssshard audits; other types stay parallel.
+	FlowLock ssShardAuditExclusionLock;
+
+	// Shared by every concurrent audit task on this server. It must NOT be per-task: the knob is named
+	// AUDIT_STORAGE_RATE_PER_SERVER_MAX, and a per-task limiter would multiply the allowance by
+	// SERVE_AUDIT_STORAGE_PARALLELISM, against a server that is also serving reads.
+	Reference<IRateControl> auditStorageRateLimiter;
+
 	FlowLock serveBulkDumpParallelismLock;
 
 	int64_t instanceID;
@@ -1763,7 +1775,8 @@ public:
 	    serveFetchCheckpointParallelismLock(SERVER_KNOBS->SERVE_FETCH_CHECKPOINT_PARALLELISM),
 	    ssLock(makeReference<PriorityMultiLock>(SERVER_KNOBS->STORAGE_SERVER_READ_CONCURRENCY,
 	                                            SERVER_KNOBS->STORAGESERVER_READ_PRIORITIES)),
-	    serveAuditStorageParallelismLock(SERVER_KNOBS->SERVE_AUDIT_STORAGE_PARALLELISM),
+	    serveAuditStorageParallelismLock(SERVER_KNOBS->SERVE_AUDIT_STORAGE_PARALLELISM), ssShardAuditExclusionLock(1),
+	    auditStorageRateLimiter(makeReference<SpeedLimit>(SERVER_KNOBS->AUDIT_STORAGE_RATE_PER_SERVER_MAX, 1)),
 	    serveBulkDumpParallelismLock(SERVER_KNOBS->SS_SERVE_BULKDUMP_PARALLELISM),
 	    instanceID(deterministicRandom()->randomUniqueID().first()), shuttingDown(false), behind(false),
 	    versionBehind(false), debug_inApplyUpdate(false), debug_lastValidateTime(0), lastBytesInputEBrake(0),
@@ -5212,24 +5225,48 @@ AuditGetShardInfoRes getThisServerShardInfo(StorageServer* data, KeyRange range)
 	return AuditGetShardInfoRes(data->version.get(), data->thisServerID, ownRange);
 }
 
+// Runs StorageServer::stopTrackShardAssignment() when it goes out of scope. Held as actor state so the
+// stop also happens when the actor is destroyed without reaching its own stop calls.
+struct StopTrackShardAssignmentOnExit {
+	StorageServer* data;
+	explicit StopTrackShardAssignmentOnExit(StorageServer* data) : data(data) {}
+	StopTrackShardAssignmentOnExit(StopTrackShardAssignmentOnExit const&) = delete;
+	StopTrackShardAssignmentOnExit& operator=(StopTrackShardAssignmentOnExit const&) = delete;
+	~StopTrackShardAssignmentOnExit() { data->stopTrackShardAssignment(); }
+};
+
 // Check consistency between StorageServer->shardInfo and ServerKeys system key space
 ACTOR Future<Void> auditStorageServerShardQ(StorageServer* data, AuditStorageRequest req) {
 	ASSERT(req.getType() == AuditType::ValidateStorageServerShard);
+	// trackShardAssignment is only correct when at most one auditStorageServerShardQ runs at a time, so
+	// take the exclusion lock before the shared permit -- waiting on a peer ssshard audit must not sit on
+	// a permit the other audit types are competing for. The check below is the tripwire for this
+	// invariant and deliberately fails simulation, so reintroducing concurrency shows up loudly.
+	wait(data->ssShardAuditExclusionLock.take(TaskPriority::DefaultYield));
+	state FlowLock::Releaser ssShardHolder(data->ssShardAuditExclusionLock);
 	wait(data->serveAuditStorageParallelismLock.take(TaskPriority::DefaultYield));
-	// The trackShardAssignment is correct when at most 1 auditStorageServerShardQ runs
-	// at a time. Currently, this is guaranteed by setting serveAuditStorageParallelismLock == 1
-	// If serveAuditStorageParallelismLock > 1, we need to check trackShardAssignmentMinVersion
-	// to make sure no onging auditStorageServerShardQ is running
+	// Constructed BEFORE the tripwire below: the early return there would otherwise leak a permit,
+	// and this lock is shared by every audit type, so enough leaks exhaust it permanently and every
+	// later audit on this server blocks in take() forever.
+	state FlowLock::Releaser holder(data->serveAuditStorageParallelismLock);
 	if (data->trackShardAssignmentMinVersion != invalidVersion) {
-		// Another auditStorageServerShardQ is running
+		// Another auditStorageServerShardQ is running, or a previous one was cancelled before reaching
+		// its stopTrackShardAssignment() -- that call is plain code at the end of the function, not a
+		// destructor, so cancellation skips it and leaves tracking on.
 		req.reply.sendError(audit_storage_cancelled());
 		TraceEvent(g_network->isSimulated() ? SevError : SevWarnAlways,
 		           "ExistStorageServerShardAuditExit") // unexpected
 		    .detail("NewAuditId", req.id)
-		    .detail("NewAuditType", req.getType());
+		    .detail("NewAuditType", req.getType())
+		    .detail("TrackShardAssignmentMinVersion", data->trackShardAssignmentMinVersion);
 		return Void();
 	}
-	state FlowLock::Releaser holder(data->serveAuditStorageParallelismLock);
+	// The stopTrackShardAssignment() calls below are plain statements, so a cancelled audit destroys the
+	// actor without running any of them and strands trackShardAssignmentMinVersion set, which trips the
+	// check above for every later ssshard audit on this server. Idempotent, so it coexists with the
+	// early stops that close the tracking window before the audit finishes.
+	state std::unique_ptr<StopTrackShardAssignmentOnExit> stopTrackingOnExit =
+	    std::make_unique<StopTrackShardAssignmentOnExit>(data);
 	TraceEvent(SevInfo, "SSAuditStorageSsShardBegin", data->thisServerID)
 	    .detail("AuditId", req.id)
 	    .detail("AuditRange", req.range);
@@ -5263,8 +5300,8 @@ ACTOR Future<Void> auditStorageServerShardQ(StorageServer* data, AuditStorageReq
 	state int retryCount = 0;
 	state int64_t cumulatedValidatedLocalShardsNum = 0;
 	state int64_t cumulatedValidatedServerKeysNum = 0;
-	state Reference<IRateControl> rateLimiter =
-	    Reference<IRateControl>(new SpeedLimit(SERVER_KNOBS->AUDIT_STORAGE_RATE_PER_SERVER_MAX, 1));
+	// Server-wide, not per-task: see StorageServer::auditStorageRateLimiter.
+	state Reference<IRateControl> rateLimiter = data->auditStorageRateLimiter;
 	state int64_t remoteReadBytes = 0;
 	state double startTime = now();
 	state double lastRateLimiterWaitTime = 0;
@@ -5671,21 +5708,61 @@ ACTOR Future<Void> auditStorageServerShardQ(StorageServer* data, AuditStorageReq
  *
  */
 
-// Helper: Issue a GetKeyValues request for a given range and return the future
-static Future<ErrorOr<GetKeyValuesReply>> issueGetKeyValuesRequest(StorageServer* data,
-                                                                   KeyRange range,
-                                                                   Version version,
-                                                                   int limit,
-                                                                   int limitBytes) {
-	GetKeyValuesRequest req;
-	req.begin = firstGreaterOrEqual(range.begin);
-	req.end = firstGreaterOrEqual(range.end);
-	req.limit = limit;
-	req.limitBytes = limitBytes;
-	req.version = version;
-	req.tags = TagSet();
-	data->actors.add(getKeyValuesQ(data, req));
-	return errorOr(req.reply.getFuture());
+// Per-batch validate_restore traces, which at scale run to millions of events per audit, so they are
+// gated behind the existing ENABLE_AUDIT_VERBOSE_TRACE knob. The per-range events
+// (SSAuditRestoreBegin/Complete, and any error) stay unconditional.
+//
+// TODO(Audit): move to fdbclient/Audit.h as auditVerboseEventSev(), beside the audit types, matching
+// bulkLoadVerboseEventSev() in BulkLoading.h and s3VerboseEventSev() in S3Client.h. DataDistribution.cpp
+// gates this same knob with six `if (SERVER_KNOBS->ENABLE_AUDIT_VERBOSE_TRACE)` blocks, so the subsystem
+// has two idioms for one knob. Deferred because consolidating flips those six sites from emitting nothing
+// to emitting SevDebug, which is a trace-volume change and wants measuring on its own.
+static inline Severity auditRestoreVerboseEventSev() {
+	return SERVER_KNOBS->ENABLE_AUDIT_VERBOSE_TRACE ? SevInfo : SevDebug;
+}
+
+// Errors a read of the data an audit compares can fail with because of the timing or load of the read (a lagging
+// replica, an overloaded server or proxy, throttling), not because of the data. Reading again succeeds. Anything
+// else is a finding about the audit and is reported as its result.
+static bool auditReadCanRetry(const Error& e) {
+	switch (e.code()) {
+	case error_code_future_version:
+	case error_code_transaction_too_old:
+	case error_code_server_overloaded:
+	case error_code_process_behind:
+	case error_code_grv_proxy_memory_limit_exceeded:
+	case error_code_tag_throttled:
+	case error_code_batch_transaction_throttled:
+	case error_code_transaction_throttled_hot_shard:
+		return true;
+	default:
+		return false;
+	}
+}
+
+// Adapt the byte budget of one validate_restore comparison batch (AIMD). See
+// AUDIT_RESTORE_BATCH_BYTE_LIMIT for why a fixed size does not work.
+//
+// The increase is a quarter of the ceiling, coarse on purpose: a failure is cheap and self-correcting
+// (one re-read), whereas sitting below the workable size costs throughput on every remaining batch.
+//
+// Never returns zero or below, because GetRangeLimits overloads the sign of `bytes`: -1 means
+// BYTE_LIMIT_UNLIMITED and removes the bound, below -1 fails isValid(), and 0 costs a round trip per
+// key. Not hang protection -- minRows=1 means even a zero budget still returns a key.
+static int nextAuditBatchBytes(int currentBytes, bool succeeded, int floorBytes, int ceilingBytes) {
+	// Tolerate a misconfigured floor above the ceiling rather than producing an empty window.
+	floorBytes = std::max(1, floorBytes);
+	ceilingBytes = std::max(floorBytes, ceilingBytes);
+	currentBytes = std::clamp(currentBytes, floorBytes, ceilingBytes);
+	if (succeeded) {
+		const int increment = std::max(1, ceilingBytes / 4);
+		// Guard the add: currentBytes + increment can overflow int for a large ceiling.
+		if (currentBytes > ceilingBytes - increment) {
+			return ceilingBytes;
+		}
+		return currentBytes + increment;
+	}
+	return std::max(floorBytes, currentBytes / 2);
 }
 
 // Helper: Read both source and restored data for a given range
@@ -5705,68 +5782,83 @@ ACTOR static Future<std::pair<GetKeyValuesReply, GetKeyValuesReply>> fetchSource
 	state Key restoredEnd = rangeToRead.end.withPrefix(validateRestoreLogKeys.begin);
 	state KeyRange restoredRange = KeyRangeRef(restoredBegin, restoredEnd);
 
-	TraceEvent("SSAuditRestoreFetch", data->thisServerID)
+	TraceEvent(auditRestoreVerboseEventSev(), "SSAuditRestoreFetch", data->thisServerID)
 	    .detail("RangeToRead", rangeToRead)
 	    .detail("RestoredRange", restoredRange)
 	    .detail("Version", version)
 	    .detail("Limit", limit)
 	    .detail("LimitBytes", limitBytes);
 
-	// Read source data from user key range (this SS must own it since DD sent request here)
-	state Future<ErrorOr<GetKeyValuesReply>> sourceFuture =
-	    issueGetKeyValuesRequest(data, rangeToRead, version, limit, limitBytes);
-
-	// Read restored data from system key space
-	// NOTE: Use database transaction to read system keys since this SS might not own them
-	// IMPORTANT: Use same byte limits as source query to ensure comparable results, since restored keys
-	// are larger (include prefix), which could cause fewer keys to be returned when byte limit is reached
+	// Read BOTH source and restored data via database transactions to ensure consistent
+	// key ranges regardless of shard boundaries. Using the local SS for source reads
+	// can miss keys at shard boundaries after a bulkload restore.
+	state ErrorOr<GetKeyValuesReply> sourceResult;
 	state ErrorOr<GetKeyValuesReply> restoredResult;
 	try {
 		state Transaction tr(data->cx);
 		tr.setVersion(version);
+		tr.setOption(FDBTransactionOptions::READ_LOCK_AWARE);
+		// ACCESS_SYSTEM_KEYS is needed for the restored range (it lives under \xff\x02/rlog/) and is set up
+		// front so both reads can be issued together.
 		tr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-		tr.setOption(FDBTransactionOptions::LOCK_AWARE);
-		GetRangeLimits limits(limit, limitBytes);
-		state RangeResult restoredData = wait(tr.getRange(restoredRange, limits, Snapshot::False, Reverse::False));
+		// Issue both reads concurrently. They are independent ranges on the same transaction at the same
+		// explicit read version, so there is no ordering dependency between them; awaiting them in sequence
+		// paid two serial round trips per batch.
+		state GetRangeLimits sourceLimits(limit, limitBytes);
+		state GetRangeLimits restoredLimits(limit, limitBytes);
+		state Future<RangeResult> sourceFuture =
+		    tr.getRange(rangeToRead, sourceLimits, Snapshot::False, Reverse::False);
+		state Future<RangeResult> restoredFuture =
+		    tr.getRange(restoredRange, restoredLimits, Snapshot::False, Reverse::False);
+		state RangeResult sourceData = wait(sourceFuture);
 
-		// Convert RangeResult to GetKeyValuesReply format
+		// Convert source to GetKeyValuesReply format
+		GetKeyValuesReply sourceReply;
+		sourceReply.data.append_deep(sourceReply.arena, sourceData.begin(), sourceData.size());
+		sourceReply.more = sourceData.more;
+		sourceReply.version = version;
+		sourceResult = sourceReply;
+
+		state RangeResult restoredData = wait(restoredFuture);
+
+		// Convert restored to GetKeyValuesReply format
 		GetKeyValuesReply restoredReply;
 		restoredReply.data.append_deep(restoredReply.arena, restoredData.begin(), restoredData.size());
 		restoredReply.more = restoredData.more;
 		restoredReply.version = version;
 		restoredResult = restoredReply;
 	} catch (Error& e) {
-		restoredResult = e;
+		if (sourceResult.isError() || !sourceResult.present()) {
+			sourceResult = e;
+		} else {
+			restoredResult = e;
+		}
 	}
-
-	state Future<ErrorOr<GetKeyValuesReply>> restoredFuture = Future<ErrorOr<GetKeyValuesReply>>(restoredResult);
-
-	wait(success(sourceFuture) && success(restoredFuture));
 
 	// Check for errors
-	if (sourceFuture.get().isError()) {
-		throw sourceFuture.get().getError();
+	if (sourceResult.isError()) {
+		throw sourceResult.getError();
 	}
-	if (restoredFuture.get().isError()) {
-		throw restoredFuture.get().getError();
+	if (sourceResult.get().error.present()) {
+		throw sourceResult.get().error.get();
 	}
-	if (sourceFuture.get().get().error.present()) {
-		throw sourceFuture.get().get().error.get();
+	if (restoredResult.isError()) {
+		throw restoredResult.getError();
 	}
-	if (restoredFuture.get().get().error.present()) {
-		throw restoredFuture.get().get().error.get();
+	if (restoredResult.get().error.present()) {
+		throw restoredResult.get().error.get();
 	}
 
 	// Log what we fetched
-	TraceEvent("SSAuditRestoreFetchResult", data->thisServerID)
-	    .detail("SourceKeys", sourceFuture.get().get().data.size())
-	    .detail("RestoredKeys", restoredFuture.get().get().data.size())
-	    .detail("SourceBytes", sourceFuture.get().get().data.expectedSize())
-	    .detail("RestoredBytes", restoredFuture.get().get().data.expectedSize())
-	    .detail("SourceMore", sourceFuture.get().get().more)
-	    .detail("RestoredMore", restoredFuture.get().get().more);
+	TraceEvent(auditRestoreVerboseEventSev(), "SSAuditRestoreFetchResult", data->thisServerID)
+	    .detail("SourceKeys", sourceResult.get().data.size())
+	    .detail("RestoredKeys", restoredResult.get().data.size())
+	    .detail("SourceBytes", sourceResult.get().data.expectedSize())
+	    .detail("RestoredBytes", restoredResult.get().data.expectedSize())
+	    .detail("SourceMore", sourceResult.get().more)
+	    .detail("RestoredMore", restoredResult.get().more);
 
-	return std::make_pair(sourceFuture.get().get(), restoredFuture.get().get());
+	return std::make_pair(sourceResult.get(), restoredResult.get());
 }
 
 // Helper: Compare source and restored data, returning validation errors
@@ -5784,7 +5876,7 @@ std::vector<std::string> compareSourceAndRestoredData(UID thisServerID,
 	int sourceIdx = 0;
 	int restoredIdx = 0;
 
-	TraceEvent("SSAuditRestoreCompare", thisServerID)
+	TraceEvent(auditRestoreVerboseEventSev(), "SSAuditRestoreCompare", thisServerID)
 	    .detail("AuditID", auditID)
 	    .detail("SourceKeys", sourceReply.data.size())
 	    .detail("RestoredKeys", restoredReply.data.size())
@@ -5793,17 +5885,17 @@ std::vector<std::string> compareSourceAndRestoredData(UID thisServerID,
 
 	// Log first few keys from both sets for debugging
 	if (sourceReply.data.size() > 0) {
-		TraceEvent("SSAuditRestoreCompareSourceKeys", thisServerID)
+		TraceEvent(auditRestoreVerboseEventSev(), "SSAuditRestoreCompareSourceKeys", thisServerID)
 		    .detail("FirstSourceKey", sourceReply.data[0].key)
 		    .detail("LastSourceKey", sourceReply.data[sourceReply.data.size() - 1].key);
 	}
 	if (restoredReply.data.size() > 0) {
-		TraceEvent("SSAuditRestoreCompareRestoredKeys", thisServerID)
+		TraceEvent(auditRestoreVerboseEventSev(), "SSAuditRestoreCompareRestoredKeys", thisServerID)
 		    .detail("FirstRestoredKey", restoredReply.data[0].key)
 		    .detail("LastRestoredKey", restoredReply.data[restoredReply.data.size() - 1].key);
 	}
 
-	TraceEvent("SSAuditRestoreCompareStart", thisServerID)
+	TraceEvent(auditRestoreVerboseEventSev(), "SSAuditRestoreCompareStart", thisServerID)
 	    .detail("SourceSize", sourceReply.data.size())
 	    .detail("RestoredSize", restoredReply.data.size())
 	    .detail("SourceMore", sourceReply.more)
@@ -5907,7 +5999,7 @@ std::vector<std::string> compareSourceAndRestoredData(UID thisServerID,
 		errors.push_back(error);
 	}
 
-	TraceEvent("SSAuditRestoreCompareEnd", thisServerID)
+	TraceEvent(auditRestoreVerboseEventSev(), "SSAuditRestoreCompareEnd", thisServerID)
 	    .detail("SourceIdx", sourceIdx)
 	    .detail("RestoredIdx", restoredIdx)
 	    .detail("SourceSize", sourceReply.data.size())
@@ -5944,18 +6036,55 @@ ACTOR Future<Void> auditRestoreQ(StorageServer* data, AuditStorageRequest req) {
 	state KeyRange rangeToRead = req.range;
 	state Key rangeToReadBegin = req.range.begin;
 	state KeyRange claimRange;
-	state int limit = 1e4;
-	state int limitBytes = CLIENT_KNOBS->REPLY_BYTE_LIMIT;
+	state int limit = SERVER_KNOBS->AUDIT_RESTORE_BATCH_KEY_LIMIT; // Use knob instead of hardcoded 10K
+	// Ceiling of an adaptive budget, not a fixed batch size. Deliberately not
+	// CLIENT_KNOBS->REPLY_BYTE_LIMIT, which is what silently defeated the key limit above; see that knob
+	// and nextAuditBatchBytes().
+	state int limitBytesCeiling = SERVER_KNOBS->AUDIT_RESTORE_BATCH_BYTE_LIMIT;
+	state int limitBytesFloor = std::min<int>(limitBytesCeiling, SERVER_KNOBS->AUDIT_RESTORE_BATCH_BYTE_LIMIT_MIN);
+	// Seeded through nextAuditBatchBytes() so a nonsensical knob pair cannot put the FIRST batch outside
+	// the window. Returns the ceiling unchanged for any sane configuration.
+	state int limitBytes = nextAuditBatchBytes(limitBytesCeiling, true, limitBytesFloor, limitBytesCeiling);
+	state int consecutiveRetries = 0;
+	state int64_t totalRetryableErrors = 0;
+	// Jittered geometric backoff on the house knobs (DEFAULT_BACKOFF -> DEFAULT_MAX_BACKOFF at
+	// BACKOFF_GROWTH_RATE), reset on success so an audit that hits an occasional retry does not ratchet
+	// to the maximum and stay there.
+	state Backoff retryBackoff;
 	state int64_t readBytes = 0;
+	state Error nonRetryableError;
 	state int64_t numValidatedKeys = 0;
 	state int64_t validatedBytes = 0;
+	state int64_t lastPersistBytes = 0; // Track when we last persisted progress
 	state bool complete = false;
 	state double startTime = now();
-	state Reference<IRateControl> rateLimiter =
-	    Reference<IRateControl>(new SpeedLimit(SERVER_KNOBS->AUDIT_STORAGE_RATE_PER_SERVER_MAX, 1));
+	// Time spent blocked on the audit rate limiter, which is now shared per server rather than per task.
+	state double rateLimiterTotalWaitTime = 0;
+	// Server-wide, not per-task: see StorageServer::auditStorageRateLimiter.
+	state Reference<IRateControl> rateLimiter = data->auditStorageRateLimiter;
+	// Per-attempt state, snapshotted before each batch: a retryable failure re-reads this same batch from
+	// the same start key.
+	state int64_t batchStartValidatedKeys = 0;
+	state int64_t batchStartValidatedBytes = 0;
+	state int64_t batchStartPersistBytes = 0;
+	state bool batchStartComplete = false;
+	state std::pair<GetKeyValuesReply, GetKeyValuesReply> replyPair;
+	state GetKeyValuesReply sourceReply;
+	state GetKeyValuesReply restoredReply;
+	state Key lastKey;
+	state KeyRange completeRange;
+	state double rateLimiterBeforeWaitTime = 0;
 
 	try {
 		loop {
+			// Snapshot every piece of per-attempt state: a retryable failure re-reads this same batch
+			// from the same start key. `complete` matters most -- a stale true would end the audit
+			// early and report Complete over a range never fully read; only the persist block's
+			// !complete guard makes that unreachable today.
+			batchStartValidatedKeys = numValidatedKeys;
+			batchStartValidatedBytes = validatedBytes;
+			batchStartPersistBytes = lastPersistBytes;
+			batchStartComplete = complete;
 			try {
 				readBytes = 0;
 				rangeToRead = KeyRangeRef(rangeToReadBegin, req.range.end);
@@ -5974,10 +6103,9 @@ ACTOR Future<Void> auditRestoreQ(StorageServer* data, AuditStorageRequest req) {
 				version = data->version.get();
 
 				// Fetch both source and restored data
-				state std::pair<GetKeyValuesReply, GetKeyValuesReply> replyPair =
-				    wait(fetchSourceAndRestoredData(data, rangeToRead, version, limit, limitBytes));
-				state GetKeyValuesReply sourceReply = replyPair.first;
-				state GetKeyValuesReply restoredReply = replyPair.second;
+				wait(store(replyPair, fetchSourceAndRestoredData(data, rangeToRead, version, limit, limitBytes)));
+				sourceReply = replyPair.first;
+				restoredReply = replyPair.second;
 
 				readBytes = sourceReply.data.expectedSize() + restoredReply.data.expectedSize();
 				validatedBytes += readBytes;
@@ -5989,7 +6117,7 @@ ACTOR Future<Void> auditRestoreQ(StorageServer* data, AuditStorageRequest req) {
 
 				// Compare source data with restored data
 				claimRange = rangeToRead;
-				state Key lastKey = rangeToRead.begin;
+				lastKey = rangeToRead.begin;
 				errors = compareSourceAndRestoredData(data->thisServerID,
 				                                      req.id,
 				                                      req.range,
@@ -6001,19 +6129,26 @@ ACTOR Future<Void> auditRestoreQ(StorageServer* data, AuditStorageRequest req) {
 				                                      lastKey,
 				                                      numValidatedKeys);
 
-				// Update progress in the database
-				KeyRange completeRange = Standalone(KeyRangeRef(rangeToRead.begin, keyAfter(lastKey)));
-				if (!complete && !completeRange.empty() && claimRange.begin == completeRange.begin) {
+				// Update progress in the database (only persist periodically to reduce transaction overhead)
+				completeRange = Standalone(KeyRangeRef(rangeToRead.begin, keyAfter(lastKey)));
+				bool shouldPersist =
+				    (validatedBytes - lastPersistBytes) >= SERVER_KNOBS->AUDIT_PROGRESS_PERSIST_BYTES_INTERVAL;
+				if (!complete && shouldPersist && !completeRange.empty() && claimRange.begin == completeRange.begin) {
 					claimRange = claimRange & completeRange;
 					AuditStorageState progressState(req.id, claimRange, req.getType());
 					progressState.setPhase(AuditPhase::Running);
 					progressState.ddId = req.ddId;
 					progressState.auditServerId = data->thisServerID;
 					wait(persistAuditStateByRange(data->cx, progressState));
+					lastPersistBytes = validatedBytes;
 				}
 
-				// Apply rate limiting
+				// Apply rate limiting. The limiter is shared by every concurrent audit task on this
+				// server, so unlike the old per-task limiter it can actually bind; account for the
+				// wait so a throttled audit is distinguishable from a slow one.
+				rateLimiterBeforeWaitTime = now();
 				wait(rateLimiter->getAllowance(readBytes));
+				rateLimiterTotalWaitTime += now() - rateLimiterBeforeWaitTime;
 
 				// If errors found or complete, break
 				if (!errors.empty() || complete) {
@@ -6022,6 +6157,10 @@ ACTOR Future<Void> auditRestoreQ(StorageServer* data, AuditStorageRequest req) {
 
 				// Move to next range
 				rangeToReadBegin = keyAfter(lastKey);
+				// The batch succeeded, so let the byte budget grow back toward its ceiling.
+				consecutiveRetries = 0;
+				retryBackoff = Backoff();
+				limitBytes = nextAuditBatchBytes(limitBytes, true, limitBytesFloor, limitBytesCeiling);
 				if (rangeToReadBegin >= req.range.end) {
 					complete = true;
 					break;
@@ -6031,7 +6170,40 @@ ACTOR Future<Void> auditRestoreQ(StorageServer* data, AuditStorageRequest req) {
 				if (e.code() == error_code_actor_cancelled) {
 					throw e;
 				}
-				throw;
+				nonRetryableError = e;
+			}
+			// Handle errors outside the catch block
+			if (nonRetryableError.isValid() && nonRetryableError.code() != error_code_success) {
+				if (auditReadCanRetry(nonRetryableError)) {
+					// This batch is retried from the same start key, so undo its partial accounting.
+					numValidatedKeys = batchStartValidatedKeys;
+					validatedBytes = batchStartValidatedBytes;
+					lastPersistBytes = batchStartPersistBytes;
+					complete = batchStartComplete;
+					const int retriedBytes = limitBytes;
+					limitBytes = nextAuditBatchBytes(limitBytes, false, limitBytesFloor, limitBytesCeiling);
+					// A flat 1s per retry was pure latency when the remedy is a smaller batch, and
+					// these can number in the thousands per server.
+					++consecutiveRetries;
+					++totalRetryableErrors;
+					// Suppressed, with the running total reported in SSAuditRestoreComplete. Retrying
+					// is the normal path -- the budget halving above exists because these are expected.
+					// Event name kept for greps.
+					TraceEvent(SevWarn, "SSAuditRestoreRetryableError", data->thisServerID)
+					    .suppressFor(10.0)
+					    .detail("AuditID", req.id)
+					    .detail("Error", nonRetryableError.what())
+					    .detail("Version", version)
+					    .detail("Range", rangeToRead)
+					    .detail("BatchBytes", retriedBytes)
+					    .detail("NextBatchBytes", limitBytes)
+					    .detail("ConsecutiveRetries", consecutiveRetries)
+					    .detail("TotalRetryableErrors", totalRetryableErrors);
+					nonRetryableError = Error();
+					wait(retryBackoff.onError());
+					continue;
+				}
+				throw nonRetryableError;
 			}
 		}
 
@@ -6047,7 +6219,10 @@ ACTOR Future<Void> auditRestoreQ(StorageServer* data, AuditStorageRequest req) {
 			    .detail("ValidationErrors", errors.size())
 			    .detail("NumValidatedKeys", numValidatedKeys)
 			    .detail("ValidatedBytes", validatedBytes)
-			    .detail("Duration", now() - startTime);
+			    .detail("Duration", now() - startTime)
+			    .detail("RateLimiterTotalWaitTime", rateLimiterTotalWaitTime)
+			    .detail("FinalBatchBytes", limitBytes)
+			    .detail("TotalRetryableErrors", totalRetryableErrors);
 		} else {
 			res.setPhase(AuditPhase::Complete);
 			res.range = req.range;
@@ -6057,7 +6232,10 @@ ACTOR Future<Void> auditRestoreQ(StorageServer* data, AuditStorageRequest req) {
 			    .detail("Complete", complete)
 			    .detail("NumValidatedKeys", numValidatedKeys)
 			    .detail("ValidatedBytes", validatedBytes)
-			    .detail("Duration", now() - startTime);
+			    .detail("Duration", now() - startTime)
+			    .detail("RateLimiterTotalWaitTime", rateLimiterTotalWaitTime)
+			    .detail("FinalBatchBytes", limitBytes)
+			    .detail("TotalRetryableErrors", totalRetryableErrors);
 		}
 
 		// Persist final audit state
@@ -6121,8 +6299,8 @@ ACTOR Future<Void> auditStorageShardReplicaQ(StorageServer* data, AuditStorageRe
 	state double lastRateLimiterWaitTime = 0;
 	state double rateLimiterBeforeWaitTime = 0;
 	state double rateLimiterTotalWaitTime = 0;
-	state Reference<IRateControl> rateLimiter =
-	    Reference<IRateControl>(new SpeedLimit(SERVER_KNOBS->AUDIT_STORAGE_RATE_PER_SERVER_MAX, 1));
+	// Server-wide, not per-task: see StorageServer::auditStorageRateLimiter.
+	state Reference<IRateControl> rateLimiter = data->auditStorageRateLimiter;
 	try {
 		loop {
 			try {
@@ -6721,7 +6899,16 @@ ACTOR Future<Void> bulkDumpQ(StorageServer* data, BulkDumpRequest req) {
 			if (e.code() == error_code_actor_cancelled) {
 				throw e;
 			}
-			TraceEvent(SevWarn, "SSBulkDumpError", data->thisServerID)
+			// Retrying is the normal path here: this loop allows up to 50 attempts a second apart while
+			// shards move underneath the dump, and one task routinely burns dozens of them. Only the
+			// terminal outcome is warning-worthy. Reporting every attempt at SevWarn reads as thousands of
+			// failures rather than the handful of tasks that actually gave up.
+			const bool giveUp = e.code() == error_code_bulkdump_task_outdated ||
+			                    e.code() == error_code_wrong_shard_server || e.code() == error_code_platform_error ||
+			                    e.code() == error_code_io_error || retryCount >= 50;
+			TraceEvent(giveUp ? SevWarn : bulkLoadVerboseEventSev(),
+			           giveUp ? "SSBulkDumpError" : "SSBulkDumpRetry",
+			           data->thisServerID)
 			    .errorUnsuppressed(e)
 			    .detail("TaskID", req.bulkDumpState.getTaskId())
 			    .detail("TaskRange", req.bulkDumpState.getRange())
@@ -6732,8 +6919,7 @@ ACTOR Future<Void> bulkDumpQ(StorageServer* data, BulkDumpRequest req) {
 				req.reply.sendError(bulkdump_task_outdated()); // give up
 				break; // silently exit
 			}
-			if (e.code() == error_code_wrong_shard_server || e.code() == error_code_platform_error ||
-			    e.code() == error_code_io_error || retryCount >= 50) {
+			if (giveUp) {
 				req.reply.sendError(bulkdump_task_failed()); // give up
 				break; // silently exit
 			}
@@ -6744,6 +6930,55 @@ ACTOR Future<Void> bulkDumpQ(StorageServer* data, BulkDumpRequest req) {
 
 	// Do best effort cleanup
 	clearFileFolder(abspath(joinPath(rootFolderLocal, taskFolder)), data->thisServerID, /*ignoreError=*/true);
+
+	return Void();
+}
+
+TEST_CASE("/fdbserver/storageserver/nextAuditBatchBytes") {
+	const int floorBytes = 256000;
+	const int ceilingBytes = 4000000;
+
+	// Failure halves, and keeps halving, but never below the floor. The floor is not hang protection
+	// (GetRangeLimits sets minRows=1, so even a zero budget still returns a key): it exists because a
+	// budget of -1 reads as BYTE_LIMIT_UNLIMITED, below -1 fails as range_limits_invalid, and 0 costs a
+	// round trip per key. See nextAuditBatchBytes().
+	ASSERT_EQ(nextAuditBatchBytes(ceilingBytes, false, floorBytes, ceilingBytes), 2000000);
+	ASSERT_EQ(nextAuditBatchBytes(2000000, false, floorBytes, ceilingBytes), 1000000);
+	int budget = ceilingBytes;
+	for (int i = 0; i < 100; ++i) {
+		budget = nextAuditBatchBytes(budget, false, floorBytes, ceilingBytes);
+		ASSERT(budget >= floorBytes && budget <= ceilingBytes);
+	}
+	ASSERT_EQ(budget, floorBytes);
+
+	// Success increases additively (a quarter of the ceiling) and saturates at the ceiling rather than
+	// overshooting it.
+	ASSERT_EQ(nextAuditBatchBytes(floorBytes, true, floorBytes, ceilingBytes), floorBytes + ceilingBytes / 4);
+	ASSERT_EQ(nextAuditBatchBytes(ceilingBytes, true, floorBytes, ceilingBytes), ceilingBytes);
+	budget = floorBytes;
+	for (int i = 0; i < 100; ++i) {
+		budget = nextAuditBatchBytes(budget, true, floorBytes, ceilingBytes);
+		ASSERT(budget >= floorBytes && budget <= ceilingBytes);
+	}
+	ASSERT_EQ(budget, ceilingBytes);
+
+	// A huge ceiling must not overflow int when the increment is added.
+	ASSERT_EQ(
+	    nextAuditBatchBytes(std::numeric_limits<int>::max() - 1, true, floorBytes, std::numeric_limits<int>::max()),
+	    std::numeric_limits<int>::max());
+
+	// Degenerate configurations: floor above ceiling, and a zero/negative current budget.
+	ASSERT_EQ(nextAuditBatchBytes(1000, false, 5000, 1000), 5000); // floor wins, clamped up
+	ASSERT(nextAuditBatchBytes(0, false, floorBytes, ceilingBytes) >= floorBytes);
+	ASSERT(nextAuditBatchBytes(-1, true, floorBytes, ceilingBytes) >= floorBytes);
+	ASSERT(nextAuditBatchBytes(0, false, 0, 0) >= 1); // never returns a budget of zero
+
+	// Randomized: the budget stays inside the window no matter the sequence of outcomes.
+	budget = deterministicRandom()->randomInt(floorBytes, ceilingBytes);
+	for (int i = 0; i < 1000; ++i) {
+		budget = nextAuditBatchBytes(budget, deterministicRandom()->coinflip(), floorBytes, ceilingBytes);
+		ASSERT(budget >= floorBytes && budget <= ceilingBytes);
+	}
 
 	return Void();
 }
