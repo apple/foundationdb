@@ -141,8 +141,9 @@ public:
 
 	// Best effort: drops whole SST files lying entirely inside [range.begin, range.end), without rewriting data. May
 	// drop nothing (engines without SST files, level-0 files, files partly outside the range), so callers that need the
-	// range empty must also clear it. The caller must ensure no reader still needs data in the range and no data to
-	// keep is being written into it. Runs after previously committed writes.
+	// range empty must also clear it. A range with no keys still has none afterwards. The caller must ensure no reader
+	// still needs data in the range and no data to keep is being written into it. Runs after previously committed
+	// writes.
 	virtual Future<Void> deleteFilesInRange(KeyRangeRef range) { return Void(); }
 
 	// Pending SST file APIs: SST files are written outside the store, then added to the store in one step.
