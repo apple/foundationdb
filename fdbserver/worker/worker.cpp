@@ -1319,11 +1319,98 @@ Future<Optional<PrimaryAndRemoteAddresses>> getStorageServers(Database db,
 		}
 		ret = storageServers;
 	} catch (Error& e) {
-		if (e.code() != error_code_actor_cancelled) {
-			TraceEvent("GetStorageServersError").error(e);
+		if (e.code() == error_code_actor_cancelled) {
+			throw;
 		}
+		TraceEvent("GetStorageServersError").error(e);
 	}
 	co_return ret;
+}
+
+// The membership transaction can block until recovery completes. Only workers whose
+// eligibility depends on storage membership may wait for it. A role change or a TLog
+// requesting checks during recovery must interrupt even an already pending lookup.
+template <class Lookup>
+auto storageServersForHealthCheck(
+    const NetworkAddressList& addresses,
+    const Reference<AsyncVar<Optional<ClusterControllerFullInterface>> const>& ccInterface,
+    const Reference<AsyncVar<ServerDBInfo> const>& dbInfo,
+    const Reference<AsyncVar<bool>>& enablePrimaryTxnSystemHealthCheck,
+    const Future<Void>& nextHealthCheckDelay,
+    Lookup lookup) {
+	Future<Optional<PrimaryAndRemoteAddresses>> membership = Optional<PrimaryAndRemoteAddresses>();
+	if (!enablePrimaryTxnSystemHealthCheck->get() && !addressesInDbAndPrimaryDc(addresses, dbInfo) &&
+	    !addressesInDbAndRemoteDc(addresses, dbInfo) && !addressesInDbAndPrimarySatelliteDc(addresses, dbInfo)) {
+		membership = lookup();
+	}
+	return race(std::move(membership),
+	            nextHealthCheckDelay,
+	            ccInterface->onChange(),
+	            dbInfo->onChange(),
+	            enablePrimaryTxnSystemHealthCheck->onChange());
+}
+
+TEST_CASE("/fdbserver/worker/interruptStorageMembershipLookup") {
+	NetworkAddressList worker{ NetworkAddress(IPAddress(0x02020202), 1) };
+	auto cc = makeReference<AsyncVar<Optional<ClusterControllerFullInterface>>>();
+	ServerDBInfo info;
+	info.master.getCommitVersion =
+	    RequestStream<GetCommitVersionRequest>(Endpoint({ NetworkAddress(IPAddress(0x01010101), 1) }, UID(1, 1)));
+	auto dbInfo = makeReference<AsyncVar<ServerDBInfo>>(info);
+	auto force = makeReference<AsyncVar<bool>>(false);
+	Promise<Optional<PrimaryAndRemoteAddresses>> pending;
+	Promise<Void> deadline;
+	int lookups = 0;
+	auto check = [&] {
+		return storageServersForHealthCheck(worker, cc, dbInfo, force, deadline.getFuture(), [&] {
+			++lookups;
+			return pending.getFuture();
+		});
+	};
+
+	auto waiting = check();
+	ASSERT(!waiting.isReady());
+	force->set(true);
+	ASSERT(waiting.canGet() && waiting.get().index() != 0);
+	ASSERT_EQ(pending.getFutureReferenceCount(), 0);
+	auto forced = check();
+	ASSERT(forced.canGet() && forced.get().index() == 0);
+	ASSERT(!std::get<0>(forced.get()).present());
+	ASSERT_EQ(lookups, 1);
+
+	force->set(false);
+	waiting = check();
+	ASSERT(!waiting.isReady());
+	deadline.send(Void());
+	ASSERT(waiting.canGet() && waiting.get().index() != 0);
+	ASSERT_EQ(pending.getFutureReferenceCount(), 0);
+	deadline.reset();
+
+	waiting = check();
+	ASSERT(!waiting.isReady());
+	auto recruitedInfo = info;
+	recruitedInfo.id = UID(1, 2);
+	recruitedInfo.master.getCommitVersion = RequestStream<GetCommitVersionRequest>(Endpoint(worker, UID(1, 3)));
+	dbInfo->set(recruitedInfo);
+	ASSERT(waiting.canGet() && waiting.get().index() != 0);
+	ASSERT_EQ(pending.getFutureReferenceCount(), 0);
+	auto recruited = check();
+	ASSERT(recruited.canGet() && recruited.get().index() == 0);
+	ASSERT_EQ(lookups, 3);
+
+	dbInfo->set(info);
+	waiting = check();
+	ASSERT(!waiting.isReady());
+	cc->trigger();
+	ASSERT(waiting.canGet() && waiting.get().index() != 0);
+	ASSERT_EQ(pending.getFutureReferenceCount(), 0);
+
+	waiting = check();
+	ASSERT(!waiting.isReady());
+	pending.send(Optional<PrimaryAndRemoteAddresses>(PrimaryAndRemoteAddresses{ { worker.address }, {} }));
+	ASSERT(waiting.canGet() && waiting.get().index() == 0);
+	ASSERT(std::get<0>(waiting.get()).get().primary.front() == worker.address);
+	return Void();
 }
 
 // The actor that actively monitors the health of local and peer servers, and reports anomaly to the cluster controller.
@@ -1352,7 +1439,17 @@ Future<Void> healthMonitor(Reference<AsyncVar<Optional<ClusterControllerFullInte
 			nextHealthCheckDelay = delay(SERVER_KNOBS->WORKER_HEALTH_MONITOR_INTERVAL);
 			Optional<PrimaryAndRemoteAddresses> storageServers;
 			if (db.present()) {
-				storageServers = co_await getStorageServers(db.get(), dbInfo);
+				auto result =
+				    co_await storageServersForHealthCheck(interf.addresses(),
+				                                          ccInterface,
+				                                          dbInfo,
+				                                          enablePrimaryTxnSystemHealthCheck,
+				                                          nextHealthCheckDelay,
+				                                          [&] { return getStorageServers(db.get(), dbInfo); });
+				if (result.index() != 0) {
+					continue;
+				}
+				storageServers = std::get<0>(std::move(result));
 			}
 			req = doPeerHealthCheck(interf, locality, dbInfo, req, enablePrimaryTxnSystemHealthCheck, storageServers);
 
