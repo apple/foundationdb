@@ -5906,6 +5906,7 @@ ACTOR Future<Void> auditRestoreQ(StorageServer* data, AuditStorageRequest req) {
 	state bool persistProgress = false;
 	state double rateLimiterBeforeWaitTime = 0;
 	state bool complete = false;
+	state Optional<Error> err;
 
 	try {
 		while (rangeToReadBegin < req.range.end) {
@@ -5928,6 +5929,10 @@ ACTOR Future<Void> auditRestoreQ(StorageServer* data, AuditStorageRequest req) {
 				wait(store(pages, fetchSourceAndRestoredData(data, rangeToRead, version, limit, limitBytes)));
 				readBytes = pages.first.expectedSize() + pages.second.expectedSize();
 
+				// The restored copy is only kept stable while the audit runs; afterwards the caller may clear or
+				// rewrite it, which a task that arrives late would report as corruption. Checking after the reads
+				// means any difference found below was read while the audit was still running.
+				wait(checkAuditRunning(data->cx, req.getType(), req.id));
 				batch = compareRestoreBatch(rangeToRead, pages.first, pages.second);
 				TraceEvent(auditRestoreVerboseEventSev(), "SSAuditRestoreCompareEnd", data->thisServerID)
 				    .detail("AuditID", req.id)
@@ -6020,8 +6025,21 @@ ACTOR Future<Void> auditRestoreQ(StorageServer* data, AuditStorageRequest req) {
 		wait(persistAuditStateByRange(data->cx, res));
 
 	} catch (Error& e) {
+		err = e;
+	}
+	if (err.present()) {
+		Error e = err.get();
 		if (e.code() == error_code_actor_cancelled) {
 			throw e;
+		}
+		// Cancellation / outdated: reply to DD and exit without crashing the storage server.
+		if (e.code() == error_code_audit_storage_cancelled) {
+			req.reply.sendError(audit_storage_cancelled());
+			return Void();
+		}
+		if (e.code() == error_code_audit_storage_task_outdated) {
+			req.reply.sendError(audit_storage_task_outdated());
+			return Void();
 		}
 		// Send retryable errors back to DD so it can retry with correct SS
 		if (e.code() == error_code_wrong_shard_server) {
@@ -6037,7 +6055,17 @@ ACTOR Future<Void> auditRestoreQ(StorageServer* data, AuditStorageRequest req) {
 		    .detail("AuditRange", req.range);
 		res.ddId = req.ddId;
 		res.auditServerId = data->thisServerID;
-		wait(persistAuditStateByRange(data->cx, res));
+		// Guard the error-persist so a cancellation racing the persist can't escape and fail the SS.
+		try {
+			wait(persistAuditStateByRange(data->cx, res));
+		} catch (Error& e2) {
+			if (e2.code() == error_code_actor_cancelled) {
+				throw e2;
+			}
+			req.reply.sendError(e2.code() == error_code_audit_storage_cancelled ? audit_storage_cancelled()
+			                                                                    : audit_storage_failed());
+			return Void();
+		}
 	}
 
 	req.reply.send(res);
