@@ -1495,7 +1495,7 @@ AsyncResult<std::string> getLayerStatus(Reference<ReadYourWritesTransaction> tr,
 				// that's something that should never happen.
 				Reference<IBackupContainer> bc = TupleCodec<Reference<IBackupContainer>>::unpack(value);
 				if (encryptionKeyFileName.present()) {
-					encryptionSetupResults.push_back(bc->encryptionSetupComplete());
+					encryptionSetupResults.push_back(bc->encryptionSetupStatus());
 					encryptionKeyPaths.push_back(encryptionKeyFileName.get());
 				}
 			} catch (Error& e) {
