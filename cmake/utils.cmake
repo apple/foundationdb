@@ -102,3 +102,56 @@ function(generate_grpc_protobuf pkg_name)
     set_source_files_properties(${_generated_proto_sources} PROPERTIES SKIP_LINTING ON)
   endif()
 endfunction()
+
+# Args: package_name language proto_file ...
+function(generate_grpc_protobuf_client pkg_name lang_name)
+  set(proto_files ${ARGN})
+  package_name_to_proto_target(target_name ${pkg_name})
+  package_name_to_path(out_rel_path ${pkg_name})
+  string(TOUPPER ${lang_name} upper_lang_name)
+  protobuf_generate(
+      TARGET ${target_name}
+      LANGUAGE ${lang_name}
+      PLUGIN protoc-gen-${lang_name}=${PROTOC_${upper_lang_name}_PLUGIN}
+      PLUGIN_OPTIONS paths=source_relative
+      GENERATE_EXTENSIONS .pb.${lang_name}
+      IMPORT_DIRS protos
+      PROTOC_OUT_DIR "${CMAKE_SOURCE_DIR}/${out_rel_path}_${lang_name}"
+      PROTOS ${proto_files}
+  )
+  protobuf_generate(
+      TARGET ${target_name}
+      LANGUAGE grpc-${lang_name}
+      PLUGIN protoc-gen-grpc-${lang_name}=${GRPC_${upper_lang_name}_PLUGIN}
+      PLUGIN_OPTIONS paths=source_relative
+      GENERATE_EXTENSIONS .grpc.pb.${lang_name}
+      IMPORT_DIRS protos
+      PROTOC_OUT_DIR "${CMAKE_SOURCE_DIR}/${out_rel_path}_${lang_name}"
+      PROTOS ${proto_files}
+  )
+endfunction()
+
+function(install_go_tool path_variable pkg_name pkg_version)
+  get_filename_component(tool_name ${pkg_name} NAME)
+  execute_process(
+      COMMAND "go" "env" "GOPATH"
+      OUTPUT_VARIABLE GOPATH
+      COMMAND_ERROR_IS_FATAL ANY
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+  )
+  set(GOBIN ${GOPATH}/bin)
+  find_program(${path_variable} ${tool_name}
+      PATHS ${GOBIN}
+  )
+  if (${${path_variable}} STREQUAL ${path_variable}-NOTFOUND)
+      message(STATUS "Installing ${tool_name} in ${GOBIN}")
+      execute_process(
+          COMMAND "go" "install" "${pkg_name}@v${pkg_version}"
+          COMMAND_ERROR_IS_FATAL ANY
+      )
+      set(${path_variable} "${GOBIN}/${tool_name}")
+  else()
+      message(STATUS "Using ${tool_name} from ${${path_variable}}")
+  endif()
+  set(${path_variable} ${${path_variable}} PARENT_SCOPE)
+endfunction()
