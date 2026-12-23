@@ -23,6 +23,7 @@
 #include <string>
 #include <vector>
 
+#include "fdbclient/AuditUtils.actor.h"
 #include "fdbclient/BulkDumping.h"
 #include "fdbclient/BulkLoading.h"
 #include "fdbclient/GenericManagementAPI.actor.h"
@@ -2809,6 +2810,108 @@ ACTOR Future<UID> auditStorage(Reference<IClusterConnectionRecord> clusterFile,
 	}
 
 	return auditId;
+}
+
+namespace {
+// Errors from triggering an audit that come from the cluster controller changing or the data distributor not being
+// able to start it yet.
+bool isTransientAuditTriggerError(const Error& e) {
+	switch (e.code()) {
+	case error_code_timed_out:
+	case error_code_audit_storage_failed:
+	case error_code_broken_promise:
+	case error_code_request_maybe_delivered:
+		return true;
+	default:
+		return false;
+	}
+}
+} // namespace
+
+ACTOR Future<AuditStorageState> auditStorageAndWait(Database cx,
+                                                    KeyRange range,
+                                                    AuditType type,
+                                                    KeyValueStoreType engineType,
+                                                    AuditWaitOptions options) {
+	state UID auditId;
+	state Error err;
+	state int attempt = 1;
+	loop {
+		err = Error();
+		try {
+			UID id = wait(timeoutError(
+			    auditStorage(cx->getConnectionRecord(), range, type, engineType, options.roundTripTimeoutSeconds),
+			    options.roundTripTimeoutSeconds));
+			auditId = id;
+			break;
+		} catch (Error& e) {
+			err = e;
+		}
+		if (!isTransientAuditTriggerError(err) || attempt >= options.maxScheduleAttempts) {
+			throw err;
+		}
+		TraceEvent(SevWarn, "AuditStorageAndWaitTriggerRetry")
+		    .error(err)
+		    .detail("Context", options.traceContext)
+		    .detail("AuditType", type)
+		    .detail("Range", range)
+		    .detail("Attempt", attempt);
+		wait(delay(std::min(10.0, 2.0 * attempt)));
+		++attempt;
+	}
+
+	state double startTime = now();
+	state double lastReportTime = startTime;
+	TraceEvent("AuditStorageAndWaitScheduled")
+	    .detail("Context", options.traceContext)
+	    .detail("AuditType", type)
+	    .detail("AuditID", auditId)
+	    .detail("Range", range);
+	loop {
+		wait(delay(options.pollIntervalSeconds));
+		if (now() - startTime > options.maxWaitSeconds) {
+			TraceEvent(SevError, "AuditStorageAndWaitTimeout")
+			    .detail("Context", options.traceContext)
+			    .detail("AuditType", type)
+			    .detail("AuditID", auditId)
+			    .detail("Range", range);
+			throw timed_out();
+		}
+
+		state std::vector<AuditStorageState> states;
+		err = Error();
+		try {
+			std::vector<AuditStorageState> result =
+			    wait(timeoutError(getAuditStates(cx, type, /*newFirst=*/true), options.roundTripTimeoutSeconds));
+			states = result;
+		} catch (Error& e) {
+			err = e;
+		}
+		if (err.isValid()) {
+			if (!isTransientAuditStateReadError(err)) {
+				throw err;
+			}
+			continue;
+		}
+		state bool found = false;
+		for (const auto& auditState : states) {
+			if (auditState.id == auditId) {
+				found = true;
+				if (auditState.getPhase() != AuditPhase::Running) {
+					return auditState;
+				}
+			}
+		}
+		if (now() - lastReportTime >= 10.0) {
+			TraceEvent("AuditStorageAndWaitProgress")
+			    .detail("Context", options.traceContext)
+			    .detail("AuditType", type)
+			    .detail("AuditID", auditId)
+			    .detail("AuditFound", found)
+			    .detail("ElapsedTime", now() - startTime);
+			lastReportTime = now();
+		}
+	}
 }
 
 ACTOR Future<UID> cancelAuditStorage(Reference<IClusterConnectionRecord> clusterFile,

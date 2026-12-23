@@ -151,132 +151,25 @@ struct RestoreValidationWorkload : TestWorkload {
 
 		loop {
 			try {
-				// Trigger the audit_storage validate_restore command
 				state AuditType auditType = AuditType::ValidateRestore;
-				state Reference<IClusterConnectionRecord> clusterFile = cx->getConnectionRecord();
 
 				TraceEvent("RestoreValidationTriggeringAudit")
 				    .detail("AuditType", (int)auditType)
 				    .detail("Range", self->validationRange)
 				    .detail("RetryCount", auditRetryCount);
 
-				// Trigger the audit using ManagementAPI with timeout
-				// Use shorter timeout for scheduling (60s) to detect cluster issues early
-				state UID auditId;
-				try {
-					UID scheduleResult = wait(timeoutError(
-					    auditStorage(
-					        clusterFile, self->validationRange, auditType, KeyValueStoreType::END, self->maxWaitTime),
-					    60.0));
-					auditId = scheduleResult;
-				} catch (Error& e) {
-					if (e.code() == error_code_timed_out) {
-						TraceEvent(SevWarn, "RestoreValidationAuditScheduleTimeout")
-						    .detail("RetryCount", auditRetryCount)
-						    .detail("MaxRetries", maxAuditRetries);
-						// Treat as retryable - cluster might be recovering
-						if (auditRetryCount < maxAuditRetries) {
-							throw audit_storage_failed();
-						} else {
-							throw;
-						}
-					}
-					throw;
-				}
-
-				TraceEvent("RestoreValidationAuditScheduled")
-				    .detail("AuditID", auditId)
-				    .detail("RetryCount", auditRetryCount);
-
-				// Monitor audit progress
 				state double startTime = now();
-				state double lastReportTime = startTime;
-				state bool completed = false;
-				state AuditPhase finalPhase = AuditPhase::Invalid;
+				AuditWaitOptions waitOptions;
+				waitOptions.pollIntervalSeconds = self->checkInterval;
+				waitOptions.maxWaitSeconds = self->maxWaitTime;
+				waitOptions.traceContext = "RestoreValidation";
+				state AuditStorageState auditState = wait(
+				    auditStorageAndWait(cx, self->validationRange, auditType, KeyValueStoreType::END, waitOptions));
+				state UID auditId = auditState.id;
+				state AuditPhase finalPhase = auditState.getPhase();
 				state std::string errorMessage;
-
-				loop {
-					wait(delay(self->checkInterval));
-
-					// Get audit status (newFirst=true to get latest states first)
-					// Add timeout to handle cluster recovery/instability
-					state std::vector<AuditStorageState> auditStates;
-					try {
-						std::vector<AuditStorageState> states =
-						    wait(timeoutError(getAuditStates(cx, auditType, true), 60.0));
-						auditStates = states;
-					} catch (Error& e) {
-						if (e.code() == error_code_timed_out) {
-							// Cluster is likely recovering - check overall timeout and continue
-							if (now() - startTime > self->maxWaitTime) {
-								TraceEvent(SevError, "RestoreValidationTimeout")
-								    .detail("AuditID", auditId)
-								    .detail("ElapsedTime", now() - startTime)
-								    .detail("MaxWaitTime", self->maxWaitTime)
-								    .detail("Reason", "getAuditStates timed out");
-								throw timed_out();
-							}
-							continue; // Skip this iteration, try again
-						}
-						throw;
-					}
-
-					// Filter for our audit ID
-					state bool foundOurAudit = false;
-					state bool allComplete = true;
-					state bool anyError = false;
-
-					for (const auto& auditState : auditStates) {
-						if (auditState.id == auditId) {
-							foundOurAudit = true;
-
-							if (auditState.getPhase() == AuditPhase::Running) {
-								allComplete = false;
-							} else if (auditState.getPhase() == AuditPhase::Error ||
-							           auditState.getPhase() == AuditPhase::Failed) {
-								anyError = true;
-								finalPhase = auditState.getPhase();
-								if (!auditState.error.empty()) {
-									errorMessage = auditState.error;
-								} else {
-									errorMessage = "Unknown error";
-								}
-							} else if (auditState.getPhase() == AuditPhase::Complete) {
-								finalPhase = AuditPhase::Complete;
-							}
-						}
-					}
-
-					if (!foundOurAudit) {
-						TraceEvent(SevWarn, "RestoreValidationNoAuditStates")
-						    .detail("AuditID", auditId)
-						    .detail("ElapsedTime", now() - startTime);
-					} else {
-						// Report progress periodically
-						if (now() - lastReportTime >= 10.0) {
-							TraceEvent("RestoreValidationProgress")
-							    .detail("AuditID", auditId)
-							    .detail("AllComplete", allComplete)
-							    .detail("AnyError", anyError)
-							    .detail("FinalPhase", (int)finalPhase)
-							    .detail("ElapsedTime", now() - startTime);
-							lastReportTime = now();
-						}
-
-						if (allComplete || anyError) {
-							completed = true;
-							break;
-						}
-					}
-
-					// Check timeout
-					if (now() - startTime > self->maxWaitTime) {
-						TraceEvent(SevError, "RestoreValidationTimeout")
-						    .detail("AuditID", auditId)
-						    .detail("ElapsedTime", now() - startTime)
-						    .detail("MaxWaitTime", self->maxWaitTime);
-						throw timed_out();
-					}
+				if (finalPhase == AuditPhase::Error || finalPhase == AuditPhase::Failed) {
+					errorMessage = auditState.error.empty() ? "Unknown error" : auditState.error;
 				}
 
 				// Verify the results
