@@ -22,9 +22,15 @@
 #include "fdbclient/BackupContainer.h"
 #include "fdbserver/core/QuietDatabase.h"
 #include "fdbserver/tester/workloads.h"
+#include "flow/UnitTest.h"
 #include "BackupRangeSpec.h"
 #include "BackupSteps.h"
 #include "ValidateRestoreAudit.h"
+
+// Retrying within TIME_EPS can spin because the delay is ready without advancing simulated time.
+static bool hasSettleTime(double deadline, double currentTime) {
+	return deadline - currentTime > INetwork::TIME_EPS;
+}
 
 // Proves that a backup restores to exactly the live data without touching the live data: restores the backup under
 // the validation prefix and runs an audit_storage ValidateRestore audit against the live ranges. The data must be
@@ -100,7 +106,7 @@ struct ValidateBackupWorkload : TestWorkload {
 	Future<Void> waitToSettle(Database cx) {
 		double start = now();
 		double deadline = start + settleSeconds;
-		while (now() < deadline) {
+		while (hasSettleTime(deadline, now())) {
 			Error err;
 			try {
 				int64_t inFlight = co_await timeoutError(getDataInFlight(cx, dbInfo), deadline - now());
@@ -275,3 +281,13 @@ struct ValidateBackupWorkload : TestWorkload {
 };
 
 WorkloadFactory<ValidateBackupWorkload> ValidateBackupWorkloadFactory;
+
+TEST_CASE("/fdbserver/workloads/ValidateBackup/settleDeadline") {
+	const double deadline = 300.0;
+	ASSERT(hasSettleTime(deadline, deadline - 2 * INetwork::TIME_EPS));
+	ASSERT(!hasSettleTime(deadline, deadline - INetwork::TIME_EPS / 2));
+	ASSERT(!hasSettleTime(INetwork::TIME_EPS, 0.0));
+	ASSERT(!hasSettleTime(deadline, deadline));
+	ASSERT(!hasSettleTime(deadline, deadline + 1.0));
+	return Void();
+}
