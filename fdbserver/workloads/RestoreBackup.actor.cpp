@@ -30,6 +30,7 @@
 #include "fdbserver/Knobs.h"
 #include "fdbserver/workloads/workloads.actor.h"
 #include "fdbserver/workloads/BackupRangeSpec.h"
+#include "fdbserver/workloads/BackupSteps.h"
 #include "flow/actorcompiler.h" // This must be the last #include.
 
 struct RestoreBackupWorkload : TestWorkload {
@@ -98,15 +99,7 @@ struct RestoreBackupWorkload : TestWorkload {
 				            desc.contiguousLogEnd.present() ? desc.contiguousLogEnd.get() : invalidVersion)
 				    .detail("TargetVersion", waitForVersion);
 				if (desc.contiguousLogEnd.present() && desc.contiguousLogEnd.get() >= waitForVersion) {
-					try {
-						TraceEvent("DiscontinuingBackup").log();
-						wait(self->backupAgent.discontinueBackup(cx, self->tag));
-					} catch (Error& e) {
-						TraceEvent("ErrorDiscontinuingBackup").error(e);
-						if (e.code() != error_code_backup_unneeded) {
-							throw;
-						}
-					}
+					wait(BackupSteps::discontinueBackup(cx, &self->backupAgent, self->tag));
 					return Void();
 				}
 				wait(delay(5.0));
@@ -125,12 +118,7 @@ struct RestoreBackupWorkload : TestWorkload {
 	// endVersion, which is the snapshot a restore to the latest restorable version uses.
 	ACTOR static Future<Void> describeBackupMetrics(RestoreBackupWorkload* self) {
 		BackupDescription desc = wait(self->backupContainer->describeBackup());
-		const KeyspaceSnapshotFile* snapshot = nullptr;
-		for (const auto& s : desc.snapshots) {
-			if (s.restorable.orDefault(false) && (!snapshot || s.endVersion > snapshot->endVersion)) {
-				snapshot = &s;
-			}
-		}
+		const KeyspaceSnapshotFile* snapshot = BackupSteps::latestRestorableSnapshot(desc);
 		if (snapshot) {
 			self->snapshotMB = snapshot->totalSize / 1e6;
 			self->backupMetrics.emplace_back("Backup snapshot duration (s)",
@@ -173,44 +161,17 @@ struct RestoreBackupWorkload : TestWorkload {
 		}
 	}
 
-	static std::string describeRange(KeyRangeRef const& r) { return printable(r.begin) + ":" + printable(r.end); }
-
-	static std::string describeRanges(std::vector<KeyRange> const& ranges) {
-		std::string result;
-		for (auto const& r : ranges) {
-			result += (result.empty() ? "" : ";") + describeRange(r);
-		}
-		return result;
-	}
-
 	// Returns the ranges to restore: restoreRanges if set, else the ranges the backup covers. Every restoreRanges
 	// entry must lie within one backup range: submitBackup coalesces them, so a range spanning two is not covered.
 	ACTOR static Future<Standalone<VectorRef<KeyRangeRef>>> getRangesToRestore(RestoreBackupWorkload* self,
 	                                                                           Database cx) {
-		state std::vector<KeyRange> backupRanges =
-		    wait(BackupConfig(self->backupUID).backupRanges().getOrThrow(cx.getReference()));
-		state Standalone<VectorRef<KeyRangeRef>> ranges;
-		if (self->restoreRanges.present()) {
-			for (auto const& r : self->restoreRanges.get()) {
-				bool covered = std::any_of(
-				    backupRanges.begin(), backupRanges.end(), [&](KeyRange const& b) { return b.contains(r); });
-				if (!covered) {
-					TraceEvent(SevWarnAlways, "RestoreRangeNotInBackup")
-					    .detail("RestoreRange", describeRange(r))
-					    .detail("BackupRanges", describeRanges(backupRanges));
-					throw restore_error();
-				}
-				ranges.push_back_deep(ranges.arena(), r);
-			}
-		} else {
-			for (auto const& r : backupRanges) {
-				ranges.push_back_deep(ranges.arena(), r);
-			}
-		}
+		state std::vector<KeyRange> backupRanges = wait(BackupSteps::readBackupRanges(cx, self->backupUID));
+		state Standalone<VectorRef<KeyRangeRef>> ranges =
+		    BackupSteps::selectBackupRanges(backupRanges, self->restoreRanges, "RestoreRangeNotInBackup");
 		for (auto const& r : ranges) {
 			if (!r.begin.startsWith(self->removePrefix) || !r.end.startsWith(self->removePrefix)) {
 				TraceEvent(SevWarnAlways, "RestoreRangeOutsideRemovePrefix")
-				    .detail("RestoreRange", describeRange(r))
+				    .detail("RestoreRange", BackupSteps::describeRange(r))
 				    .detail("RemovePrefix", self->removePrefix);
 				throw restore_error();
 			}
