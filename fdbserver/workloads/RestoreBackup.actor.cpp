@@ -201,6 +201,13 @@ struct RestoreBackupWorkload : TestWorkload {
 			wait(clearRanges(cx, ranges));
 		}
 
+		TraceEvent("RestoreBackupStart")
+		    .detail("Tag", self->tag)
+		    .detail("InPlace", inPlace)
+		    .detail("RangeCount", ranges.size())
+		    .detail("AddPrefix", self->addPrefix)
+		    .detail("RemovePrefix", self->removePrefix)
+		    .detail("SnapshotMB", self->snapshotMB.orDefault(-1));
 		state double restoreStart = now();
 		state BackupSteps::RestoreSpec spec;
 		spec.tag = self->tag;
@@ -212,6 +219,7 @@ struct RestoreBackupWorkload : TestWorkload {
 		spec.encryptionKeyFileName = self->encryptionKeyFileName;
 		wait(success(BackupSteps::restoreBackup(cx, &self->backupAgent, spec)));
 		self->restoreDuration = now() - restoreStart;
+		TraceEvent("RestoreBackupDone").detail("Tag", self->tag).detail("DurationSeconds", self->restoreDuration.get());
 
 		return Void();
 	}
