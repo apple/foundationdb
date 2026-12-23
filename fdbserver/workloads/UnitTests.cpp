@@ -27,6 +27,7 @@ void forceLinkFlowTests();
 void forceLinkCoroTests();
 void forceLinkCoroFlowTests();
 void forceLinkMemcpyTests();
+void forceLinkCRC32CTests();
 void forceLinkStreamCipherTests();
 void forceLinkSimExternalConnectionTests();
 void forceLinkMutationLogReaderTests();
@@ -114,6 +115,7 @@ struct UnitTestWorkload : TestWorkload {
 		forceLinkCoroTests();
 		forceLinkCoroFlowTests();
 		forceLinkMemcpyTests();
+		forceLinkCRC32CTests();
 		forceLinkStreamCipherTests();
 		forceLinkSimExternalConnectionTests();
 		forceLinkMutationLogReaderTests();
