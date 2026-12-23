@@ -19,6 +19,8 @@
  */
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 
 #include "fdbclient/FDBTypes.h"
 #include "fdbclient/ReadYourWrites.h"
@@ -53,6 +55,16 @@ struct RestoreBackupWorkload : TestWorkload {
 	std::vector<PerfMetric> backupMetrics;
 	// Fail unless the backup is completed and has nothing registered with the cluster before the restore starts.
 	bool requireBackupStopped;
+	// Restore the backup that is in the container at backupDir without waiting for or stopping a running backup
+	// (stopWhenDone is rejected). The ranges to restore must then be given (restoreRanges or restoreRangePrefix): the
+	// backup's own record of its ranges is not read. An in-place restore fails (requireBackupStopped, default true;
+	// false only traces) while any backup or DR logs part of the restored ranges: its log would copy the restore's
+	// writes.
+	bool useExistingBackup;
+	// The version to restore to: the latest restorable one when invalid, else a version inside the restorable window
+	// of the backup, given directly or as the fraction of that window (0 is its start, 1 its end).
+	Version targetVersion;
+	Optional<double> targetVersionFraction;
 	Optional<double> restoreDuration;
 	Optional<double> snapshotMB;
 
@@ -66,6 +78,26 @@ struct RestoreBackupWorkload : TestWorkload {
 		addPrefix = BackupRangeSpec::readKeyOption(options, "addPrefix"_sr);
 		removePrefix = BackupRangeSpec::readKeyOption(options, "removePrefix"_sr);
 		reportBackupMetrics = getOption(options, "reportBackupMetrics"_sr, !g_network->isSimulated());
+		useExistingBackup = getOption(options, "useExistingBackup"_sr, false);
+		targetVersion = getOption(options, "targetVersion"_sr, static_cast<int64_t>(::invalidVersion));
+		double fraction = getOption(options, "targetVersionFraction"_sr, std::numeric_limits<double>::quiet_NaN());
+		if (!std::isnan(fraction)) {
+			targetVersionFraction = fraction;
+		}
+		if (useExistingBackup && (!restoreRanges.present() || stopWhenDone)) {
+			TraceEvent(SevWarnAlways, "RestoreBackupExistingBackupInvalidOptions")
+			    .detail("Tag", tag)
+			    .detail("HasRanges", restoreRanges.present())
+			    .detail("StopWhenDone", static_cast<bool>(stopWhenDone));
+			throw test_specification_invalid();
+		}
+		if (targetVersionFraction.present() &&
+		    (fraction < 0.0 || fraction > 1.0 || targetVersion != ::invalidVersion)) {
+			TraceEvent(SevWarnAlways, "RestoreBackupInvalidTargetVersion")
+			    .detail("TargetVersion", targetVersion)
+			    .detail("TargetVersionFraction", fraction);
+			throw test_specification_invalid();
+		}
 
 		std::string keyFileName = "simfdb/" + getTestEncryptionFileName();
 		// Only set encryptionKeyFileName if the encryption key file exists during backup.
@@ -150,22 +182,6 @@ struct RestoreBackupWorkload : TestWorkload {
 		return Void();
 	}
 
-	ACTOR static Future<Void> clearRanges(Database cx, Standalone<VectorRef<KeyRangeRef>> ranges) {
-		state Transaction tr(cx);
-		loop {
-			try {
-				tr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-				for (auto const& r : ranges) {
-					tr.clear(r);
-				}
-				wait(tr.commit());
-				return Void();
-			} catch (Error& e) {
-				wait(tr.onError(e));
-			}
-		}
-	}
-
 	// A restore must not share the cluster with backup work: a registered mutation log would copy the restore's own
 	// writes into the log keyspace.
 	ACTOR static Future<Void> confirmBackupStopped(RestoreBackupWorkload* self, Database cx) {
@@ -184,28 +200,41 @@ struct RestoreBackupWorkload : TestWorkload {
 		return Void();
 	}
 
-	// The ranges must be quiescent: a write between the clear and this check fails the restore.
-	ACTOR static Future<Void> checkRangesEmpty(Database cx, Standalone<VectorRef<KeyRangeRef>> ranges) {
-		state int i = 0;
-		for (; i < ranges.size(); ++i) {
-			Optional<Key> first = wait(BackupSteps::firstKeyIn(cx, ranges[i]));
-			if (first.present()) {
-				TraceEvent(SevWarnAlways, "RestoreBackupRangeNotCleared")
-				    .detail("Range", BackupSteps::describeRange(ranges[i]))
-				    .detail("FirstKey", first.get());
-				throw restore_error();
-			}
-		}
+	ACTOR static Future<Void> openExistingBackup(RestoreBackupWorkload* self) {
+		Reference<IBackupContainer> container =
+		    wait(BackupSteps::openExistingContainer(self->backupDir.toString(), self->encryptionKeyFileName));
+		self->backupContainer = container;
+		TraceEvent("RestoreBackupExistingContainer")
+		    .detail("Tag", self->tag)
+		    .detail("Url", self->backupContainer->getURL());
 		return Void();
+	}
+
+	// Returns the version to restore to, checked against the restorable window of the backup before anything is
+	// cleared: invalid for the latest restorable version, which must exist.
+	ACTOR static Future<Version> resolveTargetVersion(RestoreBackupWorkload* self) {
+		BackupDescription desc = wait(self->backupContainer->describeBackup());
+		Optional<BackupSteps::RestorableWindow> window = BackupSteps::restorableWindow(desc);
+		if (!window.present()) {
+			TraceEvent(SevWarnAlways, "RestoreBackupNothingRestorable").detail("Tag", self->tag);
+			throw restore_error();
+		}
+		return BackupSteps::resolveTargetVersion(
+		    window.get(), self->targetVersion, self->targetVersionFraction, "RestoreBackup");
 	}
 
 	// Returns the ranges to restore: restoreRanges if set, else the ranges the backup covers. Every restoreRanges
 	// entry must lie within one backup range: submitBackup coalesces them, so a range spanning two is not covered.
+	// An existing backup is not read for its ranges: they are restoreRanges.
 	ACTOR static Future<Standalone<VectorRef<KeyRangeRef>>> getRangesToRestore(RestoreBackupWorkload* self,
 	                                                                           Database cx) {
-		state std::vector<KeyRange> backupRanges = wait(BackupSteps::readBackupRanges(cx, self->backupUID));
-		state Standalone<VectorRef<KeyRangeRef>> ranges =
-		    BackupSteps::selectBackupRanges(backupRanges, self->restoreRanges, "RestoreRangeNotInBackup");
+		state Standalone<VectorRef<KeyRangeRef>> ranges;
+		if (self->useExistingBackup) {
+			ranges = self->restoreRanges.get();
+		} else {
+			std::vector<KeyRange> backupRanges = wait(BackupSteps::readBackupRanges(cx, self->backupUID));
+			ranges = BackupSteps::selectBackupRanges(backupRanges, self->restoreRanges, "RestoreRangeNotInBackup");
+		}
 		for (auto const& r : ranges) {
 			if (!r.begin.startsWith(self->removePrefix) || !r.end.startsWith(self->removePrefix)) {
 				TraceEvent(SevWarnAlways, "RestoreRangeOutsideRemovePrefix")
@@ -219,8 +248,12 @@ struct RestoreBackupWorkload : TestWorkload {
 
 	ACTOR static Future<Void> _start(RestoreBackupWorkload* self, Database cx) {
 		wait(delay(self->delayFor));
-		wait(waitOnBackup(self, cx));
-		wait(confirmBackupStopped(self, cx));
+		if (self->useExistingBackup) {
+			wait(openExistingBackup(self));
+		} else {
+			wait(waitOnBackup(self, cx));
+			wait(confirmBackupStopped(self, cx));
+		}
 		if (self->reportBackupMetrics) {
 			try {
 				wait(describeBackupMetrics(self));
@@ -232,13 +265,25 @@ struct RestoreBackupWorkload : TestWorkload {
 			}
 		}
 		state Standalone<VectorRef<KeyRangeRef>> ranges = wait(getRangesToRestore(self, cx));
+		// A running backup is restored to its latest restorable version unless a version is asked for.
+		state Version restoreTarget = ::invalidVersion;
+		if (self->useExistingBackup || self->targetVersion != ::invalidVersion ||
+		    self->targetVersionFraction.present()) {
+			Version resolved = wait(resolveTargetVersion(self));
+			restoreTarget = resolved;
+		}
 		// An in-place restore overwrites live keys: it clears exactly the ranges it restores and takes the database
 		// lock. With a prefix change the destination must already be empty, so nothing is cleared and the restore
 		// must not block other clients or restores.
 		state bool inPlace = self->addPrefix.empty() && self->removePrefix.empty();
 		if (inPlace) {
-			wait(clearRanges(cx, ranges));
-			wait(checkRangesEmpty(cx, ranges));
+			// An existing backup may be logging the ranges: its log would copy the restore's writes.
+			wait(BackupSteps::prepareEmptyRanges(cx,
+			                                     ranges,
+			                                     "RestoreBackup",
+			                                     !self->useExistingBackup     ? BackupSteps::OnLoggedRanges::Ignore
+			                                     : self->requireBackupStopped ? BackupSteps::OnLoggedRanges::Fail
+			                                                                  : BackupSteps::OnLoggedRanges::Warn));
 		}
 
 		TraceEvent("RestoreBackupStart")
@@ -247,6 +292,8 @@ struct RestoreBackupWorkload : TestWorkload {
 		    .detail("RangeCount", ranges.size())
 		    .detail("AddPrefix", self->addPrefix)
 		    .detail("RemovePrefix", self->removePrefix)
+		    .detail("UseExistingBackup", self->useExistingBackup)
+		    .detail("TargetVersion", restoreTarget)
 		    .detail("SnapshotMB", self->snapshotMB.orDefault(-1));
 		state double restoreStart = now();
 		state BackupSteps::RestoreSpec spec;
@@ -257,9 +304,13 @@ struct RestoreBackupWorkload : TestWorkload {
 		spec.removePrefix = self->removePrefix;
 		spec.lockDB = LockDB(inPlace);
 		spec.encryptionKeyFileName = self->encryptionKeyFileName;
-		wait(success(BackupSteps::restoreBackup(cx, &self->backupAgent, spec)));
+		spec.targetVersion = restoreTarget;
+		Version restoredVersion = wait(BackupSteps::restoreBackup(cx, &self->backupAgent, spec));
 		self->restoreDuration = now() - restoreStart;
-		TraceEvent("RestoreBackupDone").detail("Tag", self->tag).detail("DurationSeconds", self->restoreDuration.get());
+		TraceEvent("RestoreBackupDone")
+		    .detail("Tag", self->tag)
+		    .detail("DurationSeconds", self->restoreDuration.get())
+		    .detail("RestoredVersion", restoredVersion);
 
 		return Void();
 	}
