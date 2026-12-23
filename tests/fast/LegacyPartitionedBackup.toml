@@ -1,0 +1,8 @@
+[configuration]
+tenantModes = ['disabled']
+
+[[test]]
+testTitle = 'LegacyPartitionedBackup'
+
+    [[test.workload]]
+    testName = 'CheckPartitionedBackupUpgrade'

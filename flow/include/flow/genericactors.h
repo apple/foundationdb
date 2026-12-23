@@ -745,7 +745,7 @@ Future<Void> forward(Reference<AsyncVar<T> const> from, AsyncTrigger* to) {
 
 class Debouncer : NonCopyable {
 public:
-	explicit Debouncer(double delay) { worker = debounceWorker(this, delay); }
+	explicit Debouncer(double delay) { worker = debounceWorker(delay); }
 	Debouncer(Debouncer&& at) = default;
 	Debouncer& operator=(Debouncer&& at) = default;
 	Future<Void> onTrigger() { return output.onChange(); }
@@ -756,16 +756,16 @@ private:
 	AsyncVar<Void> output;
 	Future<Void> worker;
 
-	Future<Void> debounceWorker(Debouncer* self, double bounceTime) {
+	Future<Void> debounceWorker(double bounceTime) {
 		while (true) {
-			co_await self->input.onChange();
+			co_await input.onChange();
 			while (true) {
-				auto res = co_await race(self->input.onChange(), delay(bounceTime));
+				auto res = co_await race(input.onChange(), delay(bounceTime));
 				if (res.index() == 1) {
 					break;
 				}
 			}
-			self->output.setUnconditional(Void());
+			output.setUnconditional(Void());
 		}
 	}
 };
