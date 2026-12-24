@@ -276,6 +276,7 @@ Future<Void> submitBulkDumpJob(Database cx, BulkDumpState bulkDumpJob);
 
 // Return the existing job metadata
 Future<Optional<BulkDumpState>> getSubmittedBulkDumpJob(Transaction* tr);
+Future<Optional<BulkDumpState>> getSubmittedBulkDumpJob(Database cx);
 
 // Count the completed and the failed tasks within the input range
 struct BulkDumpTaskCounts {
@@ -403,6 +404,13 @@ Future<Void> setBulkDumpOwner(Database cx, UID jobId, BulkDumpOwnerInfo ownerInf
 Future<Optional<BulkDumpOwnerInfo>> getBulkDumpOwner(Database cx, UID jobId);
 Future<Void> setBulkLoadOwner(Database cx, UID jobId, BulkDumpOwnerInfo ownerInfo);
 Future<Optional<BulkDumpOwnerInfo>> getBulkLoadOwner(Database cx, UID jobId);
+
+// isBulkDump selects the bulkdump or bulkload control namespace. An absent record means not paused.
+Future<bool> isBulkJobPaused(Database cx, UID jobId, bool isBulkDump);
+
+// Returns false, writing nothing, if jobId is not the live job. The liveness read shares the write's transaction, so
+// a concurrent job finalization conflicts instead of leaving a record that is never cleaned up.
+Future<bool> setBulkJobPaused(Database cx, UID jobId, bool paused, bool isBulkDump);
 
 // ==================== End Progress Tracking ====================
 

@@ -345,3 +345,41 @@ TEST_CASE("/bulkload/manifest/checksumRoundTrip") {
 	ASSERT_EQ(BulkLoadManifest(encoded).toString(), encoded);
 	return Void();
 }
+
+// A job with no control record must behave exactly like a default-constructed one.
+TEST_CASE("/bulkjobcontrol/defaultsMeanNoControl") {
+	const BulkJobControlState control;
+	ASSERT(!control.isPaused());
+	ASSERT(!control.hasTargetEndTime());
+	ASSERT_EQ(control.targetEndTime, 0);
+
+	const BulkJobControlState decodedDefault = decodeBulkJobControlState(bulkJobControlStateValue(control));
+	ASSERT(!decodedDefault.isPaused());
+	ASSERT(!decodedDefault.hasTargetEndTime());
+	return Void();
+}
+
+TEST_CASE("/bulkjobcontrol/roundTrip") {
+	BulkJobControlState control;
+	control.paused = true;
+	control.targetEndTime = 3600.5;
+
+	const BulkJobControlState decoded = decodeBulkJobControlState(bulkJobControlStateValue(control));
+	ASSERT(decoded.isPaused());
+	ASSERT(decoded.hasTargetEndTime());
+	ASSERT_EQ(decoded.targetEndTime, 3600.5);
+
+	// Pause and target end time are set independently, so each must round-trip without the other.
+	BulkJobControlState pausedOnly;
+	pausedOnly.paused = true;
+	const BulkJobControlState decodedPausedOnly = decodeBulkJobControlState(bulkJobControlStateValue(pausedOnly));
+	ASSERT(decodedPausedOnly.isPaused());
+	ASSERT(!decodedPausedOnly.hasTargetEndTime());
+
+	BulkJobControlState pacedOnly;
+	pacedOnly.targetEndTime = 120;
+	const BulkJobControlState decodedPacedOnly = decodeBulkJobControlState(bulkJobControlStateValue(pacedOnly));
+	ASSERT(!decodedPacedOnly.isPaused());
+	ASSERT(decodedPacedOnly.hasTargetEndTime());
+	return Void();
+}

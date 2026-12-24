@@ -2975,6 +2975,8 @@ Future<Void> cancelBulkLoadJob(Database cx, UID jobId) {
 			co_await releaseExclusiveReadLockOnRange(&tr, aliveJob.get().getJobRange(), rangeLockNameForBulkLoad);
 			// Clean up BulkLoad owner info when clearing job metadata
 			tr.clear(bulkLoadOwnerKeyFor(jobId));
+			tr.clear(bulkLoadControlKeyFor(jobId));
+			tr.clear(bulkLoadAdmittedKeyFor(jobId));
 			co_await tr.commit();
 			break;
 		} catch (Error& e) {
@@ -3100,6 +3102,9 @@ Future<Void> submitBulkLoadJob(Database cx, BulkLoadJobState jobState, bool lock
 			    &tr, bulkLoadTaskPrefix, jobState.getJobRange(), bulkLoadTaskStateValue(BulkLoadTaskState()));
 			// Persist job metadata
 			co_await krmSetRange(&tr, bulkLoadJobPrefix, jobState.getJobRange(), bulkLoadJobValue(jobState));
+			// Job ids repeat when the same backup is restored again, so a stale pause must not carry over.
+			tr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+			tr.clear(bulkLoadControlKeyFor(jobState.getJobId()));
 			// Take lock on the job range
 			co_await takeExclusiveReadLockOnRange(&tr, jobState.getJobRange(), rangeLockNameForBulkLoad);
 			co_await tr.commit();
@@ -3291,6 +3296,24 @@ Future<Optional<BulkDumpState>> getSubmittedBulkDumpJob(Transaction* tr) {
 	co_return Optional<BulkDumpState>();
 }
 
+Future<Optional<BulkDumpState>> getSubmittedBulkDumpJob(Database cx) {
+	Transaction tr(cx);
+	Optional<BulkDumpState> job;
+	while (true) {
+		Error err;
+		try {
+			tr.setOption(FDBTransactionOptions::READ_LOCK_AWARE);
+			tr.setOption(FDBTransactionOptions::READ_SYSTEM_KEYS);
+			job = co_await getSubmittedBulkDumpJob(&tr);
+			break;
+		} catch (Error& e) {
+			err = e;
+		}
+		co_await tr.onError(err);
+	}
+	co_return job;
+}
+
 Future<Void> submitBulkDumpJob(Database cx, BulkDumpState bulkDumpJob) {
 	Transaction tr(cx);
 	while (true) {
@@ -3339,6 +3362,8 @@ Future<Void> submitBulkDumpJob(Database cx, BulkDumpState bulkDumpJob) {
 				throw bulkdump_task_failed();
 			}
 			co_await krmSetRange(&tr, bulkDumpPrefix, bulkDumpJob.getJobRange(), bulkDumpStateValue(bulkDumpJob));
+			// A resubmitted job id must not inherit a stale pause.
+			tr.clear(bulkDumpControlKeyFor(bulkDumpJob.getJobId()));
 			co_await tr.commit();
 			break;
 		} catch (Error& e) {
@@ -3385,6 +3410,8 @@ Future<Void> cancelBulkDumpJob(Database cx, UID jobId) {
 			    &tr, bulkDumpPrefix, rangeToRead, normalKeys, bulkDumpStateValue(BulkDumpState()));
 			// Clean up owner info when clearing job metadata
 			tr.clear(bulkDumpOwnerKeyFor(jobId));
+			tr.clear(bulkDumpControlKeyFor(jobId));
+			tr.clear(bulkDumpAdmittedKeyFor(jobId));
 			co_await tr.commit();
 			tr.reset();
 
@@ -3456,6 +3483,57 @@ Future<Void> setBulkLoadOwner(Database cx, UID jobId, BulkDumpOwnerInfo ownerInf
 Future<Optional<BulkDumpOwnerInfo>> getBulkLoadOwner(Database cx, UID jobId) {
 	Optional<BulkDumpOwnerInfo> result = co_await getBulkOwner(cx, jobId, false);
 	co_return result;
+}
+
+Future<bool> isBulkJobPaused(Database cx, UID jobId, bool isBulkDump) {
+	Transaction tr(cx);
+	while (true) {
+		Error err;
+		try {
+			tr.setOption(FDBTransactionOptions::READ_LOCK_AWARE);
+			tr.setOption(FDBTransactionOptions::READ_SYSTEM_KEYS);
+			Key controlKey = isBulkDump ? bulkDumpControlKeyFor(jobId) : bulkLoadControlKeyFor(jobId);
+			Optional<Value> value = co_await tr.get(controlKey);
+			co_return value.present() && decodeBulkJobControlState(value.get()).isPaused();
+		} catch (Error& e) {
+			err = e;
+		}
+		co_await tr.onError(err);
+	}
+}
+
+// Read-modify-write so that setting the paused flag does not discard other control fields.
+Future<bool> setBulkJobPaused(Database cx, UID jobId, bool paused, bool isBulkDump) {
+	Transaction tr(cx);
+	while (true) {
+		Error err;
+		try {
+			tr.setOption(FDBTransactionOptions::LOCK_AWARE);
+			tr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+			bool live = false;
+			if (isBulkDump) {
+				Optional<BulkDumpState> job = co_await getSubmittedBulkDumpJob(&tr);
+				live = job.present() && job.get().isValid() && job.get().getJobId() == jobId;
+			} else {
+				Optional<BulkLoadJobState> job = co_await getSubmittedBulkLoadJob(&tr);
+				live = job.present() && job.get().getJobId() == jobId;
+			}
+			if (!live) {
+				co_return false;
+			}
+			Key controlKey = isBulkDump ? bulkDumpControlKeyFor(jobId) : bulkLoadControlKeyFor(jobId);
+			Optional<Value> value = co_await tr.get(controlKey);
+			BulkJobControlState controlState =
+			    value.present() ? decodeBulkJobControlState(value.get()) : BulkJobControlState();
+			controlState.paused = paused;
+			tr.set(controlKey, bulkJobControlStateValue(controlState));
+			co_await tr.commit();
+			co_return true;
+		} catch (Error& e) {
+			err = e;
+		}
+		co_await tr.onError(err);
+	}
 }
 
 // Visit each non-empty task once. The last boundary of a KRM page starts the next page.

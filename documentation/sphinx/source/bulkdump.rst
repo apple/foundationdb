@@ -63,6 +63,7 @@ FDBCLI provides following interfaces to do the operations:
 1. Submit a job: bulkdump dump (BeginKey) (EndKey) (RootFolder) // ...where RootFolder is a local directory on the filesystem or a blobstore URL.
 2. Cancel a job: bulkdump cancel (JobID)
 3. Enable the feature: bulkdump mode on \| off // "bulkdump mode" command prints the current value (on or off) of the mode.
+4. Pause or resume a job: bulkdump pause (JobID) \| bulkdump resume (JobID) // A paused job dispatches no new tasks. Tasks already dispatched run to completion, so the job quiesces once that work drains. The pause is stored under ``\xff/bulkDumpControl/``; an older data distributor ignores it, so do not rely on pause across a downgrade. ``bulkdump status`` shows a paused job.
 
 For usage examples, see :doc:`bulkload-user`.
 

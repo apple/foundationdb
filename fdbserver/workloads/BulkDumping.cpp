@@ -18,6 +18,8 @@
  * limitations under the License.
  */
 
+#include <algorithm>
+
 #include "fdbclient/BulkDumping.h"
 #include "fdbclient/BulkLoading.h"
 #include "fdbclient/FDBTypes.h"
@@ -66,6 +68,13 @@ struct BulkDumping : TestWorkload {
 	double jobCompletionTimeout = 1800.0; // Timeout for waiting on bulk dump/load job completion
 	double jobSubmitTimeout = 60.0; // Timeout for submitBulkDumpJob/submitBulkLoadJob operations
 
+	bool testPauseResume = false; // Pause and resume the dump job while it is dispatching
+	bool testLoadPauseResume = false; // Same for the load job
+	double pauseProbeTimeout = 600.0;
+	// A pause is only observable on a job with many tasks, and the task count follows the dataset size.
+	int dataKeyCount = 1000;
+	int minAdmissionsToProbe = 5;
+
 	// This workload is not compatible with following workload because they will race in changing the DD mode
 	// This workload is not compatible with RandomRangeLock for the conflict in range lock
 	void disableFailureInjectionWorkloads(std::set<std::string>& out) const override {
@@ -106,6 +115,12 @@ struct BulkDumping : TestWorkload {
 		// Initialize timeout options
 		jobCompletionTimeout = getOption(options, "jobCompletionTimeout"_sr, 1800.0);
 		jobSubmitTimeout = getOption(options, "jobSubmitTimeout"_sr, 60.0);
+
+		testPauseResume = getOption(options, "testPauseResume"_sr, false);
+		testLoadPauseResume = getOption(options, "testLoadPauseResume"_sr, false);
+		pauseProbeTimeout = getOption(options, "pauseProbeTimeout"_sr, 600.0);
+		dataKeyCount = getOption(options, "dataKeyCount"_sr, 1000);
+		minAdmissionsToProbe = getOption(options, "minAdmissionsToProbe"_sr, 5);
 	}
 
 	Future<Void> setup(Database const& cx) override { return _setup(cx); }
@@ -163,24 +178,33 @@ struct BulkDumping : TestWorkload {
 		return kvs; // ordered
 	}
 
+	// Batched because a dataset large enough to split into hundreds of shards fails with
+	// transaction_too_large as a single commit.
 	Future<Void> setKeys(Database cx, std::map<Key, Value> kvs) {
-		Transaction tr(cx);
-		while (true) {
-			Error err;
-			try {
-				for (const auto& [key, value] : kvs) {
-					tr.set(key, value);
+		constexpr int keysPerCommit = 5000;
+		auto it = kvs.begin();
+		while (it != kvs.end()) {
+			Transaction tr(cx);
+			auto batchBegin = it;
+			while (true) {
+				Error err;
+				try {
+					it = batchBegin;
+					int inBatch = 0;
+					while (it != kvs.end() && inBatch < keysPerCommit) {
+						tr.set(it->first, it->second);
+						++it;
+						++inBatch;
+					}
+					co_await tr.commit();
+					break;
+				} catch (Error& e) {
+					err = e;
 				}
-				co_await tr.commit();
-				TraceEvent("BulkDumpingWorkLoadSetKey")
-				    .detail("KeyCount", kvs.size())
-				    .detail("Version", tr.getCommittedVersion());
-				co_return;
-			} catch (Error& e) {
-				err = e;
+				co_await tr.onError(err);
 			}
-			co_await tr.onError(err);
 		}
+		TraceEvent("BulkDumpingWorkLoadSetKey").detail("KeyCount", kvs.size());
 	}
 
 	Future<Void> waitUntilDumpJobComplete(Database cx) {
@@ -212,6 +236,140 @@ struct BulkDumping : TestWorkload {
 				co_await tr.onError(err);
 			}
 			co_await delay(30.0);
+		}
+	}
+
+	// Tasks data distribution has admitted for the job; zero until the first admission.
+	Future<int64_t> getAdmittedCount(Database cx, UID jobId, bool isBulkDump) {
+		Transaction tr(cx);
+		while (true) {
+			Error err;
+			try {
+				tr.setOption(FDBTransactionOptions::READ_LOCK_AWARE);
+				tr.setOption(FDBTransactionOptions::READ_SYSTEM_KEYS);
+				Optional<Value> value =
+				    co_await tr.get(isBulkDump ? bulkDumpAdmittedKeyFor(jobId) : bulkLoadAdmittedKeyFor(jobId));
+				int64_t count = 0;
+				if (value.present()) {
+					ASSERT(value.get().size() == sizeof(count));
+					memcpy(&count, value.get().begin(), sizeof(count));
+				}
+				co_return count;
+			} catch (Error& e) {
+				err = e;
+			}
+			co_await tr.onError(err);
+		}
+	}
+
+	// Pause a job that is already dispatching, require that dispatch stops, then resume and require it restarts.
+	// The pause is issued mid-flight because one dispatch pass spans the whole job: reading the control record
+	// once per pass would pass a pre-start pause yet keep admitting tasks until the job finished.
+	//
+	// Measured with the admitted-task counter only: getBulkDumpProgress counts per-batch range-map entries, not
+	// tasks, and completions depend on task duration, so a quiet hold would not prove the pause works. For a
+	// load job only first admissions of Submitted tasks are counted; tasks already admitted may be re-dispatched
+	// while paused so that they can drain.
+	Future<Void> probePauseResume(BulkDumping* self, Database cx, UID jobId, bool isBulkDump) {
+		const double scheduleIntervalSec = isBulkDump ? SERVER_KNOBS->DD_BULKDUMP_SCHEDULE_MIN_INTERVAL_SEC
+		                                              : SERVER_KNOBS->DD_BULKLOAD_SCHEDULE_MIN_INTERVAL_SEC;
+		// Admissions that predate the probe, e.g. from an earlier run of a load job with the same id.
+		const int64_t admittedBefore = co_await getAdmittedCount(cx, jobId, isBulkDump);
+		// Pause early: once dispatch is under way but with most of the job still ahead.
+		double probeStart = now();
+		int64_t admittedAtPause = 0;
+		while (true) {
+			if (now() - probeStart > self->pauseProbeTimeout) {
+				TraceEvent(SevError, "BulkDumpingPauseProbeNeverDispatched")
+				    .detail("JobId", jobId)
+				    .detail("Admitted", admittedAtPause)
+				    .detail("Required", self->minAdmissionsToProbe)
+				    .detail("Elapsed", now() - probeStart);
+				co_return;
+			}
+			admittedAtPause = co_await getAdmittedCount(cx, jobId, isBulkDump) - admittedBefore;
+			if (admittedAtPause >= self->minAdmissionsToProbe) {
+				break;
+			}
+			co_await delay(1.0);
+		}
+
+		// Sizes the hold below: a zero over a window too short to expect any admissions proves nothing.
+		double observedAdmitRatePerSec = admittedAtPause / std::max(1.0, now() - probeStart);
+		TraceEvent("BulkDumpingPauseProbePausing")
+		    .detail("JobId", jobId)
+		    .detail("IsBulkDump", isBulkDump)
+		    .detail("AdmittedAtPause", admittedAtPause)
+		    .detail("ObservedAdmitRatePerSec", observedAdmitRatePerSec);
+
+		co_await setBulkJobPaused(cx, jobId, /*paused=*/true, isBulkDump);
+
+		// Let data distribution notice; the count may advance briefly as already-admitted tasks drain.
+		co_await delay(2 * scheduleIntervalSec);
+		int64_t admittedAtHoldStart = co_await getAdmittedCount(cx, jobId, isBulkDump);
+
+		// Hold long enough that a running job would have been seen admitting: the target is ten
+		// admissions at the rate measured before the pause. Bounded, because the rate can be low
+		// enough that ten of them would outlast the test's own timeout and a wall-clock failure
+		// would displace the one under test.
+		double holdSeconds = std::clamp(10.0 / std::max(observedAdmitRatePerSec, 0.001), 60.0, 600.0);
+		double expectedIfRunning = observedAdmitRatePerSec * holdSeconds;
+		if (expectedIfRunning < 5.0) {
+			// Too slow for the bounded hold to distinguish a pause from an idle queue. Skipping says
+			// so; asserting on a window this thin would pass whether the gate worked or not.
+			TraceEvent(SevWarnAlways, "BulkDumpingPauseProbeSkippedSlowRate")
+			    .detail("JobId", jobId)
+			    .detail("ObservedAdmitRatePerSec", observedAdmitRatePerSec)
+			    .detail("HoldSeconds", holdSeconds)
+			    .detail("ExpectedAdmissionsIfRunning", expectedIfRunning);
+			co_await setBulkJobPaused(cx, jobId, /*paused=*/false, /*isBulkDump=*/true);
+			co_return;
+		}
+		double holdStart = now();
+		while (now() - holdStart < holdSeconds) {
+			co_await delay(scheduleIntervalSec);
+			int64_t admittedNow = co_await getAdmittedCount(cx, jobId, isBulkDump);
+			if (admittedNow != admittedAtHoldStart) {
+				TraceEvent(SevError, "BulkDumpingPauseProbeAdmittedWhilePaused")
+				    .detail("JobId", jobId)
+				    .detail("AdmittedAtHoldStart", admittedAtHoldStart)
+				    .detail("AdmittedNow", admittedNow)
+				    .detail("HeldSeconds", now() - holdStart);
+				// Resume anyway: leaving it paused would strand the job and bury this error under a
+				// completion timeout.
+				co_await setBulkJobPaused(cx, jobId, /*paused=*/false, /*isBulkDump=*/true);
+				co_return;
+			}
+		}
+		TraceEvent("BulkDumpingPauseProbeHeld")
+		    .detail("JobId", jobId)
+		    .detail("Admitted", admittedAtHoldStart)
+		    .detail("HeldSeconds", holdSeconds)
+		    .detail("ExpectedAdmissionsIfRunning", expectedIfRunning);
+
+		co_await setBulkJobPaused(cx, jobId, /*paused=*/false, isBulkDump);
+
+		// Admissions resuming also shows that work was pending during the hold, so the zero was a pause and
+		// not an exhausted job.
+		double resumeStart = now();
+		while (true) {
+			int64_t admittedNow = co_await getAdmittedCount(cx, jobId, isBulkDump);
+			if (admittedNow > admittedAtHoldStart) {
+				TraceEvent("BulkDumpingPauseProbeResumed")
+				    .detail("JobId", jobId)
+				    .detail("AdmittedAtHoldStart", admittedAtHoldStart)
+				    .detail("AdmittedNow", admittedNow)
+				    .detail("SecondsToResume", now() - resumeStart);
+				co_return;
+			}
+			if (now() - resumeStart > self->pauseProbeTimeout) {
+				TraceEvent(SevError, "BulkDumpingPauseProbeDidNotResume")
+				    .detail("JobId", jobId)
+				    .detail("Admitted", admittedAtHoldStart)
+				    .detail("WaitedSeconds", now() - resumeStart);
+				co_return;
+			}
+			co_await delay(scheduleIntervalSec);
 		}
 	}
 
@@ -467,7 +625,7 @@ struct BulkDumping : TestWorkload {
 	}
 
 	// This workload does following:
-	// (1) Generate 1000 key value pairs in normalKey space;
+	// (1) Generate dataKeyCount key value pairs in normalKey space;
 	// (2) Randomly select a key range from normalKey space;
 	// (3) Submit a bulk dump job with the selected key range;
 	// (4) Wait until the bulk dump job completes;
@@ -494,7 +652,7 @@ struct BulkDumping : TestWorkload {
 
 		std::map<Key, Value> kvs;
 		if (generateInitialData) {
-			kvs = generateOrderedKVS(normalKeys, 1000);
+			kvs = generateOrderedKVS(normalKeys, dataKeyCount);
 			co_await setKeys(cx, kvs);
 		}
 
@@ -561,6 +719,9 @@ struct BulkDumping : TestWorkload {
 		    .detail("JobId", bulkDumpJob.getJobId().toString())
 		    .detail("Job", bulkDumpJob.toString());
 
+		if (testPauseResume) {
+			co_await probePauseResume(this, cx, bulkDumpJob.getJobId(), /*isBulkDump=*/true);
+		}
 		// Wait until the dump job completes
 		co_await waitUntilDumpJobComplete(cx);
 		TraceEvent("BulkDumpingWorkLoad").detail("Phase", "Dump Job Complete").detail("Job", bulkDumpJob.toString());
@@ -688,6 +849,10 @@ struct BulkDumping : TestWorkload {
 			    .detail("JobRange", bulkLoadJobRange)
 			    .detail("JobRoot", dataSourceRoot)
 			    .detail("TransportMethod", bulkLoadJob.getTransportMethod());
+
+			if (testLoadPauseResume) {
+				co_await probePauseResume(this, cx, bulkLoadJob.getJobId(), /*isBulkDump=*/false);
+			}
 
 			// Wait until the load job complete
 			std::vector<KeyRange> errorRanges;
