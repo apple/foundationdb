@@ -1,5 +1,7 @@
 set(FORCE_ALL_COMPONENTS OFF CACHE BOOL "Fails cmake if not all dependencies are found")
 
+include(utils)
+
 ################################################################################
 # jemalloc
 ################################################################################
@@ -313,6 +315,8 @@ endif()
 ################################################################################
 
 set(WITH_GRPC ON CACHE BOOL "Build FDB with gRPC support")
+set(GRPC_GO_VERSION "1.6.2" CACHE STRING "Version of protoc-gen-go-grpc plugin")
+set(PROTOC_GO_VERSION "1.36.12" CACHE STRING "Version of protoc-gen-go plugin")
 
 if (WITH_GRPC)
   # Setup search paths.
@@ -336,7 +340,7 @@ if (WITH_GRPC)
       OUTPUT_STRIP_TRAILING_WHITESPACE
     )
     string(REGEX MATCH "([0-9]+\\.[0-9]+)+" PROTOC_VERSION ${PROTOC_VERSION})
-    message(STATUS "protoc version: ${PROTOC_COMPILER} ${PROTOC_VERSION}")
+    message(STATUS "protoc version: ${PROTOC_COMPILER} ${PROTOC_VERSION} ${PROTOC_EXECUTABLE}")
 
     if (PROTOC_VERSION VERSION_LESS "29.0")
       message(WARNING "protoc version ${PROTOC_VERSION} is too old. Required: 29.0+")
@@ -346,6 +350,9 @@ if (WITH_GRPC)
     message(WARNING "protoc executable not found")
   endif()
 
+  install_go_tool(PROTOC_GO_PLUGIN "google.golang.org/protobuf/cmd/protoc-gen-go" ${PROTOC_GO_VERSION})
+  install_go_tool(GRPC_GO_PLUGIN "google.golang.org/grpc/cmd/protoc-gen-go-grpc" ${GRPC_GO_VERSION})
+  
   find_package(absl CONFIG)
   find_package(utf8_range CONFIG)
   find_package(protobuf CONFIG)
