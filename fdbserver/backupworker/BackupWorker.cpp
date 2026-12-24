@@ -20,6 +20,7 @@
 
 #include "BackupWorkerPause.h"
 #include "fdbclient/BackupAgent.h"
+#include "fdbclient/BackupContainerFileSystem.h"
 #include "fdbclient/BackupFileFormat.h"
 #include "fdbclient/BackupContainer.h"
 #include "fdbclient/DatabaseContext.h"
@@ -41,6 +42,8 @@
 #include "flow/IRandom.h"
 #include "fdbclient/Tracing.h"
 #include "flow/CoroUtils.h"
+#include "flow/ScopeExit.h"
+#include "flow/UnitTest.h"
 
 #define SevDebugMemory SevVerbose
 
@@ -896,6 +899,145 @@ Future<Void> uploadData(BackupData* self) {
 	}
 }
 
+namespace {
+
+// 7.4 could discard logs before learning that a backup had started. It stored
+// the largest such boundary across all tags. That value alone cannot establish
+// which versions an individual backup needs.
+const KeyRef legacyMaxIdleVersion = "\xff\x02/backupWorkerMaxNoopVersion"_sr;
+
+struct LegacyBackupConfig : BackupConfig {
+	using BackupConfig::BackupConfig;
+	KeyBackedProperty<bool> requested() { return configSpace.pack("partitionedLogEnabled"_sr); }
+	KeyBackedProperty<bool> registered() { return configSpace.pack("backupWorkerEnabled"_sr); }
+};
+
+bool legacyFullBackup(bool requested, bool registered, Optional<MutationLogType> mode, Optional<bool> incremental) {
+	return requested && registered && (!mode.present() || mode.get() == MutationLogType::PARTITIONED_LOG) &&
+	       incremental.present() && !incremental.get();
+}
+
+// The current snapshot's start advances as soon as the agent finishes a snapshot.
+// For a completed first snapshot, use its manifest's minimum range-file version.
+// Fail closed if the original manifest expired or any earlier range could need the gap.
+bool firstManifestCoversPop(const std::vector<KeyspaceSnapshotFile>& files, Version firstEnd, Version popped) {
+	bool found = false;
+	for (const auto& file : files) {
+		if (file.beginVersion < popped || file.beginVersion > file.endVersion) {
+			return false;
+		}
+		if (file.endVersion == firstEnd) {
+			if (file.isBulkDump()) {
+				return false;
+			}
+			found = true;
+		}
+	}
+	return found;
+}
+
+Future<bool> firstSnapshotStartsAfterPop(Reference<ReadYourWritesTransaction> tr, UID uid, Version popped) {
+	LegacyBackupConfig config(uid);
+	auto requested = config.requested().getD(tr);
+	auto registered = config.registered().getD(tr);
+	auto mode = config.mutationLogType().get(tr);
+	auto incremental = config.incrementalBackupOnly().get(tr);
+	auto firstEnd = config.firstSnapshotEndVersion().get(tr);
+	co_await (success(requested) && success(registered) && success(mode) && success(incremental) && success(firstEnd));
+	if (!legacyFullBackup(requested.get(), registered.get(), mode.get(), incremental.get())) {
+		co_return false;
+	}
+	if (!firstEnd.get().present()) {
+		auto begin = co_await config.snapshotBeginVersion().get(tr);
+		co_return begin.present() && begin.get() >= popped;
+	}
+
+	auto container = co_await config.backupContainer().get(tr);
+	if (!container.present()) {
+		co_return false;
+	}
+	auto* files = dynamic_cast<BackupContainerFileSystem*>(container.get().getPtr());
+	if (!files) {
+		co_return false;
+	}
+	auto snapshots = co_await files->listKeyspaceSnapshots();
+	co_return firstManifestCoversPop(snapshots, firstEnd.get().get(), popped);
+}
+
+Future<bool> isLegacyIdlePop(BackupData* self, Version popped) {
+	try {
+		auto tr = makeReference<ReadYourWritesTransaction>(self->cx);
+		tr->setOption(FDBTransactionOptions::READ_SYSTEM_KEYS);
+		tr->setOption(FDBTransactionOptions::READ_LOCK_AWARE);
+		tr->setOption(FDBTransactionOptions::PRIORITY_SYSTEM_IMMEDIATE);
+		auto idle = co_await tr->get(legacyMaxIdleVersion);
+		if (!idle.present() || idle.get().size() != sizeof(Version) ||
+		    BinaryReader::fromStringRef<Version>(idle.get(), Unversioned()) < popped) {
+			co_return false;
+		}
+
+		auto started = co_await tr->get(backupStartedKey);
+		if (!started.present()) {
+			co_return false;
+		}
+		auto jobs = decodeBackupStartedValue(started.get());
+		bool affected = false;
+		for (const auto& [uid, start] : jobs) {
+			if (start >= popped) {
+				continue;
+			}
+			affected = true;
+			if (!(co_await firstSnapshotStartsAfterPop(tr, uid, popped))) {
+				co_return false;
+			}
+		}
+
+		// Keep the error if the worker and the persisted roster disagree.
+		if (!affected || self->backups.size() != jobs.size()) {
+			co_return false;
+		}
+		for (const auto& [uid, start] : jobs) {
+			auto it = self->backups.find(uid);
+			if (it == self->backups.end() || it->second.stopped || it->second.startVersion != start) {
+				co_return false;
+			}
+		}
+		co_return true;
+	} catch (Error& e) {
+		if (e.code() == error_code_actor_cancelled) {
+			throw;
+		}
+		co_return false;
+	}
+}
+
+TEST_CASE("/BackupWorker/LegacyIdlePop/FirstSnapshot") {
+	ASSERT(legacyFullBackup(true, true, {}, false));
+	ASSERT(legacyFullBackup(true, true, MutationLogType::PARTITIONED_LOG, false));
+	ASSERT(!legacyFullBackup(true, true, MutationLogType::DEFAULT, false));
+	ASSERT(!legacyFullBackup(true, true, MutationLogType::RANGE_PARTITIONED_LOG, false));
+	ASSERT(!legacyFullBackup(false, true, {}, false));
+	ASSERT(!legacyFullBackup(true, false, {}, false));
+	ASSERT(!legacyFullBackup(true, true, {}, true));
+	ASSERT(!legacyFullBackup(true, true, {}, {}));
+
+	KeyspaceSnapshotFile first{};
+	first.beginVersion = 200;
+	first.endVersion = 250;
+	KeyspaceSnapshotFile next{};
+	next.beginVersion = 300;
+	next.endVersion = 350;
+	ASSERT(firstManifestCoversPop({ first, next }, 250, 200));
+	ASSERT(!firstManifestCoversPop({ first, next }, 250, 201));
+	ASSERT(!firstManifestCoversPop({ next }, 250, 200));
+	ASSERT(!firstManifestCoversPop({}, 250, 200));
+	first.snapshotType = "bulkdump";
+	ASSERT(!firstManifestCoversPop({ first }, 250, 200));
+	return Void();
+}
+
+} // namespace
+
 // Pulls data from TLog servers using LogRouter tag.
 Future<Void> pullAsyncData(BackupData* self) {
 	Future<Void> logSystemChange = Void();
@@ -933,16 +1075,25 @@ Future<Void> pullAsyncData(BackupData* self) {
 				logSystemChange = self->logSystem.onChange();
 			}
 		}
-		// When TLog sets popped version, it means mutations between popped() and tagAt are unavailable
-		// on the TLog. So, we should stop pulling data from the TLog.
+		// Classify only the diagnostic. Never advance a cursor or a saved
+		// version based on the shared 7.4 idle watermark.
 		if (r->popped() > 0) {
-			TraceEvent(SevError, "BackupWorkerPullMissingMutations", self->myId)
-			    .detail("Tag", self->tag)
-			    .detail("BackupEpoch", self->backupEpoch)
-			    .detail("Popped", r->popped())
-			    .detail("ExpectedPeekVersion", tagAt)
-			    .detail("RecruitedEpoch", self->recruitedEpoch);
-			ASSERT(true);
+			const Version popped = r->popped();
+			bool idle = false;
+			// Cancellation during the metadata lookup must still report the gap.
+			ScopeExit report([&]() {
+				TraceEvent(idle ? SevWarnAlways : SevError,
+				           idle ? "BackupWorkerLegacyIdlePop" : "BackupWorkerPullMissingMutations",
+				           self->myId)
+				    .detail("Tag", self->tag)
+				    .detail("BackupEpoch", self->backupEpoch)
+				    .detail("Popped", popped)
+				    .detail("ExpectedPeekVersion", tagAt)
+				    .detail("RecruitedEpoch", self->recruitedEpoch);
+			});
+			if (self->backupEpoch < self->recruitedEpoch) {
+				idle = co_await timeout(isLegacyIdlePop(self, popped), 5.0, false);
+			}
 		}
 		self->minKnownCommittedVersion = std::max(self->minKnownCommittedVersion, r->getMinKnownCommittedVersion());
 
