@@ -54,6 +54,7 @@ def test_fdb_transactional_generator(db):
         def function_that_yields(tr):
             yield 0
 
+        function_that_yields(db)
         assert (
             fdb.get_api_version() < 630
         ), "Pre-6.3, a decorator may wrap a function that yields"
@@ -73,7 +74,7 @@ def test_fdb_transactional_returns_generator(db):
         def function_that_returns(tr):
             return function_that_yields(tr)
 
-        function_that_returns()
+        function_that_returns(db)
         assert fdb.get_api_version() < 630, "Pre-6.3, returning a generator is allowed"
     except ValueError:
         assert (
@@ -258,6 +259,10 @@ def test_range_split_points(db):
 
 def run_unit_tests(db):
     try:
+        log("test_fdb_transactional_generator")
+        test_fdb_transactional_generator(db)
+        log("test_fdb_transactional_returns_generator")
+        test_fdb_transactional_returns_generator(db)
         log("test_db_options")
         test_db_options(db)
         log("test_options")
