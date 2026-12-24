@@ -7567,6 +7567,12 @@ TEST_CASE("/fdbserver/storageserver/selectOwnedBulkLoadFileSets") {
 	return Void();
 }
 
+// A cancelled fetchKeys stops waiting for its ingestion, but the storage engine still reads the SST files
+static Future<Void> clearBulkLoadFolderAfterIngestion(Future<Void> ingestion, std::string folder, UID logId) {
+	co_await ready(ingestion);
+	clearFileFolder(folder, logId, /*ignoreError=*/true);
+}
+
 Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 	const UID fetchKeysID = deterministicRandom()->randomUniqueID();
 	TraceInterval interval("FetchKeys");
@@ -7581,6 +7587,7 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 	std::string bulkLoadLocalDir =
 	    joinPath(joinPath(data->bulkLoadFolder, dataMoveId.toString()), fetchKeysID.toString());
 	std::shared_ptr<BulkLoadFileSetKeyMap> localBulkLoadFileSets;
+	Future<Void> ingestion = Void();
 	// Since the fetchKey can split, so multiple fetchzkeys can have the same data move id. We want each fetchkey
 	// downloads its file without conflict, so we add fetchKeysID to the bulkLoadLocalDir.
 	PromiseStream<Key> destroyedFeeds;
@@ -7898,7 +7905,8 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 					// Ingest the SST files.
 					// Measure duration at this level so we capture the inter-thread handoff time.
 					double ingestStartTime = g_network->timer(); // Record start time
-					co_await data->storage.getKeyValueStore()->ingestSSTFiles(ownedBulkLoadFileSets);
+					ingestion = data->storage.getKeyValueStore()->ingestSSTFiles(ownedBulkLoadFileSets);
+					co_await ingestion;
 					++data->counters.bulkLoadSstIngests;
 					const double ingestDuration = g_network->timer() - ingestStartTime;
 					data->counters.ingestDurationLatencySample->addMeasurement(ingestDuration);
@@ -8321,8 +8329,9 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 			data->otherError.sendError(e); // Kill the storage server.  Are there any recoverable errors?
 		if (conductBulkLoad) {
 			data->bulkLoadMetrics->removeTask();
+			CODE_PROBE(!ingestion.isReady(), "fetchKeys cancelled while its SST ingestion is pending");
 			// Do best effort cleanup
-			clearFileFolder(bulkLoadLocalDir, data->thisServerID, /*ignoreError=*/true);
+			data->actors.add(clearBulkLoadFolderAfterIngestion(ingestion, bulkLoadLocalDir, data->thisServerID));
 		}
 		throw; // goes nowhere
 	}
