@@ -62,6 +62,7 @@
 #include "fdbserver/grvproxy/GrvProxyServer.h"
 #include "fdbserver/logrouter/LogRouter.h"
 #include "fdbserver/core/BackupInterface.h"
+#include "fdbserver/core/BulkLoadUtil.h"
 #include "RoleLineage.h"
 #include "fdbserver/core/WorkerInterface.h"
 #include "fdbserver/CoroFlow.h"
@@ -1650,12 +1651,22 @@ Future<Void> storageServerRollbackRebooter(std::set<std::pair<UID, KeyValueStore
 	TrackRunningStorage _(id, storeType, locality, filename, runningStorages, storageCleaners);
 	while (true) {
 		ErrorOr<Void> e = co_await errorOr(prevStorageServer);
-		if (!e.isError())
+		if (!e.isError() || (e.getError().code() != error_code_please_reboot &&
+		                     e.getError().code() != error_code_please_reboot_kv_store)) {
+			// The storage server has stopped for good and handleIOErrors has waited for its store to close or fail,
+			// so nothing reads its bulk files.
+			CODE_PROBE(directoryExists(getStorageServerBulkLoadFolder(folder, id)),
+			           "Clear bulk load folder of a terminated storage server");
+			clearFileFolder(getStorageServerBulkLoadFolder(folder, id), id, /*ignoreError=*/true);
+			clearFileFolder(getStorageServerBulkDumpFolder(folder, id), id, /*ignoreError=*/true);
+			if (e.isError()) {
+				throw e.getError();
+			}
 			co_return;
-		else if (e.getError().code() != error_code_please_reboot &&
-		         e.getError().code() != error_code_please_reboot_kv_store)
-			throw e.getError();
+		}
 
+		CODE_PROBE(directoryExists(getStorageServerBulkLoadFolder(folder, id)),
+		           "Storage server reboot keeps its bulk load folder");
 		TraceEvent("StorageServerRequestedReboot", id)
 		    .detail("RebootStorageEngine", e.getError().code() == error_code_please_reboot_kv_store)
 		    .log();
@@ -3115,6 +3126,8 @@ Future<Void> workerServer(Reference<IClusterConnectionRecord> connRecord,
 	Error e;
 	try {
 		std::vector<DiskStore> stores = getDiskStores(folder, tLogSpillFolder);
+		// No storage server of this process is running yet, so none can still be using these files.
+		clearStorageServerBulkFolders(folder, interf.id());
 		// Recovery validation remains process-wide: the datadir sentinel covers both disk queues
 		// and tlog spill KV stores, even when the spill files live on a separate volume.
 		bool validateDataFiles = deleteFile(joinPath(folder, validationFilename));

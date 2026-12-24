@@ -220,8 +220,6 @@ static const KeyRangeRef persistPendingCheckpointKeys =
 static const std::string serverCheckpointFolder = "serverCheckpoints";
 static const std::string checkpointBytesSampleTempFolder = "/metadata_temp";
 static const std::string fetchedCheckpointFolder = "fetchedCheckpoints";
-static const std::string serverBulkDumpFolder = "bulkDumpFiles";
-static const std::string serverBulkLoadFolder = "bulkLoadFiles";
 static const std::string invalidTeamId = "InvalidTeam";
 
 static const KeyRangeRef persistBulkLoadTaskKeys =
@@ -13396,8 +13394,8 @@ Future<Void> storageServer(IKeyValueStore* persistentData,
 	self.folder = folder;
 	self.checkpointFolder = joinPath(self.folder, serverCheckpointFolder);
 	self.fetchedCheckpointFolder = joinPath(self.folder, fetchedCheckpointFolder);
-	self.bulkDumpFolder = joinPath(self.folder, serverBulkDumpFolder);
-	self.bulkLoadFolder = joinPath(self.folder, serverBulkLoadFolder);
+	self.bulkDumpFolder = getStorageServerBulkDumpFolder(self.folder, self.thisServerID);
+	self.bulkLoadFolder = getStorageServerBulkLoadFolder(self.folder, self.thisServerID);
 	self.actors.add(rocksdbLogCleaner(folder));
 
 	{
@@ -13415,9 +13413,6 @@ Future<Void> storageServer(IKeyValueStore* persistentData,
 
 			platform::createDirectory(self.checkpointFolder);
 			platform::createDirectory(self.fetchedCheckpointFolder);
-
-			clearFileFolder(self.bulkDumpFolder, self.thisServerID, /*ignoreError=*/false);
-			clearFileFolder(self.bulkLoadFolder, self.thisServerID, /*ignoreError=*/false);
 
 			if (seedTag == invalidTag) {
 				ssi.startAcceptingRequests();
@@ -13521,8 +13516,8 @@ Future<Void> storageServer(IKeyValueStore* persistentData,
 	self.folder = folder;
 	self.checkpointFolder = joinPath(self.folder, serverCheckpointFolder);
 	self.fetchedCheckpointFolder = joinPath(self.folder, fetchedCheckpointFolder);
-	self.bulkDumpFolder = joinPath(self.folder, serverBulkDumpFolder);
-	self.bulkLoadFolder = joinPath(self.folder, serverBulkLoadFolder);
+	self.bulkDumpFolder = getStorageServerBulkDumpFolder(self.folder, self.thisServerID);
+	self.bulkLoadFolder = getStorageServerBulkLoadFolder(self.folder, self.thisServerID);
 
 	if (!directoryExists(self.checkpointFolder)) {
 		TraceEvent(SevWarnAlways, "SSRebootCheckpointDirNotExists", self.thisServerID);
@@ -13533,8 +13528,8 @@ Future<Void> storageServer(IKeyValueStore* persistentData,
 		platform::createDirectory(self.fetchedCheckpointFolder);
 	}
 
-	clearFileFolder(self.bulkDumpFolder, self.thisServerID, /*ignoreError=*/false);
-	clearFileFolder(self.bulkLoadFolder, self.thisServerID, /*ignoreError=*/false);
+	// Bulk files are not cleared here. The worker clears them when the process starts, and after a reboot within the
+	// process the reused store may still be ingesting files of the previous incarnation.
 
 	self.actors.add(rocksdbLogCleaner(folder));
 	Error err;
