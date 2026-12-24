@@ -362,7 +362,20 @@ def _bit_length(x):
     return x.bit_length()
 
 
+def _as_tuple_type(value):
+    # Look for an explicit method on the class rather than triggering dynamic
+    # attribute lookup on ordinary tuple elements (including FDB futures).
+    if getattr(type(value), "as_tuple_type", None) is None:
+        return value
+    value = value.as_tuple_type()
+    # The result must already be a supported tuple element type. In particular,
+    # do not keep invoking converters that return another custom object.
+    _code_for(value)
+    return value
+
+
 def _encode(value, nested=False):
+    value = _as_tuple_type(value)
     # returns [code][data] (code != 0xFF)
     # encoded values are self-terminating
     # sorting need to work too!
@@ -508,6 +521,7 @@ def unpack(key, prefix_len=0):
 # determines if there is at least one incomplete versionstamp in a tuple
 def has_incomplete_versionstamp(t):
     def _elem_has_incomplete(item):
+        item = _as_tuple_type(item)
         if item is None:
             return False
         elif isinstance(item, Versionstamp):
@@ -586,6 +600,8 @@ def _compare_floats(f1, f2):
 
 
 def _compare_values(value1, value2):
+    value1 = _as_tuple_type(value1)
+    value2 = _as_tuple_type(value2)
     code1 = _code_for(value1)
     code2 = _code_for(value2)
 

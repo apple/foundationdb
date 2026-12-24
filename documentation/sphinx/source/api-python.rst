@@ -1453,6 +1453,23 @@ The tuple layer in the FoundationDB Python API supports tuples that contain elem
 |                       | within ``value`` is one of the supported types with a legal value.            |
 +-----------------------+-------------------------------------------------------------------------------+
 
+An object can also define an ``as_tuple_type()`` method returning a value of one of the supported
+types above. The tuple layer treats that value as the element for packing, comparison, and
+versionstamp handling. Nested tuples and lists may themselves contain such objects. Unpacking
+returns the corresponding built-in tuple-layer value, not an instance of the original custom type.
+This protocol does not add new type codes to the serialized format.
+
+For example::
+
+    class UserID:
+        def __init__(self, identifier):
+            self.identifier = identifier
+
+        def as_tuple_type(self):
+            return self.identifier
+
+    fdb.tuple.pack((UserID(42),)) == fdb.tuple.pack((42,))
+
 If ``T`` is a Python tuple meeting these criteria, then::
 
     fdb.tuple.compare(T, fdb.tuple.unpack(fdb.tuple.pack(T))) == 0
@@ -1464,6 +1481,7 @@ the most part, this also implies that ``T == fdb.tuple.unpack(fdb.tuple.pack(T))
   ``value.value == fdb.tuple.unpack(fdb.tuple.pack((value,)))[0]`` will be true (as long as ``value`` is not NaN).
 - Any ``value`` of type ``ctypes.c_float`` is converted into a ``fdb.tuple.SingleFloat`` instance, but
   ``value.value == fdb.tuple.unpack(fdb.tuple.pack((value,)))[0].value`` will be true (as long as ``value.value`` is not NaN).
+- Any object defining ``as_tuple_type()`` is converted to its returned value.
 - Any ``value`` of type ``list`` or ``tuple`` is converted to a ``tuple`` type where the elements of the serialized and deserialized ``value``
   will be equal (subject to these caveats) to the elements of the original ``value``.
 
