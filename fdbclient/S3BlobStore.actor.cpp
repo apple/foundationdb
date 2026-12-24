@@ -1380,7 +1380,7 @@ ACTOR Future<Reference<HTTP::IncomingResponse>> doRequest_impl(Reference<S3BlobS
 		++bstore->blobStats->requestsFailed;
 
 		// All errors in err are potentially retryable as well as certain HTTP response codes...
-		bool retryable = err.present() || r->code == 500 || r->code == 502 || r->code == 503 || r->code == 429;
+		bool retryable = err.present() || S3BlobStoreEndpoint::isRetryableHttpCode(r->code);
 		// But only if our previous attempt was not the last allowable try.
 		retryable = retryable && (thisTry < maxTries);
 
@@ -2788,6 +2788,16 @@ TEST_CASE("/backup/s3/multipartCompletionIdentity") {
 	ASSERT(!multipartObjectMatches(response, "our-upload", 11));
 	response.data.headers.erase(multipartUploadTokenHeader);
 	ASSERT(!multipartObjectMatches(response, "our-upload", 10));
+	return Void();
+}
+
+TEST_CASE("/backup/s3/retryableHttpCodes") {
+	for (int code : { 408, 429, 500, 502, 503, 504 }) {
+		ASSERT(S3BlobStoreEndpoint::isRetryableHttpCode(code));
+	}
+	for (int code : { 200, 204, 400, 401, 403, 404, 406, 409, 412, 501 }) {
+		ASSERT(!S3BlobStoreEndpoint::isRetryableHttpCode(code));
+	}
 	return Void();
 }
 
