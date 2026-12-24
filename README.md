@@ -54,6 +54,11 @@ NOTE: FoundationDB has a lot of dependencies.  The Docker container
 listed below tracks them and is what we use internally and is the
 recommended method of building FDB.
 
+Linux AArch64 builds default to `armv8-a+crc`, which supports CPUs such as the
+NanoPi M5's Cortex-A53 and Cortex-A72 and the Raspberry Pi 5's Cortex-A76.
+For builds targeting Graviton2 or later, pass
+`-DFDB_AARCH64_MARCH=armv8.2-a+lse+crc` to CMake.
+
 #### Build Using the Official Docker Image
 
 The official Docker image for building is [`foundationdb/build`](https://hub.docker.com/r/foundationdb/build), which includes all necessary dependencies. The Docker image definitions used by FoundationDB team members can be found in the [dedicated repository](https://github.com/FoundationDB/fdb-build-support).
