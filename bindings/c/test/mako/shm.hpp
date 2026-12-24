@@ -48,11 +48,12 @@ struct LayoutHelper {
 
 // LayoutHelper already holds the first WorkflowStatistics slot, so the remaining slots add one fewer
 inline size_t threadStatsOffset(int num_processes, int num_workers) noexcept {
-	return sizeof(LayoutHelper) + sizeof(WorkflowStatistics) * ((num_processes * num_workers) - 1);
+	return sizeof(LayoutHelper) + sizeof(WorkflowStatistics) * (static_cast<size_t>(num_processes) * num_workers - 1);
 }
 
 inline size_t processStatsOffset(int num_processes, int num_threads, int num_workers) noexcept {
-	return threadStatsOffset(num_processes, num_workers) + sizeof(ThreadStatistics) * (num_threads * num_processes);
+	return threadStatsOffset(num_processes, num_workers) +
+	       sizeof(ThreadStatistics) * (static_cast<size_t>(num_threads) * num_processes);
 }
 
 inline size_t storageSize(int num_processes, int num_threads, int num_workers) noexcept {
