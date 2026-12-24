@@ -541,6 +541,9 @@ public:
 	bool ROCKSDB_SET_READ_TIMEOUT;
 	bool ROCKSDB_LEVEL_COMPACTION_DYNAMIC_LEVEL_BYTES;
 	bool ROCKSDB_SUGGEST_COMPACT_CLEAR_RANGE;
+	bool ROCKSDB_DELETE_FILES_ON_SHARD_REMOVAL;
+	bool ROCKSDB_INGEST_SST_PARTITIONER;
+	double ROCKSDB_INGEST_LAST_LEVEL_RETRY_SECONDS;
 	int ROCKSDB_READ_RANGE_ROW_LIMIT;
 	int ROCKSDB_READER_THREAD_PRIORITY;
 	int ROCKSDB_WRITER_THREAD_PRIORITY;
@@ -1145,6 +1148,11 @@ public:
 	int FETCH_BLOCK_BYTES;
 	int FETCH_KEYS_PARALLELISM_BYTES;
 	int FETCH_KEYS_PARALLELISM;
+	bool FETCH_KEYS_USE_SST_INGESTION;
+	// fetchKeys writes fetched key-values into pending SST files and ingests them in groups of about this many bytes.
+	// A group's files stay on disk until they are ingested, so this limits that disk use per fetch, and limits how much
+	// is thrown away if the fetch is cancelled.
+	int64_t FETCH_KEYS_SST_INGESTION_FILE_BYTES;
 	int FETCH_KEYS_LOWER_PRIORITY;
 	int SERVE_FETCH_CHECKPOINT_PARALLELISM;
 	int SERVE_AUDIT_STORAGE_PARALLELISM;

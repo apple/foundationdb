@@ -1,0 +1,62 @@
+[configuration]
+storageEngineType = 4 # ssd-rocksdb-v1, whose storage servers ingest fetched data as SST files
+generateFearless = false # One region: the workload builds storage teams itself, as RandomMoveKeys does
+
+[[knobs]]
+fetch_keys_use_sst_ingestion = true
+rocksdb_delete_files_on_shard_removal = true
+# Several pending SST groups per fetch, so that some are ingested before the fetch ends.
+fetch_keys_sst_ingestion_file_bytes = 200000
+# Small SST files, so that whole files fit inside a removed range and can be deleted.
+rocksdb_target_file_size_base = 100000
+# moveKeys runs system transactions that can take longer than the very short transaction lifetime simulation may
+# pick. Keep the standard 5 s, as DataLossRecovery.toml does.
+max_read_transaction_life_versions = 5000000
+max_write_transaction_life_versions = 5000000
+
+[[test]]
+testTitle = 'FetchKeysSstIngestionTargetedMoves'
+
+    # Turns data distribution off and moves ranges itself, in each of its scenarios.
+    [[test.workload]]
+    testName = 'FetchKeysSstIngestion'
+    testDuration = 150.0
+
+[[test]]
+testTitle = 'FetchKeysSstIngestionWithFaults'
+
+    # Data distribution moves the data, while other workloads move keys at random, exclude servers, and reboot
+    # machines.
+    [[test.workload]]
+    testName = 'FetchKeysSstIngestion'
+    keyPrefix = 'fetchKeysSstIngestionFaults/'
+    manualMoves = false
+    testDuration = 60.0
+
+    [[test.workload]]
+    testName = 'Cycle'
+    nodeCount = 50000
+    transactionsPerSecond = 2500.0
+    testDuration = 60.0
+
+    # Fewer random moves than the default meanDelay (0.05 s). With SST ingestion, every fetch writes and ingests real
+    # files, so many moves make a run too slow for the test timeout.
+    [[test.workload]]
+    testName = 'RandomMoveKeys'
+    meanDelay = 0.5
+    testDuration = 60.0
+
+    # Excluding servers moves all of their data to other servers.
+    [[test.workload]]
+    testName = 'RemoveServersSafely'
+    minDelay = 0
+    maxDelay = 30
+    kill1Timeout = 30
+    kill2Timeout = 6000
+
+    [[test.workload]]
+    testName = 'Attrition'
+    machinesToKill = 1
+    machinesToLeave = 3
+    reboot = true
+    testDuration = 60.0
