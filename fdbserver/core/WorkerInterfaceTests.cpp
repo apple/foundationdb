@@ -36,7 +36,51 @@ struct LegacyCDCProxyInterface {
 	}
 };
 
+struct LegacyWorkerHealthRequest {
+	constexpr static FileIdentifier file_identifier = UpdateWorkerHealthRequest::file_identifier;
+	NetworkAddress address;
+	std::vector<NetworkAddress> degradedPeers;
+	std::vector<NetworkAddress> disconnectedPeers;
+	std::vector<NetworkAddress> recoveredPeers;
+
+	template <class Ar>
+	void serialize(Ar& ar) {
+		serializer(ar, address, degradedPeers, disconnectedPeers, recoveredPeers);
+	}
+};
+
 } // namespace
+
+TEST_CASE("/fdbserver/core/stalledLogPushCompatibility") {
+	LegacyWorkerHealthRequest legacy;
+	legacy.address = NetworkAddress(IPAddress(0x01020304), 4500);
+	legacy.degradedPeers.emplace_back(IPAddress(0x02020304), 4500);
+	legacy.disconnectedPeers.emplace_back(IPAddress(0x03020304), 4500);
+	legacy.recoveredPeers.emplace_back(IPAddress(0x04020304), 4500);
+	const auto oldBytes = ObjectWriter::toValue(legacy, Unversioned());
+	const auto current = ObjectReader::fromStringRef<UpdateWorkerHealthRequest>(oldBytes, Unversioned());
+	ASSERT(!current.stalledPush.present());
+	ASSERT_EQ(current.address, legacy.address);
+	ASSERT(current.degradedPeers == legacy.degradedPeers);
+	ASSERT(current.disconnectedPeers == legacy.disconnectedPeers);
+	ASSERT(current.recoveredPeers == legacy.recoveredPeers);
+
+	// A standalone push report must not be interpreted as a peer failure during a rolling upgrade.
+	UpdateWorkerHealthRequest report;
+	report.address = legacy.address;
+	report.stalledPush = StalledLogPush{ UID(1, 2), UID(3, 4), 123 };
+	const auto newBytes = ObjectWriter::toValue(report, Unversioned());
+	const auto oldReader = ObjectReader::fromStringRef<LegacyWorkerHealthRequest>(newBytes, Unversioned());
+	ASSERT_EQ(oldReader.address, report.address);
+	ASSERT(oldReader.degradedPeers.empty() && oldReader.disconnectedPeers.empty() && oldReader.recoveredPeers.empty());
+
+	const auto decoded = ObjectReader::fromStringRef<UpdateWorkerHealthRequest>(newBytes, Unversioned());
+	ASSERT(decoded.stalledPush.present());
+	ASSERT_EQ(decoded.stalledPush.get().proxyId, UID(1, 2));
+	ASSERT_EQ(decoded.stalledPush.get().logId, UID(3, 4));
+	ASSERT_EQ(decoded.stalledPush.get().version, 123);
+	return Void();
+}
 
 TEST_CASE("/NativeCDC/InternalInterfaceFlatBufferRoundTrip") {
 	const NetworkAddress workerAddress(IPAddress(0x01020304), 4500);

@@ -20,6 +20,8 @@
 
 #pragma once
 
+#include <memory>
+
 #include "fdbclient/FDBTypes.h"
 #include "fdbclient/RangeLock.h"
 #include "fdbrpc/Stats.h"
@@ -277,6 +279,8 @@ struct ProxyCommitData {
 	std::vector<ResolverInterface> resolvers;
 	LogSystemDiskQueueAdapter* logAdapter;
 	Reference<LogSystem> logSystem;
+	std::unique_ptr<PendingLogPushes> pendingLogPushes;
+	double lastLogProgress = now();
 	Reference<LogSystemConsumer> logSystemConsumer;
 	IKeyValueStore* txnStateStore;
 	NotifiedVersion committedVersion; // Provided that this recovery has succeeded or will succeed, this version is

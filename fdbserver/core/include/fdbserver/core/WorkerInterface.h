@@ -509,19 +509,34 @@ struct GetWorkersRequest {
 	}
 };
 
+struct StalledLogPush {
+	UID proxyId;
+	UID logId;
+	Version version = invalidVersion;
+
+	template <class Ar>
+	void serialize(Ar& ar) {
+		serializer(ar, proxyId, logId, version);
+	}
+};
+
 struct UpdateWorkerHealthRequest {
 	constexpr static FileIdentifier file_identifier = 5789927;
 	NetworkAddress address;
 	std::vector<NetworkAddress> degradedPeers;
 	std::vector<NetworkAddress> disconnectedPeers;
 	std::vector<NetworkAddress> recoveredPeers;
+	Optional<StalledLogPush> stalledPush;
 
 	template <class Ar>
 	void serialize(Ar& ar) {
-		if constexpr (!is_fb_function<Ar>) {
+		if constexpr (is_fb_function<Ar>) {
+			// Older controllers ignore the trailing field. Keep the positional binary layout unchanged.
+			serializer(ar, address, degradedPeers, disconnectedPeers, recoveredPeers, stalledPush);
+		} else {
 			ASSERT(ar.protocolVersion().isValid());
+			serializer(ar, address, degradedPeers, disconnectedPeers, recoveredPeers);
 		}
-		serializer(ar, address, degradedPeers, disconnectedPeers, recoveredPeers);
 	}
 };
 
