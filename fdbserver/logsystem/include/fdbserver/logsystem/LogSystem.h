@@ -441,7 +441,8 @@ struct LogSystem : ReferenceCounted<LogSystem> {
 	                                      int8_t primaryLocality,
 	                                      int8_t remoteLocality,
 	                                      std::vector<Tag> const& allTags,
-	                                      Reference<AsyncVar<bool>> const& recruitmentStalled);
+	                                      Reference<AsyncVar<bool>> const& recruitmentStalled,
+	                                      std::vector<Future<TLogInterface>>& primaryTLogReplies);
 
 	LogSystemConfig getLogSystemConfig() const;
 
@@ -541,7 +542,8 @@ struct LogSystem : ReferenceCounted<LogSystem> {
 	                                             int8_t primaryLocality,
 	                                             int8_t remoteLocality,
 	                                             std::vector<Tag> allTags,
-	                                             Reference<AsyncVar<bool>> recruitmentStalled);
+	                                             Reference<AsyncVar<bool>> recruitmentStalled,
+	                                             std::vector<Future<TLogInterface>>& primaryTLogReplies);
 
 	static Future<Void> trackRejoins(
 	    UID dbgid,
