@@ -213,7 +213,7 @@ def tupleTest(N=10000):
 
 
 def oversizedIntegerTest():
-    largest = 2**2040 - 1
+    largest = 2**(255*8) - 1
     for value in (largest, -largest):
         if unpack(pack((value,))) != (value,):
             print("Integer of 255 bytes did not round trip")
