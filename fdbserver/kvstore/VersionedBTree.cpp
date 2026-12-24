@@ -1519,7 +1519,7 @@ struct RedwoodMetrics {
 	// btree levels and one extra level for non btree level.
 	Level levels[btreeLevels + 1];
 	metrics metric;
-	// pointer to the priority multi lock used in pager
+	// I/O lock of the pager that was created last, nullptr once that pager is shut down
 	PriorityMultiLock* ioLock;
 
 	Reference<Histogram> kvSizeWritten;
@@ -3839,6 +3839,9 @@ public:
 		// kill() rather than halt() so operations still queued for the lock fail instead of waiting forever, since
 		// shutdown waits for every operation below
 		self->ioLock->kill();
+		if (g_redwoodMetrics.ioLock == self->ioLock.getPtr()) {
+			g_redwoodMetrics.ioLock = nullptr;
+		}
 
 		debug_printf("DWALPager(%s) shutdown cancel recovery\n", self->filename.c_str());
 		self->recoverFuture.cancel();
@@ -8115,8 +8118,6 @@ public:
 	Future<Void> shutdown(Uncancellable, KeyValueStoreRedwood* self, bool dispose) {
 		TraceEvent(SevInfo, "RedwoodShutdown").detail("Filename", self->m_filename).detail("Dispose", dispose);
 
-		g_redwoodMetrics.ioLock = nullptr;
-
 		// In simulation, if the instance is being disposed of then sometimes run destructive sanity check.
 		if (g_network->isSimulated() && dispose && buggify()) {
 			// Only proceed if the last commit is a success, but don't throw if it's not because shutdown
@@ -10612,6 +10613,26 @@ Future<Void> reopenFIFOQueueTestPager(DWALPager** pager, FIFOQueue<LogicalPageID
 	    "q");
 }
 } // namespace
+
+// Closing a store must not reset the pointer to the I/O lock of a newer pager. Closing that pager must reset it.
+TEST_CASE("/redwood/correctness/unit/ioLockMetrics") {
+	IKeyValueStore* store = keyValueStoreRedwoodV1(joinPath(params.getDataDir(), "store.redwood-v1"), UID());
+	co_await store->init();
+	DWALPager* pager = newFIFOQueueTestPager(joinPath(params.getDataDir(), "pager.redwood-v1"));
+	co_await pager->init();
+	PriorityMultiLock* ioLock = g_redwoodMetrics.ioLock;
+	ASSERT(ioLock != nullptr);
+
+	Future<Void> closed = store->onClosed();
+	store->dispose();
+	co_await closed;
+	ASSERT(g_redwoodMetrics.ioLock == ioLock);
+
+	closed = pager->onClosed();
+	pager->dispose();
+	co_await closed;
+	ASSERT(g_redwoodMetrics.ioLock == nullptr);
+}
 
 // Operations on a FIFOQueue cursor that wait for IO are serialized by a lock. Cancelling the operation that holds it,
 // or one that is still queued for it, must not leave the later operations waiting forever.
