@@ -350,6 +350,11 @@ public:
 
 	std::string getRegion() const { return region; }
 
+	// Transient HTTP status codes retried by doRequest.
+	static bool isRetryableHttpCode(int code) {
+		return code == 408 || code == 429 || code == 500 || code == 502 || code == 503 || code == 504;
+	}
+
 	// Do an HTTP request to the Blob Store, read the response.  Handles authentication.
 	// Every blob store interaction should ultimately go through this function
 
