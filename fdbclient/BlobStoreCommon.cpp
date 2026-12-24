@@ -1273,8 +1273,8 @@ struct ScriptedStatusRequestHandler final : HTTP::IRequestHandler, ReferenceCoun
 
 class RetryTestBlobStoreEndpoint final : public S3BlobStoreEndpoint {
 public:
-	explicit RetryTestBlobStoreEndpoint(BlobStoreEndpointParams const& params)
-	  : S3BlobStoreEndpoint(params, "us-east-1", "key:secret"_sr) {}
+	RetryTestBlobStoreEndpoint(std::string const& hostname, BlobKnobs const& knobs)
+	  : S3BlobStoreEndpoint(hostname, "80", "us-east-1", {}, {}, "key:secret"_sr, knobs) {}
 
 	void simulateRequestFailure(std::string const&, std::string const&, Reference<HTTP::IncomingResponse>&) override {}
 	void processRequestFailure(Reference<HTTP::IncomingResponse> const&, TraceEvent&, bool&) override {}
@@ -1287,11 +1287,7 @@ Reference<IBlobStoreEndpoint> makeRetryTestEndpoint(std::string const& hostname,
 	knobs.connect_tries = maxTries;
 	knobs.max_delay_retryable_error = 1;
 
-	BlobStoreEndpointParams params;
-	params.host = hostname;
-	params.service = "80";
-	params.knobs = knobs;
-	return makeReference<RetryTestBlobStoreEndpoint>(params);
+	return makeReference<RetryTestBlobStoreEndpoint>(hostname, knobs);
 }
 
 } // namespace
