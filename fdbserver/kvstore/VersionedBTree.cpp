@@ -10620,11 +10620,13 @@ TEST_CASE("/redwood/correctness/unit/ioLockMetrics") {
 	co_await store->init();
 	DWALPager* pager = newFIFOQueueTestPager(joinPath(params.getDataDir(), "pager.redwood-v1"));
 	co_await pager->init();
+	PriorityMultiLock* ioLock = g_redwoodMetrics.ioLock;
+	ASSERT(ioLock != nullptr);
 
 	Future<Void> closed = store->onClosed();
 	store->dispose();
 	co_await closed;
-	ASSERT(g_redwoodMetrics.ioLock != nullptr);
+	ASSERT(g_redwoodMetrics.ioLock == ioLock);
 
 	closed = pager->onClosed();
 	pager->dispose();
