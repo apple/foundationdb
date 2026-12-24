@@ -736,7 +736,8 @@ ACTOR Future<Optional<json_spirit::mObject>> tryReadJSONFile(std::string path) {
 		    path, IAsyncFile::OPEN_NO_AIO | IAsyncFile::OPEN_READONLY | IAsyncFile::OPEN_UNCACHED, 0));
 		state int64_t size = wait(f->size());
 		state Standalone<StringRef> buf = makeString(size);
-		int r = wait(f->read(mutateString(buf), size, 0));
+		// A cancelled read can still be writing into the buffer, so keep the buffer and file alive until it finishes.
+		int r = wait(uncancellable(holdWhile(buf, holdWhile(f, f->read(mutateString(buf), size, 0)))));
 		ASSERT(r == size);
 		content = buf.toString();
 
@@ -750,8 +751,9 @@ ACTOR Future<Optional<json_spirit::mObject>> tryReadJSONFile(std::string path) {
 			TraceEvent(SevWarn, "BlobCredentialFileNotJSONObject").suppressFor(60).detail("File", path);
 
 	} catch (Error& e) {
-		if (e.code() != error_code_actor_cancelled)
-			TraceEvent(SevWarn, errorEventType).errorUnsuppressed(e).suppressFor(60).detail("File", path);
+		if (e.code() == error_code_actor_cancelled)
+			throw;
+		TraceEvent(SevWarn, errorEventType).errorUnsuppressed(e).suppressFor(60).detail("File", path);
 	}
 
 	return Optional<json_spirit::mObject>();
@@ -2614,6 +2616,31 @@ ACTOR Future<std::map<std::string, std::string>> getObjectTags_impl(Reference<S3
 Future<std::map<std::string, std::string>> S3BlobStoreEndpoint::getObjectTags(std::string const& bucket,
                                                                               std::string const& object) {
 	return getObjectTags_impl(Reference<S3BlobStoreEndpoint>::addRef(this), bucket, object);
+}
+
+TEST_CASE("/backup/s3/cancelledCredentialFileRead") {
+	state std::string path = joinPath(params.getDataDir(), format("blob_credentials_%llx.json", timer_int()));
+	state std::string json = "{\"accounts\":{\"key@host\":{\"secret\":\"secret\"}}}";
+	state std::string untouched(json.size(), 'Z');
+	state std::vector<std::string> probes;
+	state int i = 0;
+	state Future<Optional<json_spirit::mObject>> read;
+	writeFile(path, json);
+	for (; i < 100; ++i) {
+		read = tryReadJSONFile(path);
+		wait(success(read) || delay(deterministicRandom()->random01() * 0.02));
+		if (read.isReady()) {
+			ASSERT(read.get().present());
+			continue;
+		}
+		read.cancel();
+		// Reallocate the freed read buffer so a late write from the cancelled read lands in a probe
+		probes.emplace_back(json.size(), 'Z');
+		wait(delay(0.5));
+		ASSERT(probes.back() == untouched);
+	}
+	wait(IAsyncFileSystem::filesystem()->deleteFile(path, false));
+	return Void();
 }
 
 TEST_CASE("/backup/s3/v4headers") {
