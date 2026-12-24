@@ -12636,7 +12636,7 @@ ACTOR Future<Void> update(StorageServer* data, bool* pReceivedUpdate) {
 			    .detail("Version", data->version.get());
 		data->ssVersionLockLatencyHistogram->sampleSeconds(now() - start);
 
-		start = now();
+		state double eagerReadsStart = g_network->timer_monotonic();
 		state FetchInjectionInfo fii;
 		state Reference<ILogSystem::IPeekCursor> cloneCursor2 = cursor->cloneNoMore();
 		state Optional<std::unordered_map<BlobCipherDetails, Reference<BlobCipherKey>>> cipherKeys;
@@ -12756,12 +12756,13 @@ ACTOR Future<Void> update(StorageServer* data, bool* pReceivedUpdate) {
 				cloneCursor2 = cursor->cloneNoMore();
 			}
 		}
-		data->eagerReadsLatencyHistogram->sampleSeconds(now() - start);
+		const double eagerReadsDuration = g_network->timer_monotonic() - eagerReadsStart;
+		data->eagerReadsLatencyHistogram->sampleSeconds(eagerReadsDuration);
 
-		if (now() - start > 0.1)
+		if (eagerReadsDuration > 0.1)
 			TraceEvent("SSSlowTakeLock2", data->thisServerID)
 			    .detailf("From", "%016llx", debug_lastLoadBalanceResultEndpointToken)
-			    .detail("Duration", now() - start)
+			    .detail("Duration", eagerReadsDuration)
 			    .detail("Version", data->version.get());
 
 		data->updateEagerReads = &eager;
