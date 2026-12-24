@@ -2706,8 +2706,10 @@ public:
 				self->fileExtension = extendToCover(self, pageID, self->fileExtension);
 			}
 
-			// Wait for extension that covers pageID to complete;
-			co_await self->fileExtension;
+			// Wait for extension that covers pageID to complete. Await a copy, since the awaiter refers to the future
+			// it is given and later writes replace this member while shutdown resets it
+			Future<Void> extension = self->fileExtension;
+			co_await extension;
 		}
 
 		// Note:  Not using forwardError here so a write error won't be discovered until commit time.
