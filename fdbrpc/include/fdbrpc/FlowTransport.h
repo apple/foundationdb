@@ -258,6 +258,11 @@ public:
 
 class TransportData;
 
+struct ConnectFailedInfo {
+	int64_t count = 0; // cumulative number of failed connect attempts
+	double lastFailed = 0; // now() of the most recent failure
+};
+
 struct Peer : public ReferenceCounted<Peer> {
 	TransportData* transport;
 	NetworkAddress destination;
@@ -286,6 +291,20 @@ struct Peer : public ReferenceCounted<Peer> {
 
 	Reference<AsyncVar<Optional<ProtocolVersion>>> protocolVersion;
 
+	// The health monitor needs a failure streak independent of the interval used for logging.
+	ConnectFailedInfo failuresSinceLastPing;
+
+	void recordConnectFailure() {
+		++connectFailedCount;
+		++failuresSinceLastPing.count;
+		failuresSinceLastPing.lastFailed = now();
+	}
+
+	void recordSuccessfulPing(double latency) {
+		failuresSinceLastPing = {};
+		pingLatencies.addSample(latency);
+	}
+
 	// Cleared every time stats are logged for this peer.
 	int connectOutgoingCount;
 	int connectIncomingCount;
@@ -305,12 +324,6 @@ struct Peer : public ReferenceCounted<Peer> {
 };
 
 class IPAllowList;
-
-// Per-address connect-failure tracking on TransportData.
-struct ConnectFailedInfo {
-	int64_t count = 0; // cumulative number of failed connect attempts
-	double lastFailed = 0; // now() of the most recent failure
-};
 
 // FIXME: describe what FlowTransport represents.  Is it everything
 // for a given process?  Is it some subset of what a process uses?
@@ -419,7 +432,7 @@ public:
 	Future<Void> loadedDisconnect();
 
 	// Returns peers whose recent failed connections have already been evicted from the transport peer map.
-	std::unordered_set<NetworkAddress> getRecentClosedPeers();
+	std::unordered_set<NetworkAddress> getRecentClosedPeers(double since);
 
 	bool currentDeliveryPeerIsTrusted() const;
 	NetworkAddress currentDeliveryPeerAddress() const;
