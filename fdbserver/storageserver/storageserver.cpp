@@ -10180,6 +10180,14 @@ private:
 			BinaryReader br(m.param2, Unversioned());
 			br >> rollbackVersion;
 
+			if (auto invalidVersion = debug_checkValidRollback(
+			        data->thisServerID, { .fromVersion = currentVersion, .toVersion = rollbackVersion });
+			    invalidVersion.present()) {
+				TraceEvent(SevError, "RollbackWindowContainsDurableVersion", data->thisServerID)
+				    .detail("DurableVersion", invalidVersion.get())
+				    .detail("RollbackFromVersion", currentVersion)
+				    .detail("RollbackToVersion", rollbackVersion);
+			}
 			if (rollbackVersion < fromVersion && rollbackVersion > restoredVersion) {
 				CODE_PROBE(true, "ShardApplyPrivateData shard rollback");
 				TraceEvent(SevWarn, "Rollback", data->thisServerID)
@@ -10783,21 +10791,95 @@ Future<Void> update(StorageServer* data, bool* pReceivedUpdate) {
 				                                  ? std::max(5 * SERVER_KNOBS->VERSIONS_PER_SECOND,
 				                                             SERVER_KNOBS->MAX_READ_TRANSACTION_LIFE_VERSIONS)
 				                                  : SERVER_KNOBS->MAX_READ_TRANSACTION_LIFE_VERSIONS;
+				// The durable version must not fall inside a rollback window, so hold the oldest version back by every
+				// rollback window this SS has seen, then, oldest first, stop holding back for (and forget) each
+				// rollback the oldest version would pass without it.
 				for (int i = 0; i < data->recoveryVersionSkips.size(); i++) {
 					maxVersionsInMemory += data->recoveryVersionSkips[i].second;
 				}
+				// The oldest version is proposed from the newest version this SS knows of, which can be past its
+				// own, so a rollback is only cleared once that is
+				Version latestVersion = std::max(data->version.get(), cursor->getMinKnownCommittedVersion());
+				if (data->primaryLocality == tagLocalitySpecial || data->tag.locality == data->primaryLocality) {
+					latestVersion = std::max(latestVersion, data->lastTLogVersion);
+				}
+				while (!data->recoveryVersionSkips.empty() &&
+				       latestVersion - maxVersionsInMemory > data->recoveryVersionSkips.front().first) {
+					auto const& [rollbackVersion, rollbackWindow] = data->recoveryVersionSkips.front();
+					maxVersionsInMemory -= rollbackWindow;
+					debug_processRollbackInDurableVersionUpdate(
+					    data->thisServerID,
+					    { .fromVersion = rollbackVersion + rollbackWindow, .toVersion = rollbackVersion });
+					data->recoveryVersionSkips.pop_front();
+				}
 
 				// Trigger updateStorage if necessary
-				Version proposedOldestVersion =
-				    std::max(data->version.get(), cursor->getMinKnownCommittedVersion()) - maxVersionsInMemory;
+				//
+				// First, we establish our desired oldest version cutoff, aiming to keep 5 seconds of history in
+				// memory. Then we apply some correctness constraints which bound the allowed values from above and
+				// below.
+				//
+				// In the typical case, we want to keep at most 5 seconds of history in memory (maxVersionsInMemory)
+				// from which to serve reads.
+				Version proposedOldestVersion = data->version.get() - maxVersionsInMemory;
+
+				// A minKnownCommittedVersion of 0 holds the oldest version back below. A new database's first commits
+				// carry 0 until the proxies see their first pushes complete, so only a 0 after this SS has seen a
+				// nonzero one means a tlog lost it (a reboot, or a restore from a version that didn't persist it)
+				if (cursor->getMinKnownCommittedVersion() == 0 && cursor->hasMessage() &&
+				    data->knownCommittedVersion.get() > 0) {
+					// A newly recruited remote tlog also reports 0 while it catches up from the log routers
+					bool const primary =
+					    data->primaryLocality == tagLocalitySpecial || data->tag.locality == data->primaryLocality;
+					bool const expected = !g_network->isSimulated() || fdbSimulationPolicyState().restarted || !primary;
+					CODE_PROBE(!primary, "Remote SS saw a zero minKnownCommittedVersion");
+					TraceEvent(expected ? SevWarnAlways : SevError, "ZeroMinKnownCommittedVersion", data->thisServerID)
+					    .suppressFor(10.0)
+					    .detail("Primary", primary)
+					    .detail("KnownCommittedVersion", data->knownCommittedVersion.get())
+					    .detail("DurableVersion", data->durableVersion.get())
+					    .detail("Version", data->version.get())
+					    .detail("TLogVersion", data->lastTLogVersion)
+					    .detail("SourceTLogID",
+					            cursor->getCurrentPeekLocation().present()
+					                ? cursor->getCurrentPeekLocation().get().toString()
+					                : "unknown");
+				}
+
+				// As an optimization, if the storage server is running behind the tlogs, we'd like to shorten the
+				// in-memory window so that we still only serve reads within the last 5 seconds of the latest commit.
+				proposedOldestVersion =
+				    std::max(proposedOldestVersion, cursor->getMinKnownCommittedVersion() - maxVersionsInMemory);
+
+				// If the storage server is more than 5 seconds behind, we still need to keep at least one version in
+				// memory.
+				Version upperBound = data->version.get() - 1;
+
+				// Conversely, if the storage server is ahead of the known committed version, we must not make
+				// uncommitted versions durable in case we need to roll them back. This may cause us to keep more
+				// versions in memory than we wanted.
+				upperBound = std::min(upperBound, cursor->getMinKnownCommittedVersion());
+
+				// Apply the same optimization for remote tlogs.
 				if (data->primaryLocality == tagLocalitySpecial || data->tag.locality == data->primaryLocality) {
 					proposedOldestVersion =
 					    std::max(proposedOldestVersion, data->lastTLogVersion - maxVersionsInMemory);
 				}
-				proposedOldestVersion = std::min(proposedOldestVersion, data->version.get() - 1);
-				proposedOldestVersion = std::max(proposedOldestVersion, data->oldestVersion.get());
-				proposedOldestVersion = std::max(proposedOldestVersion, data->desiredOldestVersion.get());
-				proposedOldestVersion = std::max(proposedOldestVersion, data->initialClusterVersion);
+
+				// Ensure we don't move backwards.
+				Version lowerBound = std::max(data->oldestVersion.get(), data->desiredOldestVersion.get());
+
+				// A new cluster uses the current timestamp as its version, so until the MVCC window is filled we could
+				// write more to disk than we should. This makes sure we first fill the storage queue with the MVCC
+				// window before we start writing to disk.
+				lowerBound = std::max(lowerBound, data->initialClusterVersion);
+
+				// Finally, clamp the proposed value so it meets the constraints. The bounds can overlap, especially
+				// early on when there are no versions to keep or we don't know of any committed versions, so the
+				// lower bounds, which prevent the oldest version from going backwards, take precedence and are
+				// applied last.
+				proposedOldestVersion = std::min(proposedOldestVersion, upperBound);
+				proposedOldestVersion = std::max(proposedOldestVersion, lowerBound);
 
 				DisabledTraceEvent("StorageServerUpdated", data->thisServerID)
 				    .detail("Ver", ver)
@@ -10806,14 +10888,21 @@ Future<Void> update(StorageServer* data, bool* pReceivedUpdate) {
 				    .detail("NewOldest", data->oldestVersion.get())
 				    .detail("DesiredOldest", data->desiredOldestVersion.get())
 				    .detail("MinKCV", cursor->getMinKnownCommittedVersion())
+				    .detail("InitialClusterVersion", data->initialClusterVersion)
 				    .detail("MaxVersionInMemory", maxVersionsInMemory)
 				    .detail("Proposed", proposedOldestVersion)
 				    .detail("PrimaryLocality", data->primaryLocality)
 				    .detail("Tag", data->tag.toString());
 
-				while (!data->recoveryVersionSkips.empty() &&
-				       proposedOldestVersion > data->recoveryVersionSkips.front().first) {
-					data->recoveryVersionSkips.pop_front();
+				if (data->desiredOldestVersion.get() < proposedOldestVersion) {
+					if (auto overlappingRollback =
+					        debug_checkValidDurableVersion(data->thisServerID, proposedOldestVersion);
+					    overlappingRollback.present()) {
+						TraceEvent(SevError, "ProposedOldestVersionInRollbackWindow", data->thisServerID)
+						    .detail("ProposedOldest", proposedOldestVersion)
+						    .detail("RollbackFromVersion", overlappingRollback.get().fromVersion)
+						    .detail("RollbackToVersion", overlappingRollback.get().toVersion);
+					}
 				}
 				data->desiredOldestVersion.set(proposedOldestVersion);
 			}
