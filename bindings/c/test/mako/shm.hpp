@@ -46,10 +46,18 @@ struct LayoutHelper {
 	WorkflowStatistics stats;
 };
 
+// LayoutHelper already holds the first WorkflowStatistics slot, so the remaining slots add one fewer
+inline size_t threadStatsOffset(int num_processes, int num_workers) noexcept {
+	return sizeof(LayoutHelper) + sizeof(WorkflowStatistics) * ((num_processes * num_workers) - 1);
+}
+
+inline size_t processStatsOffset(int num_processes, int num_threads, int num_workers) noexcept {
+	return threadStatsOffset(num_processes, num_workers) + sizeof(ThreadStatistics) * (num_threads * num_processes);
+}
+
 inline size_t storageSize(int num_processes, int num_threads, int num_workers) noexcept {
 	assert(num_processes >= 1 && num_threads >= 1);
-	return sizeof(LayoutHelper) + sizeof(WorkflowStatistics) * ((num_processes * num_workers) - 1) +
-	       sizeof(ThreadStatistics) * (num_threads * num_processes) + sizeof(ProcessStatistics) * num_processes;
+	return processStatsOffset(num_processes, num_threads, num_workers) + sizeof(ProcessStatistics) * num_processes;
 }
 
 // class Access memory layout:
@@ -76,9 +84,8 @@ class Access {
 	                                                int num_workers,
 	                                                int process_idx,
 	                                                int thread_idx) noexcept {
-		auto* thread_stat_base =
-		    reinterpret_cast<ThreadStatistics*>(static_cast<char*>(shm_base) + sizeof(LayoutHelper) +
-		                                        sizeof(WorkflowStatistics) * num_processes * num_workers);
+		auto* thread_stat_base = reinterpret_cast<ThreadStatistics*>(static_cast<char*>(shm_base) +
+		                                                             threadStatsOffset(num_processes, num_workers));
 
 		return thread_stat_base[process_idx * num_threads + thread_idx];
 	}
@@ -89,10 +96,8 @@ class Access {
 	                                                  int num_workers,
 	                                                  int process_idx) noexcept {
 
-		auto* proc_stat_base =
-		    reinterpret_cast<ProcessStatistics*>(static_cast<char*>(shm_base) + sizeof(LayoutHelper) +
-		                                         sizeof(WorkflowStatistics) * num_processes * num_workers +
-		                                         sizeof(ThreadStatistics) * num_processes * num_threads);
+		auto* proc_stat_base = reinterpret_cast<ProcessStatistics*>(
+		    static_cast<char*>(shm_base) + processStatsOffset(num_processes, num_threads, num_workers));
 		return proc_stat_base[process_idx];
 	}
 
