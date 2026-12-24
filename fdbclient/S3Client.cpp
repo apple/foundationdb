@@ -404,7 +404,8 @@ static Future<Void> copyUpFile(Reference<S3BlobStoreEndpoint> endpoint,
                                std::string bucket,
                                std::string objectName,
                                std::string filepath,
-                               PartConfig config = PartConfig()) {
+                               PartConfig config = PartConfig(),
+                               std::string expectedChecksum = "") {
 	double startTime = now();
 	Reference<IAsyncFile> file;
 	std::string uploadID;
@@ -493,17 +494,6 @@ static Future<Void> copyUpFile(Reference<S3BlobStoreEndpoint> endpoint,
 				etagMap[part.partNumber] = S3BlobStoreEndpoint::PartInfo(part.etag, part.checksum);
 			}
 
-			Optional<std::string> s3Checksum =
-			    co_await endpoint->finishMultiPartUpload(bucket, objectName, uploadID, etagMap, size);
-
-			// Log the S3 checksum if present
-			if (s3Checksum.present()) {
-				TraceEvent(SevDebug, "S3ClientMultipartUploadChecksum")
-				    .detail("Bucket", bucket)
-				    .detail("Object", objectName)
-				    .detail("S3ChecksumSHA256", s3Checksum.get());
-			}
-
 			// Calculate XXH64 checksum sequentially after all parts have completed.
 			// Parts are sorted by partNumber, ensuring checksum is calculated in correct order.
 			TraceEvent(SevDebug, "S3ClientCalculatingFileChecksum")
@@ -516,15 +506,38 @@ static Future<Void> copyUpFile(Reference<S3BlobStoreEndpoint> endpoint,
 					XXH64_update(hashState, part.partData.data(), part.partData.size());
 				}
 			}
+			uint64_t hash = XXH64_digest(hashState);
+			checksum = format("%016llx", hash);
+
+			// The read-back must match what the producer wrote, else the file was corrupted locally. Fail before
+			// the object becomes visible.
+			if (!expectedChecksum.empty() && checksum != expectedChecksum) {
+				TraceEvent(SevWarnAlways, "S3ClientCopyUpFileSourceChecksumMismatch")
+				    .detail("Bucket", bucket)
+				    .detail("Object", objectName)
+				    .detail("FilePath", filepath)
+				    .detail("Expected", expectedChecksum)
+				    .detail("Calculated", checksum);
+				throw checksum_failed();
+			}
+
+			Optional<std::string> s3Checksum =
+			    co_await endpoint->finishMultiPartUpload(bucket, objectName, uploadID, etagMap, size);
+
+			// Log the S3 checksum if present
+			if (s3Checksum.present()) {
+				TraceEvent(SevDebug, "S3ClientMultipartUploadChecksum")
+				    .detail("Bucket", bucket)
+				    .detail("Object", objectName)
+				    .detail("S3ChecksumSHA256", s3Checksum.get());
+			}
 
 			// Clear data after successful upload
 			numParts = parts.size();
 			parts.clear();
 
 			// Finalize checksum
-			uint64_t hash = XXH64_digest(hashState);
 			XXH64_freeState(hashState);
-			checksum = format("%016llx", hash);
 
 			// Only close the file after all uploads are complete
 			file = Reference<IAsyncFile>();
@@ -619,6 +632,7 @@ static Future<Void> copyUpFile(Reference<S3BlobStoreEndpoint> endpoint,
 					    .detail("OriginalError", err.what());
 				}
 			}
+			throw err;
 		}
 	}
 }
@@ -651,7 +665,8 @@ Future<Void> copyUpDirectory(std::string dirpath, std::string s3url) {
 
 Future<Void> copyUpBulkDumpFileSet(std::string s3url,
                                    BulkLoadFileSet sourceFileSet,
-                                   BulkLoadFileSet destinationFileSet) {
+                                   BulkLoadFileSet destinationFileSet,
+                                   std::string manifestChecksum) {
 	std::string resource;
 	S3BlobStoreEndpoint::ParametersT parameters;
 	Reference<S3BlobStoreEndpoint> endpoint = getEndpoint(s3url, resource, parameters);
@@ -673,10 +688,22 @@ Future<Void> copyUpBulkDumpFileSet(std::string s3url,
 	}
 	// Destination for manifest file.
 	auto destinationManifestPath = joinPath(batch_dir, destinationFileSet.getManifestFileName());
-	co_await copyUpFile(endpoint, bucket, destinationManifestPath, sourceFileSet.getManifestFileFullPath());
+	co_await copyUpFile(endpoint,
+	                    bucket,
+	                    destinationManifestPath,
+	                    sourceFileSet.getManifestFileFullPath(),
+	                    PartConfig(),
+	                    manifestChecksum);
 	if (sourceFileSet.hasDataFile()) {
 		auto destinationDataPath = joinPath(batch_dir, destinationFileSet.getDataFileName());
-		co_await copyUpFile(endpoint, bucket, destinationDataPath, sourceFileSet.getDataFileFullPath());
+		co_await copyUpFile(endpoint,
+		                    bucket,
+		                    destinationDataPath,
+		                    sourceFileSet.getDataFileFullPath(),
+		                    PartConfig(),
+		                    destinationFileSet.getChecksum().getMethod() == "xxh64"
+		                        ? destinationFileSet.getChecksum().getValue()
+		                        : std::string());
 	}
 	if (sourceFileSet.hasByteSampleFile()) {
 		ASSERT(sourceFileSet.hasDataFile());

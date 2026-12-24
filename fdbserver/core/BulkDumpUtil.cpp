@@ -132,15 +132,18 @@ Future<Void> bulkDumpTransportCP_impl(BulkLoadFileSet srcFileSet,
 Future<Void> bulkDumpTransportBlobstore_impl(BulkLoadFileSet sourceFileSet,
                                              BulkLoadFileSet destinationFileSet,
                                              size_t fileBytesMax,
-                                             UID logId) {
+                                             UID logId,
+                                             std::string manifestChecksum) {
 	// TODO(BulkDump): Make use of fileBytesMax
-	co_await copyUpBulkDumpFileSet(destinationFileSet.getRootPath(), sourceFileSet, destinationFileSet);
+	co_await copyUpBulkDumpFileSet(
+	    destinationFileSet.getRootPath(), sourceFileSet, destinationFileSet, manifestChecksum);
 }
 
 Future<Void> uploadBulkDumpFileSet(BulkLoadTransportMethod transportMethod,
                                    BulkLoadFileSet sourceFileSet,
                                    BulkLoadFileSet destinationFileSet,
-                                   UID logId) {
+                                   UID logId,
+                                   std::string manifestChecksum) {
 	// Validate file names of source and destination
 	if (!validateSourceDestinationFileSets(sourceFileSet, destinationFileSet)) {
 		TraceEvent(SevWarnAlways, "SSBulkDumpUploadFilesError", logId)
@@ -152,7 +155,7 @@ Future<Void> uploadBulkDumpFileSet(BulkLoadTransportMethod transportMethod,
 	// Upload to blobstore or mock file copy
 	if (transportMethod == BulkLoadTransportMethod::BLOBSTORE) {
 		co_await bulkDumpTransportBlobstore_impl(
-		    sourceFileSet, destinationFileSet, SERVER_KNOBS->BULKLOAD_FILE_BYTES_MAX, logId);
+		    sourceFileSet, destinationFileSet, SERVER_KNOBS->BULKLOAD_FILE_BYTES_MAX, logId, manifestChecksum);
 	} else if (transportMethod == BulkLoadTransportMethod::CP) {
 		co_await bulkDumpTransportCP_impl(
 		    sourceFileSet, destinationFileSet, SERVER_KNOBS->BULKLOAD_FILE_BYTES_MAX, logId);

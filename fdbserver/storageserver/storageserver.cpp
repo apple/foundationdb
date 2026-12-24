@@ -76,6 +76,7 @@
 #include "flow/ScopeExit.h"
 #include "flow/SystemMonitor.h"
 #include "flow/Trace.h"
+#include "flow/xxhash.h"
 #include "fdbclient/Tracing.h"
 #include "flow/Util.h"
 #include "fdbclient/Atomic.h"
@@ -5672,8 +5673,14 @@ Future<Void> bulkDumpQ(StorageServer* data, BulkDumpRequest req) {
 			if (!manifest.hasByteSampleFile()) {
 				localFileSet.removeByteSampleFile();
 			}
+			// The manifest is written to disk from exactly this string, so hashing it here covers the write.
+			std::string manifestStr = manifest.toString();
 			co_await uploadBulkDumpFileSet(
-			    req.bulkDumpState.getTransportMethod(), localFileSet, manifest.getFileSet(), data->thisServerID);
+			    req.bulkDumpState.getTransportMethod(),
+			    localFileSet,
+			    manifest.getFileSet(),
+			    data->thisServerID,
+			    format("%016llx", (unsigned long long)XXH64(manifestStr.data(), manifestStr.size(), 0)));
 
 			// Progressively set metadata of the data range as complete phase
 			// Persist remoteFilePaths to the corresponding range
