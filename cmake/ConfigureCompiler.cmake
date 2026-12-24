@@ -517,7 +517,7 @@ else()
           $<${is_cxx_compile}:-Wno-error=profile-instr-unprofiled>
       )
       add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-fprofile-instr-use=${PROFILE_INSTR_USE}>)
-      add_link_options($<$<OR$<LINK_LANGUAGE:C>,$<LINK_LANGUAGE:CXX>>:-fprofile-instr-use=${PROFILE_INSTR_USE}>)
+      add_link_options($<$<OR:$<LINK_LANGUAGE:C>,$<LINK_LANGUAGE:CXX>>:-fprofile-instr-use=${PROFILE_INSTR_USE}>)
     endif()
   endif()
   if (USE_WERROR)
