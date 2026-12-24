@@ -1960,52 +1960,6 @@ struct ActiveCounter {
 	}
 };
 
-// A low-overhead FIFO mutex made with no internal queue structure (no list, deque, vector, etc)
-// The lock is implemented as a Promise<Void>, which is returned to callers in a convenient wrapper
-// called Lock.
-//
-// The default behavior is that if a Lock is dropped without error or release, existing and future
-// waiters will see a broken_promise exception.
-//
-// If hangOnDroppedMutex is true, then if a Lock is dropped without error or release, existing and
-// future waiters will never be signaled or see an error, equivalent to waiting on Never().
-//
-// Usage:
-//   Lock lock = wait(mutex.take());
-//   lock.release();  // Next waiter will get the lock, OR
-//   lock.error(e);   // Next waiter will get e, future waiters will see broken_promise
-//   lock = Lock();   // Or let Lock and any copies go out of scope.  All waiters will see broken_promise.
-struct FlowMutex {
-	explicit FlowMutex(bool hangOnDroppedMutex = false) : hangOnDroppedMutex(hangOnDroppedMutex) {
-		lastPromise.send(Void());
-	}
-
-	bool available() const { return lastPromise.isSet(); }
-
-	struct Lock {
-		void release() { promise.send(Void()); }
-
-		void error(Error e = broken_promise()) { promise.sendError(e); }
-
-		// This is exposed in case the caller wants to use/copy it directly
-		Promise<Void> promise;
-	};
-
-	Future<Lock> take() {
-		Lock newLock;
-		Future<Lock> f = lastPromise.isSet() ? newLock : tag(lastPromise.getFuture(), newLock);
-		lastPromise = newLock.promise;
-		if (hangOnDroppedMutex) {
-			return brokenPromiseToNever(f);
-		}
-		return f;
-	}
-
-private:
-	bool hangOnDroppedMutex;
-	Promise<Void> lastPromise;
-};
-
 template <class T, class V>
 Future<T> forwardErrors(Future<T> f, PromiseStream<V> output, ExplicitVoid = {}) {
 	try {
