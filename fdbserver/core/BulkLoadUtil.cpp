@@ -204,6 +204,25 @@ void resetFileFolder(const std::string& folderPath) {
 	return;
 }
 
+static const std::string serverBulkDumpFolder = "bulkDumpFiles";
+static const std::string serverBulkLoadFolder = "bulkLoadFiles";
+
+std::string getStorageServerBulkLoadFolder(const std::string& dataFolder, UID serverId) {
+	return joinPath(joinPath(dataFolder, serverBulkLoadFolder), serverId.toString());
+}
+
+std::string getStorageServerBulkDumpFolder(const std::string& dataFolder, UID serverId) {
+	return joinPath(joinPath(dataFolder, serverBulkDumpFolder), serverId.toString());
+}
+
+void clearStorageServerBulkFolders(const std::string& dataFolder, UID logId) {
+	CODE_PROBE(directoryExists(joinPath(dataFolder, serverBulkLoadFolder)),
+	           "Worker clears the bulk load folder when the process starts");
+	// A failure leaves only files that no new fetch or dump reuses, so it must not stop the worker.
+	clearFileFolder(joinPath(dataFolder, serverBulkDumpFolder), logId, /*ignoreError=*/true);
+	clearFileFolder(joinPath(dataFolder, serverBulkLoadFolder), logId, /*ignoreError=*/true);
+}
+
 // Defense-in-depth guard for the bulk-load sink. Before we wipe and repopulate
 // the local staging folder, verify it is at or under the
 // (operator-supplied) local root. Parse-time validation in BulkLoadFileSet
