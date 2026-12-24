@@ -19,6 +19,7 @@
  */
 
 #include "AsyncFileBlobStore.h"
+#include "fdbclient/S3BlobStore.h"
 #include "flow/UnitTest.h"
 
 Future<int64_t> AsyncFileBlobStoreRead::size() const {
@@ -77,4 +78,46 @@ TEST_CASE("/backup/throttling") {
 	printf("Speed limit was %d, measured speed was %d\n", limit, speed);
 	// Host scheduling can delay completions; only exceeding the rate limit is an error.
 	ASSERT(speed <= limit * 1.01);
+}
+
+namespace {
+
+// The upload of a part ends when the test sends the reply.
+class ManualReplyBlobStoreEndpoint final : public S3BlobStoreEndpoint {
+public:
+	UnsentPacketQueue* content = nullptr;
+	Promise<std::string> reply;
+
+	explicit ManualReplyBlobStoreEndpoint(BlobStoreEndpointParams const& params)
+	  : S3BlobStoreEndpoint(params, "us-east-1", "key:secret"_sr) {}
+
+	Future<std::string> beginMultiPartUpload(std::string const&, std::string const&) override {
+		return std::string("uploadID");
+	}
+	Future<std::string> uploadPart(std::string const&,
+	                               std::string const&,
+	                               std::string const&,
+	                               unsigned int,
+	                               UnsentPacketQueue* pContent,
+	                               int,
+	                               std::string const&) override {
+		content = pContent;
+		return reply.getFuture();
+	}
+};
+
+} // namespace
+
+TEST_CASE("/backup/blobstore/freesUploadedPart") {
+	BlobStoreEndpointParams endpointParams;
+	endpointParams.host = "host";
+	endpointParams.knobs.multipart_min_part_size = 1000;
+	auto endpoint = makeReference<ManualReplyBlobStoreEndpoint>(endpointParams);
+	auto file = makeReference<AsyncFileBlobStoreWrite>(endpoint, "bucket", "object");
+
+	const std::string data(1000, 'x');
+	co_await file->write(data.data(), data.size(), 0);
+	ASSERT(!endpoint->content->empty());
+	endpoint->reply.send("etag");
+	ASSERT(endpoint->content->empty());
 }
