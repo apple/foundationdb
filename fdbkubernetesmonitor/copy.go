@@ -28,6 +28,7 @@ import (
 	"regexp"
 	"time"
 
+	"github.com/apple/foundationdb/fdbkubernetesmonitor/api"
 	"github.com/fsnotify/fsnotify"
 	"github.com/go-logr/logr"
 )
@@ -185,15 +186,18 @@ func restoreDeletedFiles(ctx context.Context, logger logr.Logger, outputDir stri
 	}
 }
 
-// getCompactVersion will return the compact version representation for the input version. The compact version consists
-// of the major and minor version.
-func getCompactVersion(version string) (string, error) {
-	matches := versionRegex.FindStringSubmatch(version)
-	if matches == nil {
+func getInitBinaryDirectory(version string) (string, error) {
+	compact := versionRegex.FindString(version)
+	if compact == "" {
 		return "", fmt.Errorf("could not parse FDB compact version from %s", version)
 	}
 
-	return matches[0], nil
+	parsed, err := api.ParseFdbVersion(version)
+	if err != nil {
+		// Keep accepting major.minor without a patch number
+		return compact, nil
+	}
+	return parsed.GetBinaryVersion(), nil
 }
 
 // getBinaryDirectory returns the directory where the binaries are located. This will return `/usr/bin` if the env
@@ -232,12 +236,11 @@ func getCopyDetails(inputDir string, copyPrimaryLibrary string, binaryOutputDire
 			if mode == executionModeSidecar {
 				binaryOutputDirectory = path.Join("bin", currentContainerVersion)
 			} else {
-				compactVersion, err := getCompactVersion(currentContainerVersion)
+				var err error
+				binaryOutputDirectory, err = getInitBinaryDirectory(currentContainerVersion)
 				if err != nil {
 					return nil, nil, err
 				}
-
-				binaryOutputDirectory = compactVersion
 			}
 		}
 
