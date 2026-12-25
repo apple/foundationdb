@@ -80,7 +80,7 @@ std::string GCSBlobStoreEndpoint::getResourceURL(std::string resource, std::stri
 	if (!projectId.empty()) {
 		params.append("&gcspid=").append(projectId);
 	}
-	std::string url = S3BlobStoreEndpoint::getResourceURL(resource, params);
+	std::string url = IBlobStoreEndpoint::getResourceURL(resource, params);
 
 	// Preserve an inline token in the URL so it round-trips through fromString. Tokens loaded from credential
 	// files (lookupToken == true) are omitted to avoid baking a refreshed value into a serialized URL.
