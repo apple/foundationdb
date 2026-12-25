@@ -349,7 +349,6 @@ public:
 
 	void validate();
 
-	// This function cannot handle relocation requests which split a shard into three pieces
 	void queueRelocation(RelocateShard rs, std::set<UID>& serversToLaunchFrom);
 
 	void completeSourceFetch(const RelocateData& results);
