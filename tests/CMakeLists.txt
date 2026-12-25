@@ -53,6 +53,11 @@ if(WITH_PYTHON)
       ${PROJECT_SOURCE_DIR}/tests/TestRunner/tests/test_restart_test_policy.py)
   set_tests_properties(testrunner/restart_test_policy PROPERTIES LABELS "unit;testrunner" TIMEOUT 30)
 
+  add_test(NAME testrunner/test_directory
+    COMMAND $<TARGET_FILE:Python3::Interpreter>
+      ${PROJECT_SOURCE_DIR}/tests/TestRunner/tests/test_test_directory.py)
+  set_tests_properties(testrunner/test_directory PROPERTIES LABELS "unit;testrunner" TIMEOUT 30)
+
   # For the restart test, prefer an installed fdbserver from an older stable release
   # to exercise upgrade paths from existing on-disk state. If it is unavailable,
   # the current build is used instead.
