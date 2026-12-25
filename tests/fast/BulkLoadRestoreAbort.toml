@@ -1,0 +1,22 @@
+testClass = 'Backup'
+
+[configuration]
+# Original shard metadata keeps DD from ingesting the job before the test can abort it.
+config = 'single ssd-2 shard_metadata_format=original'
+tenantModes = ['disabled']
+singleRegion = true
+buggify = false
+faultInjection = false
+
+[[knobs]]
+# Commit proxies enforce range locks only with version vectors disabled.
+enable_read_lock_on_range = true
+enable_version_vector = false
+enable_version_vector_tlog_unicast = false
+
+[[test]]
+testTitle = 'BulkLoadRestoreAbort'
+connectionFailuresDisableDuration = 1000000
+
+    [[test.workload]]
+    testName = 'BulkLoadRestoreAbort'

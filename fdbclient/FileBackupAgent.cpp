@@ -4708,6 +4708,23 @@ struct BulkLoadRestoreTaskFunc : RestoreTaskFuncBase {
 		return _finish(tr, tb, fb, task);
 	};
 
+	static Future<Void> submitRestoreJob(Reference<ReadYourWritesTransaction> tr,
+	                                     Reference<TaskBucket> taskBucket,
+	                                     Reference<Task> task,
+	                                     RestoreConfig restore,
+	                                     BulkLoadJobState job) {
+		tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+		tr->setOption(FDBTransactionOptions::LOCK_AWARE);
+		tr->setOption(FDBTransactionOptions::PRIORITY_SYSTEM_IMMEDIATE);
+		// Abort invalidates the task's verification key. If abort commits first, this transaction must
+		// retry. If submission commits first, abort can see both the marker and the job to cancel.
+		co_await taskBucket->keepRunning(tr, task);
+		Transaction& nativeTr = tr->getTransaction();
+		co_await setBulkLoadMode(&nativeTr, 1);
+		co_await submitBulkLoadJob(&nativeTr, job);
+		restore.bulkLoadJobSubmitted().set(tr, true);
+	}
+
 	static Future<Void> _execute(Database cx,
 	                             Reference<TaskBucket> taskBucket,
 	                             Reference<FutureBucket> futureBucket,
@@ -4723,8 +4740,7 @@ struct BulkLoadRestoreTaskFunc : RestoreTaskFuncBase {
 		    .detail("BackupUrl", backupUrl)
 		    .detail("BulkDumpJobId", bulkDumpJobId);
 
-		// Declare state variable before try block so it's accessible in catch block
-		int originalBulkLoadMode = 0;
+		Optional<int> modeToRestore;
 
 		{
 			Error savedError;
@@ -4813,28 +4829,16 @@ struct BulkLoadRestoreTaskFunc : RestoreTaskFuncBase {
 
 				// Read the original BulkLoad mode from config (saved by StartFullRestoreTaskFunc before task creation).
 				// This is persisted in the database so we can restore the correct mode even after a crash.
-				int mode = co_await restore.originalBulkLoadMode().getD(cx.getReference(), Snapshot::False, 0);
-				originalBulkLoadMode = mode;
-
-				// Enable BulkLoad mode at DD level so the job will be processed
-				co_await setBulkLoadMode(cx, 1);
-
-				TraceEvent("BulkLoadRestoreEnabledMode")
-				    .detail("RestoreUID", restore.getUid())
-				    .detail("BulkLoadJobId", bulkLoadJob.getJobId());
-
-				// Recorded before the submit so an abort landing mid-submit still finds the job to cancel.
-				co_await runRYWTransaction(cx, [&](Reference<ReadYourWritesTransaction> markerTr) -> Future<Void> {
-					markerTr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-					markerTr->setOption(FDBTransactionOptions::LOCK_AWARE);
-					restore.bulkLoadJobSubmitted().set(markerTr, true);
-					return Void();
-				});
-
-				// Submit BulkLoad job (must be lockAware since DB is locked during restore)
+				const int mode = co_await restore.originalBulkLoadMode().getD(cx.getReference(), Snapshot::False, 0);
 				bool underBackup = false;
 				try {
-					co_await submitBulkLoadJob(cx, bulkLoadJob, true /* lockAware */);
+					co_await runRYWTransaction(cx, [&](Reference<ReadYourWritesTransaction> submitTr) -> Future<Void> {
+						co_await submitRestoreJob(submitTr, taskBucket, task, restore, bulkLoadJob);
+						// Preserve the best-effort mode reset across retries if the commit reply is lost.
+						if (mode != 1) {
+							modeToRestore = mode;
+						}
+					});
 				} catch (Error& e) {
 					if (e.code() != error_code_bulkload_range_under_backup) {
 						throw;
@@ -4875,15 +4879,15 @@ struct BulkLoadRestoreTaskFunc : RestoreTaskFuncBase {
 					    .detail("TimeoutDuration", CLIENT_KNOBS->BULKLOAD_JOB_TIMEOUT)
 					    .detail("Reason", "BulkLoad restore made no progress within the timeout");
 					// Restore original BulkLoad mode before throwing
-					if (originalBulkLoadMode != 1) {
-						co_await setBulkLoadMode(cx, originalBulkLoadMode);
+					if (modeToRestore.present()) {
+						co_await setBulkLoadMode(cx, modeToRestore.get());
 					}
 					throw timed_out();
 				}
 
 				// Restore original BulkLoad mode now that the job is complete
-				if (originalBulkLoadMode != 1) {
-					co_await setBulkLoadMode(cx, originalBulkLoadMode);
+				if (modeToRestore.present()) {
+					co_await setBulkLoadMode(cx, modeToRestore.get());
 				}
 
 				TraceEvent("BulkLoadRestoreTaskComplete")
@@ -4903,8 +4907,8 @@ struct BulkLoadRestoreTaskFunc : RestoreTaskFuncBase {
 			    .detail("BackupUrl", backupUrl);
 			// Restore original BulkLoad mode on error
 			try {
-				if (originalBulkLoadMode != 1) {
-					co_await setBulkLoadMode(cx, originalBulkLoadMode);
+				if (modeToRestore.present()) {
+					co_await setBulkLoadMode(cx, modeToRestore.get());
 				}
 			} catch (Error& e2) {
 				if (e2.code() == error_code_actor_cancelled) {
@@ -7577,6 +7581,81 @@ Future<ERestoreState> abortRestore(Database cx, Key tagName) {
 		}
 		co_await tr->onError(err);
 	}
+}
+
+Future<Void> testBulkLoadRestoreAbort(Database cx) {
+	ASSERT(g_network->isSimulated());
+	using Submit = BulkLoadRestoreTaskFunc;
+	const int initialMode = co_await setBulkLoadMode(cx, 0);
+	co_await registerRangeLockOwner(cx, rangeLockNameForBulkLoad, "BulkLoad restore operation");
+	enum class CommitFirst { Abort, SubmitJob };
+	for (auto first : { CommitFirst::Abort, CommitFirst::SubmitJob }) {
+		RestoreConfig restore(deterministicRandom()->randomUniqueID());
+		const std::string tag = "abort-submit-" + restore.getUid().toString();
+		Subspace tasks(StringRef(tag).withPrefix(fileRestorePrefixRange.begin));
+		auto bucket = makeReference<TaskBucket>(tasks, AccessSystemKeys::True, PriorityBatch::False, LockAware::True);
+		const KeyRange range = singleKeyRange(tag);
+		const auto job =
+		    createBulkLoadJob(deterministicRandom()->randomUniqueID(), range, "simfdb", BulkLoadTransportMethod::CP);
+		co_await runRYWTransaction(cx, [&](Reference<ReadYourWritesTransaction> tr) -> Future<Void> {
+			co_await lockDatabase(tr, restore.getUid());
+			makeRestoreTag(tag).set(tr, { restore.getUid(), false });
+			restore.tag().set(tr, tag);
+			restore.stateEnum().set(tr, ERestoreState::RUNNING);
+			restore.useRangeFileRestore().set(tr, false);
+			restore.bulkDumpJobId().set(tr, job.getJobId().toString());
+			restore.originalBulkLoadMode().set(tr, 0);
+			tr->clear(tasks.range());
+			auto task = makeReference<Task>(Submit::name, Submit::version);
+			co_await restore.toTask(tr, task);
+			bucket->addTask(tr, task);
+		});
+		auto task = co_await bucket->getOne(cx);
+		ASSERT(task);
+		auto submit = [&](Reference<ReadYourWritesTransaction> tr) {
+			return Submit::submitRestoreJob(tr, bucket, task, restore, job);
+		};
+
+		// Both orderings start with a valid task that has already staged its range lock.
+		auto pending = makeReference<ReadYourWritesTransaction>(cx);
+		co_await submit(pending);
+		if (first == CommitFirst::SubmitJob) {
+			co_await pending->commit();
+			const auto live = co_await getRunningBulkLoadJob(cx, true);
+			ASSERT(live.present() && live.get().getJobId() == job.getJobId());
+			ASSERT(!(co_await findExclusiveReadLockOnRange(cx, range)).empty());
+			ASSERT_EQ(co_await getBulkLoadMode(cx), 1);
+		}
+
+		ASSERT_EQ(co_await abortRestore(cx, StringRef(tag)), ERestoreState::ABORTED);
+		if (first == CommitFirst::Abort) {
+			// A preflight tag check outside the submission transaction would let this commit succeed.
+			const auto commit = co_await coro::errorOr(pending->commit());
+			ASSERT(commit.isError());
+			ASSERT_EQ(commit.getError().code(), error_code_not_committed);
+		}
+		const auto retry = co_await coro::errorOr(runRYWTransaction(cx, submit));
+		ASSERT(retry.isError());
+		ASSERT_EQ(retry.getError().code(), error_code_task_interrupted);
+		ASSERT(!(co_await getRunningBulkLoadJob(cx)).present());
+		ASSERT((co_await findExclusiveReadLockOnRange(cx, range)).empty());
+		ASSERT_EQ(co_await getBulkLoadMode(cx), 0);
+
+		// A write without lock awareness must succeed immediately after abort returns.
+		Transaction write(cx);
+		write.clear(range);
+		co_await write.commit();
+
+		co_await runRYWTransaction(cx, [&](Reference<ReadYourWritesTransaction> tr) -> Future<Void> {
+			tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+			tr->clear(tasks.range());
+			makeRestoreTag(tag).clear(tr);
+			restore.clear(tr);
+			return Void();
+		});
+		TraceEvent("BulkLoadRestoreAbortTestPassed").detail("AbortedBeforeSubmit", first == CommitFirst::Abort);
+	}
+	co_await setBulkLoadMode(cx, initialMode);
 }
 
 struct StartFullRestoreTaskFunc : RestoreTaskFuncBase {
