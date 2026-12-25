@@ -581,6 +581,19 @@ The following options are available for use with the ``option`` command:
 
 ``TIMEOUT`` - Set a timeout in milliseconds which, when elapsed, will cause the transaction automatically to be cancelled. Valid parameter values are ``[0, INT_MAX]``. If set to 0, will disable all timeouts. All pending and any future uses of the transaction will throw an exception. The transaction can be used again after it is reset. Like all transaction options, a timeout must be reset after a call to ``onError``. This behavior allows the user to make the timeouts dynamic.
 
+idempotencyids
+--------------
+
+The ``idempotencyids`` command shows the state of the idempotency IDs stored in the cluster, or reclaims the space they use. These IDs are written by transactions that use :doc:`automatic idempotency <automatic-idempotency>`. Its syntax is ``idempotencyids [status | clear <min_age_seconds>]``.
+
+``idempotencyids status`` prints a JSON object with these fields:
+
+* ``size_bytes`` is the estimated space used by idempotency IDs.
+* ``oldest_id_version`` and ``oldest_id_age`` are the commit version and the age in seconds of the oldest stored idempotency ID. They are omitted when no IDs are stored.
+* ``expired_version`` and ``expired_age`` are the highest version whose idempotency ID may have been expired (higher versions have not been), and how many seconds ago that expiry happened. They are omitted until IDs have been expired.
+
+``idempotencyids clear <min_age_seconds>`` clears every idempotency ID that is older than ``min_age_seconds``, and prints ``Successfully cleared idempotency IDs.`` when it finishes. Because the cleared IDs can no longer be checked, this also expires all transaction versions older than that age. Use ``status`` first to see how much space the IDs use.
+
 include
 -------
 
