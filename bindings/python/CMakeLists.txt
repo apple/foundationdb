@@ -4,6 +4,7 @@ set(SRCS
   fdb/directory_impl.py
   fdb/impl.py
   fdb/locality.py
+  fdb/py.typed
   fdb/subspace_impl.py
   fdb/tuple.py
 
