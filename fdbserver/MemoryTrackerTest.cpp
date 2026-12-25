@@ -49,12 +49,61 @@ void forceLinkMemoryTrackerTests() {}
 
 #if FDB_MEMORY_TRACKER
 
+// A sentinel is an out-of-line function that performs exactly one kind of
+// allocation, then returns the address range of its own body. We use that
+// range to recognize captured stack frames that fell inside the sentinel.
+//
+// A fixed window past the entry point is not enough, because the optimizer
+// decides what follows the sentinel. Under PGO, for example, the
+// vector<Arena>::clear() that a test calls after its sentinel returns is not
+// inlined and lands directly after the sentinel, so allocations made inside
+// clear() (FastAllocator creates its counters on the first release) are
+// counted as the sentinel's. On ELF each sentinel gets its own section, and
+// the linker defines __start_ and __stop_ symbols that bound it exactly.
+// Elsewhere these tests are skipped, so a fixed window is kept as a fallback.
+//
+// Each sentinel must also keep exactly one allocation call site, since the
+// accounting tests expect one tracked site per sentinel. Every caller passes a
+// constant count, so after constant propagation the optimizer may fully unroll
+// a sentinel's loop into one call site per iteration. SENTINEL_LOOP forbids it.
+#if defined(__clang__)
+#define SENTINEL_LOOP _Pragma("clang loop unroll(disable)")
+#elif defined(__GNUC__)
+#define SENTINEL_LOOP _Pragma("GCC unroll 1")
+#else
+#define SENTINEL_LOOP
+#endif
+
+#if defined(__ELF__)
+#define SENTINEL_SECTION(name) __attribute__((section("fdb_memtracker_" #name)))
+#define DECLARE_SENTINEL_BOUNDS(name) extern "C" char __start_fdb_memtracker_##name[], __stop_fdb_memtracker_##name[];
+#define SENTINEL_RANGE(name) sentinelRange(__start_fdb_memtracker_##name, __stop_fdb_memtracker_##name)
+#else
+#define SENTINEL_SECTION(name)
+#define DECLARE_SENTINEL_BOUNDS(name)
+#define SENTINEL_RANGE(name)                                                                                           \
+	sentinelRange(reinterpret_cast<const char*>(&name), reinterpret_cast<const char*>(&name) + 4096)
+#endif
+
+DECLARE_SENTINEL_BOUNDS(triggerOperatorNewSentinel)
+DECLARE_SENTINEL_BOUNDS(triggerFastAllocSentinel)
+DECLARE_SENTINEL_BOUNDS(triggerArenaSentinel)
+DECLARE_SENTINEL_BOUNDS(allocateArenaMediumSentinel)
+DECLARE_SENTINEL_BOUNDS(allocateArenaHugeSentinel)
+DECLARE_SENTINEL_BOUNDS(allocateArenaSmallSentinel)
+DECLARE_SENTINEL_BOUNDS(allocateOperatorNewSentinel)
+DECLARE_SENTINEL_BOUNDS(allocateFastAlloc32Sentinel)
+
 namespace {
 
-// A sentinel is an out-of-line function that performs exactly one kind of
-// allocation, then returns its own address. We use the returned address to
-// recognize captured stack frames that fell inside the sentinel's body.
-constexpr uintptr_t SENTINEL_FUNC_SIZE = 4096;
+struct SentinelRange {
+	uintptr_t begin;
+	uintptr_t end;
+};
+
+SentinelRange sentinelRange(const char* begin, const char* end) {
+	return SentinelRange{ reinterpret_cast<uintptr_t>(begin), reinterpret_cast<uintptr_t>(end) };
+}
 
 // Defeat clang -O3 heap elision (P0593): if the allocated pointer doesn't
 // escape, the compiler is free to drop the new/delete pair entirely, which
@@ -64,34 +113,36 @@ inline void escape(void* p) {
 	gEscapeSink = p;
 }
 
-bool frameInside(void* frame, void* sentinel) {
+bool frameInside(void* frame, SentinelRange sentinel) {
 	uintptr_t f = reinterpret_cast<uintptr_t>(frame);
-	uintptr_t s = reinterpret_cast<uintptr_t>(sentinel);
-	return f >= s && f < s + SENTINEL_FUNC_SIZE;
+	return f >= sentinel.begin && f < sentinel.end;
 }
 
-force_noinline void* triggerOperatorNewSentinel(int n, int k) {
+SENTINEL_SECTION(triggerOperatorNewSentinel) force_noinline SentinelRange triggerOperatorNewSentinel(int n, int k) {
+	SENTINEL_LOOP
 	for (int i = 0; i < n; i++) {
 		auto* p = new int[k];
 		p[0] = i;
 		escape(p);
 		delete[] p;
 	}
-	return reinterpret_cast<void*>(&triggerOperatorNewSentinel);
+	return SENTINEL_RANGE(triggerOperatorNewSentinel);
 }
 
-force_noinline void* triggerFastAllocSentinel(int n) {
+SENTINEL_SECTION(triggerFastAllocSentinel) force_noinline SentinelRange triggerFastAllocSentinel(int n) {
+	SENTINEL_LOOP
 	for (int i = 0; i < n; i++) {
 		void* p = FastAllocator<32>::allocate();
 		escape(p);
 		FastAllocator<32>::release(p);
 	}
-	return reinterpret_cast<void*>(&triggerFastAllocSentinel);
+	return SENTINEL_RANGE(triggerFastAllocSentinel);
 }
 
-force_noinline void* triggerArenaSentinel(int n) {
+SENTINEL_SECTION(triggerArenaSentinel) force_noinline SentinelRange triggerArenaSentinel(int n) {
 	// Force ArenaBlock::create by allocating large enough chunks to exceed
 	// the small-block threshold.
+	SENTINEL_LOOP
 	for (int i = 0; i < n; i++) {
 		Arena a;
 		// One ~512-byte allocation per arena -> goes through allocateAndMaybeKeepalive
@@ -99,55 +150,65 @@ force_noinline void* triggerArenaSentinel(int n) {
 		auto* p = new (a) uint8_t[600];
 		escape(p);
 	}
-	return reinterpret_cast<void*>(&triggerArenaSentinel);
+	return SENTINEL_RANGE(triggerArenaSentinel);
 }
 
 // ---------------------------------------------------------------------------
 // Accounting tests: verify byte/block counts come out right per allocation path
 // and there's no double-tracking.
-force_noinline void* allocateArenaMediumSentinel(int n, std::vector<Arena>& arenas) {
+SENTINEL_SECTION(allocateArenaMediumSentinel)
+force_noinline SentinelRange allocateArenaMediumSentinel(int n, std::vector<Arena>& arenas) {
+	SENTINEL_LOOP
 	for (int i = 0; i < n; i++) {
 		arenas.emplace_back();
 		auto* p = new (arenas.back()) uint8_t[600];
 		escape(p);
 	}
-	return reinterpret_cast<void*>(&allocateArenaMediumSentinel);
+	return SENTINEL_RANGE(allocateArenaMediumSentinel);
 }
 
-force_noinline void* allocateArenaHugeSentinel(int n, std::vector<Arena>& arenas) {
+SENTINEL_SECTION(allocateArenaHugeSentinel)
+force_noinline SentinelRange allocateArenaHugeSentinel(int n, std::vector<Arena>& arenas) {
+	SENTINEL_LOOP
 	for (int i = 0; i < n; i++) {
 		arenas.emplace_back();
 		auto* p = new (arenas.back()) uint8_t[100000];
 		escape(p);
 	}
-	return reinterpret_cast<void*>(&allocateArenaHugeSentinel);
+	return SENTINEL_RANGE(allocateArenaHugeSentinel);
 }
 
-force_noinline void* allocateArenaSmallSentinel(int n, std::vector<Arena>& arenas) {
+SENTINEL_SECTION(allocateArenaSmallSentinel)
+force_noinline SentinelRange allocateArenaSmallSentinel(int n, std::vector<Arena>& arenas) {
+	SENTINEL_LOOP
 	for (int i = 0; i < n; i++) {
 		arenas.emplace_back();
 		auto* p = new (arenas.back()) uint8_t[64];
 		escape(p);
 	}
-	return reinterpret_cast<void*>(&allocateArenaSmallSentinel);
+	return SENTINEL_RANGE(allocateArenaSmallSentinel);
 }
 
-force_noinline void* allocateOperatorNewSentinel(int n, int k, std::vector<int*>& ptrs) {
+SENTINEL_SECTION(allocateOperatorNewSentinel)
+force_noinline SentinelRange allocateOperatorNewSentinel(int n, int k, std::vector<int*>& ptrs) {
+	SENTINEL_LOOP
 	for (int i = 0; i < n; i++) {
 		auto* p = new int[k];
 		escape(p);
 		ptrs.push_back(p);
 	}
-	return reinterpret_cast<void*>(&allocateOperatorNewSentinel);
+	return SENTINEL_RANGE(allocateOperatorNewSentinel);
 }
 
-force_noinline void* allocateFastAlloc32Sentinel(int n, std::vector<void*>& ptrs) {
+SENTINEL_SECTION(allocateFastAlloc32Sentinel)
+force_noinline SentinelRange allocateFastAlloc32Sentinel(int n, std::vector<void*>& ptrs) {
+	SENTINEL_LOOP
 	for (int i = 0; i < n; i++) {
 		void* p = FastAllocator<32>::allocate();
 		escape(p);
 		ptrs.push_back(p);
 	}
-	return reinterpret_cast<void*>(&allocateFastAlloc32Sentinel);
+	return SENTINEL_RANGE(allocateFastAlloc32Sentinel);
 }
 
 force_noinline void releaseFastAlloc32(std::vector<void*>& ptrs) {
@@ -166,7 +227,7 @@ struct AccountingSummary {
 	int totalSites = 0;
 };
 
-AccountingSummary collectAccounting(void* sentinel) {
+AccountingSummary collectAccounting(SentinelRange sentinel) {
 	AccountingSummary acc;
 	memTrackerForEachSite([&](const MemoryTrackerCallSite& s) {
 		acc.totalSites++;
@@ -235,9 +296,9 @@ TEST_CASE("/flow/MemoryTracker/coverage") {
 	KnobOverride ko;
 	memTrackerResetForTest();
 
-	void* opNew = triggerOperatorNewSentinel(50, 4);
-	void* fastAlloc = triggerFastAllocSentinel(50);
-	void* arena = triggerArenaSentinel(50);
+	SentinelRange opNew = triggerOperatorNewSentinel(50, 4);
+	SentinelRange fastAlloc = triggerFastAllocSentinel(50);
+	SentinelRange arena = triggerArenaSentinel(50);
 
 	bool foundOpNew = false;
 	bool foundFastAlloc = false;
@@ -262,9 +323,9 @@ TEST_CASE("/flow/MemoryTracker/coverage") {
 		fprintf(stderr,
 		        "MemoryTracker/coverage: sites=%d opNewSentinel=%p fastAllocSentinel=%p arenaSentinel=%p\n",
 		        siteCount,
-		        opNew,
-		        fastAlloc,
-		        arena);
+		        reinterpret_cast<void*>(opNew.begin),
+		        reinterpret_cast<void*>(fastAlloc.begin),
+		        reinterpret_cast<void*>(arena.begin));
 		fprintf(stderr,
 		        "MemoryTracker/coverage: foundOpNew=%d foundFastAlloc=%d foundArena=%d\n",
 		        foundOpNew,
@@ -405,7 +466,7 @@ TEST_CASE("/flow/MemoryTracker/cumulativeIsMonotonic") {
 	KnobOverride ko;
 	memTrackerResetForTest();
 
-	void* sentinel = triggerOperatorNewSentinel(100, 8);
+	SentinelRange sentinel = triggerOperatorNewSentinel(100, 8);
 
 	int64_t maxCumulative = 0;
 	int64_t finalLive = 0;
@@ -504,7 +565,7 @@ TEST_CASE("/flow/MemoryTracker/fastAlloc32Accounting") {
 	ptrs.reserve(N);
 
 	memTrackerResetForTest();
-	void* sentinel = allocateFastAlloc32Sentinel(N, ptrs);
+	SentinelRange sentinel = allocateFastAlloc32Sentinel(N, ptrs);
 
 	auto pre = collectAccounting(sentinel);
 	if (pre.sitesWithSentinelFrames != 1) {
@@ -540,7 +601,7 @@ TEST_CASE("/flow/MemoryTracker/arenaSmallAccounting") {
 	arenas.reserve(N);
 
 	memTrackerResetForTest();
-	void* sentinel = allocateArenaSmallSentinel(N, arenas);
+	SentinelRange sentinel = allocateArenaSmallSentinel(N, arenas);
 
 	auto pre = collectAccounting(sentinel);
 	if (pre.sitesWithSentinelFrames != 1) {
@@ -577,7 +638,7 @@ TEST_CASE("/flow/MemoryTracker/arenaMediumAccounting") {
 	arenas.reserve(N);
 
 	memTrackerResetForTest();
-	void* sentinel = allocateArenaMediumSentinel(N, arenas);
+	SentinelRange sentinel = allocateArenaMediumSentinel(N, arenas);
 
 	auto pre = collectAccounting(sentinel);
 	if (pre.sitesWithSentinelFrames != 1) {
@@ -669,7 +730,7 @@ TEST_CASE("/flow/MemoryTracker/operatorNewAccounting") {
 	ptrs.reserve(N);
 
 	memTrackerResetForTest();
-	void* sentinel = allocateOperatorNewSentinel(N, K, ptrs);
+	SentinelRange sentinel = allocateOperatorNewSentinel(N, K, ptrs);
 
 	auto pre = collectAccounting(sentinel);
 	if (pre.sitesWithSentinelFrames != 1) {
