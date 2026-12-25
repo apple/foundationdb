@@ -132,10 +132,20 @@ ClusterControllerData::ClusterControllerData(ClusterControllerFullInterface cons
 
 	specialCounter(clusterControllerMetrics, "ClientCount", [this]() { return db.clientCount; });
 	clusterHealthWorkerEventProvider->setCoordinators(coordinators);
-	updateClusterHealthMonitorInputs();
+	clusterHealthWorkerEventProvider->setInputRefresher([this]() {
+		if (clusterHealthMonitorInputsStale) {
+			rebuildClusterHealthMonitorInputs();
+		}
+	});
 }
 
 void ClusterControllerData::updateClusterHealthMonitorInputs() {
+	// Must stay O(1): a newly elected cluster controller can handle all its queued worker registrations in one task.
+	clusterHealthMonitorInputsStale = true;
+}
+
+void ClusterControllerData::rebuildClusterHealthMonitorInputs() {
+	clusterHealthMonitorInputsStale = false;
 	std::vector<WorkerDetails> workers;
 	workers.reserve(id_worker.size());
 	for (auto const& [processId, workerInfo] : id_worker) {
@@ -4027,6 +4037,54 @@ TEST_CASE("/fdbserver/clustercontroller/ratekeeperReplacementRefreshesMonitors")
 	oldHalt.reply.send(Void());
 	oldFailure.sendError(connection_failed());
 	monitor.cancel();
+}
+
+void registerHealthInputTestWorkers(ClusterControllerData& data, std::vector<WorkerInterface>& workers, int count) {
+	for (int i = 0; i < count; ++i) {
+		LocalityData locality;
+		locality.set(LocalityData::keyProcessId, Standalone<StringRef>(format("worker-%d", int(workers.size()))));
+		WorkerInterface worker(locality);
+		worker.initEndpoints();
+		worker.storage.getEndpoint(TaskPriority::Worker);
+		RegisterWorkerRequest request;
+		request.wi = worker;
+		request.initialClass = ProcessClass(ProcessClass::StorageClass, ProcessClass::CommandLineSource);
+		request.processClass = request.initialClass;
+		request.recoveredDiskFiles = true;
+		registerWorker(request, &data);
+		workers.push_back(worker);
+	}
+}
+
+// Checks that a health monitor read sends an event request to every worker.
+Future<Void> checkHealthMonitorReadReachesWorkers(ClusterControllerData* data, std::vector<WorkerInterface> workers) {
+	auto latestEvents = data->clusterHealthWorkerEventProvider->getLatestEvents("TestEvent");
+	for (auto& worker : workers) {
+		auto requestOrTimeout = co_await race(worker.eventLogRequest.getFuture(), delay(2.0));
+		ASSERT_EQ(requestOrTimeout.index(), 0);
+		std::get<0>(std::move(requestOrTimeout)).reply.send(TraceEventFields());
+	}
+	auto events = co_await latestEvents;
+	ASSERT(events.present());
+	ASSERT(events.get().second.empty());
+}
+
+TEST_CASE("/fdbserver/clustercontroller/healthMonitorInputsAfterRegistrationBurst") {
+	ClusterControllerData data(ClusterControllerFullInterface(),
+	                           LocalityData(),
+	                           ServerCoordinators(Reference<IClusterConnectionRecord>(
+	                               new ClusterConnectionMemoryRecord(ClusterConnectionString()))),
+	                           makeReference<AsyncVar<Optional<UID>>>());
+	std::vector<WorkerInterface> workers;
+	registerHealthInputTestWorkers(data, workers, 4);
+	co_await checkHealthMonitorReadReachesWorkers(&data, workers);
+	ASSERT(!data.clusterHealthMonitorInputsStale);
+
+	// Registrations only mark the inputs stale; the next read rebuilds them.
+	registerHealthInputTestWorkers(data, workers, 4);
+	ASSERT(data.clusterHealthMonitorInputsStale);
+	co_await checkHealthMonitorReadReachesWorkers(&data, workers);
+	ASSERT(!data.clusterHealthMonitorInputsStale);
 }
 
 TEST_CASE("/fdbserver/clustercontroller/deferCrossDatacenterSingletonHaltsUntilRecovery") {
