@@ -50,9 +50,9 @@
 // the multiset of key-value pairs (and keys are unique), not on the partition.
 //
 // Precondition: the digest must be taken over a QUIESCENT cluster. Each storage
-// server folds the key-values it currently owns at its own current read version,
-// and the additive combine assumes every key-value is folded exactly once. Both
-// assumptions break under activity: concurrent writes let servers hash at
+// server folds the keys it owns at versions at least as recent as the cluster
+// read version obtained for its task. The additive combine assumes every
+// key-value is folded exactly once. Concurrent writes let servers hash at
 // inconsistent versions, and in-flight data-distribution movement lets a key be
 // double-counted (by both the losing and the gaining server) or missed (owned by
 // neither at the instant it is read) -- either yields a wrong root. Callers must
