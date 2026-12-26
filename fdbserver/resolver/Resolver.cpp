@@ -350,12 +350,10 @@ Future<Void> resolveBatch(Reference<Resolver> self, ResolveTransactionBatchReque
 		ResolveTransactionBatchReply& reply = proxyInfo.outstandingBatches[req.version];
 		reply.writtenTags = req.writtenTags;
 
-		std::vector<int> commitList;
-		std::vector<int> tooOldList;
-
 		// Detect conflicts
 		double expire = now() + SERVER_KNOBS->SAMPLE_EXPIRATION_TIME;
-		ConflictBatch conflictBatch(self->conflictSet, &reply.conflictingKeyRangeMap, &reply.arena);
+		reply.committed.resize(reply.arena, req.transactions.size());
+		ConflictBatch conflictBatch(self->conflictSet, reply.committed, &reply.conflictingKeyRangeMap, &reply.arena);
 		const Version newOldestVersion = req.version - SERVER_KNOBS->MAX_WRITE_TRANSACTION_LIFE_VERSIONS;
 		for (int t = 0; t < req.transactions.size(); t++) {
 			conflictBatch.addTransaction(req.transactions[t], newOldestVersion);
@@ -371,21 +369,18 @@ Future<Void> resolveBatch(Reference<Resolver> self, ResolveTransactionBatchReque
 					    it.begin, SERVER_KNOBS->SAMPLE_OFFSET_PER_KEY + it.begin.size(), expire);
 			}
 		}
-		conflictBatch.detectConflicts(req.version, newOldestVersion, commitList, &tooOldList);
-
+		conflictBatch.detectConflicts(req.version, newOldestVersion);
 		reply.debugID = req.debugID;
-		reply.committed.resize(reply.arena, req.transactions.size());
-		for (int c = 0; c < commitList.size(); c++)
-			reply.committed[commitList[c]] = ConflictBatchStatus::TransactionCommitted;
 
-		for (int c = 0; c < tooOldList.size(); c++) {
-			ASSERT(reply.committed[tooOldList[c]] == ConflictBatchStatus::TransactionConflict);
-			reply.committed[tooOldList[c]] = ConflictBatchStatus::TransactionTooOld;
+		int accepted = 0;
+		int tooOld = 0;
+		for (uint8_t status : reply.committed) {
+			accepted += status == ConflictBatchStatus::TransactionCommitted;
+			tooOld += status == ConflictBatchStatus::TransactionTooOld;
 		}
-
-		self->transactionsAccepted += commitList.size();
-		self->transactionsTooOld += tooOldList.size();
-		self->transactionsConflicted += req.transactions.size() - commitList.size() - tooOldList.size();
+		self->transactionsAccepted += accepted;
+		self->transactionsTooOld += tooOld;
+		self->transactionsConflicted += req.transactions.size() - accepted - tooOld;
 
 		ASSERT(req.prevVersion >= 0 ||
 		       req.txnStateTransactions.empty()); // The master's request should not have any state transactions
