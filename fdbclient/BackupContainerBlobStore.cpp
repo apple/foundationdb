@@ -48,6 +48,7 @@ public:
 		}
 		IBlobStoreEndpoint::ListResult contents = co_await bstore->listObjects(bucket, basePath);
 		std::vector<std::string> results;
+		results.reserve(contents.objects.size());
 		for (const auto& f : contents.objects) {
 			results.push_back(bstore->getResourceURL(f.name.substr(basePath.size()), params));
 		}
@@ -99,6 +100,7 @@ public:
 		IBlobStoreEndpoint::ListResult result =
 		    co_await bc->m_bstore->listObjects(bc->m_bucket, bc->dataPath(path), Optional<char>(), 0, rawPathFilter);
 		BackupContainerFileSystem::FilesAndSizesT files;
+		files.reserve(result.objects.size());
 		for (const auto& o : result.objects) {
 			ASSERT(o.name.size() >= prefixTrim);
 			files.push_back({ o.name.substr(prefixTrim), o.size });
