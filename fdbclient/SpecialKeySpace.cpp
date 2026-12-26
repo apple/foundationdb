@@ -958,6 +958,7 @@ Future<bool> checkExclusion(ReadYourWritesTransaction* ryw,
 	if (markFailed && !localities.empty()) {
 		knownLocalities = std::set<AddressExclusion>();
 		std::vector<std::pair<std::string, std::string>> decoded;
+		decoded.reserve(localities.size());
 		for (const auto& locality : localities) {
 			decoded.push_back(decodeLocality(locality));
 		}
