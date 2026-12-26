@@ -22,15 +22,20 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path"
 	"strconv"
 	"sync/atomic"
+	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/apple/foundationdb/fdbkubernetesmonitor/api"
+	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -476,3 +481,65 @@ var _ = Describe("Testing FDB Pod client", func() {
 		})
 	})
 })
+
+type startupCache struct {
+	informertest.FakeInformers
+	ready chan struct{}
+}
+
+func (c *startupCache) WaitForCacheSync(ctx context.Context) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-c.ready:
+		return true
+	}
+}
+
+func TestDelayedCacheSync(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := NewWithT(t)
+		c := &startupCache{ready: make(chan struct{})}
+		messages := make(chan string, 2)
+		logger := funcr.New(func(_, message string) {
+			messages <- message
+		}, funcr.Options{})
+		done := make(chan error, 1)
+		go func() { done <- startAndSyncCache(t.Context(), logger, c) }()
+		synctest.Wait()
+		time.Sleep(29 * time.Second)
+		synctest.Wait()
+		g.Expect(messages).NotTo(Receive())
+		time.Sleep(time.Second)
+		synctest.Wait()
+		waiting := ContainSubstring("Waiting for Kubernetes cache sync")
+		g.Expect(messages).To(Receive(And(waiting, ContainSubstring("30s"))))
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		g.Expect(messages).To(Receive(And(waiting, ContainSubstring("1m0s"))))
+		g.Expect(messages).NotTo(Receive())
+		close(c.ready)
+		g.Expect(<-done).To(Succeed())
+		g.Expect(messages).To(Receive(ContainSubstring("Kubernetes cache synchronized")))
+		g.Expect(messages).NotTo(Receive())
+	})
+}
+
+func TestCacheStartupError(t *testing.T) {
+	startErr := errors.New("cache failed to start")
+	c := &startupCache{FakeInformers: informertest.FakeInformers{Error: startErr}}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	NewWithT(t).Expect(startAndSyncCache(ctx, logr.Discard(), c)).To(MatchError(startErr))
+}
+
+func TestCancelledCacheSync(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- startAndSyncCache(ctx, logr.Discard(), &startupCache{}) }()
+		synctest.Wait()
+		cancel()
+		NewWithT(t).Expect(<-done).To(MatchError(context.Canceled))
+	})
+}

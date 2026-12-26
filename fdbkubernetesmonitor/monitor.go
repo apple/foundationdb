@@ -150,6 +150,9 @@ type httpConfig struct {
 // startMonitor starts the monitor loop.
 func startMonitor(ctx context.Context, logger logr.Logger, configFile string, customEnvironment map[string]string, processCount int, promConfig httpConfig, enableDebug bool, currentContainerVersion api.Version, enableNodeWatcher bool) {
 	client, err := createPodClient(ctx, logger, enableNodeWatcher, setupCache)
+	if ctx.Err() != nil {
+		return
+	}
 	if err != nil {
 		logger.Error(err, "could not create Pod client")
 		os.Exit(1)
