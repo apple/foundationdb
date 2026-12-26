@@ -186,7 +186,7 @@ A directory returned by ``create`` is a ``DirectorySubspace`` that fulfills the 
 
 The directory can also be used as a subspace to store content::
 
-  >>> db[users['Smith']] = '' 
+  >>> db[users['Smith']] = b''
 
 The directory layer uses a high-contention allocator to efficiently map the path to a short prefix for the directory's subspace.
 
@@ -249,7 +249,7 @@ A subdirectory's data is stored under a prefix unrelated to that of its parent, 
 
 Conversely, we often have data that we want to access as part of a single data set. For example, suppose we want ``users`` to store a ``user_ID`` and related attributes. We could nest a subspace for ``'ID'`` under ``users`` and store each attribute beneath it::
 
-  >>> db[ users['ID'][user_ID][lastname][firstname] ] = ''
+  >>> db[ users['ID'][user_ID][lastname][firstname] ] = b''
 
 Here, we're just employing ``users`` as a subspace, so all of the data modeling techniques using :ref:`subspaces <developer-guide-sub-keyspaces>` are available. Of course, data stored in a nested subspace cannot be moved as easily as a subdirectory.
 

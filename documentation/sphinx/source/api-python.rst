@@ -1721,12 +1721,12 @@ Subspaces
     Shorthand for ``x = subspace.subspace((item,))``. This function can be combined with the :meth:`Subspace.as_foundationdb_key()` convenience to turn this::
 
         s = fdb.Subspace(('x',))
-        tr[s.pack(('foo', 'bar', 1))] = ''
+        tr[s.pack(('foo', 'bar', 1))] = b''
 
     into this::
 
         s = fdb.Subspace(('x',))
-        tr[s['foo']['bar'][1]] = ''
+        tr[s['foo']['bar'][1]] = b''
 
 .. _api-python-directories:
 
