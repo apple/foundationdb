@@ -70,20 +70,17 @@
 
 using WriteMutationRefVar = std::variant<MutationRef, VectorRef<MutationRef>>;
 
+struct ResolverTransaction {
+	int resolver = -1;
+	int index = -1;
+	std::vector<int> originalReadIndices;
+};
+
 struct ResolutionRequestBuilder {
 	const ProxyCommitData* self;
-
-	// One request per resolver.
 	std::vector<ResolveTransactionBatchRequest> requests;
-
-	// Txn i to resolvers that have i'th data sent
-	std::vector<std::vector<int>> transactionResolverMap;
-	std::vector<CommitTransactionRef*> outTr;
-
-	// Used to report conflicting keys, the format is
-	// [CommitTransactionRef_Index][Resolver_Index][Read_Conflict_Range_Index_on_Resolver]
-	// -> read_conflict_range's original index in the commitTransactionRef
-	std::vector<std::vector<std::vector<int>>> txReadConflictRangeIndexMap;
+	std::vector<ResolverTransaction> destinations;
+	std::vector<std::vector<ResolverTransaction>> transactionResolverMap;
 
 	ResolutionRequestBuilder(ProxyCommitData* self,
 	                         Version version,
@@ -91,7 +88,7 @@ struct ResolutionRequestBuilder {
 	                         Version lastReceivedVersion,
 	                         Version lastShardMove,
 	                         Span& parentSpan)
-	  : self(self), requests(self->resolvers.size()) {
+	  : self(self), requests(self->resolvers.size()), destinations(requests.size()) {
 		for (auto& req : requests) {
 			req.spanContext = parentSpan.context;
 			req.prevVersion = prevVersion;
@@ -101,15 +98,17 @@ struct ResolutionRequestBuilder {
 		}
 	}
 
-	CommitTransactionRef& getOutTransaction(int resolver, Version read_snapshot) {
-		CommitTransactionRef*& out = outTr[resolver];
-		if (!out) {
-			ResolveTransactionBatchRequest& request = requests[resolver];
-			request.transactions.resize(request.arena, request.transactions.size() + 1);
-			out = &request.transactions.back();
-			out->read_snapshot = read_snapshot;
+	CommitTransactionRef& getOutTransaction(int resolver, const CommitTransactionRef& trIn) {
+		auto& destination = destinations[resolver];
+		auto& request = requests[resolver];
+		if (destination.index < 0) {
+			destination.resolver = resolver;
+			destination.index = request.transactions.size();
+			request.transactions.resize(request.arena, destination.index + 1);
+			request.transactions.back().read_snapshot = trIn.read_snapshot;
+			request.transactions.back().report_conflicting_keys = trIn.report_conflicting_keys;
 		}
-		return *out;
+		return request.transactions.back();
 	}
 
 	std::vector<int> getResolversForRange(const KeyRangeRef& range, Optional<Version> readSnapshot) const {
@@ -149,25 +148,32 @@ struct ResolutionRequestBuilder {
 		return resolvers;
 	}
 
-	// Returns a read conflict index map: [resolver_index][read_conflict_range_index_on_the_resolver]
-	// -> read_conflict_range's original index
-	std::vector<std::vector<int>> addReadConflictRanges(CommitTransactionRef& trIn) {
-		std::vector<std::vector<int>> rCRIndexMap(requests.size());
+	void addConflictRanges(const CommitTransactionRequest& trRequest) {
+		const auto& trIn = trRequest.transaction;
+		if (requests.size() == 1) {
+			if (!trIn.read_conflict_ranges.empty() || !trIn.write_conflict_ranges.empty()) {
+				requests[0].arena.dependsOn(trRequest.arena);
+				auto& out = getOutTransaction(0, trIn);
+				out.read_conflict_ranges = trIn.read_conflict_ranges;
+				out.write_conflict_ranges = trIn.write_conflict_ranges;
+			}
+			return;
+		}
+
 		for (int idx = 0; idx < trIn.read_conflict_ranges.size(); ++idx) {
 			const auto& r = trIn.read_conflict_ranges[idx];
 			for (int resolver : getResolversForRange(r, trIn.read_snapshot)) {
-				getOutTransaction(resolver, trIn.read_snapshot)
+				getOutTransaction(resolver, trIn)
 				    .read_conflict_ranges.push_back(requests[resolver].arena, r);
-				rCRIndexMap[resolver].push_back(idx);
+				if (trIn.report_conflicting_keys) {
+					destinations[resolver].originalReadIndices.push_back(idx);
+				}
 			}
 		}
-		return rCRIndexMap;
-	}
 
-	void addWriteConflictRanges(CommitTransactionRef& trIn) {
 		for (auto& r : trIn.write_conflict_ranges) {
 			for (int resolver : getResolversForRange(r, Optional<Version>())) {
-				getOutTransaction(resolver, trIn.read_snapshot)
+				getOutTransaction(resolver, trIn)
 				    .write_conflict_ranges.push_back(requests[resolver].arena, r);
 			}
 		}
@@ -175,8 +181,6 @@ struct ResolutionRequestBuilder {
 
 	void addTransaction(CommitTransactionRequest& trRequest, Version ver, int transactionNumberInBatch) {
 		auto& trIn = trRequest.transaction;
-		// SOMEDAY: There are a couple of unnecessary O( # resolvers ) steps here
-		outTr.assign(requests.size(), nullptr);
 		ASSERT(transactionNumberInBatch >= 0 && transactionNumberInBatch < 32768);
 
 		bool isTXNStateTransaction = false;
@@ -190,7 +194,7 @@ struct ResolutionRequestBuilder {
 			}
 			if (isMetadataMutation(m)) {
 				isTXNStateTransaction = true;
-				auto& tr = getOutTransaction(0, trIn.read_snapshot);
+				auto& tr = getOutTransaction(0, trIn);
 				tr.mutations.push_back(requests[0].arena, m);
 				tr.lock_aware = trRequest.isLockAware();
 			}
@@ -203,31 +207,26 @@ struct ResolutionRequestBuilder {
 			trIn.read_conflict_ranges.push_back(trRequest.arena, KeyRangeRef(databaseLockedKey, databaseLockedKeyEnd));
 		}
 
-		std::vector<std::vector<int>> rCRIndexMap = addReadConflictRanges(trIn);
-		txReadConflictRangeIndexMap.push_back(std::move(rCRIndexMap));
-
-		addWriteConflictRanges(trIn);
+		addConflictRanges(trRequest);
 
 		if (isTXNStateTransaction) {
 			for (int r = 0; r < requests.size(); r++) {
-				int transactionNumberInRequest =
-				    &getOutTransaction(r, trIn.read_snapshot) - requests[r].transactions.begin();
-				requests[r].txnStateTransactions.push_back(requests[r].arena, transactionNumberInRequest);
+				getOutTransaction(r, trIn);
+				requests[r].txnStateTransactions.push_back(requests[r].arena, destinations[r].index);
 			}
 			// Note only Resolver 0 got the correct spanContext, which means
 			// the reply from Resolver 0 has the right one back.
-			auto& tr = getOutTransaction(0, trIn.read_snapshot);
+			auto& tr = getOutTransaction(0, trIn);
 			tr.spanContext = trRequest.spanContext;
 		}
 
-		std::vector<int> resolversUsed;
-		for (int r = 0; r < outTr.size(); r++) {
-			if (outTr[r]) {
-				resolversUsed.push_back(r);
-				outTr[r]->report_conflicting_keys = trIn.report_conflicting_keys;
+		auto& routes = transactionResolverMap.emplace_back();
+		for (auto& dest : destinations) {
+			if (dest.index >= 0) {
+				routes.push_back(std::move(dest));
+				dest = {};
 			}
 		}
-		transactionResolverMap.emplace_back(std::move(resolversUsed));
 	}
 };
 
@@ -530,8 +529,7 @@ struct CommitBatchContext {
 	Version prevVersion;
 
 	int64_t maxTransactionBytes;
-	std::vector<std::vector<int>> transactionResolverMap;
-	std::vector<std::vector<std::vector<int>>> txReadConflictRangeIndexMap;
+	std::vector<std::vector<ResolverTransaction>> transactionResolverMap;
 
 	Future<Void> releaseDelay;
 	Future<Void> releaseFuture;
@@ -558,8 +556,6 @@ struct CommitBatchContext {
 	bool locked;
 
 	int commitCount = 0;
-
-	std::vector<int> nextTr;
 
 	bool lockedAfter;
 
@@ -974,8 +970,6 @@ Future<Void> getResolution(CommitBatchContext* self) {
 	}
 
 	self->transactionResolverMap.swap(requests.transactionResolverMap);
-	// Used to report conflicting keys
-	self->txReadConflictRangeIndexMap.swap(requests.txReadConflictRangeIndexMap);
 
 	self->releaseFuture = releaseResolvingAfter(pProxyCommitData, self->releaseDelay, self->localBatchNumber);
 
@@ -1002,6 +996,10 @@ Future<Void> getResolution(CommitBatchContext* self) {
 	} else {
 		std::vector<ResolveTransactionBatchReply> resolutionResp = co_await getAllAsync(std::move(replies));
 		self->resolution = std::move(resolutionResp);
+	}
+
+	for (int r = 0; r < self->resolution.size(); ++r) {
+		ASSERT(self->resolution[r].committed.size() == requests.requests[r].transactions.size());
 	}
 
 	double resolutionDuration = g_network->timer_monotonic() - resolutionStart;
@@ -1140,18 +1138,13 @@ void determineCommittedTransactions(CommitBatchContext* self) {
 	const auto& trs = self->trs;
 
 	ASSERT(self->transactionResolverMap.size() == self->committed.size());
-	// For each commitTransactionRef, it is only sent to resolvers specified in transactionResolverMap
-	// Thus, we use this nextTr to track the correct transaction index on each resolver.
-	self->nextTr.resize(self->resolution.size());
 	for (int t = 0; t < trs.size(); t++) {
 		uint8_t commit = ConflictBatchStatus::TransactionCommitted;
-		for (int r : self->transactionResolverMap[t]) {
-			commit = std::min(self->resolution[r].committed[self->nextTr[r]++], commit);
+		for (const auto& dest : self->transactionResolverMap[t]) {
+			commit = std::min(self->resolution[dest.resolver].committed[dest.index], commit);
 		}
 		self->committed[t] = commit;
 	}
-	for (int r = 0; r < self->resolution.size(); r++)
-		ASSERT(self->nextTr[r] == self->resolution[r].committed.size());
 
 	pProxyCommitData->logAdapter->setNextVersion(self->commitVersion);
 
@@ -2018,9 +2011,6 @@ Future<Void> reply(CommitBatchContext* self) {
 	// Send replies to clients
 	// TODO: should be timer_monotonic(), but gets compared to request time, which uses g_network->timer().
 	double endTime = g_network->timer();
-	// Reset all to zero, used to track the correct index of each commitTransacitonRef on each resolver
-
-	std::fill(self->nextTr.begin(), self->nextTr.end(), 0);
 	std::unordered_map<uint8_t, int16_t> idCountsForKey;
 	for (int t = 0; t < self->trs.size(); t++) {
 		auto& tr = self->trs[t];
@@ -2040,16 +2030,11 @@ Future<Void> reply(CommitBatchContext* self) {
 			// through CommitID
 			if (tr.transaction.report_conflicting_keys) {
 				Standalone<VectorRef<int>> conflictingKRIndices;
-				for (int resolverInd : self->transactionResolverMap[t]) {
-					auto const& cKRs =
-					    self->resolution[resolverInd]
-					        .conflictingKeyRangeMap[self->nextTr[resolverInd]]; // nextTr[resolverInd] -> index of
-					                                                            // this trs[t] on the resolver
-					for (auto const& rCRIndex : cKRs) {
-						// read_conflict_range can change when sent to resolvers, mapping the index from
-						// resolver-side to original index in commitTransactionRef
-						conflictingKRIndices.push_back(conflictingKRIndices.arena(),
-						                               self->txReadConflictRangeIndexMap[t][resolverInd][rCRIndex]);
+				for (const auto& dest : self->transactionResolverMap[t]) {
+					const auto& conflicts = self->resolution[dest.resolver].conflictingKeyRangeMap[dest.index];
+					for (int index : conflicts) {
+						int original = self->resolution.size() == 1 ? index : dest.originalReadIndices[index];
+						conflictingKRIndices.push_back(conflictingKRIndices.arena(), original);
 					}
 				}
 				// At least one keyRange index should be returned
@@ -2060,10 +2045,6 @@ Future<Void> reply(CommitBatchContext* self) {
 				tr.reply.sendError(not_committed());
 			}
 		}
-
-		// Update corresponding transaction indices on each resolver
-		for (int resolverInd : self->transactionResolverMap[t])
-			self->nextTr[resolverInd]++;
 
 		// TODO: filter if pipelined with large commit
 		const double duration = endTime - tr.requestTime();
