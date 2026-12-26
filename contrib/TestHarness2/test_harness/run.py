@@ -496,6 +496,7 @@ class TestRun:
         self.retryable_error: bool = False
         self.summary: Summary = Summary(
             binary,
+            is_negative_test=is_negative(self.test_file),
             uid=self.uid,
             stats=self.stats,
             expected_unseed=self.expected_unseed,
@@ -684,7 +685,6 @@ class TestRun:
         resources.join()
         # we're rounding times up, otherwise we will prefer running very short tests (<1s)
         self.run_time = math.ceil(resources.time())
-        self.summary.is_negative_test = is_negative(self.test_file)
         self.summary.runtime = resources.time()
         self.summary.max_rss = resources.max_rss
         self.summary.was_killed = did_kill
