@@ -1071,7 +1071,7 @@ Future<Void> fetchTopKShardMetrics_impl(DataDistributionTracker* self, GetTopKMe
 
 				auto readLoad = metrics.readLoadKSecond();
 				if (readLoad > 0) {
-					minReadLoad = std::min(readLoad, minReadLoad);
+					minReadLoad = minReadLoad < 0 ? readLoad : std::min(readLoad, minReadLoad);
 					maxReadLoad = std::max(readLoad, maxReadLoad);
 					if (req.minReadLoadPerKSecond <= readLoad && readLoad <= req.maxReadLoadPerKSecond) {
 						returnMetrics.emplace_back(range, metrics);
@@ -2073,23 +2073,43 @@ TEST_CASE("/DataDistributor/Tracker/SampleShardRanges") {
 	return Void();
 }
 
-// FIXME: complete this test with non-empty range
 TEST_CASE("/DataDistributor/Tracker/FetchTopK") {
+	KeyRangeMap<ShardTrackedData> trackedShards;
 	DataDistributionTracker self;
-	std::vector<KeyRange> ranges;
-	// for (int i = 1; i <= 10; i += 2) {
-	//     ranges.emplace_back(KeyRangeRef(doubleToTestKey(i), doubleToTestKey(i + 2)));
-	//     std::cout << "add range: " << ranges.back().begin.toString() << "\n";
-	// }
-	GetTopKMetricsRequest req(ranges, 3, 1000, 100000);
+	self.shards = &trackedShards;
+	GetTopKMetricsRequest empty;
+	co_await fetchTopKShardMetrics(&self, empty);
+	const auto emptyReply = empty.reply.getFuture().get();
+	ASSERT(emptyReply.shardMetrics.empty());
+	ASSERT_EQ(emptyReply.maxReadLoad, -1);
+	ASSERT_EQ(emptyReply.minReadLoad, -1);
 
-	// double targetDensities[10] = { 2, 1, 3, 5, 4, 10, 6, 8, 7, 0 };
+	const std::vector<KeyRange> ranges{ singleKeyRange("a"_sr), singleKeyRange("b"_sr), singleKeyRange("c"_sr) };
+	const int64_t loads[] = { 0, 50, 20 };
+	for (int i = 0; i < ranges.size(); ++i) {
+		StorageMetrics metrics;
+		metrics.bytesReadPerKSecond = loads[i];
+		ShardTrackedData shard;
+		shard.stats = makeReference<AsyncVar<Optional<ShardMetrics>>>();
+		shard.stats->set(ShardMetrics(metrics, now(), 1));
+		trackedShards.insert(ranges[i], shard);
+	}
 
-	co_await fetchTopKShardMetrics(&self, req);
-	auto& reply = req.reply.getFuture().get();
-	ASSERT(reply.shardMetrics.empty());
-	ASSERT(reply.maxReadLoad == -1);
-	ASSERT(reply.minReadLoad == -1);
+	// Bounds describe all positive samples, including those filtered out of the result.
+	GetTopKMetricsRequest req(ranges, 1, 100, 30);
+	co_await fetchTopKShardMetrics_impl(&self, req);
+	const auto reply = req.reply.getFuture().get();
+	ASSERT_EQ(reply.shardMetrics.size(), 1);
+	ASSERT(reply.shardMetrics.front().range == ranges[1]);
+	ASSERT_EQ(reply.minReadLoad, 20);
+	ASSERT_EQ(reply.maxReadLoad, 50);
+
+	GetTopKMetricsRequest idle({ ranges.front() });
+	co_await fetchTopKShardMetrics_impl(&self, idle);
+	const auto idleReply = idle.reply.getFuture().get();
+	ASSERT(idleReply.shardMetrics.empty());
+	ASSERT_EQ(idleReply.minReadLoad, -1);
+	ASSERT_EQ(idleReply.maxReadLoad, -1);
 }
 
 TEST_CASE("/DataDistributor/Tracker/CrossesCriticalSystemBoundary") {
