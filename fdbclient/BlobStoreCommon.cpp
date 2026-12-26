@@ -750,7 +750,7 @@ TEST_CASE("/backup/blobstore/cancelledCredentialFileRead") {
 	std::string path = joinPath(params.getDataDir(), fmt::format("blob_credentials_{:x}.json", timer_int()));
 	std::string json = "{\"accounts\":{\"key@host\":{\"secret\":\"secret\"}}}";
 	std::string untouched(json.size(), 'Z');
-	std::vector<std::string> probes;
+	std::vector<Standalone<StringRef>> probes;
 	writeFile(path, json);
 	for (int i = 0; i < 100; ++i) {
 		Future<Optional<json_spirit::mObject>> read = IBlobStoreEndpoint::tryReadJSONFile(path);
@@ -760,10 +760,11 @@ TEST_CASE("/backup/blobstore/cancelledCredentialFileRead") {
 			continue;
 		}
 		read.cancel();
-		// Reallocate the freed read buffer so a late write from the cancelled read lands in a probe
-		probes.emplace_back(json.size(), 'Z');
+		ASSERT(read.isError() && read.getError().code() == error_code_actor_cancelled);
+		// Use the same arena allocation as the read buffer to catch a late write if its storage is reused
+		probes.emplace_back(StringRef(untouched));
 		co_await delay(0.5);
-		ASSERT(probes.back() == untouched);
+		ASSERT(probes.back() == StringRef(untouched));
 	}
 	co_await IAsyncFileSystem::filesystem()->deleteFile(path, false);
 }
