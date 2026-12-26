@@ -336,29 +336,11 @@ private:
 		}
 	};
 
-	static void handleRelease(Reference<PriorityMultiLock> self, Priority* priority, Future<Void> holder) {
-		pml_debug_printf("%f handleRelease self=%p start\n", now(), self.getPtr());
-
-		// Handle immediately-ready releases inline so the hot path avoids allocating a callback object.
-		if (holder.isReady()) {
-			if (holder.isError()) {
-				pml_debug_printf("%f handleRelease self=%p error %s\n", now(), self.getPtr(), holder.getError().what());
-			} else {
-				holder.get();
-				pml_debug_printf("%f handleRelease self=%p success\n", now(), self.getPtr());
-			}
-
-			releaseRunner(std::move(self), priority);
-			return;
-		}
-
-		holder.addCallbackAndClear(new ReleaseHandler(std::move(self), priority));
-	}
-
 	void addRunner(Lock& lock, Priority* priority) {
-		priority->runners += 1;
+		++priority->runners;
 		--available;
-		handleRelease(Reference<PriorityMultiLock>::addRef(this), priority, lock.promise.getFuture());
+		lock.promise.getFuture().addCallbackAndClear(
+		    new ReleaseHandler(Reference<PriorityMultiLock>::addRef(this), priority));
 	}
 
 	// Current maximum running tasks for the specified priority, which must have waiters
@@ -419,16 +401,13 @@ private:
 				--self->waiting;
 				Lock lock;
 
+				// Sending can resume a waiter that acquires or releases locks inline.
+				self->addRunner(lock, pPriority);
 				w.lockPromise.send(lock);
 
 				// Self may have been destructed during the lock callback
 				if (error.isReady()) {
 					throw error.getError();
-				}
-
-				// If the lock was not already released, add it to the runners future queue
-				if (lock.promise.canBeSet()) {
-					self->addRunner(lock, pPriority);
 				}
 
 				pml_debug_printf("    launched alreadyDone=%d priority=%d  %s\n",
