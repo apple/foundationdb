@@ -5935,38 +5935,29 @@ Future<ProtocolVersion> DatabaseContext::getClusterProtocol(Optional<ProtocolVer
 }
 
 double ClientTagThrottleData::throttleDuration() const {
-	if (expiration <= now()) {
+	const double remaining = expiration - now();
+	if (remaining <= 0.0) {
 		return 0.0;
 	}
 
-	double effectiveRate = smoothRate.smoothTotal();
-	double window = CLIENT_KNOBS->TAG_THROTTLE_SMOOTHING_WINDOW;
-	if (effectiveRate * window <= 1.0) {
-		if (tpsRate == 0 || effectiveRate <= 0.0) {
-			return std::max(0.0, expiration - now());
-		}
+	const double effectiveRate = smoothRate.smoothTotal();
+	const double window = CLIENT_KNOBS->TAG_THROTTLE_SMOOTHING_WINDOW;
+	// After a rate cut the smoothed rate can approach one token per window from above
+	// without ever leaving the capacity check. Start pacing from the new limit immediately.
+	const double pacingRate = std::min(tpsRate, effectiveRate);
+	if (pacingRate <= 0.0) {
+		return remaining;
+	}
+	if (pacingRate * window <= 1.0) {
 		if (!lastReleased.present()) {
 			return 0.0;
 		}
-		double minInterval = 1.0 / effectiveRate;
-		double elapsed = now() - lastReleased.get();
-		if (elapsed >= minInterval) {
-			return 0.0;
-		}
-		return std::min(expiration - now(), minInterval - elapsed);
+		const double elapsed = now() - lastReleased.get();
+		return std::clamp(1.0 / pacingRate - elapsed, 0.0, remaining);
 	}
 
-	double capacity = (effectiveRate - smoothReleased.smoothRate()) * window;
-
-	if (capacity >= 1) {
-		return 0.0;
-	}
-
-	if (tpsRate == 0) {
-		return std::max(0.0, expiration - now());
-	}
-
-	return std::min(expiration - now(), (1.0 - capacity) / tpsRate);
+	const double capacity = (effectiveRate - smoothReleased.smoothRate()) * window;
+	return std::clamp((1.0 - capacity) / tpsRate, 0.0, remaining);
 }
 
 TEST_CASE("/fdbclient/NativeAPI/ClientTagThrottleData/throttleDuration") {
@@ -6010,7 +6001,10 @@ TEST_CASE("/fdbclient/NativeAPI/ClientTagThrottleData/throttleDuration") {
 	}
 
 	{
-		ClientTagThrottleData zeroRate(ClientTagThrottleLimits(0.0, now() + 5.0));
+		const ClientTagThrottleLimits high(20.0 / window, expiration);
+		ClientTagThrottleData zeroRate(high);
+		zeroRate.update(high);
+		zeroRate.update(ClientTagThrottleLimits(0.0, now() + 5.0));
 		ASSERT(near(zeroRate.throttleDuration(), 5.0));
 
 		ClientTagThrottleData expired(ClientTagThrottleLimits(10.0 / window, now()));
@@ -6030,6 +6024,12 @@ TEST_CASE("/fdbclient/NativeAPI/ClientTagThrottleData/lowRateProgress") {
 		ClientTagThrottleData data(ClientTagThrottleLimits(tpsRate, now() + 30.0));
 		ASSERT_EQ(data.throttleDuration(), 0.0);
 
+		const ClientTagThrottleLimits high(2.0 / window, now() + 30.0);
+		ClientTagThrottleData reduced(high);
+		reduced.update(high);
+		reduced.addReleased(2);
+		reduced.update(ClientTagThrottleLimits(tpsRate, now() + 30.0));
+
 		data.addReleased(1);
 		const double releasedAt = now();
 		ASSERT(near(data.throttleDuration(), window));
@@ -6040,8 +6040,10 @@ TEST_CASE("/fdbclient/NativeAPI/ClientTagThrottleData/lowRateProgress") {
 		ASSERT_LT(elapsed, window);
 		ASSERT(near(data.throttleDuration(), window - elapsed));
 
+		ASSERT(near(reduced.throttleDuration(), window - elapsed));
 		co_await delay(window - elapsed);
 		ASSERT_EQ(data.throttleDuration(), 0.0);
+		ASSERT_EQ(reduced.throttleDuration(), 0.0);
 
 		data.addReleased(1);
 		ASSERT(near(data.throttleDuration(), window));
