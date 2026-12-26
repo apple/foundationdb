@@ -29,6 +29,15 @@ void clearFileFolder(const std::string& folderPath, const UID& logId = UID(), bo
 // Erase and recreate file folder
 void resetFileFolder(const std::string& folderPath);
 
+// Local folders where a storage server stages bulk load and bulk dump files. Each server has its own subfolder because
+// storage servers in one process share the data folder.
+std::string getStorageServerBulkLoadFolder(const std::string& dataFolder, UID serverId);
+std::string getStorageServerBulkDumpFolder(const std::string& dataFolder, UID serverId);
+
+// Erase the bulk load and bulk dump files of all storage servers in the data folder. Only safe while no storage server
+// of the process is running.
+void clearStorageServerBulkFolders(const std::string& dataFolder, UID logId);
+
 // Asynchronously copy file from one path to another.
 Future<Void> copyBulkFile(std::string fromFile, std::string toFile, size_t fileBytesMax);
 
