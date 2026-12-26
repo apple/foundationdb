@@ -1460,6 +1460,17 @@ AsyncResult<int> failingAsyncResultInt(Future<Void> signal) {
 	throw io_error();
 }
 
+AsyncResult<Void> waitOnStreamForCancel(FutureStream<int> stream, int* cleanupCount, NoThrowOnCancel = {}) {
+	ScopeExit cleanup([cleanupCount]() { ++*cleanupCount; });
+	co_await std::move(stream);
+}
+
+Future<Void> cancelOnQueueDestruction(Future<Void> onError, AsyncResult<Void>* result) {
+	auto error = co_await coro::errorOr(onError);
+	ASSERT(error.isError() && error.getError().code() == error_code_broken_promise);
+	result->cancel();
+}
+
 AsyncResult<Void> noThrowOnCancelAsyncResult(Future<Void> signal, int* cleanupCount, NoThrowOnCancel = {}) {
 	struct CleanupCounter {
 		int* count;
@@ -1658,6 +1669,23 @@ TEST_CASE("/flow/coro/AsyncResult/releaseDestroysState") {
 		ASSERT_GT(LifetimeTracked::liveCount, 0);
 	}
 	ASSERT_EQ(LifetimeTracked::liveCount, 0);
+}
+
+TEST_CASE("/flow/coro/AsyncResult/reentrantCancelDuringCallbackRemoval") {
+	// With no stream promises and one future, detaching the callback destroys the queue.
+	// Its pending onError promise then wakes the second canceller inside the first cancel().
+	auto* queue = new NotifiedQueue<int>(1, 0);
+	queue->onError = Promise<Void>();
+	int cleanupCount = 0;
+	auto result = waitOnStreamForCancel(FutureStream<int>(queue), &cleanupCount);
+	auto secondCancel = cancelOnQueueDestruction(queue->onError.getFuture(), &result);
+	ASSERT(!result.isReady() && !secondCancel.isReady());
+
+	result.cancel();
+	ASSERT(secondCancel.isReady() && !secondCancel.isError());
+	ASSERT_EQ(cleanupCount, 1);
+	ASSERT(result.isReady() && result.isError() && result.getError().code() == error_code_actor_cancelled);
+	return Void();
 }
 
 TEST_CASE("/flow/coro/AsyncResult/noThrowOnCancel") {
