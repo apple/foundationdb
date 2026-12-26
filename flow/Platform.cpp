@@ -444,13 +444,13 @@ void getMemoryInfo(std::map<StringRef, int64_t>& request, std::stringstream& mem
 
 int64_t getLowWatermark(std::stringstream& zoneInfoStream) {
 	int64_t lowWatermark = 0;
-	while (!zoneInfoStream.eof()) {
-		std::string key;
-		zoneInfoStream >> key;
-
+	std::string key;
+	while (zoneInfoStream >> key) {
 		if (key == "low") {
 			int64_t value;
-			zoneInfoStream >> value;
+			if (!(zoneInfoStream >> value)) {
+				break;
+			}
 			lowWatermark += value;
 		}
 
@@ -4474,6 +4474,24 @@ TEST_CASE("/flow/Platform/getMemoryInfo") {
 	for (auto& item : request) {
 		fmt::print("{}:{}\n", item.first.toString().c_str(), item.second);
 	}
+
+	return Void();
+}
+
+TEST_CASE("/flow/Platform/getLowWatermark") {
+	std::stringstream emptyFile;
+	std::stringstream empty;
+	empty << emptyFile.rdbuf();
+	ASSERT(linux_os::getLowWatermark(empty) == 0);
+
+	std::stringstream zones("Node 0, zone DMA\n  low 3\n  high 5\nNode 0, zone Normal\n  low 7");
+	ASSERT(linux_os::getLowWatermark(zones) == 10);
+
+	std::stringstream malformed("low 3\nlow invalid\nlow 7\n");
+	ASSERT(linux_os::getLowWatermark(malformed) == 3);
+
+	std::stringstream truncated("low 3\nlow");
+	ASSERT(linux_os::getLowWatermark(truncated) == 3);
 
 	return Void();
 }
