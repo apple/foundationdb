@@ -1625,14 +1625,14 @@ Future<Void> startMockS3Server(NetworkAddress listenAddress) {
 
 TEST_CASE("/MockS3Server/listPagination") {
 	auto& buckets = getGlobalStorage().buckets;
-	const std::string bucket = "list-pagination-test";
+	static constexpr char bucket[] = "list-pagination-test";
 	auto& objects = buckets[bucket];
 	for (auto key : { "a", "p/1", "p/2", "p/3", "p/4", "p/5", "q" }) {
 		objects.emplace(key, MockS3GlobalStorage::ObjectData("value"));
 	}
 
-	MockS3ServerImpl server;
-	auto list = [&](bool v2, std::string cursor) -> Future<std::string> {
+	auto list = [](bool v2, std::string cursor) -> Future<std::string> {
+		MockS3ServerImpl server;
 		std::map<std::string, std::string> params = { { "prefix", "p/" }, { "max-keys", "2" } };
 		if (v2) {
 			params["list-type"] = "2";
