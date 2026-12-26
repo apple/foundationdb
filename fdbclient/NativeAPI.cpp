@@ -2671,6 +2671,9 @@ void getRangeFinished(Reference<TransactionState> trState,
 
 		if (result.readThroughEnd) {
 			rangeEnd = allKeys.end;
+		} else if (!reverse && end.offset > 0 && result.readThrough.present()) {
+			// The next page starts at this boundary, skipping any gap after the last returned key.
+			rangeEnd = result.readThrough.get();
 		} else if (((reverse || !result.more || end.offset <= 0) && end.offset <= 1) || result.size() == 0) {
 			rangeEnd = Key(end.getKey(), end.arena());
 		} else {
@@ -2683,6 +2686,27 @@ void getRangeFinished(Reference<TransactionState> trState,
 
 		conflictRange.send(std::make_pair(rangeBegin, rangeEnd));
 	}
+}
+
+TEST_CASE("/fdbclient/NativeAPI/getRange/forwardReadThrough") {
+	auto state = makeReference<TransactionState>(TaskPriority::DefaultEndpoint, SpanContext());
+	state->cx = Database(new DatabaseContext(operation_failed()));
+	RangeKeysResult page;
+	page.more = true;
+	page.push_back_deep(page.arena(), RangeKeyRef("b"_sr));
+	page.setReadThrough("m"_sr);
+
+	Promise<std::pair<Key, Key>> conflict;
+	getRangeFinished(state,
+	                 now(),
+	                 firstGreaterOrEqual("a"_sr),
+	                 firstGreaterOrEqual("z"_sr),
+	                 Snapshot::False,
+	                 conflict,
+	                 Reverse::False,
+	                 page);
+	ASSERT_EQ(conflict.getFuture().get().second, "m"_sr);
+	return Void();
 }
 
 TEST_CASE("/fdbclient/NativeAPI/getRange/reverseReadToBegin") {

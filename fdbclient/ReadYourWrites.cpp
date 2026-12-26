@@ -271,6 +271,9 @@ public:
 		if (result.readThroughEnd && read.end.offset > 0)
 			rangeEnd = ryw->getMaxReadKey();
 
+		if (result.readThrough.present())
+			rangeEnd = std::max(rangeEnd, result.readThrough.get());
+
 		if (result.size()) {
 			if (read.begin.offset <= 0)
 				rangeBegin = std::min(rangeBegin, result[0].key);
@@ -2908,6 +2911,26 @@ TEST_CASE("/fdbclient/ReadYourWrites/versionstampOffsetBounds") {
 			}
 		}
 	}
+	return Void();
+}
+
+TEST_CASE("/fdbclient/ReadYourWrites/forwardReadThrough") {
+	auto db = DatabaseContext::create(
+	    makeReference<AsyncVar<ClientDBInfo>>(), Never(), LocalityData(), EnableLocalityLoadBalance::False);
+	ReadYourWritesTransaction tr(db);
+	Arena arena;
+	WriteMap writes(&arena);
+	WriteMap::iterator it(&writes);
+	RYWImpl::GetRangeReq<false> read(firstGreaterOrEqual("a"_sr), firstGreaterOrEqual("z"_sr), GetRangeLimits(10));
+	RangeKeysResult page;
+	page.more = true;
+	page.push_back_deep(page.arena(), RangeKeyRef("b"_sr));
+	page.setReadThrough("m"_sr);
+	RYWImpl::addConflictRange(&tr, read, it, page);
+
+	auto ranges = tr.getReadConflictRangeIntersecting(readConflictRangeKeysRange);
+	ASSERT_EQ(ranges.size(), 2);
+	ASSERT_EQ(ranges[1], KeyValueRef(readConflictRangeKeysRange.begin.withSuffix("m"_sr), "0"_sr));
 	return Void();
 }
 
