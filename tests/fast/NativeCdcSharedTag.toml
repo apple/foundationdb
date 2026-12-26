@@ -11,6 +11,9 @@ faultInjection = false
 [[knobs]]
 enable_native_cdc = true
 native_cdc_tag_count = 1
+# One single-range stream fits the model budget. Delivery must continue when multiple streams exceed it.
+native_cdc_tag_model_max_entries = 4
+native_cdc_tag_sample_interval = 0.25
 
 [[test]]
 testTitle = 'NativeCdcSharedTag'
