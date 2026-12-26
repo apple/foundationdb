@@ -2622,7 +2622,7 @@ TEST_CASE("/backup/s3/cancelledCredentialFileRead") {
 	state std::string path = joinPath(params.getDataDir(), format("blob_credentials_%llx.json", timer_int()));
 	state std::string json = "{\"accounts\":{\"key@host\":{\"secret\":\"secret\"}}}";
 	state std::string untouched(json.size(), 'Z');
-	state std::vector<std::string> probes;
+	state std::vector<Standalone<StringRef>> probes;
 	state int i = 0;
 	state Future<Optional<json_spirit::mObject>> read;
 	writeFile(path, json);
@@ -2634,10 +2634,11 @@ TEST_CASE("/backup/s3/cancelledCredentialFileRead") {
 			continue;
 		}
 		read.cancel();
-		// Reallocate the freed read buffer so a late write from the cancelled read lands in a probe
-		probes.emplace_back(json.size(), 'Z');
+		ASSERT(read.isError() && read.getError().code() == error_code_actor_cancelled);
+		// Use the same arena allocation as the read buffer to catch a late write if its storage is reused
+		probes.emplace_back(StringRef(untouched));
 		wait(delay(0.5));
-		ASSERT(probes.back() == untouched);
+		ASSERT(probes.back() == StringRef(untouched));
 	}
 	wait(IAsyncFileSystem::filesystem()->deleteFile(path, false));
 	return Void();
