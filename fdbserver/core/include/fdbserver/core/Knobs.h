@@ -468,6 +468,9 @@ public:
 	                                            // their destination team went unhealthy. Zero by default, so no other
 	                                            // test changes behaviour. Waiting for a real team to fail within the
 	                                            // window a bulkload move is in flight covers that path far too rarely
+	double BULKLOAD_SIM_INGEST_DELAY; // Simulation-only test hook: seconds the RocksDB writer is held before it ingests
+	                                  // bulkload SST files, so the fetch that requested the ingestion can be cancelled
+	                                  // while it is queued. Zero by default
 	int DD_BULKLOAD_MAX_RETRYABLE_REDISPATCH; // How many times a bulkload task may be re-dispatched after a recoverable
 	                                          // data move failure before it is marked Error. A knob rather than an
 	                                          // in-code constant so the buggified value is drawn once per process:
