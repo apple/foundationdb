@@ -650,7 +650,6 @@ class Summary:
         def set_elapsed_time(attrs: Dict[str, str]):
             if self.test_end_found:
                 return
-            self.test_end_found = True
             self.unseed = int(attrs["RandomUnseed"])
             if (
                 self.expected_unseed is not None
@@ -674,6 +673,7 @@ class Summary:
             self.out.attributes["RealElapsedTime"] = attrs["RealTime"]
             if self.unseed is not None:
                 self.out.attributes["RandomUnseed"] = str(self.unseed)
+            self.test_end_found = True
 
         self.handler.add_handler(("Type", "ElapsedTime"), set_elapsed_time)
 

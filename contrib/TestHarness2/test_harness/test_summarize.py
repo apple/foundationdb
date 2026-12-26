@@ -19,6 +19,10 @@ class NegativeTest(unittest.TestCase):
         summary = self.summarize('<Event Type="Crash" Severity="40" Signal="11"/>')
         self.assertEqual(summary.out.attributes["Ok"], "0")
 
+    def test_incomplete_elapsed_time(self):
+        summary = self.summarize(self.failure + '<Event Type="ElapsedTime"/>')
+        self.assertEqual(summary.out.attributes["Ok"], "0")
+
     def test_external_timeout(self):
         summary = self.summarize(self.failure + self.end, was_killed=True)
         self.assertEqual(summary.out.attributes["Ok"], "0")
