@@ -19,6 +19,7 @@
  */
 
 #include <algorithm>
+#include <bit>
 
 #include "fdbclient/Knobs.h"
 #include "fdbserver/core/BusyTagCollector.h"
@@ -29,6 +30,7 @@
 #include "Ratekeeper.h"
 #include "TagThrottler.h"
 #include "flow/OwningResource.h"
+#include "flow/UnitTest.h"
 
 #include "flow/CoroUtils.h"
 
@@ -337,10 +339,42 @@ Future<Void> Ratekeeper::monitorHotShards(Reference<AsyncVar<ServerDBInfo> const
 	}
 }
 
+static void updateCommitCostEstimation(Map<UID, StorageQueueInfo>& storageQueueInfo,
+                                       size_t serverCount,
+                                       UIDTransactionTagMap<TransactionCommitCostEstimation> const& costEstimation) {
+	if (costEstimation.empty()) {
+		return;
+	}
+
+	auto addCosts = [](StorageQueueInfo& server, TransactionTagMap<TransactionCommitCostEstimation> const& costs) {
+		for (const auto& [tag, cost] : costs) {
+			server.addCommitCost(tag, cost);
+		}
+	};
+
+	// Compare the estimated work of one tree lookup per reported ID with one hash lookup per server.
+	// The interface count is only an estimate. The queue map determines which IDs are still tracked.
+	if (serverCount > 0 && costEstimation.size() <= serverCount / std::bit_width(serverCount)) {
+		for (const auto& [id, costs] : costEstimation) {
+			auto server = storageQueueInfo.find(id);
+			if (server != storageQueueInfo.end()) {
+				addCosts(server->value, costs);
+			}
+		}
+	} else {
+		for (auto& [id, server] : storageQueueInfo) {
+			auto costs = costEstimation.find(id);
+			if (costs != costEstimation.end()) {
+				addCosts(server, costs->second);
+			}
+		}
+	}
+}
+
 Future<Void> Ratekeeper::handleReportCommitCostEstimationReqs(RatekeeperInterface rkInterf) {
 	while (true) {
 		ReportCommitCostEstimationRequest req = co_await rkInterf.reportCommitCostEstimation.getFuture();
-		updateCommitCostEstimation(req.ssTrTagCommitCost);
+		updateCommitCostEstimation(storageQueueInfo, storageServerInterfaces.size(), req.ssTrTagCommitCost);
 		req.reply.send(Void());
 	}
 }
@@ -563,19 +597,6 @@ Ratekeeper::Ratekeeper(UID id, Database db)
                 SERVER_KNOBS->MAX_TL_SS_VERSION_DIFFERENCE_BATCH,
                 SERVER_KNOBS->TARGET_DURABILITY_LAG_VERSIONS_BATCH) {
 	tagThrottler = std::make_unique<TagThrottler>(db, id);
-}
-
-void Ratekeeper::updateCommitCostEstimation(
-    UIDTransactionTagMap<TransactionCommitCostEstimation> const& costEstimation) {
-	for (auto it = storageQueueInfo.begin(); it != storageQueueInfo.end(); ++it) {
-		auto tagCostIt = costEstimation.find(it->key);
-		if (tagCostIt == costEstimation.end()) {
-			continue;
-		}
-		for (const auto& [tagName, cost] : tagCostIt->second) {
-			it->value.addCommitCost(tagName, cost);
-		}
-	}
 }
 
 static std::string getIgnoredZonesReasons(
@@ -1233,4 +1254,38 @@ void TLogQueueInfo::update(TLogQueuingMetricsReply const& reply, Smoother& smoot
 	lastReply = reply;
 	queueMetrics.update(
 	    reply.instanceID, reply.bytesDurable, reply.bytesInput, reply.storageBytes, smoothTotalDurableBytes);
+}
+
+TEST_CASE("/Ratekeeper/CommitCostReports") {
+	Map<UID, StorageQueueInfo> servers;
+	constexpr int serverCount = 16;
+	for (int i = 1; i <= serverCount; ++i) {
+		const UID id(i, 0);
+		servers.insert(mapPair(id, StorageQueueInfo(id, LocalityData())));
+	}
+
+	const UID first(1, 0);
+	const UID removed(serverCount + 1, 0);
+	UIDTransactionTagMap<TransactionCommitCostEstimation> report;
+	updateCommitCostEstimation(servers, serverCount, report);
+	report[first]["a"_sr] = { 1, 10 };
+	report[first]["b"_sr] = { 2, 20 };
+	report[removed]["a"_sr] = { 3, 30 };
+	updateCommitCostEstimation(servers, serverCount, report);
+
+	// The dense report adds another 30 to the first server and 5 to each remaining server.
+	for (int i = 2; i <= serverCount; ++i) {
+		report[UID(i, 0)]["a"_sr] = { 1, 5 };
+	}
+	updateCommitCostEstimation(servers, serverCount, report);
+	ASSERT(servers.find(removed) == servers.end());
+	for (auto& [id, server] : servers) {
+		// Use a short interval so even the smallest sample exceeds the reporting threshold.
+		const auto summary = server.refreshCommitCost(1e-9);
+		ASSERT_EQ(summary.totalWriteCosts, id == first ? 60 : 5);
+		ASSERT_EQ(summary.busiestTag, id == first ? "b"_sr : "a"_sr);
+		ASSERT_EQ(summary.costSum, id == first ? 40 : 5);
+		ASSERT_EQ(summary.opsSum, id == first ? 4 : 1);
+	}
+	return Void();
 }
