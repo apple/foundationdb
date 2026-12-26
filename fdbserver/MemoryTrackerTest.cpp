@@ -73,7 +73,9 @@ void* volatile gSentinelFrame;
 
 template <class Allocate>
 force_noinline auto allocateFromSentinel(Allocate&& allocate) {
+#ifdef __linux__
 	gSentinelFrame = __builtin_return_address(0);
+#endif
 	return allocate();
 }
 
@@ -112,7 +114,18 @@ force_noinline void* triggerArenaSentinel(int n) {
 // ---------------------------------------------------------------------------
 // Accounting tests: verify byte/block counts come out right per allocation path
 // and there's no double-tracking.
+// Unrolling would give each allocation a different return address, but
+// the accounting tests expect every allocation at the same call site.
+#if defined(__clang__)
+#define SENTINEL_LOOP _Pragma("clang loop unroll(disable)")
+#elif defined(__GNUC__)
+#define SENTINEL_LOOP _Pragma("GCC unroll 1")
+#else
+#define SENTINEL_LOOP
+#endif
+
 force_noinline void* allocateArenaMediumSentinel(int n, std::vector<Arena>& arenas) {
+	SENTINEL_LOOP
 	for (int i = 0; i < n; i++) {
 		Arena& arena = arenas.emplace_back();
 		auto* p = allocateFromSentinel([&arena] { return new (arena) uint8_t[600]; });
@@ -131,6 +144,7 @@ force_noinline void* allocateArenaHugeSentinel(int n, std::vector<Arena>& arenas
 }
 
 force_noinline void* allocateArenaSmallSentinel(int n, std::vector<Arena>& arenas) {
+	SENTINEL_LOOP
 	for (int i = 0; i < n; i++) {
 		Arena& arena = arenas.emplace_back();
 		auto* p = allocateFromSentinel([&arena] { return new (arena) uint8_t[64]; });
@@ -140,6 +154,7 @@ force_noinline void* allocateArenaSmallSentinel(int n, std::vector<Arena>& arena
 }
 
 force_noinline void* allocateOperatorNewSentinel(int n, int k, std::vector<int*>& ptrs) {
+	SENTINEL_LOOP
 	for (int i = 0; i < n; i++) {
 		auto* p = allocateFromSentinel([k] { return new int[k]; });
 		escape(p);
@@ -149,6 +164,7 @@ force_noinline void* allocateOperatorNewSentinel(int n, int k, std::vector<int*>
 }
 
 force_noinline void* allocateFastAlloc32Sentinel(int n, std::vector<void*>& ptrs) {
+	SENTINEL_LOOP
 	for (int i = 0; i < n; i++) {
 		void* p = allocateFromSentinel([] { return FastAllocator<32>::allocate(); });
 		escape(p);
@@ -156,6 +172,8 @@ force_noinline void* allocateFastAlloc32Sentinel(int n, std::vector<void*>& ptrs
 	}
 	return gSentinelFrame;
 }
+
+#undef SENTINEL_LOOP
 
 force_noinline void releaseFastAlloc32(std::vector<void*>& ptrs) {
 	for (void* p : ptrs) {
