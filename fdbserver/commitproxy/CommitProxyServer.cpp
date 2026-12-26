@@ -68,8 +68,6 @@
 #include "flow/UnitTest.h"
 #include "flow/network.h"
 
-using WriteMutationRefVar = std::variant<MutationRef, VectorRef<MutationRef>>;
-
 struct ResolutionRequestBuilder {
 	const ProxyCommitData* self;
 
@@ -1027,47 +1025,6 @@ void assertResolutionStateMutationsSizeConsistent(const std::vector<ResolveTrans
 	}
 }
 
-// If the splitMutations is not empty, which means some clear range in mutations are split into multiple clear range
-// ops. Modify mutations by replace the old clear range with the split clear ranges
-void replaceRawClearRanges(Arena& arena,
-                           VectorRef<MutationRef>& mutations,
-                           std::vector<std::pair<int, std::vector<MutationRef>>>& splitMutations,
-                           size_t totalSize,
-                           Optional<UID> debugId = Optional<UID>()) {
-	if (splitMutations.empty())
-		return;
-
-	int i = mutations.size() - 1;
-	mutations.resize(arena, totalSize);
-	// place from back
-	int curr = totalSize - 1;
-	for (; i >= 0; --i) {
-		if (splitMutations.empty()) {
-			ASSERT_EQ(curr, i);
-			break;
-		}
-
-		if (splitMutations.back().first == i) {
-			ASSERT_EQ(mutations[i].type, MutationRef::ClearRange);
-			// TODO(gglass): legacy comment below references tenant. Possibly some
-			// opportunity for simplification here. Legacy comment:
-			// replace with tenant aligned mutations
-			auto& currMutations = splitMutations.back().second;
-			while (!currMutations.empty()) {
-				mutations[curr] = currMutations.back();
-				currMutations.pop_back();
-				curr--;
-			}
-			splitMutations.pop_back();
-		} else {
-			ASSERT_GT(curr, i);
-			mutations[curr] = mutations[i];
-			curr--;
-		}
-	}
-
-	ASSERT_EQ(splitMutations.size(), 0);
-}
 // Acknowledge transaction state store commits.
 // Note: This acknowledgement will cause the transaction state store's popped version ("poppedUpTo", that's
 // maintained in LogSystemDiskQueueAdapter) to get updated.
@@ -1264,20 +1221,12 @@ Future<Void> applyMetadataToCommittedTransactions(CommitBatchContext* self) {
 	return Void();
 }
 
-WriteMutationRefVar writeMutation(CommitBatchContext* self, const MutationRef* mutation) {
-	self->toCommit.writeTypedMessage(*mutation);
-	return std::variant<MutationRef, VectorRef<MutationRef>>{ *mutation };
-}
-
-void pushToBackupMutations(CommitBatchContext* self,
-                           ProxyCommitData* const pProxyCommitData,
-                           Arena& arena,
-                           MutationRef const& m,
-                           MutationRef const& writtenMutation) {
+void pushToBackupMutations(CommitBatchContext* self, MutationRef const& m) {
+	auto* const pProxyCommitData = self->pProxyCommitData;
 	if (m.type != MutationRef::Type::ClearRange) {
 		// Add the mutation to the relevant backup tag
 		for (const auto& backupName : pProxyCommitData->vecBackupKeys[m.param1]) {
-			self->logRangeMutations[backupName].push_back_deep(self->logRangeMutationsArena, writtenMutation);
+			self->logRangeMutations[backupName].push_back_deep(self->logRangeMutationsArena, m);
 		}
 	} else {
 		KeyRangeRef mutationRange(m.param1, m.param2);
@@ -1403,14 +1352,10 @@ Future<Void> assignMutationsToStorageServers(CommitBatchContext* self) {
 			}
 
 			MutationRef m = (*pMutations)[mutationNum];
-			Arena arena;
-			MutationRef writtenMutation;
 			self->mutationCount++;
 			self->mutationBytes += m.expectedSize();
 			self->yieldBytes += m.expectedSize();
 
-			// Determine the set of tags (responsible storage servers) for the mutation, splitting it
-			// if necessary.  Serialize (splits of) the mutation into the message buffer and add the tags.
 			if (isSingleKeyMutation((MutationRef::Type)m.type)) {
 				auto& tags = pProxyCommitData->tagsForKey(m.param1);
 
@@ -1451,11 +1396,6 @@ Future<Void> assignMutationsToStorageServers(CommitBatchContext* self) {
 					    self->commitVersion,
 					    pProxyCommitData->dbgid);
 				}
-
-				WriteMutationRefVar var = writeMutation(self, &m);
-				// FIXME: Remove assert once ClearRange RAW_ACCESS usecase handling is done
-				ASSERT(std::holds_alternative<MutationRef>(var));
-				writtenMutation = std::get<MutationRef>(var);
 			} else if (m.type == MutationRef::ClearRange) {
 				auto range = pProxyCommitData->keyInfo.rangeContaining(m.param1);
 				if (range.end() >= m.param2) {
@@ -1534,10 +1474,6 @@ Future<Void> assignMutationsToStorageServers(CommitBatchContext* self) {
 				if (!pProxyCommitData->cdcRouting.empty()) {
 					self->toCommit.addTags(pProxyCommitData->cdcRouting.tagsForRange(clearRange));
 				}
-				WriteMutationRefVar var = writeMutation(self, &m);
-				// FIXME: Remove assert once ClearRange RAW_ACCESS usecase handling is done
-				ASSERT(std::holds_alternative<MutationRef>(var));
-				writtenMutation = std::get<MutationRef>(var);
 			} else if (m.type == MutationRef::NoOp) {
 				// TODO(gglass): what is the deal with MutationRef::NoOp? Is it needed?
 				// This used to be the following:
@@ -1547,6 +1483,8 @@ Future<Void> assignMutationsToStorageServers(CommitBatchContext* self) {
 			} else {
 				UNREACHABLE();
 			}
+
+			self->toCommit.writeTypedMessage(m);
 
 			DisabledTraceEvent(SevDebug, "BeforeBackup", pProxyCommitData->dbgid)
 			    .detail("M1", m.param1)
@@ -1559,7 +1497,7 @@ Future<Void> assignMutationsToStorageServers(CommitBatchContext* self) {
 				continue;
 			}
 
-			pushToBackupMutations(self, pProxyCommitData, arena, m, writtenMutation);
+			pushToBackupMutations(self, m);
 		}
 
 		if (checkSample) {
@@ -1713,8 +1651,7 @@ Future<Void> postResolution(CommitBatchContext* self) {
 				    self->commitVersion,
 				    pProxyCommitData->dbgid);
 			}
-			WriteMutationRefVar var = writeMutation(self, &pProxyCommitData->idempotencyClears[i]);
-			ASSERT(std::holds_alternative<MutationRef>(var));
+			self->toCommit.writeTypedMessage(pProxyCommitData->idempotencyClears[i]);
 		}
 		pProxyCommitData->idempotencyClears = Standalone<VectorRef<MutationRef>>();
 	}
