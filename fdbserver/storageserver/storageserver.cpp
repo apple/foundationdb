@@ -11635,7 +11635,7 @@ void StorageServerDisk::writeMutationsBuggy(const VectorRef<MutationRef>& mutati
                                             const char* debugContext) {
 	auto bug = SimBugInjector().get<StorageCorruptionBug>(StorageCorruptionBugID());
 	if (!bug) {
-		writeMutations(mutations, debugVersion, debugContext);
+		return writeMutations(mutations, debugVersion, debugContext);
 	}
 	int begin = 0;
 	while (begin < mutations.size()) {
