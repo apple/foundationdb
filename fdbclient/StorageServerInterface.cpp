@@ -635,7 +635,8 @@ TEST_CASE("/fdbclient/LoadBalance/replicaComparison/behindReplica") {
 		StorageServerInterface source;
 		StorageServerInterface behind;
 		Future<Void> behindServer = serveGetValue(behind.getValue.getFuture(), Optional<Value>(), Error(errorCode));
-		co_await compareWithReplicas({ source, behind }, 1);
+		auto comparison = compareWithReplicas({ source, behind }, 1);
+		co_await comparison;
 	}
 
 	// Other errors from the compared replica still fail the read
@@ -644,7 +645,16 @@ TEST_CASE("/fdbclient/LoadBalance/replicaComparison/behindReplica") {
 		StorageServerInterface overloaded;
 		Future<Void> overloadedServer =
 		    serveGetValue(overloaded.getValue.getFuture(), Optional<Value>(), server_overloaded());
-		ErrorOr<Void> result = co_await coro::errorOr(compareWithReplicas({ source, overloaded }, 1));
+		auto comparison = compareWithReplicas({ source, overloaded }, 1);
+		ErrorOr<Void> result = co_await coro::errorOr(comparison);
+		ASSERT(result.isError());
+		ASSERT_EQ(result.getError().code(), error_code_unreachable_storage_replica);
+
+		// A lagging replica must not mask an error from another replica
+		StorageServerInterface behind;
+		Future<Void> behindServer = serveGetValue(behind.getValue.getFuture(), Optional<Value>(), process_behind());
+		auto mixed = compareWithReplicas({ source, behind, overloaded }, 2);
+		result = co_await coro::errorOr(mixed);
 		ASSERT(result.isError());
 		ASSERT_EQ(result.getError().code(), error_code_unreachable_storage_replica);
 	}
@@ -657,7 +667,8 @@ TEST_CASE("/fdbclient/LoadBalance/replicaComparison/behindReplica") {
 		Future<Void> behindServer = serveGetValue(behind.getValue.getFuture(), Optional<Value>(), process_behind());
 		Future<Void> mismatchedServer =
 		    serveGetValue(mismatched.getValue.getFuture(), Optional<Value>("other"_sr), Optional<Error>());
-		ErrorOr<Void> result = co_await coro::errorOr(compareWithReplicas({ source, behind, mismatched }, 1));
+		auto comparison = compareWithReplicas({ source, behind, mismatched }, 1);
+		ErrorOr<Void> result = co_await coro::errorOr(comparison);
 		ASSERT(result.isError());
 		ASSERT_EQ(result.getError().code(), error_code_storage_replica_comparison_error);
 	}

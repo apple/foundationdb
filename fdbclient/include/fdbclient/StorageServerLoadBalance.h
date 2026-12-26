@@ -353,8 +353,8 @@ Future<Void> replicaComparison(Req req,
 			if (numMismatch) {
 				throw storage_replica_comparison_error();
 			} else if (((numError || numFetchReplicaTimeout) && (requiredReplicas == ALL_REPLICAS)) ||
-			           (successfulReplies != requiredReplicas && requiredReplicas > 0 &&
-			            (int)candidates.size() - numBehind >= requiredReplicas)) {
+			           (requiredReplicas > 0 && candidates.size() >= requiredReplicas &&
+			            (numError > numBehind || numFetchReplicaTimeout))) {
 				const char* type = numError ? "ReplicaComparisonReadError" : "ReplicaComparisonTimeoutError";
 				TraceEvent(SevWarnAlways, type)
 				    .suppressFor(1.0)
