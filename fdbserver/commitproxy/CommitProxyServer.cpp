@@ -2326,39 +2326,12 @@ static Future<Void> rejoinServer(CommitProxyInterface proxy, ProxyCommitData* co
 			rep.newLocality = false;
 			if (localityKey.present()) {
 				int8_t locality = decodeTagLocalityListValue(localityKey.get());
+				// The keyServers map can already refer to this tag. Rejoining must preserve it.
 				if (locality != rep.tag.locality) {
 					TraceEvent(SevWarnAlways, "SSRejoinedWithChangedLocality")
 					    .detail("Tag", rep.tag.toString())
 					    .detail("DcId", req.dcId)
 					    .detail("NewLocality", locality);
-				} else if (locality != rep.tag.locality) {
-					uint16_t tagId = 0;
-					std::vector<uint16_t> usedTags;
-					auto tagKeys = commitData->txnStateStore->readRange(serverTagKeys).get();
-					for (auto& kv : tagKeys) {
-						Tag t = decodeServerTagValue(kv.value);
-						if (t.locality == locality) {
-							usedTags.push_back(t.id);
-						}
-					}
-					auto historyKeys = commitData->txnStateStore->readRange(serverTagHistoryKeys).get();
-					for (auto& kv : historyKeys) {
-						Tag t = decodeServerTagValue(kv.value);
-						if (t.locality == locality) {
-							usedTags.push_back(t.id);
-						}
-					}
-					std::sort(usedTags.begin(), usedTags.end());
-
-					int usedIdx = 0;
-					for (; !usedTags.empty() && tagId <= usedTags.end()[-1]; tagId++) {
-						if (tagId < usedTags[usedIdx]) {
-							break;
-						} else {
-							usedIdx++;
-						}
-					}
-					rep.newTag = Tag(locality, tagId);
 				}
 			} else {
 				ASSERT_WE_THINK(rep.tag.locality != tagLocalityUpgraded);
