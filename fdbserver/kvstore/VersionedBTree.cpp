@@ -2706,8 +2706,10 @@ public:
 				self->fileExtension = extendToCover(self, pageID, self->fileExtension);
 			}
 
-			// Wait for extension that covers pageID to complete;
-			co_await self->fileExtension;
+			// Wait for extension that covers pageID to complete. Await a copy, since the awaiter refers to the future
+			// it is given and later writes replace this member while shutdown resets it
+			Future<Void> extension = self->fileExtension;
+			co_await extension;
 		}
 
 		// Note:  Not using forwardError here so a write error won't be discovered until commit time.
@@ -5399,17 +5401,33 @@ public:
 
 	Future<Void> init() { return m_init; }
 
+	// Cursors only wait for page reads, so after this a read that is waiting fails when its page arrives instead of
+	// issuing more reads. The owner calls this before waiting for its reads to finish and closing the tree
+	void stopReads() { m_readsStopped = true; }
+
+	void checkReadsAllowed() const {
+		if (m_readsStopped) {
+			throw actor_cancelled();
+		}
+	}
+
 	virtual ~VersionedBTree() {
-		// Cancel and release the latest commit coroutine and its previousCommit chain before tearing down the tree.
-		m_latestCommit.cancel();
+		// Every commit uses this tree, and callers may still hold queued commits, so cancel each unfinished commit
+		// rather than only the latest. Newest first, so no commit resumes when the one it waits for is cancelled
+		std::vector<Future<Void>> pendingCommits = std::move(m_pendingCommits);
+		for (auto commit = pendingCommits.rbegin(); commit != pendingCommits.rend(); ++commit) {
+			commit->cancel();
+		}
 		m_latestCommit = Future<Void>();
 		m_lazyClearActor.cancel();
 		m_init.cancel();
 	}
 
 	Future<Void> commit(Version v) {
+		std::erase_if(m_pendingCommits, [](const Future<Void>& commit) { return commit.isReady(); });
 		// Replace latest commit with a new one which waits on the old one
 		m_latestCommit = commit_impl(this, v, m_latestCommit);
+		m_pendingCommits.push_back(m_latestCommit);
 		return m_latestCommit;
 	}
 
@@ -5767,6 +5785,9 @@ private:
 
 	Version m_newOldestVersion;
 	Future<Void> m_latestCommit;
+	// Commits that may not have finished, so the destructor can cancel them all
+	std::vector<Future<Void>> m_pendingCommits;
+	bool m_readsStopped = false;
 	Future<Void> m_init;
 	Promise<Void> m_errorPromise;
 	std::string m_name;
@@ -7744,6 +7765,7 @@ public:
 		Future<Void> pushChildPageSlow(Future<Reference<const ArenaPage>> pageFuture,
 		                               BTreePage::BinaryTree::Cursor link) {
 			Reference<const ArenaPage> page = co_await pageFuture;
+			btree->checkReadsAllowed();
 			appendChildPage(link, std::move(page));
 		}
 
@@ -7781,6 +7803,7 @@ public:
 
 		Future<Void> pushRootPageSlow(Future<Reference<const ArenaPage>> pageFuture, BTreeNodeLink id) {
 			Reference<const ArenaPage> page = co_await pageFuture;
+			btree->checkReadsAllowed();
 			appendRootPage(std::move(page), id);
 		}
 
@@ -8115,6 +8138,15 @@ public:
 	Future<Void> shutdown(Uncancellable, KeyValueStoreRedwood* self, bool dispose) {
 		TraceEvent(SevInfo, "RedwoodShutdown").detail("Filename", self->m_filename).detail("Dispose", dispose);
 
+		// Reads hold cursors into the tree, so stop them at their next page and wait for them to end before closing it
+		self->m_tree->stopReads();
+		if (self->m_activeReads > 0) {
+			self->m_readsFinished = Promise<Void>();
+			co_await self->m_readsFinished.getFuture();
+			// Continue teardown outside the frame of the last read
+			co_await delay(0);
+		}
+
 		g_redwoodMetrics.ioLock = nullptr;
 
 		// In simulation, if the instance is being disposed of then sometimes run destructive sanity check.
@@ -8197,6 +8229,7 @@ public:
 	                                          int rowLimit,
 	                                          int byteLimit,
 	                                          Optional<ReadOptions> options) {
+		ActiveRead activeRead(self);
 		PagerEventReasons reason = PagerEventReasons::RangeRead;
 		VersionedBTree::BTreeCursor cur;
 		if (options.present() && options.get().type == ReadType::FETCH) {
@@ -8334,6 +8367,7 @@ public:
 	}
 
 	static Future<Optional<Value>> readValue_impl(KeyValueStoreRedwood* self, Key key, Optional<ReadOptions> options) {
+		ActiveRead activeRead(self);
 		VersionedBTree::BTreeCursor cur;
 		co_await self->m_tree->initBTreeCursor(
 		    &cur, self->m_tree->getLastCommittedVersion(), PagerEventReasons::PointRead, options);
@@ -8382,6 +8416,22 @@ private:
 	bool prefetch;
 	Version m_nextCommitVersion;
 	Future<Void> m_lastCommit = Void();
+	int m_activeReads = 0;
+	Promise<Void> m_readsFinished;
+
+	// Counts a read for the lifetime of its coroutine frame, which owns the read's cursor
+	class ActiveRead : NonCopyable {
+	public:
+		explicit ActiveRead(KeyValueStoreRedwood* kvs) : kvs(kvs) { ++kvs->m_activeReads; }
+		~ActiveRead() {
+			if (--kvs->m_activeReads == 0 && kvs->m_readsFinished.canBeSet()) {
+				kvs->m_readsFinished.send(Void());
+			}
+		}
+
+	private:
+		KeyValueStoreRedwood* kvs;
+	};
 
 	template <typename T>
 	inline Future<T> catchError(Future<T> f) {
@@ -10669,6 +10719,108 @@ TEST_CASE("/redwood/correctness/unit/FIFOQueueCancelledPop") {
 	pager->close();
 	co_await closed;
 	deleteFile(fileName);
+}
+
+TEST_CASE("/redwood/correctness/btreeCloseWithQueuedCommits") {
+	g_redwoodMetricsActor = Void();
+	g_redwoodMetrics.clear();
+
+	std::string file = "unittest_btree-queued-commit.redwood-v1";
+	deleteFile(file);
+
+	auto* btree = new VersionedBTree(new DWALPager(4096,
+	                                               SERVER_KNOBS->REDWOOD_DEFAULT_EXTENT_SIZE,
+	                                               file,
+	                                               FLOW_KNOBS->PAGE_CACHE_4K,
+	                                               0,
+	                                               SERVER_KNOBS->REDWOOD_EXTENT_CONCURRENT_READS,
+	                                               false),
+	                                 file,
+	                                 UID(),
+	                                 {});
+	co_await btree->init();
+
+	Version version = btree->getLastCommittedVersion();
+	btree->set(KeyValueRef("a"_sr, "first"_sr));
+	Future<Void> firstCommit = btree->commit(++version);
+	ASSERT(!firstCommit.isReady());
+
+	btree->set(KeyValueRef("b"_sr, "second"_sr));
+	Future<Void> secondCommit = btree->commit(++version);
+	ASSERT(!secondCommit.isReady());
+
+	// A storage server can retain both commit results while its KVS is being removed. Closing frees the tree, so
+	// both commits must be cancelled before it returns
+	Future<Void> closedFuture = btree->onClosed();
+	btree->dispose();
+	ASSERT(firstCommit.isReady() && firstCommit.isError() &&
+	       firstCommit.getError().code() == error_code_actor_cancelled);
+	ASSERT(secondCommit.isReady() && secondCommit.isError() &&
+	       secondCommit.getError().code() == error_code_actor_cancelled);
+	co_await closedFuture;
+	co_await delay(FLOW_KNOBS->NON_DURABLE_MAX_WRITE_DELAY + FLOW_KNOBS->MAX_PRIOR_MODIFICATION_DELAY + 1.0);
+	ASSERT(DWALPager::PageCacheT::Evictor::getEvictor()->empty());
+
+	// A replacement pager shares the process-global evictor and must not see entries from the disposed pager.
+	btree = new VersionedBTree(new DWALPager(4096,
+	                                         SERVER_KNOBS->REDWOOD_DEFAULT_EXTENT_SIZE,
+	                                         file,
+	                                         FLOW_KNOBS->PAGE_CACHE_4K,
+	                                         0,
+	                                         SERVER_KNOBS->REDWOOD_EXTENT_CONCURRENT_READS,
+	                                         false),
+	                           file,
+	                           UID(),
+	                           {});
+	co_await btree->init();
+	version = btree->getLastCommittedVersion();
+	btree->set(KeyValueRef("c"_sr, "replacement"_sr));
+	co_await btree->commit(++version);
+	closedFuture = btree->onClosed();
+	btree->dispose();
+	co_await closedFuture;
+	co_await delay(0);
+	ASSERT(DWALPager::PageCacheT::Evictor::getEvictor()->empty());
+}
+
+TEST_CASE("/redwood/correctness/kvstoreCloseWithInFlightReads") {
+	g_redwoodMetricsActor = Void();
+	g_redwoodMetrics.clear();
+
+	std::string file = "unittest_kvstore-in-flight-reads.redwood-v1";
+	deleteFile(file);
+	auto key = [](int i) { return Key(format("key-%04d-%s", i, std::string(64, 'k').c_str())); };
+	auto value = [](int i) { return Value(format("value-%04d-%s", i, std::string(512, 'v').c_str())); };
+	constexpr int keyCount = 200;
+
+	IKeyValueStore* kvStore = keyValueStoreRedwoodV1(file, UID(), {}, 65536);
+	co_await kvStore->init();
+	for (int i = 0; i < keyCount; ++i) {
+		kvStore->set(KeyValueRef(key(i), value(i)));
+	}
+	co_await kvStore->commit();
+	Future<Void> closed = kvStore->onClosed();
+	kvStore->close();
+	co_await closed;
+
+	// Reopen with a cold cache so the reads below wait for page I/O when the store is closed
+	kvStore = keyValueStoreRedwoodV1(file, UID(), {}, 65536);
+	co_await kvStore->init();
+	Future<Optional<Value>> pointRead = kvStore->readValue(key(keyCount - 1));
+	Future<RangeResult> rangeRead = kvStore->readRange(KeyRangeRef(key(0), key(keyCount)), keyCount, 1 << 30);
+	ASSERT(!pointRead.isReady() && !rangeRead.isReady());
+
+	// The store reports an error once it starts tearing down the tree, so the reads must end before that. They stop
+	// when their current page arrives rather than finishing
+	Future<Void> storeError = kvStore->getError();
+	closed = kvStore->onClosed();
+	kvStore->dispose();
+	ErrorOr<Optional<Value>> pointResult = co_await errorOr(pointRead);
+	ErrorOr<RangeResult> rangeResult = co_await errorOr(rangeRead);
+	ASSERT(!storeError.isReady());
+	ASSERT(pointResult.isError() && pointResult.getError().code() == error_code_actor_cancelled);
+	ASSERT(rangeResult.isError() && rangeResult.getError().code() == error_code_actor_cancelled);
+	co_await closed;
 }
 
 TEST_CASE("Lredwood/correctness/forwardErrorCancellationReleasesInput") {
