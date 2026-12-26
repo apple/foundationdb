@@ -4,6 +4,8 @@ generateFearless=false
 datacenters=1
 config='double logs=2'
 machineCount=16
+# The timeout cases need a storage target isolated from transaction and coordination roles.
+extraStorageMachineCountPerDC=3
 processesPerMachine=1
 storageEngineExcludeTypes=[3,4,5]
 logAntiQuorum=0
