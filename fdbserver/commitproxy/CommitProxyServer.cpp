@@ -163,8 +163,7 @@ struct ResolutionRequestBuilder {
 		for (int idx = 0; idx < trIn.read_conflict_ranges.size(); ++idx) {
 			const auto& r = trIn.read_conflict_ranges[idx];
 			for (int resolver : getResolversForRange(r, trIn.read_snapshot)) {
-				getOutTransaction(resolver, trIn)
-				    .read_conflict_ranges.push_back(requests[resolver].arena, r);
+				getOutTransaction(resolver, trIn).read_conflict_ranges.push_back(requests[resolver].arena, r);
 				if (trIn.report_conflicting_keys) {
 					destinations[resolver].originalReadIndices.push_back(idx);
 				}
@@ -173,8 +172,7 @@ struct ResolutionRequestBuilder {
 
 		for (auto& r : trIn.write_conflict_ranges) {
 			for (int resolver : getResolversForRange(r, Optional<Version>())) {
-				getOutTransaction(resolver, trIn)
-				    .write_conflict_ranges.push_back(requests[resolver].arena, r);
+				getOutTransaction(resolver, trIn).write_conflict_ranges.push_back(requests[resolver].arena, r);
 			}
 		}
 	}
