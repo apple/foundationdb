@@ -20,6 +20,7 @@
 
 #include "flow/ThreadHelper.h"
 #include "flow/Platform.h"
+#include "flow/Coroutines.h"
 #include "fdbclient/ThreadSafeTransaction.h"
 #include "foundationdb/CppWorkload.h"
 #include "fdbserver/tester/workloads.h"
@@ -44,8 +45,9 @@ struct FDBPromiseImpl : FDBPromise {
 	}
 };
 
+// Keep the database alive until the external workload promise settles, even if its stage is cancelled.
 template <class F, class T>
-Future<Void> keepAlive(F until, T db) {
+Future<Void> keepAlive(F until, T db, Uncancellable = {}) {
 	try {
 		co_await until;
 	} catch (...) {

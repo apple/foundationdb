@@ -2219,6 +2219,8 @@ Future<Void> dataDistributionRelocator(DDQueue* self,
 			TraceEvent ev(relocateShardInterval.severity, "RelocateShardHasDestination", distributorId);
 			RelocateDecision decision{ rd, destIds, extraIds, metrics, parentMetrics };
 			traceRelocateDecision(ev, relocateShardInterval.pairID, decision);
+			// Write the event now, when the destination is chosen, not when this scope ends after the data move.
+			ev.log();
 
 			self->serverCounter.increaseForTeam(rd.src, rd.reason, DDQueue::ServerCounter::LaunchedSource);
 			self->serverCounter.increaseForTeam(destIds, rd.reason, DDQueue::ServerCounter::LaunchedDest);

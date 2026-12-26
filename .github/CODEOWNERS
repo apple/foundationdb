@@ -5,3 +5,42 @@
 
 # 8.0 release manager is added to any PRs that change file(s) in 8.0 branch
 * @spraza
+
+# FDB storage: also notify the FDB storage reviewer group on storage, data distribution and backup/restore changes.
+# Last matching pattern wins, so these lines keep the 8.0 release manager as an owner too.
+
+/fdbserver/kvstore/                       @spraza @apple/fdb-storage-reviewers
+/fdbserver/storageserver/                 @spraza @apple/fdb-storage-reviewers
+/fdbserver/checkpoint/                    @spraza @apple/fdb-storage-reviewers
+/fdbserver/core/**/ServerCheckpoint*      @spraza @apple/fdb-storage-reviewers
+/fdbserver/core/**/StorageMetrics*        @spraza @apple/fdb-storage-reviewers
+/contrib/sqlite/                          @spraza @apple/fdb-storage-reviewers
+
+/fdbserver/datadistributor/               @spraza @apple/fdb-storage-reviewers
+/fdbserver/core/**/MoveKeys*              @spraza @apple/fdb-storage-reviewers
+/fdbserver/core/**/DataMovement*          @spraza @apple/fdb-storage-reviewers
+/fdbserver/core/**/ShardSizing*           @spraza @apple/fdb-storage-reviewers
+/fdbserver/core/**/ShardMetrics*          @spraza @apple/fdb-storage-reviewers
+/fdbserver/core/**/SeedShardServers*      @spraza @apple/fdb-storage-reviewers
+/fdbserver/core/**/DataDistributorInterface*  @spraza @apple/fdb-storage-reviewers
+/fdbclient/**/DataDistributionConfig*     @spraza @apple/fdb-storage-reviewers
+/fdbcli/DataDistributionCommand*          @spraza @apple/fdb-storage-reviewers
+/fdbcli/LocationMetadataCommand*          @spraza @apple/fdb-storage-reviewers
+/fdbcli/TriggerDDTeamInfoLogCommand*      @spraza @apple/fdb-storage-reviewers
+
+/fdbserver/backupworker/                  @spraza @apple/fdb-storage-reviewers
+/fdbserver/mocks3/                        @spraza @apple/fdb-storage-reviewers
+/fdbserver/core/**/Backup*                @spraza @apple/fdb-storage-reviewers
+/fdbserver/core/**/BulkLoadUtil*          @spraza @apple/fdb-storage-reviewers
+/fdbserver/core/**/BulkDumpUtil*          @spraza @apple/fdb-storage-reviewers
+/fdbserver/core/**/AccumulativeChecksumUtil*  @spraza @apple/fdb-storage-reviewers
+/fdbbackup/                               @spraza @apple/fdb-storage-reviewers
+/fdbclient/**/*Backup*                    @spraza @apple/fdb-storage-reviewers
+/fdbclient/**/*Restore*                   @spraza @apple/fdb-storage-reviewers
+/fdbclient/**/*BulkLoad*                  @spraza @apple/fdb-storage-reviewers
+/fdbclient/**/*BulkDump*                  @spraza @apple/fdb-storage-reviewers
+/fdbclient/**/*BlobStore*                 @spraza @apple/fdb-storage-reviewers
+/fdbclient/**/S3*                         @spraza @apple/fdb-storage-reviewers
+/fdbclient/**/*Audit*                     @spraza @apple/fdb-storage-reviewers
+/fdbclient/**/AccumulativeChecksum*       @spraza @apple/fdb-storage-reviewers
+/contrib/metadata_audit/                  @spraza @apple/fdb-storage-reviewers

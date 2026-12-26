@@ -184,32 +184,50 @@ func createPodClient(ctx context.Context, logger logr.Logger, enableNodeWatcher 
 }
 
 // getPodMetadata returns a copy of the pod metadata.
+//
+// The Pod is read as a typed corev1.Pod and not as a metav1.PartialObjectMetadata on purpose: the event handler of the
+// kubernetesClient is registered on the typed Pod informer, while the cache serves PartialObjectMetadata reads from a
+// separate metadata informer with its own watch. A client-go informer updates its store before it notifies the event
+// handlers, so reading through the same typed informer guarantees that a reader that was triggered by an event, e.g.
+// a change of the api.IsolateProcessGroupAnnotation, sees at least the state that caused the event. Reading the
+// metadata informer could return an older state and, as no further event is sent, the change would be missed.
 func (podClient *kubernetesClient) getPodMetadata(ctx context.Context) (*metav1.PartialObjectMetadata, error) {
-	metadata := &metav1.PartialObjectMetadata{}
-	metadata.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("Pod"))
-	err := podClient.Client.Get(ctx, client.ObjectKey{Namespace: podClient.namespace, Name: podClient.podName}, metadata)
+	pod := &corev1.Pod{}
+	err := podClient.Client.Get(ctx, client.ObjectKey{Namespace: podClient.namespace, Name: podClient.podName}, pod)
 	if err != nil {
 		return nil, err
 	}
 
-	return metadata, nil
+	return &metav1.PartialObjectMetadata{
+		TypeMeta: metav1.TypeMeta{
+			Kind:       "Pod",
+			APIVersion: corev1.SchemeGroupVersion.String(),
+		},
+		ObjectMeta: pod.ObjectMeta,
+	}, nil
 }
 
-// getNodeMetadata returns a copy of the node metadata.
+// getNodeMetadata returns a copy of the node metadata. Like getPodMetadata this reads the typed Node, to use the same
+// informer that the event handler is registered on.
 func (podClient *kubernetesClient) getNodeMetadata(ctx context.Context) (*metav1.PartialObjectMetadata, error) {
 	// Only if the fdb-kubernetes-monitor is watching node events we should be returning the node metadata.
 	if podClient.nodeName == "" {
 		return nil, nil
 	}
 
-	metadata := &metav1.PartialObjectMetadata{}
-	metadata.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("Node"))
-	err := podClient.Client.Get(ctx, client.ObjectKey{Name: podClient.nodeName}, metadata)
+	node := &corev1.Node{}
+	err := podClient.Client.Get(ctx, client.ObjectKey{Name: podClient.nodeName}, node)
 	if err != nil {
 		return nil, err
 	}
 
-	return metadata, nil
+	return &metav1.PartialObjectMetadata{
+		TypeMeta: metav1.TypeMeta{
+			Kind:       "Node",
+			APIVersion: corev1.SchemeGroupVersion.String(),
+		},
+		ObjectMeta: node.ObjectMeta,
+	}, nil
 }
 
 // retrieveEnvironmentVariables extracts the environment variables we have for

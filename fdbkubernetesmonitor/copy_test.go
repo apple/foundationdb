@@ -43,24 +43,37 @@ var _ = Describe("Restoring deleted files", func() {
 		restoreDelay = 50 * time.Millisecond
 		DeferCleanup(func() { restoreDelay = oldDelay })
 
-		ctx, cancel := context.WithCancel(context.Background())
-		done := make(chan error, 1)
-		go func() { done <- restoreDeletedFiles(ctx, GinkgoLogr, outputDir, copyDetails, nil) }()
-
-		binaryPath := path.Join(outputDir, "bin", "7.3.10", "fdbserver")
-		// Remove twice to make sure the watch is re-established after the directory was restored.
-		for range 2 {
-			Expect(os.RemoveAll(path.Join(outputDir, "bin", "7.3.10"))).To(Succeed())
+		binaryDir := path.Join(outputDir, "bin", "7.3.10")
+		binaryPath := path.Join(binaryDir, "fdbserver")
+		waitForRestore := func() {
 			Eventually(func() error {
 				_, err := os.Stat(binaryPath)
 				return err
 			}).WithTimeout(10 * time.Second).Should(Succeed())
 			// Give the watcher the chance to add the watch again.
-			time.Sleep(200 * time.Millisecond)
+			time.Sleep(300 * time.Millisecond)
 		}
 
-		cancel()
-		Eventually(done).Should(Receive(BeNil()))
+		// Remove the directory before the watcher starts, otherwise it can fail due to a race
+		// with the watcher startup check which restores missing files right away,
+		// *just* before this tries to rmdir the empty directory.
+		Expect(os.RemoveAll(binaryDir)).To(Succeed())
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- restoreDeletedFiles(ctx, GinkgoLogr, outputDir, copyDetails, nil) }()
+		// Registered after the restoreDelay cleanup so it runs first, stopping the watcher even if the spec fails.
+		DeferCleanup(func() {
+			cancel()
+			Eventually(done).Should(Receive(BeNil()))
+		})
+		waitForRestore()
+
+		// Remove twice to make sure the watch is re-established after the directory was restored.
+		for range 2 {
+			Expect(os.RemoveAll(binaryDir)).To(Succeed())
+			waitForRestore()
+		}
 	})
 })
 

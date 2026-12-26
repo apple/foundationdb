@@ -1,0 +1,5 @@
+testTitle=ExternalWorkloadDatabaseLifetime
+    testName=External
+    libraryName=c_workloads
+    workloadName=DatabaseLifetime
+    useCAPI=true

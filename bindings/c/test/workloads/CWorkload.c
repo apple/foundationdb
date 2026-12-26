@@ -25,10 +25,13 @@
 #include <string.h>
 #include "foundationdb/CWorkload.h"
 
-// #include "foundationdb/fdb_c.h"
 typedef int fdb_error_t;
-typedef void (*FDBCallback)(FDBFuture* f, void* callback_parameter);
-fdb_error_t fdb_future_set_callback(FDBFuture* f, FDBCallback callback, void* callback_parameter);
+typedef void (*FDBCallback)(FDBFuture* future, void* callback_parameter);
+typedef struct FDB_transaction FDBTransaction;
+fdb_error_t fdb_future_set_callback(FDBFuture* future, FDBCallback callback, void* callback_parameter);
+void fdb_future_destroy(FDBFuture* future);
+fdb_error_t fdb_database_create_transaction(FDBDatabase* database, FDBTransaction** out_transaction);
+void fdb_transaction_destroy(FDBTransaction* transaction);
 
 typedef struct CWorkload {
 	char* name;
@@ -42,6 +45,11 @@ typedef struct DelayParameter {
 	double start;
 	FDBPromise done;
 } DelayParameter;
+
+typedef struct DatabaseLifetimeParameter {
+	FDBDatabase* database;
+	FDBPromise done;
+} DatabaseLifetimeParameter;
 
 #define BIND(W) CWorkload* this = (CWorkload*)W
 #define WITH(C, M, ...) (C).vt->M((C).inner, ##__VA_ARGS__)
@@ -59,8 +67,38 @@ static void delay_callback(void* f, DelayParameter* param) {
 	free(param);
 }
 
+static void delayed_database_access(FDBFuture* future, void* raw_param) {
+	DatabaseLifetimeParameter* param = (DatabaseLifetimeParameter*)raw_param;
+	FDBTransaction* transaction = NULL;
+	fdb_error_t error = fdb_database_create_transaction(param->database, &transaction);
+	if (error == 0) {
+		fdb_transaction_destroy(transaction);
+	}
+	WITH(param->done, send, error == 0);
+	WITH(param->done, free);
+	fdb_future_destroy(future);
+	free(param);
+}
+
+static void schedule_database_access(CWorkload* workload, FDBDatabase* database, FDBPromise done) {
+	DatabaseLifetimeParameter* param = malloc(sizeof(DatabaseLifetimeParameter));
+	param->database = database;
+	param->done = done;
+	FDBFuture* future = WITH(workload->context, delay, 1.0);
+	if (fdb_future_set_callback(future, delayed_database_access, param) != 0) {
+		fdb_future_destroy(future);
+		WITH(done, send, false);
+		WITH(done, free);
+		free(param);
+	}
+}
+
 static void workload_setup(OpaqueWorkload* raw_workload, FDBDatabase* db, FDBPromise done) {
 	BIND(raw_workload);
+	if (strcmp(this->name, "DatabaseLifetime") == 0) {
+		schedule_database_access(this, db, done);
+		return;
+	}
 	printf("c_setup(%s_%d)\n", this->name, this->client_id);
 	FDBStringPair details[2] = {
 		{ .key = "Layer", .val = "C" },
@@ -72,6 +110,10 @@ static void workload_setup(OpaqueWorkload* raw_workload, FDBDatabase* db, FDBPro
 }
 static void workload_start(OpaqueWorkload* raw_workload, FDBDatabase* db, FDBPromise done) {
 	BIND(raw_workload);
+	if (strcmp(this->name, "DatabaseLifetime") == 0) {
+		schedule_database_access(this, db, done);
+		return;
+	}
 	printf("c_start(%s_%d)\n", this->name, this->client_id);
 	FDBStringPair details[2] = {
 		{ .key = "Layer", .val = "C" },
@@ -90,6 +132,10 @@ static void workload_start(OpaqueWorkload* raw_workload, FDBDatabase* db, FDBPro
 }
 static void workload_check(OpaqueWorkload* raw_workload, FDBDatabase* db, FDBPromise done) {
 	BIND(raw_workload);
+	if (strcmp(this->name, "DatabaseLifetime") == 0) {
+		schedule_database_access(this, db, done);
+		return;
+	}
 	printf("c_check(%s_%d)\n", this->name, this->client_id);
 	FDBStringPair details[2] = {
 		{ .key = "Layer", .val = "C" },
