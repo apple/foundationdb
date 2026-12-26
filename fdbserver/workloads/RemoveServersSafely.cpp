@@ -28,6 +28,7 @@
 #include "fdbrpc/SimulatorProcessInfo.h"
 #include "fdbclient/ManagementAPI.h"
 #include "flow/CoroUtils.h"
+#include "flow/UnitTest.h"
 
 template <>
 std::string describe(uint32_t const& item) {
@@ -511,6 +512,28 @@ struct RemoveServersSafelyWorkload : TestWorkload {
 		return killProcArray;
 	}
 
+	template <class DB>
+	static Future<Void> refreshExclusions(DB cx,
+	                                      const std::vector<AddressExclusion>& addresses,
+	                                      const std::unordered_set<std::string>& localities,
+	                                      bool markExcludeAsFailed) {
+		if (localities.empty()) {
+			// Keep every target covered before clearing stale process IDs. Only a subset was checked safe to fail.
+			co_await excludeServers(cx, addresses, false);
+		}
+		co_await includeLocalities(cx, std::vector<std::string>(), true, true);
+		co_await includeLocalities(cx, std::vector<std::string>(), false, true);
+		if (localities.empty()) {
+			TraceEvent("RemoveAndKill")
+			    .detail("Step", "switched to address exclusions")
+			    .detail("Targets", addresses.size());
+			// Address exclusions survive restarts. Only the competing removal check may finish the wait.
+			co_await Future<Void>(Never());
+		} else {
+			co_await excludeLocalities(cx, localities, markExcludeAsFailed);
+		}
+	}
+
 	// If a process is rebooted, it's processid will change. So we need to monitor
 	// such changes and re-issue the locality-based exclusion again.
 	Future<Void> checkLocalityChange(Database cx,
@@ -536,13 +559,7 @@ struct RemoveServersSafelyWorkload : TestWorkload {
 			    .detail("Failed", markExcludeAsFailed);
 			killLocalities = toKillLocalities;
 
-			// Include back the localities that are no longer in the kill list
-			bool failed = true;
-			co_await includeLocalities(cx, std::vector<std::string>(), failed, true);
-			co_await includeLocalities(cx, std::vector<std::string>(), !failed, true);
-
-			// Exclude the localities that are now in the kill list
-			co_await excludeLocalities(cx, killLocalities, markExcludeAsFailed);
+			co_await refreshExclusions(cx, toKillArray, killLocalities, markExcludeAsFailed);
 			TraceEvent("RemoveAndKill")
 			    .detail("Step", "new localities excluded")
 			    .detail("Localities", describe(killLocalities));
@@ -870,5 +887,58 @@ struct RemoveServersSafelyWorkload : TestWorkload {
 		}
 	}
 };
+
+namespace {
+struct RemovalExclusions {
+	std::vector<AddressExclusion> addresses;
+	std::unordered_set<std::string> localities[2];
+
+	friend Future<Void> excludeServers(RemovalExclusions* db,
+	                                   const std::vector<AddressExclusion>& targets,
+	                                   bool failed) {
+		ASSERT(!failed);
+		ASSERT(!db->localities[false].empty());
+		db->addresses = targets;
+		return Void();
+	}
+
+	friend Future<Void> includeLocalities(RemovalExclusions* db,
+	                                      const std::vector<std::string>&,
+	                                      bool failed,
+	                                      bool all) {
+		ASSERT(all);
+		db->localities[failed].clear();
+		return Void();
+	}
+
+	friend Future<Void> excludeLocalities(RemovalExclusions* db,
+	                                      const std::unordered_set<std::string>& targets,
+	                                      bool failed) {
+		db->localities[failed].insert(targets.begin(), targets.end());
+		return Void();
+	}
+};
+} // namespace
+
+TEST_CASE("/fdbserver/workloads/RemoveServersSafely/refreshExclusions") {
+	const std::vector<AddressExclusion> targets{ AddressExclusion(IPAddress(1), 1), AddressExclusion(IPAddress(1), 2) };
+	const std::unordered_set<std::string> replacement{ "locality_processid:new" };
+	for (bool failed : { false, true }) {
+		RemovalExclusions db;
+		db.localities[false].insert("locality_processid:old");
+		db.localities[true].insert("locality_processid:failed");
+		co_await RemoveServersSafelyWorkload::refreshExclusions(&db, targets, replacement, failed);
+		ASSERT(db.addresses.empty());
+		ASSERT(db.localities[failed] == replacement);
+		ASSERT(db.localities[!failed].empty());
+
+		db.localities[false].insert("locality_processid:old");
+		const std::unordered_set<std::string> missing;
+		auto refresh = RemoveServersSafelyWorkload::refreshExclusions(&db, targets, missing, failed);
+		ASSERT(db.addresses == targets);
+		ASSERT(db.localities[false].empty() && db.localities[true].empty());
+		ASSERT(!refresh.isReady());
+	}
+}
 
 WorkloadFactory<RemoveServersSafelyWorkload> RemoveServersSafelyWorkloadFactory;
