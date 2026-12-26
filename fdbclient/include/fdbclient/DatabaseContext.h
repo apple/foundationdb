@@ -72,6 +72,7 @@ private:
 	double tpsRate;
 	double expiration;
 	double lastCheck;
+	Optional<double> lastReleased;
 	bool rateSet = false;
 
 	Smoother smoothRate;
@@ -100,7 +101,12 @@ public:
 		expiration = limits.expiration;
 	}
 
-	void addReleased(int released) { smoothReleased.addDelta(released); }
+	void addReleased(int released) {
+		smoothReleased.addDelta(released);
+		if (released > 0) {
+			lastReleased = now();
+		}
+	}
 
 	bool expired() const { return expiration <= now(); }
 
