@@ -3221,6 +3221,26 @@ TEST_CASE("/flow/coro/raceAsyncResultReady") {
 	return Void();
 }
 
+TEST_CASE("/flow/coro/raceAsyncResultReleasesInputs") {
+	auto produce = [](Future<Void> signal) -> AsyncResult<LifetimeTracked> {
+		co_await signal;
+		co_return LifetimeTracked{};
+	};
+
+	ASSERT_EQ(LifetimeTracked::liveCount, 0);
+	{
+		Promise<Void> first, second;
+		auto raced = race(produce(first.getFuture()), produce(second.getFuture()));
+		first.send(Void());
+		ASSERT(raced.canGet() && raced.get().index() == 0);
+		second.send(Void());
+		// Only the winning value in the returned Future should still be alive.
+		ASSERT_EQ(LifetimeTracked::liveCount, 1);
+	}
+	ASSERT_EQ(LifetimeTracked::liveCount, 0);
+	return Void();
+}
+
 TEST_CASE("/flow/coro/raceAsyncResultSuccess") {
 	Promise<Void> signal;
 	Promise<std::string> stringPromise;
