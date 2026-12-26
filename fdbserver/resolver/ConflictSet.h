@@ -36,25 +36,21 @@ void destroyConflictSet(ConflictSet*);
 
 struct ConflictBatch : ConflictBatchStatus {
 	explicit ConflictBatch(ConflictSet*,
+	                       VectorRef<uint8_t> status,
 	                       std::map<int, VectorRef<int>>* conflictingKeyRangeMap = nullptr,
 	                       Arena* resolveBatchReplyArena = nullptr);
 	~ConflictBatch();
 
 	void addTransaction(const CommitTransactionRef& transaction, Version newOldestVersion);
-	void detectConflicts(Version now,
-	                     Version newOldestVersion,
-	                     std::vector<int>& nonConflicting,
-	                     std::vector<int>* tooOldTransactions = nullptr);
-	void GetTooOldTransactions(std::vector<int>& tooOldTransactions);
+	void detectConflicts(Version now, Version newOldestVersion);
 
 private:
 	ConflictSet* cs;
 	Standalone<VectorRef<struct TransactionInfo*>> transactionInfo;
 	std::vector<struct KeyInfo> points;
-	int transactionCount;
+	VectorRef<uint8_t> status;
 	std::vector<std::pair<StringRef, StringRef>> combinedWriteConflictRanges;
 	std::vector<struct ReadConflictRange> combinedReadConflictRanges;
-	bool* transactionConflictStatus;
 	// Stores the map: a transaction -> conflicted transactions' indices
 	std::map<int, VectorRef<int>>* conflictingKeyRangeMap;
 	Arena* resolveBatchReplyArena;
