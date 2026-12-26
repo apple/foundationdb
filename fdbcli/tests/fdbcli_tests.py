@@ -920,6 +920,38 @@ def coordinators(logger):
     assert output2.split("\n")[1] == "Cluster coordinators ({}): {}".format(
         args.process_number, ",".join(addresses)
     )
+    # Each half of a mixed failure can leave a quorum on its own. The
+    # transaction must reject their union, just as it rejects locality-only
+    # failures of the same majority. Prefer non-storage processes so the
+    # capacity check does not mask the coordinator check.
+    wait_for_database_fully_recovered(logger)
+    processes = get_value_from_status_json(True, "cluster", "processes")
+    targets = sorted(
+        (p for p in processes.values() if p["address"] in addresses),
+        key=lambda p: any(r["role"] == "storage" for r in p["roles"]),
+    )[: len(addresses) // 2 + 1]
+    assert len(targets) == len(addresses) // 2 + 1
+    localities = ["locality_processid:" + p["locality"]["processid"] for p in targets]
+    for failures in (localities, [targets[0]["address"], *localities[1:]]):
+        # A young cluster may reject every failure for lack of storage teams.
+        # Verify the coordinator check independently of that rejection.
+        with tempfile.TemporaryDirectory() as trace_dir:
+            result = subprocess.run(
+                command_template + ["exclude failed no_wait " + " ".join(failures)],
+                env={**fdbcli_env, "FDB_NETWORK_OPTION_TRACE_ENABLE": trace_dir},
+                capture_output=True,
+                text=True,
+            )
+            assert "It is unsafe to exclude" in result.stderr, result.stderr
+            checks = []
+            for name in trace_files(trace_dir, "trace."):
+                with open(os.path.join(trace_dir, name)) as trace:
+                    for line in trace:
+                        if 'Type="ExclusionSafetyCheckFinish"' in line:
+                            checks.append(ET.fromstring(line).attrib)
+            assert checks and checks[-1]["CoordinatorCheck"] == "0", checks
+            assert int(checks[-1]["NumExclusions"]) == len(targets), checks
+        assert "no servers or localities excluded" in run_fdbcli_command("exclude")
     # auto change should go back to 1 coordinator
     run_fdbcli_command("coordinators", "auto")
     assert (

@@ -129,8 +129,12 @@ Future<std::vector<std::string>> getExcludedFailedLocalityList(Transaction* tr);
 // Decodes the locality string to a pair of locality prefix and its value.
 // The prefix could be dcid, processid, machineid, processid.
 std::pair<std::string, std::string> decodeLocality(const std::string& locality);
+// Use the same storage endpoints for failure preflight and for applying locality exclusions.
+void appendAddressesMatchingLocalities(StorageServerInterface const& server,
+                                       std::vector<std::pair<std::string, std::string>> const& localities,
+                                       std::set<AddressExclusion>& exclusions);
 std::set<AddressExclusion> getServerAddressesByLocality(
-    const std::map<std::string, StorageServerInterface> server_interfaces,
+    const std::map<std::string, StorageServerInterface>& server_interfaces,
     const std::string& locality);
 std::set<AddressExclusion> getAddressesByLocality(const std::vector<ProcessData>& workers, const std::string& locality);
 
