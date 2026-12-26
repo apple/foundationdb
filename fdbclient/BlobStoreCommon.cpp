@@ -216,7 +216,8 @@ Future<Optional<json_spirit::mObject>> IBlobStoreEndpoint::tryReadJSONFile(std::
 		    path, IAsyncFile::OPEN_NO_AIO | IAsyncFile::OPEN_READONLY | IAsyncFile::OPEN_UNCACHED, 0);
 		int64_t size = co_await f->size();
 		Standalone<StringRef> buf = makeString(size);
-		int r = co_await f->read(mutateString(buf), size, 0);
+		// A cancelled read can still be writing into the buffer, so keep the buffer and file alive until it finishes.
+		int r = co_await uncancellable(holdWhile(buf, holdWhile(f, f->read(mutateString(buf), size, 0))));
 		ASSERT(r == size);
 		content = buf.toString();
 
@@ -230,8 +231,9 @@ Future<Optional<json_spirit::mObject>> IBlobStoreEndpoint::tryReadJSONFile(std::
 			TraceEvent(SevWarn, "BlobCredentialFileNotJSONObject").suppressFor(60).detail("File", path);
 
 	} catch (Error& e) {
-		if (e.code() != error_code_actor_cancelled)
-			TraceEvent(SevWarn, errorEventType).errorUnsuppressed(e).suppressFor(60).detail("File", path);
+		if (e.code() == error_code_actor_cancelled)
+			throw;
+		TraceEvent(SevWarn, errorEventType).errorUnsuppressed(e).suppressFor(60).detail("File", path);
 	}
 
 	co_return Optional<json_spirit::mObject>();
@@ -765,6 +767,29 @@ static NetworkAddress pickRoundRobinAddress(const std::string& host,
 	const size_t index = it->second % candidates.size();
 	it->second = (index + 1) % candidates.size();
 	return candidates[index];
+}
+
+TEST_CASE("/backup/blobstore/cancelledCredentialFileRead") {
+	std::string path = joinPath(params.getDataDir(), fmt::format("blob_credentials_{:x}.json", timer_int()));
+	std::string json = "{\"accounts\":{\"key@host\":{\"secret\":\"secret\"}}}";
+	std::string untouched(json.size(), 'Z');
+	std::vector<Standalone<StringRef>> probes;
+	writeFile(path, json);
+	for (int i = 0; i < 100; ++i) {
+		Future<Optional<json_spirit::mObject>> read = IBlobStoreEndpoint::tryReadJSONFile(path);
+		co_await (success(read) || delay(deterministicRandom()->random01() * 0.02));
+		if (read.isReady()) {
+			ASSERT(read.get().present());
+			continue;
+		}
+		read.cancel();
+		ASSERT(read.isError() && read.getError().code() == error_code_actor_cancelled);
+		// Use the same arena allocation as the read buffer to catch a late write if its storage is reused
+		probes.emplace_back(StringRef(untouched));
+		co_await delay(0.5);
+		ASSERT(probes.back() == StringRef(untouched));
+	}
+	co_await IAsyncFileSystem::filesystem()->deleteFile(path, false);
 }
 
 // Consecutive picks visit every address once per round and then repeat the same sequence.
