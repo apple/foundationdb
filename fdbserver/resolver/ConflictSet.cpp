@@ -1155,33 +1155,19 @@ void skipListTest() {
 	printf("%d entries in version history\n", cs->versionHistory.count());
 }
 
-TEST_CASE("/fdbserver/skiplist/prefixConflictRanges") {
-	ConflictSet history;
-	ConflictBatch batch(&history);
-	Arena arena;
-	const KeyRangeRef first("a"_sr, "a\x00"_sr);
-	const KeyRangeRef second("a\x00"_sr, "a\x00\x00"_sr);
-	auto add = [&](KeyRangeRef range, bool write) {
-		CommitTransactionRef tr;
-		tr.read_snapshot = 0;
-		(write ? tr.write_conflict_ranges : tr.read_conflict_ranges).push_back(arena, range);
-		batch.addTransaction(tr, 0);
-	};
-
-	// Start with the longer key and keep enough equal endpoints to exercise the radix sort
-	add(second, false);
-	for (int i = 0; i < 10; ++i) {
-		add(first, true);
+TEST_CASE("/fdbserver/skiplist/prefixEndpointOrder") {
+	std::vector<KeyInfo> expected;
+	for (auto key : { "a"_sr, "a\x00"_sr, "a\x00\x00"_sr, "a\x00\xff"_sr, "a\xff"_sr }) {
+		expected.emplace_back(key, /*begin=*/false, /*write=*/false, 0, nullptr);
+		expected.emplace_back(key, /*begin=*/false, /*write=*/true, 0, nullptr);
+		expected.emplace_back(key, /*begin=*/true, /*write=*/true, 0, nullptr);
+		expected.emplace_back(key, /*begin=*/true, /*write=*/false, 0, nullptr);
 	}
-	add(second, false);
-	add(first, false);
-	add(second, true);
-	add(second, false);
 
-	std::vector<int> accepted;
-	batch.detectConflicts(1, 0, accepted);
-	const std::vector<int> expected{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13 };
-	ASSERT(accepted == expected);
+	auto points = expected;
+	std::reverse(points.begin(), points.end());
+	sortPoints(points);
+	ASSERT(points == expected);
 	return Void();
 }
 
