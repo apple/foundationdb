@@ -59,6 +59,13 @@ static bool isAlphaNumeric(const std::string& key) {
 	}
 	return true;
 }
+
+// Each storage engine reports the free space of its entire disk. Without a disk locality,
+// keep treating storage engines as independent.
+bool shouldCountFreeSpace(StatusObjectReader& process, std::unordered_set<std::string>& disks) {
+	std::string diskId;
+	return !process.get("locality.disk_id", diskId) || diskId.empty() || disks.insert(diskId).second;
+}
 } // namespace
 
 std::unordered_map<SpecialKeySpace::MODULE, KeyRange> SpecialKeySpace::moduleToBoundary = {
@@ -1016,11 +1023,6 @@ Future<bool> checkExclusion(Database db,
 				}
 			}
 
-			std::string disk_id;
-			if (hasLocalities) {
-				process.get("disk_id", disk_id); // its ok if we don't have this field
-			}
-
 			StatusArray rolesArray = proc.second.get_obj()["roles"].get_array();
 			for (StatusObjectReader role : rolesArray) {
 				if (role["role"].get_str() == "storage") {
@@ -1063,11 +1065,8 @@ Future<bool> checkExclusion(Database db,
 					if (!excluded) {
 						totalKvStoreUsedBytesNotExcluded += used_bytes;
 
-						if (disk_id.empty() || !diskLocalities.contains(disk_id)) {
+						if (shouldCountFreeSpace(process, diskLocalities)) {
 							totalKvStoreFreeBytesNotExcluded += free_bytes;
-							if (!disk_id.empty()) {
-								diskLocalities.insert(disk_id);
-							}
 						}
 					}
 				}
@@ -3089,4 +3088,19 @@ Future<Void> validateSpecialSubrangeRead(ReadYourWritesTransaction* ryw,
 		}
 		ASSERT(testResult == expectedResult);
 	}
+}
+
+TEST_CASE("/fdbclient/SpecialKeySpace/ExcludeSharedDiskFreeSpace") {
+	std::unordered_set<std::string> disks;
+	StatusObject status;
+	StatusObjectReader process(status);
+	ASSERT(shouldCountFreeSpace(process, disks));
+	process.create("locality.disk_id") = "";
+	ASSERT(shouldCountFreeSpace(process, disks));
+	process.create("locality.disk_id") = "disk1";
+	ASSERT(shouldCountFreeSpace(process, disks));
+	ASSERT(!shouldCountFreeSpace(process, disks));
+	process.create("locality.disk_id") = "disk2";
+	ASSERT(shouldCountFreeSpace(process, disks));
+	return Void();
 }
