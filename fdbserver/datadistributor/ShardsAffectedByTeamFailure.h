@@ -81,6 +81,7 @@ public:
 	int getNumberOfShards(Team team) const;
 	std::vector<KeyRange> getShardsFor(Team team) const;
 	bool hasShards(Team team) const;
+	bool hasShard(Team team, const KeyRange& range) const;
 
 	// The first element of the pair is either the source for non-moving shards or the destination team for in-flight
 	// shards. The second element of the pair is all previous sources for in-flight shards. This function only returns
