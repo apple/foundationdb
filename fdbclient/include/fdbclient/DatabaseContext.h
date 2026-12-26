@@ -27,6 +27,7 @@
 #include "flow/FastRef.h"
 #include "fdbclient/GlobalConfig.h"
 #include "fdbclient/StorageServerInterface.h"
+#include "fdbclient/TSSComparison.h"
 #include "flow/IRandom.h"
 #include "flow/genericactors.h"
 #include <compare>

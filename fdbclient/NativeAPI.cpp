@@ -68,6 +68,7 @@
 #include "fdbclient/SimulationCapabilities.h"
 #include "fdbclient/SpecialKeySpace.h"
 #include "fdbclient/StorageServerInterface.h"
+#include "fdbclient/StorageServerLoadBalance.h"
 #include "fdbclient/SystemData.h"
 #include "fdbclient/TransactionLineage.h"
 #include "fdbclient/VersionVector.h"

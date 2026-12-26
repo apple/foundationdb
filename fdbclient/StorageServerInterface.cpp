@@ -24,6 +24,7 @@
 // Fundamentally it is just about comparing replies. Where they came from is incidental.
 #include "fdbclient/ProxyLoadBalanceMetrics.h"
 #include "fdbclient/StorageServerInterface.h"
+#include "fdbclient/StorageServerLoadBalance.h"
 
 #include "crc32/crc32c.h" // for crc32c_append, to checksum values in tss trace events
 
