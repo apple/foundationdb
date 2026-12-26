@@ -1636,6 +1636,7 @@ struct TrackRunningStorage {
 Future<Void> storageServerRollbackRebooter(std::set<std::pair<UID, KeyValueStoreType>>* runningStorages,
                                            std::unordered_map<UID, StorageDiskCleaner>* storageCleaners,
                                            Future<Void> prevStorageServer,
+                                           Future<Void> storeClosed,
                                            KeyValueStoreType storeType,
                                            std::string filename,
                                            UID id,
@@ -1653,12 +1654,14 @@ Future<Void> storageServerRollbackRebooter(std::set<std::pair<UID, KeyValueStore
 		ErrorOr<Void> e = co_await errorOr(prevStorageServer);
 		if (!e.isError() || (e.getError().code() != error_code_please_reboot &&
 		                     e.getError().code() != error_code_please_reboot_kv_store)) {
-			// The storage server has stopped for good and handleIOErrors has waited for its store to close or fail,
-			// so nothing reads its bulk files.
-			CODE_PROBE(directoryExists(getStorageServerBulkLoadFolder(folder, id)),
-			           "Clear bulk load folder of a terminated storage server");
-			clearFileFolder(getStorageServerBulkLoadFolder(folder, id), id, /*ignoreError=*/true);
-			clearFileFolder(getStorageServerBulkDumpFolder(folder, id), id, /*ignoreError=*/true);
+			// A store error can end handleIOErrors while the writer is still draining queued ingestions.
+			// Leave its files for the next process start in that case.
+			if (storeClosed.isReady() && !storeClosed.isError()) {
+				CODE_PROBE(directoryExists(getStorageServerBulkLoadFolder(folder, id)),
+				           "Clear bulk load folder of a terminated storage server");
+				clearFileFolder(getStorageServerBulkLoadFolder(folder, id), id, /*ignoreError=*/true);
+				clearFileFolder(getStorageServerBulkDumpFolder(folder, id), id, /*ignoreError=*/true);
+			}
 			if (e.isError()) {
 				throw e.getError();
 			}
@@ -1678,7 +1681,8 @@ Future<Void> storageServerRollbackRebooter(std::set<std::pair<UID, KeyValueStore
 			// reopen KV store
 			store = openKVStore(storeType, filename, id, memoryLimit, false, validateDataFiles, db);
 			Promise<Void> nextRebootKVStorePromise;
-			filesClosed->add(store->onClosed() ||
+			storeClosed = store->onClosed();
+			filesClosed->add(storeClosed ||
 			                 nextRebootKVStorePromise
 			                     .getFuture() /* clear the onClosed() Future in actorCollection when rebooting */);
 			// remove the original onClosed signal from the actorCollection
@@ -1716,7 +1720,7 @@ Future<Void> storageServerRollbackRebooter(std::set<std::pair<UID, KeyValueStore
 		Future<ErrorOr<Void>> storeError = errorOr(store->getError());
 		prevStorageServer =
 		    storageServer(store, recruited, db, folder, Promise<Void>(), Reference<IClusterConnectionRecord>(nullptr));
-		prevStorageServer = handleIOErrors(prevStorageServer, storeError, id, store->onClosed());
+		prevStorageServer = handleIOErrors(prevStorageServer, storeError, id, storeClosed);
 	}
 }
 
@@ -2541,8 +2545,9 @@ class WorkerServerCore {
 				    .detail("Step", "3.KVStoreOpened")
 				    .detail("WorkerID", interf.id());
 
+				Future<Void> storeClosed = data->onClosed();
 				Future<Void> kvClosed =
-				    data->onClosed() ||
+				    storeClosed ||
 				    rebootKVSPromise2.getFuture() /* clear the onClosed() Future in actorCollection when rebooting */;
 				filesClosed.add(kvClosed);
 				ReplyPromise<InitializeStorageReply> storageReady = req.reply;
@@ -2559,6 +2564,7 @@ class WorkerServerCore {
 				s = storageServerRollbackRebooter(&runningStorages,
 				                                  &storageCleaners,
 				                                  s,
+				                                  storeClosed,
 				                                  req.storeType,
 				                                  filename,
 				                                  recruited.id(),
@@ -3155,8 +3161,9 @@ Future<Void> workerServer(Reference<IClusterConnectionRecord> connRecord,
 				                                 validateDataFiles,
 				                                 dbInfo,
 				                                 /* document constants =*/0);
+				Future<Void> storeClosed = kv->onClosed();
 				Future<Void> kvClosed =
-				    kv->onClosed() ||
+				    storeClosed ||
 				    rebootKVSPromise.getFuture() /* clear the onClosed() Future in actorCollection when rebooting */;
 				filesClosed.add(kvClosed);
 
@@ -3210,6 +3217,7 @@ Future<Void> workerServer(Reference<IClusterConnectionRecord> connRecord,
 				f = storageServerRollbackRebooter(&runningStorages,
 				                                  &storageCleaners,
 				                                  f,
+				                                  storeClosed,
 				                                  s.storeType,
 				                                  s.filename,
 				                                  recruited.id(),
