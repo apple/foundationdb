@@ -495,8 +495,7 @@ void dumpThreadSamples(Arguments const& args,
                        pid_t parent_id,
                        int process_idx,
                        int thread_id,
-                       const WorkflowStatistics& stats,
-                       bool overwrite = true) {
+                       const WorkflowStatistics& stats) {
 	const auto dirname = fmt::format("{}{}", TEMP_DATA_STORE, parent_id);
 	const auto rc = mkdir(dirname.c_str(), S_IRWXU | S_IRWXG | S_IROTH | S_IXOTH);
 	if (rc < 0 && errno != EEXIST) {
@@ -516,12 +515,13 @@ void runAsyncWorkload(Arguments const& args,
                       shared_memory::Access shm,
                       boost::asio::io_context& io_context,
                       std::vector<Database>& databases) {
+	// Each sample file holds one sketch, so merge every transaction's samples into this process's file
 	auto dump_samples = [&args, pid_main, process_idx](auto&& states) {
-		auto overwrite = true; /* overwrite or append */
+		auto merged = WorkflowStatistics{};
 		for (const auto& state : states) {
-			dumpThreadSamples(args, pid_main, process_idx, 0 /*thread_id*/, state->stats, overwrite);
-			overwrite = false;
+			merged.combine(state->stats);
 		}
+		dumpThreadSamples(args, pid_main, process_idx, 0 /*thread_id*/, merged);
 	};
 	auto stopcount = std::atomic<int>{};
 	if (args.mode == MODE_BUILD) {

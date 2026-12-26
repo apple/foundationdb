@@ -239,6 +239,12 @@ if(NOT WIN32)
     if(NOT OPEN_FOR_IDE)
       strip_debug_symbols(mako)
       add_custom_target(prepare_mako_install ALL DEPENDS strip_only_mako)
+      add_fdbclient_test(
+        NAME mako_async_latency_samples
+        COMMAND $<TARGET_FILE:Python3::Interpreter> ${CMAKE_CURRENT_SOURCE_DIR}/test/mako/async_latency_samples_test.py
+        --mako $<TARGET_FILE:mako>
+        --cluster-file @CLUSTER_FILE@
+        --library-dir $<TARGET_FILE_DIR:fdb_c>)
     endif()
   endif()
 
