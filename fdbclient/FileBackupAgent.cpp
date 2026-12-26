@@ -6399,6 +6399,10 @@ Future<Void> testRestoreWriterRecovery(Database cx) {
 	}
 }
 
+static Version restoreDispatchLagLimit() {
+	return CLIENT_KNOBS->CORE_VERSIONSPERSECOND * std::max(0, CLIENT_KNOBS->RESTORE_DISPATCH_MAX_APPLY_LAG_SEC);
+}
+
 // Dispatch each version batch across bounded transactions. Commit proxies apply the loaded mutations only after
 // all range and log tasks in the batch complete.
 struct RestoreDispatchPartitionedTaskFunc : RestoreTaskFuncBase {
@@ -6464,9 +6468,7 @@ struct RestoreDispatchPartitionedTaskFunc : RestoreTaskFuncBase {
 		// If starting a new batch and the apply lag is too large then re-queue and wait
 		// This requeue path has no cursor or completion dependency. Continuations must preserve both,
 		// so apply backpressure only before starting a new version batch.
-		if (!addingToExistingBatch && applyLag > (buggify() ? 1
-		                                                    : CLIENT_KNOBS->CORE_VERSIONSPERSECOND *
-		                                                          CLIENT_KNOBS->RESTORE_DISPATCH_MAX_APPLY_LAG_SEC)) {
+		if (!addingToExistingBatch && applyLag > (buggify() ? 1 : restoreDispatchLagLimit())) {
 			// Wait a small amount of time and then re-add this same task.
 			co_await delay(FLOW_KNOBS->PREVENT_FAST_SPIN_DELAY);
 			co_await RestoreDispatchPartitionedTaskFunc::addTask(
@@ -7030,9 +7032,7 @@ struct RestoreDispatchTaskFunc : RestoreTaskFuncBase {
 		int64_t batchSize = Params.batchSize().get(task);
 
 		// If starting a new batch and the apply lag is too large then re-queue and wait
-		if (!addingToExistingBatch && applyLag > (buggify() ? 1
-		                                                    : CLIENT_KNOBS->CORE_VERSIONSPERSECOND *
-		                                                          CLIENT_KNOBS->RESTORE_DISPATCH_MAX_APPLY_LAG_SEC)) {
+		if (!addingToExistingBatch && applyLag > (buggify() ? 1 : restoreDispatchLagLimit())) {
 			// Wait a small amount of time and then re-add this same task.
 			co_await delay(FLOW_KNOBS->PREVENT_FAST_SPIN_DELAY);
 			co_await RestoreDispatchTaskFunc::addTask(
