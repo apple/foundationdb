@@ -352,6 +352,20 @@ var _ = Describe("Testing the copy methods", func() {
 			}
 		})
 
+		It("keeps release candidate binaries separate from each other and the stable release in init mode", func() {
+			GinkgoT().Setenv(binaryTestDirectoryEnv, inputBinaryDir)
+			for _, version := range []string{"7.3.69-rc1", "7.3.69-rc2", "7.3.69"} {
+				Expect(os.WriteFile(path.Join(inputBinaryDir, "fdbcli"), []byte(version), 0700)).To(Succeed())
+				details, required, err := getCopyDetails("", "", "", nil, []string{"fdbcli"}, nil, nil, version, executionModeInit)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(copyFiles(GinkgoLogr, outputBinaryDir, details, required)).To(Succeed())
+			}
+
+			Expect(os.ReadFile(path.Join(outputBinaryDir, "7.3.69-rc1", "fdbcli"))).To(Equal([]byte("7.3.69-rc1")))
+			Expect(os.ReadFile(path.Join(outputBinaryDir, "7.3.69-rc2", "fdbcli"))).To(Equal([]byte("7.3.69-rc2")))
+			Expect(os.ReadFile(path.Join(outputBinaryDir, "7.3", "fdbcli"))).To(Equal([]byte("7.3.69")))
+		})
+
 		When("copying the binaries", func() {
 			When("the execution mode is init", func() {
 				BeforeEach(func() {
