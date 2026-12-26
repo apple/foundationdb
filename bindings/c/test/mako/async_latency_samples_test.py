@@ -37,9 +37,10 @@ ITERATIONS = 400
 ASYNC_XACTS = 8
 
 
-def run_mako(args, library_dir, *mako_args):
+def run_mako(args, *mako_args):
     env = dict(os.environ)
-    env["LD_LIBRARY_PATH"] = library_dir + os.pathsep + env.get("LD_LIBRARY_PATH", "")
+    path = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
+    env[path] = os.pathsep.join(filter(None, (args.library_dir, env.get(path))))
     command = [args.mako, "--cluster", args.cluster_file, "--rows", str(ROWS), "-p", "1", *mako_args]
     result = subprocess.run(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=300)
     if result.returncode != 0:
@@ -57,10 +58,9 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         report_path = os.path.join(tmp, "report.json")
         export_path = os.path.join(tmp, "sketches.json")
-        run_mako(args, args.library_dir, "--mode", "build")
+        run_mako(args, "--mode", "build")
         run_mako(
             args,
-            args.library_dir,
             "--mode",
             "run",
             "-x",
