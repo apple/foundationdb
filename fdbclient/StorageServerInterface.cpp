@@ -494,6 +494,86 @@ void TSSMetrics::recordLatency(const BlobGranuleFileRequest& req, double ssLaten
 
 // -------------------
 
+namespace {
+// Replies to every getValue request with the given value, or with the given error in the reply as a storage server does
+Future<Void> serveGetValue(FutureStream<GetValueRequest> requests, Optional<Value> value, Optional<Error> error) {
+	while (true) {
+		GetValueRequest request = co_await requests;
+		GetValueReply reply(value, false);
+		if (error.present()) {
+			reply.error = error.get();
+		}
+		request.reply.send(reply);
+	}
+}
+
+// Compares a reply from team[0] with the other replicas, as a load balanced read with replica comparison does
+Future<Void> compareWithReplicas(std::vector<StorageServerInterface> team, int requiredReplicas) {
+	std::vector<Reference<ReferencedInterface<StorageServerInterface>>> servers;
+	for (const auto& server : team) {
+		IFailureMonitor::failureMonitor().setStatus(server.address(), FailureStatus(false));
+		servers.push_back(makeReference<ReferencedInterface<StorageServerInterface>>(server));
+	}
+	auto alternatives = makeReference<MultiInterface<ReferencedInterface<StorageServerInterface>>>(servers);
+	GetValueRequest request(
+	    SpanContext(), TenantInfo(), "key"_sr, 1, Optional<TagSet>(), Optional<ReadOptions>(), VersionVector());
+	Future<ErrorOr<GetValueReply>> sourceReply =
+	    ErrorOr<GetValueReply>(GetValueReply(Optional<Value>("value"_sr), false));
+	return replicaComparison(request,
+	                         sourceReply,
+	                         team[0].getValue.getEndpoint().token.first(),
+	                         alternatives,
+	                         &StorageServerInterface::getValue,
+	                         requiredReplicas);
+}
+} // namespace
+
+TEST_CASE("/fdbclient/LoadBalance/replicaComparison/behindReplica") {
+	// A behind replica is skipped instead of failing a read that the caller would retry while it stays behind
+	const int behindErrors[] = { error_code_process_behind, error_code_future_version };
+	for (int errorCode : behindErrors) {
+		StorageServerInterface source;
+		StorageServerInterface behind;
+		Future<Void> behindServer = serveGetValue(behind.getValue.getFuture(), Optional<Value>(), Error(errorCode));
+		auto comparison = compareWithReplicas({ source, behind }, 1);
+		co_await comparison;
+	}
+
+	// Other errors from the compared replica still fail the read
+	{
+		StorageServerInterface source;
+		StorageServerInterface overloaded;
+		Future<Void> overloadedServer =
+		    serveGetValue(overloaded.getValue.getFuture(), Optional<Value>(), server_overloaded());
+		auto comparison = compareWithReplicas({ source, overloaded }, 1);
+		ErrorOr<Void> result = co_await errorOr(comparison);
+		ASSERT(result.isError());
+		ASSERT_EQ(result.getError().code(), error_code_unreachable_storage_replica);
+
+		// A lagging replica must not mask an error from another replica
+		StorageServerInterface behind;
+		Future<Void> behindServer = serveGetValue(behind.getValue.getFuture(), Optional<Value>(), process_behind());
+		auto mixed = compareWithReplicas({ source, behind, overloaded }, 2);
+		result = co_await errorOr(mixed);
+		ASSERT(result.isError());
+		ASSERT_EQ(result.getError().code(), error_code_unreachable_storage_replica);
+	}
+
+	// A caught-up replica replaces a behind one, so the mismatch is found whichever replica is read first
+	for (int i = 0; i < 10; i++) {
+		StorageServerInterface source;
+		StorageServerInterface behind;
+		StorageServerInterface mismatched;
+		Future<Void> behindServer = serveGetValue(behind.getValue.getFuture(), Optional<Value>(), process_behind());
+		Future<Void> mismatchedServer =
+		    serveGetValue(mismatched.getValue.getFuture(), Optional<Value>("other"_sr), Optional<Error>());
+		auto comparison = compareWithReplicas({ source, behind, mismatched }, 1);
+		ErrorOr<Void> result = co_await errorOr(comparison);
+		ASSERT(result.isError());
+		ASSERT_EQ(result.getError().code(), error_code_storage_replica_comparison_error);
+	}
+}
+
 TEST_CASE("/StorageServerInterface/TSSCompare/TestComparison") {
 	printf("testing tss comparisons\n");
 
