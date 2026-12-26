@@ -65,6 +65,7 @@ class TCServerInfo : public ReferenceCounted<TCServerInfo> {
 	void setMetrics(GetStorageMetricsReply serverMetrics) { this->metrics = serverMetrics; }
 	void setStorageStats(HealthMetrics::StorageStats stats) { storageStats = stats; }
 	void markTeamUnhealthy(int teamIndex);
+	void setLagging(bool lagging);
 
 public:
 	Reference<TCMachineInfo> machine;
