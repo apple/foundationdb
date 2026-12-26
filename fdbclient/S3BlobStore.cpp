@@ -44,6 +44,7 @@
 #include <boost/algorithm/string/classification.hpp>
 #include <boost/algorithm/string.hpp>
 #include <boost/algorithm/hex.hpp>
+#include <boost/url/pct_string_view.hpp>
 #include "flow/IAsyncFile.h"
 #include "flow/Hostname.h"
 #include "flow/UnitTest.h"
@@ -55,6 +56,30 @@
 #include "flow/CoroUtils.h"
 
 using namespace rapidxml;
+
+// XML parsing has already resolved XML entities. Decode percent escapes only if the
+// server reports URL encoding. Unlike form data, a literal '+' is part of the key.
+static bool urlEncodedListNames(xml_node<>* result) {
+	auto* encoding = result->first_node("EncodingType");
+	if (!encoding) {
+		return false;
+	}
+	if (strcmp(encoding->value(), "url") != 0) {
+		throw http_bad_response();
+	}
+	return true;
+}
+
+static std::string listName(xml_node<>* node, bool encoded) {
+	if (!encoded) {
+		return std::string(node->value(), node->value_size());
+	}
+	auto name = boost::urls::make_pct_string_view({ node->value(), node->value_size() });
+	if (!name) {
+		throw http_bad_response();
+	}
+	return name->decode();
+}
 
 static constexpr const char* multipartUploadTokenHeader = "x-amz-meta-fdb-multipart-upload-token";
 
@@ -609,7 +634,8 @@ Future<Void> listObjectsStream_impl(Reference<S3BlobStoreEndpoint> bstore,
 	if (resource.empty()) {
 		resource = "/";
 	}
-	resource.append("?list-type=2&max-keys=").append(std::to_string(CLIENT_KNOBS->BLOBSTORE_LIST_MAX_KEYS_PER_PAGE));
+	resource.append("?list-type=2&encoding-type=url&max-keys=")
+	    .append(std::to_string(CLIENT_KNOBS->BLOBSTORE_LIST_MAX_KEYS_PER_PAGE));
 
 	if (prefix.present())
 		resource.append("&prefix=").append(prefix.get());
@@ -658,6 +684,7 @@ Future<Void> listObjectsStream_impl(Reference<S3BlobStoreEndpoint> bstore,
 				throw http_bad_response();
 			}
 
+			const bool encoded = urlEncodedListNames(result);
 			xml_node<>* n = result->first_node();
 			more = false;
 			continuationToken.clear();
@@ -684,8 +711,7 @@ Future<Void> listObjectsStream_impl(Reference<S3BlobStoreEndpoint> bstore,
 					if (key == nullptr) {
 						throw http_bad_response();
 					}
-					// URL decode the object name since S3 XML responses contain URL-encoded names
-					object.name = HTTP::urlDecode(key->value());
+					object.name = listName(key, encoded);
 
 					xml_node<>* size = n->first_node("Size");
 					if (size == nullptr) {
@@ -697,7 +723,7 @@ Future<Void> listObjectsStream_impl(Reference<S3BlobStoreEndpoint> bstore,
 				} else if (strcmp(name, "CommonPrefixes") == 0) {
 					xml_node<>* prefixNode = n->first_node("Prefix");
 					while (prefixNode != nullptr) {
-						const char* prefix = prefixNode->value();
+						std::string prefix = listName(prefixNode, encoded);
 						// If recursing, queue a sub-request, otherwise add the common prefix to the result.
 						if (maxDepth > 0) {
 							if (!recurseFilter || recurseFilter(prefix)) {
@@ -1780,6 +1806,38 @@ TEST_CASE("/backup/s3/constructResourcePath") {
 	ASSERT(s3->constructResourcePath("test-bucket", "/leading/slash.txt") == "/leading/slash.txt");
 	ASSERT(s3->constructResourcePath("test-bucket", "").empty());
 
+	return Void();
+}
+
+TEST_CASE("/backup/s3/listNames") {
+	auto name = [](std::string xml, const char* field) {
+		xml_document<> doc;
+		doc.parse<0>(xml.data());
+		return listName(doc.first_node(field), urlEncodedListNames(&doc));
+	};
+	const std::string encoded = "<EncodingType>url</EncodingType>";
+	ASSERT_EQ(name("<Key>a+b%2F&amp;c</Key>", "Key"), "a+b%2F&c");
+	ASSERT_EQ(name("<Prefix>raw%20+/</Prefix>", "Prefix"), "raw%20+/");
+	ASSERT_EQ(name("<Key>a+b%252F</Key>" + encoded, "Key"), "a+b%2F");
+	ASSERT_EQ(name("<Prefix>a%2Bb%252F%2f</Prefix>" + encoded, "Prefix"), "a+b%2F/");
+
+	// The next request must address exactly the key that was listed.
+	for (auto key : { "p/a+b", "p/a b", "p/%2F", "p/\xc3\xa9" }) {
+		auto listed = name(encoded + "<Key>" + HTTP::awsV4URIEncode(key, true) + "</Key>", "Key");
+		ASSERT_EQ(listed, key);
+		std::vector<std::string> query;
+		ASSERT_EQ(awsCanonicalURI("/" + listed, query, true), "/" + HTTP::awsV4URIEncode(key, false));
+	}
+	ASSERT_EQ(HTTP::awsV4URIEncode("\xc3\xa9", false), "%C3%A9");
+	ASSERT_EQ(HTTP::urlEncode("\xc3\xa9"), "%C3%A9");
+	for (auto malformed : { "%", "%0", "%1z", "%gg" }) {
+		try {
+			name(encoded + "<Key>" + malformed + "</Key>", "Key");
+			ASSERT(false);
+		} catch (Error& e) {
+			ASSERT_EQ(e.code(), error_code_http_bad_response);
+		}
+	}
 	return Void();
 }
 

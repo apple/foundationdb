@@ -29,26 +29,31 @@
 #include "flow/CodeProbe.h"
 #include "md5/md5.h"
 #include "libb64/encode.h"
-#include <cctype>
 #include <sstream>
 #include "flow/IConnection.h"
 
 namespace HTTP {
 
-// AWS V4 headers require this encoding for its signature calculation
+static bool isAsciiAlphanumeric(unsigned char c) {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+static void appendPercentEncoded(std::string& out, unsigned char c) {
+	constexpr char hex[] = "0123456789ABCDEF";
+	out += '%';
+	out += hex[c >> 4];
+	out += hex[c & 15];
+}
+
+// AWS V4 headers require this encoding for their signature calculation.
 std::string awsV4URIEncode(const std::string& s, bool encodeSlash) {
 	std::string o;
 	o.reserve(s.size() * 3);
-	char buf[32];
-	for (auto c : s) {
-		if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~')
-			o.append(&c, 1);
-		else if (c == '/')
-			o.append(encodeSlash ? "%2F" : "/");
-		else {
-			snprintf(buf, sizeof(buf), "%%%.02X", c);
-			o.append(buf);
-		}
+	for (unsigned char c : s) {
+		if (isAsciiAlphanumeric(c) || c == '-' || c == '_' || c == '.' || c == '~' || (c == '/' && !encodeSlash))
+			o += c;
+		else
+			appendPercentEncoded(o, c);
 	}
 	return o;
 }
@@ -56,14 +61,11 @@ std::string awsV4URIEncode(const std::string& s, bool encodeSlash) {
 std::string urlEncode(const std::string& s) {
 	std::string o;
 	o.reserve(s.size() * 3);
-	char buf[32];
-	for (auto c : s) {
-		if (std::isalnum(c) || c == '?' || c == '/' || c == '-' || c == '_' || c == '.' || c == ',' || c == ':')
-			o.append(&c, 1);
-		else {
-			snprintf(buf, sizeof(buf), "%%%.02X", c);
-			o.append(buf);
-		}
+	for (unsigned char c : s) {
+		if (isAsciiAlphanumeric(c) || c == '?' || c == '/' || c == '-' || c == '_' || c == '.' || c == ',' || c == ':')
+			o += c;
+		else
+			appendPercentEncoded(o, c);
 	}
 	return o;
 }
