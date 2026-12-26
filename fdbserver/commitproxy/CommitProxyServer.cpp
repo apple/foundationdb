@@ -2203,28 +2203,55 @@ Future<Void> commitBatch(ProxyCommitData* pCommitData,
 	}
 }
 
-// Add tss mapping data to the reply, if any of the included storage servers have a TSS pair
-void maybeAddTssMapping(GetKeyServerLocationsReply& reply,
-                        ProxyCommitData* commitData,
-                        std::unordered_set<UID>& included,
-                        UID ssId) {
-	if (!included.contains(ssId)) {
-		auto mappingItr = commitData->tssMapping.find(ssId);
-		if (mappingItr != commitData->tssMapping.end()) {
-			reply.resultsTssMapping.push_back(*mappingItr);
+static void appendShardLocation(GetKeyServerLocationsReply& reply,
+                                std::unordered_set<UID>& included,
+                                KeyRangeRef keys,
+                                const ServerCacheInfo& shard,
+                                const std::map<UID, Reference<StorageInfo>>& storageCache,
+                                const std::unordered_map<UID, StorageServerInterface>& tssMapping) {
+	auto& servers = reply.results.emplace_back(keys, std::vector<StorageServerInterface>()).second;
+	servers.reserve(shard.src_info.size());
+	for (const auto& source : shard.src_info) {
+		servers.push_back(source->interf);
+		const UID id = source->interf.id();
+		if (!included.insert(id).second) {
+			continue;
 		}
-		included.insert(ssId);
+		auto storage = storageCache.find(id);
+		ASSERT_WE_THINK(storage != storageCache.end());
+		reply.resultsTagMapping.emplace_back(id, storage->second->tag);
+		auto tss = tssMapping.find(id);
+		if (tss != tssMapping.end()) {
+			reply.resultsTssMapping.push_back(*tss);
+		}
 	}
 }
 
-void addTagMapping(GetKeyServerLocationsReply& reply, ProxyCommitData* commitData) {
-	for (const auto& [_, shard] : reply.results) {
-		for (auto& ssi : shard) {
-			auto iter = commitData->storageCache.find(ssi.id());
-			ASSERT_WE_THINK(iter != commitData->storageCache.end());
-			reply.resultsTagMapping.emplace_back(ssi.id(), iter->second->tag);
-		}
-	}
+TEST_CASE("/fdbserver/commitproxy/ShardLocationMappings") {
+	auto a = makeReference<StorageInfo>();
+	auto b = makeReference<StorageInfo>();
+	a->tag = Tag(0, 1);
+	b->tag = Tag(0, 2);
+	const UID shared = a->interf.id();
+	const std::map<UID, Reference<StorageInfo>> cache{ { shared, a }, { b->interf.id(), b } };
+	const std::unordered_map<UID, StorageServerInterface> tss{ { shared, StorageServerInterface() } };
+	ServerCacheInfo shard;
+	shard.src_info = { a };
+	GetKeyServerLocationsReply reply;
+	std::unordered_set<UID> included;
+	appendShardLocation(reply, included, KeyRangeRef("a"_sr, "b"_sr), shard, cache, tss);
+	shard.src_info = { b, a };
+	appendShardLocation(reply, included, KeyRangeRef("b"_sr, "c"_sr), shard, cache, tss);
+	ASSERT_EQ(reply.results.size(), 2);
+	ASSERT_EQ(reply.results[0].second.size(), 1);
+	ASSERT_EQ(reply.results[1].second.size(), 2);
+	ASSERT_EQ(reply.results[1].second.back().id(), shared);
+	ASSERT_EQ(reply.resultsTagMapping.size(), 2);
+	ASSERT(reply.resultsTagMapping.front() == std::make_pair(shared, a->tag));
+	ASSERT(reply.resultsTagMapping.back() == std::make_pair(b->interf.id(), b->tag));
+	ASSERT_EQ(reply.resultsTssMapping.size(), 1);
+	ASSERT_EQ(reply.resultsTssMapping.front().first, shared);
+	co_return;
 }
 
 static Future<Void> doKeyServerLocationRequest(GetKeyServerLocationsRequest req, ProxyCommitData* commitData) {
@@ -2236,44 +2263,26 @@ static Future<Void> doKeyServerLocationRequest(GetKeyServerLocationsRequest req,
 
 	co_await delay(0, TaskPriority::DefaultEndpoint);
 
-	std::unordered_set<UID> tssMappingsIncluded;
+	std::unordered_set<UID> included;
 	GetKeyServerLocationsReply rep;
 
 	if (!req.end.present()) {
 		auto r = req.reverse ? commitData->keyInfo.rangeContainingKeyBefore(req.begin)
 		                     : commitData->keyInfo.rangeContaining(req.begin);
-		std::vector<StorageServerInterface> ssis;
-		ssis.reserve(r.value().src_info.size());
-		for (auto& it : r.value().src_info) {
-			ssis.push_back(it->interf);
-			maybeAddTssMapping(rep, commitData, tssMappingsIncluded, it->interf.id());
-		}
-		rep.results.emplace_back(r.range(), ssis);
+		appendShardLocation(rep, included, r.range(), r.value(), commitData->storageCache, commitData->tssMapping);
 	} else if (!req.reverse) {
 		int count = 0;
 		for (auto r = commitData->keyInfo.rangeContaining(req.begin);
 		     r != commitData->keyInfo.ranges().end() && count < req.limit && r.begin() < req.end.get();
 		     ++r) {
-			std::vector<StorageServerInterface> ssis;
-			ssis.reserve(r.value().src_info.size());
-			for (auto& it : r.value().src_info) {
-				ssis.push_back(it->interf);
-				maybeAddTssMapping(rep, commitData, tssMappingsIncluded, it->interf.id());
-			}
-			rep.results.emplace_back(r.range(), ssis);
+			appendShardLocation(rep, included, r.range(), r.value(), commitData->storageCache, commitData->tssMapping);
 			count++;
 		}
 	} else {
 		int count = 0;
 		auto r = commitData->keyInfo.rangeContainingKeyBefore(req.end.get());
 		while (count < req.limit && req.begin < r.end()) {
-			std::vector<StorageServerInterface> ssis;
-			ssis.reserve(r.value().src_info.size());
-			for (auto& it : r.value().src_info) {
-				ssis.push_back(it->interf);
-				maybeAddTssMapping(rep, commitData, tssMappingsIncluded, it->interf.id());
-			}
-			rep.results.emplace_back(r.range(), ssis);
+			appendShardLocation(rep, included, r.range(), r.value(), commitData->storageCache, commitData->tssMapping);
 			if (r == commitData->keyInfo.ranges().begin()) {
 				break;
 			}
@@ -2281,7 +2290,6 @@ static Future<Void> doKeyServerLocationRequest(GetKeyServerLocationsRequest req,
 			--r;
 		}
 	}
-	addTagMapping(rep, commitData);
 	req.reply.send(rep);
 	++commitData->stats.keyServerLocationOut;
 }
