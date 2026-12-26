@@ -892,14 +892,14 @@ namespace {
 struct RemovalExclusions {
 	std::vector<AddressExclusion> addresses;
 	std::unordered_set<std::string> localities[2];
+	Promise<Void> addressCommit;
 
 	friend Future<Void> excludeServers(RemovalExclusions* db,
 	                                   const std::vector<AddressExclusion>& targets,
 	                                   bool failed) {
 		ASSERT(!failed);
-		ASSERT(!db->localities[false].empty());
 		db->addresses = targets;
-		return Void();
+		return db->addressCommit.getFuture();
 	}
 
 	friend Future<Void> includeLocalities(RemovalExclusions* db,
@@ -932,10 +932,15 @@ TEST_CASE("/fdbserver/workloads/RemoveServersSafely/refreshExclusions") {
 		ASSERT(db.localities[failed] == replacement);
 		ASSERT(db.localities[!failed].empty());
 
-		db.localities[false].insert("locality_processid:old");
+		db.localities[!failed].insert("locality_processid:old");
 		const std::unordered_set<std::string> missing;
 		auto refresh = RemoveServersSafelyWorkload::refreshExclusions(&db, targets, missing, failed);
 		ASSERT(db.addresses == targets);
+		ASSERT(!refresh.isReady());
+		ASSERT(db.localities[failed] == replacement);
+		ASSERT(db.localities[!failed].count("locality_processid:old") == 1);
+
+		db.addressCommit.send(Void());
 		ASSERT(db.localities[false].empty() && db.localities[true].empty());
 		ASSERT(!refresh.isReady());
 	}
