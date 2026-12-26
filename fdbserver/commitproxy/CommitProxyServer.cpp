@@ -70,13 +70,13 @@
 
 using WriteMutationRefVar = std::variant<MutationRef, VectorRef<MutationRef>>;
 
-struct ResolverTransaction {
-	int resolver = -1;
-	int index = -1;
-	std::vector<int> originalReadIndices;
-};
-
 struct ResolutionRequestBuilder {
+	struct ResolverTransaction {
+		int resolver = -1;
+		int index = -1;
+		std::vector<int> originalReadIndices;
+	};
+
 	const ProxyCommitData* self;
 	std::vector<ResolveTransactionBatchRequest> requests;
 	std::vector<ResolverTransaction> destinations;
@@ -529,7 +529,7 @@ struct CommitBatchContext {
 	Version prevVersion;
 
 	int64_t maxTransactionBytes;
-	std::vector<std::vector<ResolverTransaction>> transactionResolverMap;
+	std::vector<std::vector<ResolutionRequestBuilder::ResolverTransaction>> transactionResolverMap;
 
 	Future<Void> releaseDelay;
 	Future<Void> releaseFuture;
