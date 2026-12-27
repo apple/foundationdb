@@ -3654,9 +3654,13 @@ public:
 	                      ServerCoordinators const& coordinators,
 	                      Reference<AsyncVar<Optional<UID>>> clusterId);
 
+	// Marks the cluster health monitor inputs stale. They are rebuilt, over all workers, on the monitor's next read.
 	void updateClusterHealthMonitorInputs();
+	void rebuildClusterHealthMonitorInputs();
+	bool clusterHealthMonitorInputsStale = true;
 
 	~ClusterControllerData() {
+		clusterHealthWorkerEventProvider->setInputRefresher({});
 		ac.clear(false);
 		id_worker.clear();
 	}
