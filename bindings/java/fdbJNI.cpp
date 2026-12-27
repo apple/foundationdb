@@ -169,6 +169,11 @@ static void callCallback(FDBFuture* f, void* data) {
 
 	jobject callback = (jobject)data;
 	g_thread_jenv->CallVoidMethod(callback, g_IFutureCallback_call_methodID);
+	// NativeFuture reports dispatch failures on the future. A VM-level failure
+	// must not leave the network thread with a pending exception.
+	if (g_thread_jenv->ExceptionCheck()) {
+		g_thread_jenv->ExceptionDescribe();
+	}
 	g_thread_jenv->DeleteGlobalRef(callback);
 }
 

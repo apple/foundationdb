@@ -49,7 +49,16 @@ abstract class NativeFuture<T> extends CompletableFuture<T> implements AutoClose
 	//
 	protected void registerMarshalCallback(Executor executor) {
 		if(cPtr != 0) {
-			Future_registerCallback(cPtr, () -> executor.execute(this::marshalWhenDone));
+			Future_registerCallback(cPtr, () -> {
+				try {
+					executor.execute(this::marshalWhenDone);
+				} catch(Throwable failure) {
+					// A rejected task will never marshal or release its native future
+					if(completeExceptionally(failure) || isCancelled()) {
+						close();
+					}
+				}
+			});
 		}
 	}
 
