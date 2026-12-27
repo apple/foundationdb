@@ -206,6 +206,8 @@ TEST_CASE("/flow/IAsyncFile/readOwned/cancelled") {
 	Reference<HeldIOFile> keep = Reference<HeldIOFile>::addRef(held);
 	held->release();
 	ASSERT(finished.isReady() && finished.get() == StringRef(contents).substr(1, 16385));
+	finished = Future<Standalone<StringRef>>();
+	cancelled = Future<Standalone<StringRef>>();
 	keep.clear();
 	co_await yield();
 	// Both reads are done with the file
