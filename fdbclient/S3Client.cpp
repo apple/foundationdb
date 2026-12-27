@@ -102,7 +102,6 @@ AsyncResult<std::string> calculateFileChecksum(Reference<IAsyncFile> file, int64
 			int bytesRead =
 			    co_await uncancellable(holdWhile(buffer, holdWhile(file, file->read(buffer->data(), readSize, pos))));
 			if (bytesRead != readSize) {
-				XXH64_freeState(hashState);
 				TraceEvent(SevError, "S3ClientCalculateChecksumReadError")
 				    .detail("Expected", readSize)
 				    .detail("Actual", bytesRead)
