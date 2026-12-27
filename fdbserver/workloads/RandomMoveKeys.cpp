@@ -82,8 +82,39 @@ struct MoveKeysWorkload : FailureInjectionWorkload {
 			co_await timeout(reportErrors(worker(cx), "MoveKeysWorkloadWorkerError"), testDuration, Void());
 			// Always set the DD mode back, even if we die with an error
 			TraceEvent("RMKDoneMoving").log();
-			co_await setDDMode(cx, oldMode);
+			co_await restoreDDMode(cx, oldMode);
 			TraceEvent("RMKDoneModeSetting").log();
+		}
+	}
+
+	// Restores the mode saved before the moves, unless another workload changed it in the meantime: restoring then
+	// would undo that change, for example leave data distribution disabled after the other workload re-enabled it.
+	// Unlike setDDMode(1), this leaves the ignoreSSFailures and rebalance settings of other workloads alone
+	static Future<Void> restoreDDMode(Database cx, int savedMode) {
+		Transaction tr(cx);
+		while (true) {
+			Error err;
+			try {
+				tr.setOption(FDBTransactionOptions::LOCK_AWARE);
+				tr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+				tr.setOption(FDBTransactionOptions::PRIORITY_SYSTEM_IMMEDIATE);
+				Optional<Value> mode = co_await tr.get(dataDistributionModeKey);
+				int currentMode = mode.present() ? BinaryReader::fromStringRef<int>(mode.get(), Unversioned()) : 1;
+				if (currentMode != 0) {
+					TraceEvent("RMKSkipModeRestore").detail("CurrentMode", currentMode).detail("SavedMode", savedMode);
+					co_return;
+				}
+				// Take the move keys lock like setDDMode so data distribution restarts and reads the restored mode
+				tr.set(moveKeysLockOwnerKey, BinaryWriter::toValue(dataDistributionModeLock, Unversioned()));
+				tr.set(moveKeysLockWriteKey,
+				       BinaryWriter::toValue(deterministicRandom()->randomUniqueID(), Unversioned()));
+				tr.set(dataDistributionModeKey, BinaryWriter::toValue(savedMode, Unversioned()));
+				co_await tr.commit();
+				co_return;
+			} catch (Error& e) {
+				err = e;
+			}
+			co_await tr.onError(err);
 		}
 	}
 
