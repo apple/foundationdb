@@ -154,14 +154,33 @@ Future<Reference<IAsyncFile>> AsyncFileNonDurable::open(std::string filename,
 	throw err;
 }
 
-Future<int> AsyncFileNonDurable::read(AsyncFileNonDurable* self, void* data, int length, int64_t offset) {
+Future<int> AsyncFileNonDurable::read(void* data, int length, int64_t offset) {
 	ISimulator::ProcessInfo* currentProcess = g_simulator->getCurrentProcess();
 	TaskPriority currentTaskID = g_network->getCurrentTask();
 	co_await g_simulator->onMachine(currentProcess);
 
 	Error err;
 	try {
-		int rep = co_await self->onRead(self, data, length, offset);
+		int rep = co_await onRead(data, length, offset);
+		co_await g_simulator->onProcess(currentProcess, currentTaskID);
+		co_return rep;
+	} catch (Error& e) {
+		err = e;
+	}
+
+	co_await g_simulator->onProcess(currentProcess, currentTaskID);
+	throw err;
+}
+
+Future<int64_t> AsyncFileNonDurable::size() const {
+	ISimulator::ProcessInfo* currentProcess = g_simulator->getCurrentProcess();
+	TaskPriority currentTaskID = g_network->getCurrentTask();
+
+	co_await g_simulator->onMachine(currentProcess);
+
+	Error err;
+	try {
+		int64_t rep = co_await onSize(this);
 		co_await g_simulator->onProcess(currentProcess, currentTaskID);
 		co_return rep;
 	} catch (Error& e) {

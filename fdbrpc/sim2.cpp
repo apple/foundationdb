@@ -351,8 +351,53 @@ struct Sim2Conn final : IConnection, ReferenceCounted<Sim2Conn> {
 	Future<Void> acceptHandshake() override { return delay(0.01 * deterministicRandom()->random01()); }
 	Future<Void> connectHandshake() override { return delay(0.01 * deterministicRandom()->random01()); }
 
-	Future<Void> onWritable() override { return whenWritable(this); }
-	Future<Void> onReadable() override { return whenReadable(this); }
+	Future<Void> onWritable() override {
+		try {
+			while (true) {
+				if (!peer)
+					co_return;
+				if (peer->availableSendBufferForPeer() > 0) {
+					ASSERT(g_simulator->getCurrentProcess() == process);
+					co_return;
+				}
+				try {
+					co_await peer->receivedBytes.onChange();
+					ASSERT(g_simulator->getCurrentProcess() == peerProcess);
+				} catch (Error& e) {
+					if (e.code() != error_code_broken_promise)
+						throw;
+				}
+				co_await g_simulator->onProcess(process);
+			}
+		} catch (Error& e) {
+			ASSERT(g_simulator->getCurrentProcess() == process);
+			throw;
+		}
+	}
+
+	Future<Void> onReadable() override {
+		try {
+			while (true) {
+				if (readBytes.get() != receivedBytes.get()) {
+					ASSERT(g_simulator->getCurrentProcess() == process);
+					co_return;
+				}
+				if (incomingClosed) {
+					CODE_PROBE(true,
+					           "Simulated reader observed graceful peer close",
+					           probe::context::sim2,
+					           probe::assert::simOnly);
+					throw connection_failed();
+				}
+				co_await receivedBytes.onChange();
+				rollRandomClose();
+			}
+		} catch (Error& e) {
+			ASSERT(g_simulator->getCurrentProcess() == process);
+			throw;
+		}
+	}
+
 	Future<Void> onSentBytesForTest() const { return sentBytes.onChange(); }
 
 	bool isPeerGone() const { return !peer || peerProcess->failed; }
@@ -553,51 +598,6 @@ private:
 			self->receivedBytes.set(pos);
 			co_await Future<Void>(Void()); // Prior notification can delete self and cancel this actor
 			ASSERT(g_simulator->getCurrentProcess() == self->process);
-		}
-	}
-	static Future<Void> whenReadable(Sim2Conn* self) {
-		try {
-			while (true) {
-				if (self->readBytes.get() != self->receivedBytes.get()) {
-					ASSERT(g_simulator->getCurrentProcess() == self->process);
-					co_return;
-				}
-				if (self->incomingClosed) {
-					CODE_PROBE(true,
-					           "Simulated reader observed graceful peer close",
-					           probe::context::sim2,
-					           probe::assert::simOnly);
-					throw connection_failed();
-				}
-				co_await self->receivedBytes.onChange();
-				self->rollRandomClose();
-			}
-		} catch (Error& e) {
-			ASSERT(g_simulator->getCurrentProcess() == self->process);
-			throw;
-		}
-	}
-	static Future<Void> whenWritable(Sim2Conn* self) {
-		try {
-			while (true) {
-				if (!self->peer)
-					co_return;
-				if (self->peer->availableSendBufferForPeer() > 0) {
-					ASSERT(g_simulator->getCurrentProcess() == self->process);
-					co_return;
-				}
-				try {
-					co_await self->peer->receivedBytes.onChange();
-					ASSERT(g_simulator->getCurrentProcess() == self->peerProcess);
-				} catch (Error& e) {
-					if (e.code() != error_code_broken_promise)
-						throw;
-				}
-				co_await g_simulator->onProcess(self->process);
-			}
-		} catch (Error& e) {
-			ASSERT(g_simulator->getCurrentProcess() == self->process);
-			throw;
 		}
 	}
 
@@ -1585,43 +1585,41 @@ public:
 		}
 	}
 
-	static void runLoop(Sim2* self) {
-		ISimulator::ProcessInfo* callingMachine = self->currentProcess;
+	void run() override {
+		ISimulator::ProcessInfo* callingMachine = currentProcess;
 		ISimulator::isMainThread = true;
 		int lastPrintTime = 0;
-		while (!self->isStopped) {
-			if (self->taskQueue.canSleep()) {
-				double sleepTime = self->taskQueue.getSleepTime(self->time);
-				self->time +=
+		while (!isStopped) {
+			if (taskQueue.canSleep()) {
+				double sleepTime = taskQueue.getSleepTime(time);
+				time +=
 				    sleepTime + FLOW_KNOBS->MAX_RUNLOOP_SLEEP_DELAY * pow(deterministicRandom()->random01(), 1000.0);
-				if (self->printSimTime && (int)self->time > lastPrintTime) {
-					printf("Time: %d\n", (int)self->time);
-					lastPrintTime = (int)self->time;
+				if (printSimTime && (int)time > lastPrintTime) {
+					printf("Time: %d\n", (int)time);
+					lastPrintTime = (int)time;
 				}
-				self->timerTime = std::max(self->timerTime, self->time);
+				timerTime = std::max(timerTime, time);
 			}
 			// if (!randLog/* && now() >= 32.0*/)
 			//	randLog = fopen("randLog.txt", "wt");
 
-			self->taskQueue.processReadyTimers(self->time);
-			self->taskQueue.processThreadReady();
+			taskQueue.processReadyTimers(time);
+			taskQueue.processThreadReady();
 
-			while (self->taskQueue.hasReadyTask()) {
-				self->currentTaskID = self->taskQueue.getReadyTaskID();
-				PromiseTask* task = self->taskQueue.getReadyTask();
-				self->taskQueue.popReadyTask();
-				self->execTask(*task);
+			while (taskQueue.hasReadyTask()) {
+				currentTaskID = taskQueue.getReadyTaskID();
+				PromiseTask* task = taskQueue.getReadyTask();
+				taskQueue.popReadyTask();
+				execTask(*task);
 				delete task;
-				self->yielded = false;
+				yielded = false;
 			}
 		}
-		self->currentProcess = callingMachine;
-		for (auto& fn : self->stopCallbacks) {
+		currentProcess = callingMachine;
+		for (auto& fn : stopCallbacks) {
 			fn();
 		}
 	}
-
-	void run() override { runLoop(this); }
 
 	ProcessInfo* newProcess(const char* name,
 	                        IPAddress ip,
@@ -2479,40 +2477,32 @@ public:
 		}
 	}
 
-	static Future<Void> registerSimHTTPServerActor(Sim2* self,
-	                                               std::string hostname,
-	                                               std::string service,
-	                                               Reference<HTTP::IRequestHandler> requestHandler) {
-		std::string id = hostname + ":" + service;
-		ASSERT(!self->httpHandlers.contains(id));
-
-		// check not too many servers
-		ASSERT(self->httpHandlers.size() < 1000);
-		auto handlerContext =
-		    makeReference<HTTP::SimRegisteredHandlerContext>(hostname, service, self->nextHTTPPort++, requestHandler);
-		self->httpHandlers.insert({ id, handlerContext });
-
-		// start process on all running HTTP servers
-		ProcessInfo* callingProcess = self->getCurrentProcess();
-
-		// copy the processes before waits just to ensure no races with addSimHTTPProcess
-		std::vector<std::pair<ProcessInfo*, Reference<HTTP::SimServerContext>>> procsCopy = self->httpServerProcesses;
-		for (int i = 0; i < procsCopy.size(); i++) {
-			ProcessInfo* serverProcess = procsCopy[i].first;
-			co_await self->onProcess(serverProcess, TaskPriority::DefaultYield);
-			self->startRequestHandlerOnProcess(serverProcess, procsCopy[i].second, handlerContext);
-		}
-
-		co_await self->onProcess(callingProcess, TaskPriority::DefaultYield);
-
-		co_return;
-	}
-
-	// starts a numAddresses http servers with the dns alias hostname:service with the provided server callback
 	Future<Void> registerSimHTTPServer(std::string hostname,
 	                                   std::string service,
 	                                   Reference<HTTP::IRequestHandler> requestHandler) override {
-		return registerSimHTTPServerActor(this, hostname, service, requestHandler);
+		std::string id = hostname + ":" + service;
+		ASSERT(!httpHandlers.contains(id));
+
+		// check not too many servers
+		ASSERT(httpHandlers.size() < 1000);
+		auto handlerContext =
+		    makeReference<HTTP::SimRegisteredHandlerContext>(hostname, service, nextHTTPPort++, requestHandler);
+		httpHandlers.insert({ id, handlerContext });
+
+		// start process on all running HTTP servers
+		ProcessInfo* callingProcess = getCurrentProcess();
+
+		// copy the processes before waits just to ensure no races with addSimHTTPProcess
+		std::vector<std::pair<ProcessInfo*, Reference<HTTP::SimServerContext>>> procsCopy = httpServerProcesses;
+		for (int i = 0; i < procsCopy.size(); i++) {
+			ProcessInfo* serverProcess = procsCopy[i].first;
+			co_await onProcess(serverProcess, TaskPriority::DefaultYield);
+			startRequestHandlerOnProcess(serverProcess, procsCopy[i].second, handlerContext);
+		}
+
+		co_await onProcess(callingProcess, TaskPriority::DefaultYield);
+
+		co_return;
 	}
 
 	explicit Sim2(bool printSimTime)

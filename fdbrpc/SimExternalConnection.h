@@ -34,7 +34,7 @@ class SimExternalConnection final : public IConnection, public ReferenceCounted<
 	explicit SimExternalConnection(boost::asio::ip::tcp::socket&& socket);
 	UID dbgid;
 	std::deque<uint8_t> readBuffer;
-	friend class SimExternalConnectionImpl;
+	void readAvailable();
 	template <class P, class... Args>
 	friend Reference<P> makeReference(Args&&... args);
 
