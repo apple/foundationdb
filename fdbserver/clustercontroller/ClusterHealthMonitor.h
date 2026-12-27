@@ -27,6 +27,7 @@
 
 #include "ClusterHealthIFactor.h"
 #include "fdbclient/CoordinationInterface.h"
+#include "fdbclient/FDBTypes.h"
 #include "fdbclient/StorageServerInterface.h"
 #include "fdbserver/core/RecoveryState.h"
 #include "fdbserver/core/TLogInterface.h"
@@ -48,6 +49,12 @@ enum class Level {
 
 using LatestWorkerEvents = Optional<std::pair<WorkerEvents, std::set<std::string>>>;
 
+struct DatacenterLag {
+	bool expected = false;
+	Optional<Version> versions;
+	double sampleTime = 0;
+};
+
 // Abstracts access to health-monitor inputs so factors can be evaluated in production and tests.
 class IWorkerEventProvider {
 public:
@@ -55,6 +62,7 @@ public:
 	virtual void addref() const = 0;
 	virtual void delref() const = 0;
 	virtual Optional<RecoveryState> getRecoveryState() const = 0;
+	virtual DatacenterLag getDatacenterLag() const = 0;
 	virtual bool shouldTreatStorageTeamOneReplicaLeftAsCritical() const = 0;
 	virtual AsyncResult<Optional<bool>> areAllCoordinatorsReachable() const = 0;
 	virtual AsyncResult<LatestWorkerEvents> getLatestEvents(std::string const& eventName) const = 0;
@@ -68,6 +76,7 @@ public:
 class WorkerEventProvider final : public IWorkerEventProvider, public ReferenceCounted<WorkerEventProvider> {
 	std::vector<WorkerDetails> workers;
 	Optional<RecoveryState> recoveryState;
+	DatacenterLag datacenterLag;
 	bool storageTeamOneReplicaLeftIsCritical = false;
 	Key coordinatorClusterKey;
 	std::vector<ClientLeaderRegInterface> coordinators;
@@ -81,6 +90,7 @@ public:
 	void delref() const override { ReferenceCounted<WorkerEventProvider>::delref(); }
 	void setWorkers(std::vector<WorkerDetails> workers);
 	void setRecoveryState(RecoveryState recoveryState);
+	void setDatacenterLag(DatacenterLag lag);
 	void setStorageTeamOneReplicaLeftIsCritical(bool storageTeamOneReplicaLeftIsCritical);
 	void setCoordinators(ServerCoordinators const& coordinators);
 	void setRatekeeperWorker(Optional<WorkerInterface> ratekeeperWorker);
@@ -88,6 +98,7 @@ public:
 	void setStorageServers(std::vector<StorageServerInterface> storageServers);
 	void setTLogs(std::vector<TLogInterface> tlogs);
 	Optional<RecoveryState> getRecoveryState() const override;
+	DatacenterLag getDatacenterLag() const override;
 	bool shouldTreatStorageTeamOneReplicaLeftAsCritical() const override;
 	AsyncResult<Optional<bool>> areAllCoordinatorsReachable() const override;
 	AsyncResult<LatestWorkerEvents> getLatestEvents(std::string const& eventName) const override;

@@ -153,6 +153,10 @@ void WorkerEventProvider::setRecoveryState(RecoveryState recoveryState) {
 	this->recoveryState = recoveryState;
 }
 
+void WorkerEventProvider::setDatacenterLag(DatacenterLag lag) {
+	datacenterLag = lag;
+}
+
 void WorkerEventProvider::setStorageTeamOneReplicaLeftIsCritical(bool storageTeamOneReplicaLeftIsCritical) {
 	this->storageTeamOneReplicaLeftIsCritical = storageTeamOneReplicaLeftIsCritical;
 }
@@ -180,6 +184,10 @@ void WorkerEventProvider::setTLogs(std::vector<TLogInterface> tlogs) {
 
 Optional<RecoveryState> WorkerEventProvider::getRecoveryState() const {
 	return recoveryState;
+}
+
+DatacenterLag WorkerEventProvider::getDatacenterLag() const {
+	return datacenterLag;
 }
 
 bool WorkerEventProvider::shouldTreatStorageTeamOneReplicaLeftAsCritical() const {
@@ -314,6 +322,7 @@ Monitor Monitor::create(Reference<IWorkerEventProvider const> workerEventProvide
 	factors.push_back(std::make_unique<ProcessErrorsFactor>());
 	factors.push_back(std::make_unique<RkThrottlingFactor>(
 	    SERVER_KNOBS->CLUSTER_HEALTH_METRIC_RK_CRITICAL_RELEASED_TPS_RATIO_THRESHOLD));
+	factors.push_back(std::make_unique<DatacenterLagFactor>());
 	return Monitor(std::move(factors), workerEventProvider);
 }
 
