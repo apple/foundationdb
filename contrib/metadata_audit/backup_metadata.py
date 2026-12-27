@@ -14,7 +14,7 @@ Output files:
     <output-dir>/backup_manifest.json  (metadata about the backup)
 """
 
-import fdb
+from metadata_bindings import fdb
 import json
 import argparse
 import os

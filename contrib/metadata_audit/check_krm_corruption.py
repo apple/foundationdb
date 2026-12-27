@@ -88,7 +88,7 @@ Examples:
         --repair-from-audit audit.json --repair-serverkeys --execute-repair
 """
 
-import fdb
+from metadata_bindings import fdb
 import struct
 import argparse
 import sys

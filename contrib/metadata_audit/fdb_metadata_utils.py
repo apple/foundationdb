@@ -8,7 +8,7 @@ Provides:
 - Helper functions
 """
 
-import fdb
+from metadata_bindings import fdb
 import struct
 import uuid
 

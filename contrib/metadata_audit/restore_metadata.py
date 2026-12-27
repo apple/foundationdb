@@ -69,7 +69,7 @@ Options:
     --restore-only X  Only restore specific type: serverList, keyServers, serverKeys
 """
 
-import fdb
+from metadata_bindings import fdb
 import json
 import argparse
 import os
