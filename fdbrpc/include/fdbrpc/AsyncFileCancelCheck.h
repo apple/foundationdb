@@ -21,6 +21,7 @@
 #pragma once
 
 #include <cstring>
+#include <limits>
 
 #include "flow/flow.h"
 #include "flow/IAsyncFile.h"
@@ -105,7 +106,10 @@ private:
 		uint8_t* buffer = nullptr;
 
 		// Aligned buffers must be a whole number of 4K pages
-		void allocate() { buffer = static_cast<uint8_t*>(arena.allocate4kAlignedBuffer((length + 4095) & ~4095)); }
+		void allocate() {
+			ASSERT_LE(length, std::numeric_limits<int>::max() - 4095);
+			buffer = static_cast<uint8_t*>(arena.allocate4kAlignedBuffer((length + 4095) & ~4095));
+		}
 		Promise<int> result;
 		bool finished = false;
 		bool callerGone = false;
