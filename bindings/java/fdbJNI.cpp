@@ -548,11 +548,11 @@ JNIEXPORT jobject JNICALL Java_com_apple_foundationdb_FutureResults_FutureResult
 	int offset = 0;
 	for (int i = 0; i < count; i++) {
 		memcpy(keyvalues_barr + offset, kvs[i].key, kvs[i].key_length);
-		length_barr[i * 2] = kvs[i].key_length;
+		length_barr[static_cast<ptrdiff_t>(i) * 2] = kvs[i].key_length;
 		offset += kvs[i].key_length;
 
 		memcpy(keyvalues_barr + offset, kvs[i].value, kvs[i].value_length);
-		length_barr[(i * 2) + 1] = kvs[i].value_length;
+		length_barr[(static_cast<ptrdiff_t>(i) * 2) + 1] = kvs[i].value_length;
 		offset += kvs[i].value_length;
 	}
 
