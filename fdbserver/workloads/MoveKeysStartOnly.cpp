@@ -19,6 +19,7 @@
  */
 
 #include <algorithm>
+#include <iterator>
 #include <map>
 #include <set>
 #include <utility>
@@ -183,6 +184,38 @@ private:
 		return KeyRangeRef(initialData.shards[begin].key, initialData.shards[end].key);
 	}
 
+	// Model a split whose cached source team is reused when a region has no healthy team.
+	// Hide one new destination from health tracking to model a parent move that already
+	// transferred ownership away from that server. Then retry with only current owners hidden.
+	Future<Void> checkSplitFallback(Database cx, MoveKeysParams& params) {
+		auto end = std::lower_bound(initialData.shards.begin(),
+		                            initialData.shards.end(),
+		                            params.ranges.get().front().end,
+		                            [](const ShardInfo& shard, const Key& key) { return shard.key < key; });
+		ASSERT(end != initialData.shards.begin() && end != initialData.shards.end());
+		const auto& source = std::prev(end)->source;
+		std::erase_if(params.healthyDestinations,
+		              [&](UID id) { return std::find(source.begin(), source.end(), id) != source.end(); });
+		if (params.healthyDestinations.empty()) {
+			co_return;
+		}
+		TraceEvent("MoveKeysStartOnlyStaleFallback")
+		    .detail("StaleServer", params.healthyDestinations.back())
+		    .detail("RetainedServers", params.destinationTeam.size() - params.healthyDestinations.size());
+		MoveKeysParams stale = params;
+		stale.healthyDestinations.pop_back();
+		std::map<UID, StorageServerInterface> tssMapping;
+		try {
+			co_await rawStartMovement(cx, stale, tssMapping);
+		} catch (Error& e) {
+			if (e.code() == error_code_data_move_dest_team_not_found) {
+				co_return;
+			}
+			throw;
+		}
+		ASSERT(false);
+	}
+
 	Future<Void> moveAndVerify(Database cx, MoveShape shape, bool finishMovement) {
 		ASSERT_GE(initialData.allServers.size(), configuration.storageTeamSize);
 
@@ -261,8 +294,13 @@ private:
 		}
 
 		std::map<UID, StorageServerInterface> tssMapping;
+		bool checkFallback = shape == MoveShape::Split && params.ranges.present();
 		while (true) {
 			try {
+				if (checkFallback) {
+					co_await checkSplitFallback(cx, params);
+					checkFallback = false;
+				}
 				if (finishMovement) {
 					co_await moveKeys(cx, params);
 				} else {
