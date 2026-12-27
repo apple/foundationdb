@@ -1027,47 +1027,6 @@ void assertResolutionStateMutationsSizeConsistent(const std::vector<ResolveTrans
 	}
 }
 
-// If the splitMutations is not empty, which means some clear range in mutations are split into multiple clear range
-// ops. Modify mutations by replace the old clear range with the split clear ranges
-void replaceRawClearRanges(Arena& arena,
-                           VectorRef<MutationRef>& mutations,
-                           std::vector<std::pair<int, std::vector<MutationRef>>>& splitMutations,
-                           size_t totalSize,
-                           Optional<UID> debugId = Optional<UID>()) {
-	if (splitMutations.empty())
-		return;
-
-	int i = mutations.size() - 1;
-	mutations.resize(arena, totalSize);
-	// place from back
-	int curr = totalSize - 1;
-	for (; i >= 0; --i) {
-		if (splitMutations.empty()) {
-			ASSERT_EQ(curr, i);
-			break;
-		}
-
-		if (splitMutations.back().first == i) {
-			ASSERT_EQ(mutations[i].type, MutationRef::ClearRange);
-			// TODO(gglass): legacy comment below references tenant. Possibly some
-			// opportunity for simplification here. Legacy comment:
-			// replace with tenant aligned mutations
-			auto& currMutations = splitMutations.back().second;
-			while (!currMutations.empty()) {
-				mutations[curr] = currMutations.back();
-				currMutations.pop_back();
-				curr--;
-			}
-			splitMutations.pop_back();
-		} else {
-			ASSERT_GT(curr, i);
-			mutations[curr] = mutations[i];
-			curr--;
-		}
-	}
-
-	ASSERT_EQ(splitMutations.size(), 0);
-}
 // Acknowledge transaction state store commits.
 // Note: This acknowledgement will cause the transaction state store's popped version ("poppedUpTo", that's
 // maintained in LogSystemDiskQueueAdapter) to get updated.
