@@ -54,7 +54,7 @@ public:
 			return file->read(data, length, offset);
 		}
 		auto op = makeReference<Op>(true, data, length, offset, file->getFilename());
-		op->buffer = static_cast<uint8_t*>(op->arena.allocate4kAlignedBuffer(length));
+		op->allocate();
 		runRead(Uncancellable(), op, file);
 		return waitFor(op);
 	}
@@ -64,8 +64,10 @@ public:
 			return file->write(data, length, offset);
 		}
 		auto op = makeReference<Op>(false, const_cast<void*>(data), length, offset, file->getFilename());
-		// Simulated files copy the data when the write is issued, so issue it now to keep writes and reads in order
-		runWrite(Uncancellable(), op, file->write(data, length, offset));
+		// Write from a copy, since a simulated file can read the data after the caller is gone too
+		op->allocate();
+		memcpy(op->buffer, data, length);
+		runWrite(Uncancellable(), op, file);
 		return success(waitFor(op));
 	}
 
@@ -101,6 +103,9 @@ private:
 		ISimulator::ProcessInfo* process;
 		Arena arena;
 		uint8_t* buffer = nullptr;
+
+		// Aligned buffers must be a whole number of 4K pages
+		void allocate() { buffer = static_cast<uint8_t*>(arena.allocate4kAlignedBuffer((length + 4095) & ~4095)); }
 		Promise<int> result;
 		bool finished = false;
 		bool callerGone = false;
@@ -157,8 +162,8 @@ private:
 		}
 	}
 
-	static Future<Void> runWrite(Uncancellable, Reference<Op> op, Future<Void> write) {
-		ErrorOr<Void> r = co_await coro::errorOr(write);
+	static Future<Void> runWrite(Uncancellable, Reference<Op> op, Reference<IAsyncFile> file) {
+		ErrorOr<Void> r = co_await coro::errorOr(file->write(op->buffer, op->length, op->offset));
 		op->finished = true;
 		if (op->callerGone) {
 			touchLate(op, op->length);
