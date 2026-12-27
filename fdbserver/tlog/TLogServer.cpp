@@ -3031,7 +3031,7 @@ Future<Void> tLogCommit(TLogData* self,
 	}
 }
 
-Future<Void> initPersistentState(TLogData* self, Reference<LogData> logData) {
+Future<Void> initPersistentState(TLogData* self, Reference<LogData> logData, std::vector<Tag> seedTags = {}) {
 	Reference<FlowLock> persistentDataCommitLock = self->persistentDataCommitLock;
 	co_await persistentDataCommitLock->take();
 	FlowLock::Releaser commitLockReleaser(*persistentDataCommitLock);
@@ -3063,6 +3063,14 @@ Future<Void> initPersistentState(TLogData* self, Reference<LogData> logData) {
 	for (auto tag : logData->allTags) {
 		ASSERT(!logData->getTagData(tag));
 		logData->createTagData(tag, 0, NothingPersistent::True, PoppedRecently::True, UnpoppedRecovered::True);
+		updatePersistentPopped(self, logData, logData->getTagData(tag));
+	}
+	// A new database's recovery transaction writes the seed storage servers' tags at recoveryTxnVersion. Without tag
+	// data, poppedVersion() would report those tags as popped past that version and remove a seed storage server that
+	// peeks this TLog before it has read the recovery transaction
+	for (auto tag : seedTags) {
+		ASSERT(!logData->getTagData(tag));
+		logData->createTagData(tag, 0, NothingPersistent::True, PoppedRecently::True, UnpoppedRecovered::False);
 		updatePersistentPopped(self, logData, logData->getTagData(tag));
 	}
 
@@ -4272,7 +4280,7 @@ Future<Void> tLogStart(TLogData* self, InitializeTLogRequest req, LocalityData l
 	                                      req.recruitmentID,
 	                                      g_network->protocolVersion(),
 	                                      req.spillType,
-	                                      req.allTags,
+	                                      recovering ? req.allTags : std::vector<Tag>(),
 	                                      recovering ? "Recovered" : "Recruited");
 	self->id_data[recruited.id()] = logData;
 	logData->locality = req.locality;
@@ -4394,8 +4402,8 @@ Future<Void> tLogStart(TLogData* self, InitializeTLogRequest req, LocalityData l
 			logData->addActor.send(respondToRecovered(recruited, logData->recoveryComplete));
 			logData->addActor.send(respondToTrackRecovery(recruited, logData));
 		} else {
-			// Brand new tlog, initialization has already been done by caller
-			co_await ioTimeoutError(initPersistentState(self, logData) || logData->removed,
+			// Brand new tlog, initialization has already been done by caller. Its only tags are the seed storage tags
+			co_await ioTimeoutError(initPersistentState(self, logData, req.allTags) || logData->removed,
 			                        SERVER_KNOBS->TLOG_MAX_CREATE_DURATION,
 			                        "TLogInit");
 

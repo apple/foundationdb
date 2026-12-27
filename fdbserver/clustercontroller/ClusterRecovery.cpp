@@ -441,12 +441,15 @@ Future<Void> newSeedServers(Reference<ClusterRecoveryData> self,
 			}
 
 			Tag& tag = dcId_tags[recruits.storageServers[idx].locality.dcId()];
+			self->allTags.push_back(tag);
 			tag.id++;
 			idx++;
 
 			servers->push_back(newServer.get().interf);
 		}
 	}
+	// The new TLogs must know the seed tags so they do not treat them as unknown tags. See initPersistentState()
+	uniquify(self->allTags);
 
 	self->dcId_locality.clear();
 	for (auto& it : dcId_tags) {
