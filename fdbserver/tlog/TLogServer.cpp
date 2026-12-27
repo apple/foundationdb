@@ -3060,18 +3060,19 @@ Future<Void> initPersistentState(TLogData* self, Reference<LogData> logData, std
 	    KeyValueRef(BinaryWriter::toValue(logData->logId, Unversioned()).withPrefix(persistTLogSpillTypeKeys.begin),
 	                BinaryWriter::toValue(logData->logSpillType, AssumeVersion(logData->protocolVersion))));
 
-	for (auto tag : logData->allTags) {
+	auto registerTag = [&](Tag tag, UnpoppedRecovered unpoppedRecovered) {
 		ASSERT(!logData->getTagData(tag));
-		logData->createTagData(tag, 0, NothingPersistent::True, PoppedRecently::True, UnpoppedRecovered::True);
+		logData->createTagData(tag, 0, NothingPersistent::True, PoppedRecently::True, unpoppedRecovered);
 		updatePersistentPopped(self, logData, logData->getTagData(tag));
+	};
+	for (auto tag : logData->allTags) {
+		registerTag(tag, UnpoppedRecovered::True);
 	}
 	// A new database's recovery transaction writes the seed storage servers' tags at recoveryTxnVersion. Without tag
 	// data, poppedVersion() would report those tags as popped past that version and remove a seed storage server that
-	// peeks this TLog before it has read the recovery transaction
+	// peeks this TLog before it has read the recovery transaction. A brand-new TLog has no recovered data to wait for
 	for (auto tag : seedTags) {
-		ASSERT(!logData->getTagData(tag));
-		logData->createTagData(tag, 0, NothingPersistent::True, PoppedRecently::True, UnpoppedRecovered::False);
-		updatePersistentPopped(self, logData, logData->getTagData(tag));
+		registerTag(tag, UnpoppedRecovered::False);
 	}
 
 	TraceEvent("TLogInitCommit", logData->logId);
@@ -3870,6 +3871,36 @@ Future<Void> initPersistentStorage(TLogData* self) {
 }
 
 // Recovery persistent state of tLog from disk
+// Restores the popped version of every tag the log persisted. Pop operations that took place after the last (committed)
+// updatePersistentDataVersion might be lost, but that is fine because we will get the corresponding data back, too
+Future<Void> restoreTagPopped(TLogData* self, Reference<LogData> logData) {
+	Key rawId = BinaryWriter::toValue(logData->logId, Unversioned());
+	KeyRange tagKeys = prefixRange(rawId.withPrefix(persistTagPoppedKeys.begin));
+	while (true) {
+		if (logData->removed.isReady())
+			break;
+		RangeResult data = co_await self->persistentData->readRange(tagKeys, buggify() ? 3 : 1 << 30, 1 << 20);
+		if (data.empty())
+			break;
+		((KeyRangeRef&)tagKeys) = KeyRangeRef(keyAfter(data.back().key, tagKeys.arena()), tagKeys.end);
+
+		for (auto& kv : data) {
+			Tag tag = decodeTagPoppedKey(rawId, kv.key);
+			Version popped = decodeTagPoppedValue(kv.value);
+			TraceEvent("TLogRestorePopped", logData->logId).detail("Tag", tag.toString()).detail("To", popped);
+			auto tagData = logData->getTagData(tag);
+			ASSERT(!tagData);
+			logData->createTagData(
+			    tag, popped, NothingPersistent::False, PoppedRecently::False, UnpoppedRecovered::False);
+			logData->getTagData(tag)->persistentPopped = popped;
+			// Reference-spilled data can still pin disk queue entries before the restored durable version.
+			if (logData->shouldSpillByReference(tag)) {
+				logData->queuePoppedVersion = std::min(logData->queuePoppedVersion, popped);
+			}
+		}
+	}
+}
+
 Future<Void> restorePersistentState(TLogData* self,
                                     LocalityData locality,
                                     Promise<Void> oldLog,
@@ -4037,32 +4068,7 @@ Future<Void> restorePersistentState(TLogData* self,
 		    .detail("LogId", logData->logId)
 		    .detail("Ver", ver)
 		    .detail("RecoveryCount", logData->recoveryCount);
-		// Restore popped keys.  Pop operations that took place after the last (committed) updatePersistentDataVersion
-		// might be lost, but that is fine because we will get the corresponding data back, too.
-		KeyRange tagKeys = prefixRange(rawId.withPrefix(persistTagPoppedKeys.begin));
-		while (true) {
-			if (logData->removed.isReady())
-				break;
-			RangeResult data = co_await self->persistentData->readRange(tagKeys, buggify() ? 3 : 1 << 30, 1 << 20);
-			if (data.empty())
-				break;
-			((KeyRangeRef&)tagKeys) = KeyRangeRef(keyAfter(data.back().key, tagKeys.arena()), tagKeys.end);
-
-			for (auto& kv : data) {
-				Tag tag = decodeTagPoppedKey(rawId, kv.key);
-				Version popped = decodeTagPoppedValue(kv.value);
-				TraceEvent("TLogRestorePopped", logData->logId).detail("Tag", tag.toString()).detail("To", popped);
-				auto tagData = logData->getTagData(tag);
-				ASSERT(!tagData);
-				logData->createTagData(
-				    tag, popped, NothingPersistent::False, PoppedRecently::False, UnpoppedRecovered::False);
-				logData->getTagData(tag)->persistentPopped = popped;
-				// Reference-spilled data can still pin disk queue entries before the restored durable version.
-				if (logData->shouldSpillByReference(tag)) {
-					logData->queuePoppedVersion = std::min(logData->queuePoppedVersion, popped);
-				}
-			}
-		}
+		co_await restoreTagPopped(self, logData);
 	}
 
 	std::sort(logsByVersion.begin(), logsByVersion.end());
@@ -4580,6 +4586,98 @@ TEST_CASE("/fdbserver/tlogserver/RejoinClusterControllerStopsOnSharedTLogTermina
 	ASSERT(rejoin.isError());
 	ASSERT_EQ(rejoin.getError().code(), error_code_actor_cancelled);
 	return Void();
+}
+
+namespace {
+
+// A TLog of a new database's first generation, backed by a memory key-value store so that its persisted state can be
+// reopened as a restarted TLog would
+class SeedTagTLog : NonCopyable {
+public:
+	SeedTagTLog(std::string basename, UID logId, IKeyValueStore* persistentData)
+	  : basename(std::move(basename)), persistentData(persistentData),
+	    shared(deterministicRandom()->randomUniqueID(),
+	           deterministicRandom()->randomUniqueID(),
+	           persistentData,
+	           nullptr,
+	           makeReference<AsyncVar<ServerDBInfo>>(ServerDBInfo()),
+	           makeReference<AsyncVar<bool>>(false),
+	           makeReference<AsyncVar<bool>>(false),
+	           "",
+	           makeReference<AsyncVar<bool>>(false)),
+	    queue(shared.persistentQueue), logData(makeReference<LogData>(&shared,
+	                                                                  TLogInterface(logId, UID(), LocalityData()),
+	                                                                  invalidTag,
+	                                                                  true,
+	                                                                  0,
+	                                                                  0,
+	                                                                  deterministicRandom()->randomUniqueID(),
+	                                                                  g_network->protocolVersion(),
+	                                                                  TLogSpillType::REFERENCE,
+	                                                                  std::vector<Tag>(),
+	                                                                  "Recruited")) {
+		logData->removed = Never();
+	}
+
+	static std::string newBasename() {
+		return "seedTagTLog-" + deterministicRandom()->randomUniqueID().toString() + "-";
+	}
+
+	// Keeps the persisted state of the log when it goes away, as a TLog process exit does
+	void stop() { shared.terminated.send(Void()); }
+
+	Future<Void> close() {
+		stop();
+		logData.clear();
+		Future<Void> closed = persistentData->onClosed();
+		persistentData->close();
+		return closed;
+	}
+
+	void deleteFiles() {
+		deleteFile(basename + "0.fdq");
+		deleteFile(basename + "1.fdq");
+	}
+
+	const std::string basename;
+	IKeyValueStore* persistentData;
+	TLogData shared;
+	std::unique_ptr<TLogQueue> queue;
+	Reference<LogData> logData;
+};
+
+} // namespace
+
+TEST_CASE("/fdbserver/tlogserver/SeedTagsOfNewDatabase") {
+	const Tag seedTag(0, 0);
+	const Tag unknownTag(0, 1);
+	const UID logId = deterministicRandom()->randomUniqueID();
+	const std::string basename = SeedTagTLog::newBasename();
+
+	auto first = std::make_unique<SeedTagTLog>(basename, logId, keyValueStoreMemory(basename, logId, 10e6));
+	co_await first->persistentData->init();
+	// A brand-new TLog has not received the recovery transaction (version 1) that carries the seed tag's data
+	co_await initPersistentState(&first->shared, first->logData, std::vector<Tag>{ seedTag });
+	ASSERT_EQ(poppedVersion(first->logData, seedTag), 0);
+	ASSERT_EQ(poppedVersion(first->logData, unknownTag), 2);
+	ASSERT(!first->logData->getTagData(seedTag)->unpoppedRecovered);
+	co_await first->close();
+	first.reset();
+
+	auto restarted = std::make_unique<SeedTagTLog>(basename, logId, keyValueStoreMemory(basename, logId, 10e6));
+	co_await restarted->persistentData->init();
+	co_await restoreTagPopped(&restarted->shared, restarted->logData);
+	ASSERT_EQ(poppedVersion(restarted->logData, seedTag), 0);
+	ASSERT_EQ(poppedVersion(restarted->logData, unknownTag), 2);
+
+	co_await tLogPopCore(&restarted->shared, seedTag, 5, restarted->logData);
+	ASSERT_EQ(poppedVersion(restarted->logData, seedTag), 5);
+	ASSERT(restarted->logData->getTagData(seedTag)->poppedRecently);
+	ASSERT_EQ(restarted->logData->unpoppedRecoveredTagCount, 0);
+	ASSERT_EQ(poppedVersion(restarted->logData, unknownTag), 2);
+
+	co_await restarted->close();
+	restarted->deleteFiles();
 }
 
 namespace {
