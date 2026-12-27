@@ -210,6 +210,37 @@ Future<Void> changeConfiguration(Database cx, std::vector<TesterInterface> teste
 	co_return;
 }
 
+Future<int> readDDMode(Database cx) {
+	Transaction tr(cx);
+	while (true) {
+		Error err;
+		try {
+			tr.setOption(FDBTransactionOptions::READ_SYSTEM_KEYS);
+			tr.setOption(FDBTransactionOptions::READ_LOCK_AWARE);
+			tr.setOption(FDBTransactionOptions::PRIORITY_SYSTEM_IMMEDIATE);
+			Optional<Value> mode = co_await tr.get(dataDistributionModeKey);
+			co_return mode.present() ? BinaryReader::fromStringRef<int>(mode.get(), Unversioned()) : 1;
+		} catch (Error& e) {
+			err = e;
+		}
+		co_await tr.onError(err);
+	}
+}
+
+// The consistency check and quiet database need data distribution to make progress. Undo a mode change the workloads
+// of a test left behind, for example two workloads restoring the mode in the wrong order, so those checks can't hang
+Future<Void> restoreDDModeAfterTest(Database cx, std::string testName, int modeBefore) {
+	int modeAfter = co_await readDDMode(cx);
+	// Mode 2 means data distribution found a shard location inconsistency, which the consistency check should see
+	if (modeAfter != modeBefore && modeAfter != 2) {
+		TraceEvent(SevWarnAlways, "TestChangedDDMode")
+		    .detail("TestName", testName)
+		    .detail("ModeBefore", modeBefore)
+		    .detail("ModeAfter", modeAfter);
+		co_await setDDMode(cx, modeBefore);
+	}
+}
+
 Future<bool> runTest(Database cx,
                      std::vector<TesterInterface> testers,
                      TestSpec spec,
@@ -220,6 +251,11 @@ Future<bool> runTest(Database cx,
 	bool hadException = false;
 	Error caughtError;
 	std::string name = spec.title.toString();
+
+	int ddModeBefore = 1;
+	if (g_network->isSimulated() && spec.useDB) {
+		ddModeBefore = co_await readDDMode(cx);
+	}
 
 	try {
 		Future<DistributedTestResults> fTestResults = runWorkload(cx, testers, spec);
@@ -277,6 +313,10 @@ Future<bool> runTest(Database cx,
 			}
 
 			co_await delay(1.0);
+		}
+
+		if (g_network->isSimulated()) {
+			co_await restoreDDModeAfterTest(cx, name, ddModeBefore);
 		}
 
 		TraceEvent("TestProgress").log("runTest: invoking checkConsistencyScanAfterTest()");
