@@ -236,6 +236,8 @@ int ddModeOrDefault(Optional<Value> const& mode) {
 // so those checks can't hang. Only the mode key is written, and security mode (2), which data distribution enters
 // after finding inconsistent shard metadata, is never undone
 Future<Void> restoreDDModeAfterTest(Database cx, std::string testName, Optional<Value> modeBefore) {
+	int expectedMode = ddModeOrDefault(modeBefore);
+	bool reported = false;
 	Transaction tr(cx);
 	while (true) {
 		Error err;
@@ -243,9 +245,18 @@ Future<Void> restoreDDModeAfterTest(Database cx, std::string testName, Optional<
 			tr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
 			tr.setOption(FDBTransactionOptions::LOCK_AWARE);
 			tr.setOption(FDBTransactionOptions::PRIORITY_SYSTEM_IMMEDIATE);
-			Optional<Value> modeAfter = co_await tr.get(dataDistributionModeKey);
-			if (ddModeOrDefault(modeAfter) == ddModeOrDefault(modeBefore) || ddModeOrDefault(modeAfter) == 2) {
+			int currentMode = ddModeOrDefault(co_await tr.get(dataDistributionModeKey));
+			if (currentMode == expectedMode || currentMode == 2) {
 				co_return;
+			}
+			// Report before restoring, so a retry after commit_unknown_result that finds the mode already restored
+			// can't hide the leak
+			if (!reported) {
+				TraceEvent(SevError, "TestChangedDDMode")
+				    .detail("TestName", testName)
+				    .detail("ModeBefore", expectedMode)
+				    .detail("ModeAfter", currentMode);
+				reported = true;
 			}
 			// Take the move keys lock like setDDMode so data distribution restarts and reads the restored mode
 			tr.set(moveKeysLockOwnerKey, BinaryWriter::toValue(dataDistributionModeLock, Unversioned()));
@@ -256,10 +267,6 @@ Future<Void> restoreDDModeAfterTest(Database cx, std::string testName, Optional<
 				tr.clear(dataDistributionModeKey);
 			}
 			co_await tr.commit();
-			TraceEvent(SevError, "TestChangedDDMode")
-			    .detail("TestName", testName)
-			    .detail("ModeBefore", ddModeOrDefault(modeBefore))
-			    .detail("ModeAfter", ddModeOrDefault(modeAfter));
 			co_return;
 		} catch (Error& e) {
 			err = e;
