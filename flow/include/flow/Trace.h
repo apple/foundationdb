@@ -488,20 +488,40 @@ public:
 	}
 
 protected:
+	// The destination takes responsibility for writing the event when it is destroyed.
+	class WriteState {
+	public:
+		WriteState() = default;
+		WriteState(WriteState&& other) noexcept : phase(other.phase) { other.finish(); }
+		WriteState& operator=(WriteState&& other) noexcept {
+			phase = other.phase;
+			other.finish();
+			return *this;
+		}
+
+		bool initialized() const { return phase != Phase::Pending; }
+		bool finished() const { return phase == Phase::Finished; }
+		void initialize() { phase = Phase::Initialized; }
+		void finish() { phase = Phase::Finished; }
+
+	private:
+		enum class Phase : uint8_t { Pending, Initialized, Finished };
+		Phase phase = Phase::Pending;
+	};
+
 	State enabled;
-	bool initialized;
-	bool logged;
+	WriteState writeState;
 	std::string trackingKey;
 	TraceEventFields fields;
-	Severity severity;
+	Severity severity{ SevInfo };
 	ErrorKind errorKind{ ErrorKind::Unset };
-	const char* type;
+	const char* type{ nullptr };
 	UID id;
 	Error err;
 
-	int maxFieldLength;
-	int maxEventLength;
-	int timeIndex;
+	int maxFieldLength{ 0 };
+	int maxEventLength{ 0 };
+	int timeIndex{ -1 };
 	int errorKindIndex{ -1 };
 	bool auditFile{ false };
 
