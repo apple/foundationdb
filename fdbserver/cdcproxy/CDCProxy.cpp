@@ -2069,7 +2069,7 @@ Future<Void> CDCProxy::consume(CDCConsumeRequest request) {
 		if (stream->activeConsume.isValid()) {
 			if (!stream->activeConsume->belongsTo(request.consumerId)) {
 				CODE_PROBE(true, "CDC proxy rejects concurrent consumers for one stream");
-				throw client_invalid_operation();
+				throw cdc_consumer_busy();
 			}
 			CODE_PROBE(true, "CDC proxy supersedes a consume after transport retry");
 			auto previous = stream->activeConsume;
@@ -2599,7 +2599,7 @@ public:
 		Future<Void> handler = proxy.consume(request);
 		ASSERT(handler.isReady() && !handler.isError());
 		ASSERT(rejected.isReady() && rejected.isError());
-		ASSERT_EQ(rejected.getError().code(), error_code_client_invalid_operation);
+		ASSERT_EQ(rejected.getError().code(), error_code_cdc_consumer_busy);
 		ASSERT(stream->activeConsume == lease);
 		ASSERT(!original.isReady());
 		ASSERT_EQ(proxy.activeConsumeRequests, 1);

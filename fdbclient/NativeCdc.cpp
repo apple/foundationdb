@@ -87,6 +87,8 @@ bool nativeCdcNameMatchesStream(Optional<Value> const& currentId, CDCStreamId st
 namespace {
 
 bool retryNativeCdcProxyRequest(Error const& error) {
+	// Expose cdc_consumer_busy to callers. Only a caller arranging a handoff can distinguish an
+	// abandoned long poll from a second live consumer. Never loop on lease contention here.
 	return error.code() == error_code_wrong_shard_server || error.code() == error_code_broken_promise ||
 	       error.code() == error_code_connection_failed || error.code() == error_code_request_maybe_delivered;
 }
@@ -1213,6 +1215,13 @@ TEST_CASE("/NativeCDC/InvalidRanges") {
 	const std::string oversizedBegin(CLIENT_KNOBS->VALUE_SIZE_LIMIT, 'a');
 	const std::string oversizedEnd(CLIENT_KNOBS->VALUE_SIZE_LIMIT, 'b');
 	expectInvalid("orders"_sr, { KeyRangeRef(oversizedBegin, oversizedEnd) });
+	return Void();
+}
+
+TEST_CASE("/NativeCDC/ConsumeLeaseContentionIsVisible") {
+	ASSERT(!retryNativeCdcProxyRequest(cdc_consumer_busy()));
+	ASSERT(!retryNativeCdcProxyRequest(client_invalid_operation()));
+	ASSERT(retryNativeCdcProxyRequest(request_maybe_delivered()));
 	return Void();
 }
 

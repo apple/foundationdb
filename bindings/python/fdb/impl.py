@@ -1659,6 +1659,10 @@ class CdcConsumer(_FDBBase):
 
         Consumption advances the delivered cursor, not durable retention. Do not
         consume again until the previous reply has been durably processed.
+        Closing a handle leaves pending futures alive. Cancel them before
+        handoff. Another handle's pending poll can cause cdc_consumer_busy
+        even after cancellation. Retry with a deadline only after stopping
+        the previous reader. Serialize readers and acknowledgements externally.
         Ordered consumption can fail with server_overloaded if a complete group
         exceeds a reply limit or retained proxy buffers block a partition read.
         These failures leave the durable group acknowledgement unchanged.
