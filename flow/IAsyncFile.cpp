@@ -23,6 +23,8 @@
 #include "flow/Platform.h"
 #include "flow/UnitTest.h"
 
+#include <limits>
+
 IAsyncFile::~IAsyncFile() = default;
 
 const static unsigned int ONE_MEGABYTE = 1 << 20;
@@ -52,6 +54,7 @@ Future<Standalone<StringRef>> readOwned(Reference<IAsyncFile> file, int length, 
 		co_return buf;
 	}
 	// Aligned buffers must be a whole number of 4K pages
+	ASSERT_LE(length, std::numeric_limits<int>::max() - 4095);
 	uint8_t* data = static_cast<uint8_t*>(buf.arena().allocate4kAlignedBuffer((length + 4095) & ~4095));
 	int bytesRead = co_await uncancellable(holdWhile(buf, holdWhile(file, file->read(data, length, offset))));
 	buf.contents() = StringRef(data, bytesRead);
