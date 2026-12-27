@@ -112,7 +112,7 @@ class SingleFloat(object):
         else:
             return ((v_hash >> 16) + 1) - ((abs(v_hash) & 0xFFFF) << 16)
 
-    def __nonzero__(self):
+    def __bool__(self):
         return bool(self.value)
 
 
@@ -258,7 +258,7 @@ class Versionstamp(object):
         else:
             return hash(self.tr_version) * 37 ^ hash(self.user_version)
 
-    def __nonzero__(self):
+    def __bool__(self):
         return self.is_complete()
 
 

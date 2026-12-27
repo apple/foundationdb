@@ -141,6 +141,26 @@ def equalEnough(t1, t2):
     return True
 
 
+def truthTest():
+    cases = [
+        (SingleFloat(0.0), False),
+        (SingleFloat(-0.0), False),
+        (SingleFloat(float("nan")), True),
+        (SingleFloat(1.5), True),
+        (fdb.tuple.Versionstamp(), False),
+        (fdb.tuple.Versionstamp(user_version=1), False),
+        (fdb.tuple.Versionstamp(b"\x00" * 10), True),
+    ]
+
+    for value, expected in cases:
+        if bool(value) != expected:
+            print("Bad truth value:\n    %r is %s" % (value, bool(value)))
+            return False
+
+    print("Truth value check OK")
+    return True
+
+
 def tupleTest(N=10000):
     someTuples = [randomTuple() for i in range(N)]
     a = sorted(someTuples, key=functools.cmp_to_key(compare))
@@ -218,4 +238,5 @@ def tupleTest(N=10000):
 
 
 if __name__ == "__main__":
+    assert truthTest()
     assert tupleTest(10000)
