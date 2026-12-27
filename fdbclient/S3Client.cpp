@@ -86,7 +86,7 @@ struct PartConfig {
 AsyncResult<std::string> calculateFileChecksum(Reference<IAsyncFile> file, int64_t size) {
 	int64_t pos = 0;
 	XXH64_state_t* hashState = XXH64_createState();
-	std::shared_ptr<std::vector<uint8_t>> buffer = std::make_shared<std::vector<uint8_t>>(65536);
+	const int chunkSize = 65536;
 	int readSize{ 0 };
 
 	XXH64_reset(hashState, 0);
@@ -98,8 +98,9 @@ AsyncResult<std::string> calculateFileChecksum(Reference<IAsyncFile> file, int64
 		}
 
 		while (pos < size) {
-			readSize = std::min<int64_t>(buffer->size(), size - pos);
-			int bytesRead = co_await uncancellable(holdWhile(buffer, file->read(buffer->data(), readSize, pos)));
+			readSize = std::min<int64_t>(chunkSize, size - pos);
+			Standalone<StringRef> chunk = co_await readOwned(file, readSize, pos);
+			int bytesRead = chunk.size();
 			if (bytesRead != readSize) {
 				XXH64_freeState(hashState);
 				TraceEvent(SevError, "S3ClientCalculateChecksumReadError")
@@ -108,7 +109,7 @@ AsyncResult<std::string> calculateFileChecksum(Reference<IAsyncFile> file, int64
 				    .detail("Position", pos);
 				throw io_error();
 			}
-			XXH64_update(hashState, buffer->data(), bytesRead);
+			XXH64_update(hashState, chunk.begin(), bytesRead);
 			pos += bytesRead;
 		}
 

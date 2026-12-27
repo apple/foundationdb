@@ -235,13 +235,13 @@ bool TLSConfig::getDisablePlainTextConnection() const {
 
 static Future<Void> readEntireFile(std::string filename, std::string* destination) {
 	Reference<IAsyncFile> file = co_await IAsyncFileSystem::filesystem()->open(
-	    filename, IAsyncFile::OPEN_READONLY | IAsyncFile::OPEN_UNCACHED, 0);
+	    filename, IAsyncFile::OPEN_READONLY | IAsyncFile::OPEN_UNCACHED | IAsyncFile::OPEN_NO_AIO, 0);
 	int64_t filesize = co_await file->size();
 	if (filesize > FLOW_KNOBS->CERT_FILE_MAX_SIZE) {
 		throw file_too_large();
 	}
-	destination->resize(filesize);
-	co_await file->read(&((*destination)[0]), filesize, 0);
+	Standalone<StringRef> contents = co_await readOwned(file, filesize, 0);
+	*destination = contents.toString();
 }
 
 class TLSMaterialSource {
