@@ -210,7 +210,7 @@ Future<Void> changeConfiguration(Database cx, std::vector<TesterInterface> teste
 	co_return;
 }
 
-Future<int> readDDMode(Database cx) {
+Future<Optional<Value>> readDDMode(Database cx) {
 	Transaction tr(cx);
 	while (true) {
 		Error err;
@@ -219,7 +219,7 @@ Future<int> readDDMode(Database cx) {
 			tr.setOption(FDBTransactionOptions::READ_LOCK_AWARE);
 			tr.setOption(FDBTransactionOptions::PRIORITY_SYSTEM_IMMEDIATE);
 			Optional<Value> mode = co_await tr.get(dataDistributionModeKey);
-			co_return mode.present() ? BinaryReader::fromStringRef<int>(mode.get(), Unversioned()) : 1;
+			co_return mode;
 		} catch (Error& e) {
 			err = e;
 		}
@@ -227,17 +227,44 @@ Future<int> readDDMode(Database cx) {
 	}
 }
 
-// The consistency check and quiet database need data distribution to make progress. Undo a mode change the workloads
-// of a test left behind, for example two workloads restoring the mode in the wrong order, so those checks can't hang
-Future<Void> restoreDDModeAfterTest(Database cx, std::string testName, int modeBefore) {
-	int modeAfter = co_await readDDMode(cx);
-	// Mode 2 means data distribution found a shard location inconsistency, which the consistency check should see
-	if (modeAfter != modeBefore && modeAfter != 2) {
-		TraceEvent(SevWarnAlways, "TestChangedDDMode")
-		    .detail("TestName", testName)
-		    .detail("ModeBefore", modeBefore)
-		    .detail("ModeAfter", modeAfter);
-		co_await setDDMode(cx, modeBefore);
+int ddModeOrDefault(Optional<Value> const& mode) {
+	return mode.present() ? BinaryReader::fromStringRef<int>(mode.get(), Unversioned()) : 1;
+}
+
+// The consistency check and quiet database need data distribution to make progress. A test whose workloads leave the
+// mode changed, for example two workloads restoring it in the wrong order, has a bug: report it, and put the mode back
+// so those checks can't hang. Only the mode key is written, and security mode (2), which data distribution enters
+// after finding inconsistent shard metadata, is never undone
+Future<Void> restoreDDModeAfterTest(Database cx, std::string testName, Optional<Value> modeBefore) {
+	Transaction tr(cx);
+	while (true) {
+		Error err;
+		try {
+			tr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+			tr.setOption(FDBTransactionOptions::LOCK_AWARE);
+			tr.setOption(FDBTransactionOptions::PRIORITY_SYSTEM_IMMEDIATE);
+			Optional<Value> modeAfter = co_await tr.get(dataDistributionModeKey);
+			if (ddModeOrDefault(modeAfter) == ddModeOrDefault(modeBefore) || ddModeOrDefault(modeAfter) == 2) {
+				co_return;
+			}
+			// Take the move keys lock like setDDMode so data distribution restarts and reads the restored mode
+			tr.set(moveKeysLockOwnerKey, BinaryWriter::toValue(dataDistributionModeLock, Unversioned()));
+			tr.set(moveKeysLockWriteKey, BinaryWriter::toValue(deterministicRandom()->randomUniqueID(), Unversioned()));
+			if (modeBefore.present()) {
+				tr.set(dataDistributionModeKey, modeBefore.get());
+			} else {
+				tr.clear(dataDistributionModeKey);
+			}
+			co_await tr.commit();
+			TraceEvent(SevError, "TestChangedDDMode")
+			    .detail("TestName", testName)
+			    .detail("ModeBefore", ddModeOrDefault(modeBefore))
+			    .detail("ModeAfter", ddModeOrDefault(modeAfter));
+			co_return;
+		} catch (Error& e) {
+			err = e;
+		}
+		co_await tr.onError(err);
 	}
 }
 
@@ -252,7 +279,7 @@ Future<bool> runTest(Database cx,
 	Error caughtError;
 	std::string name = spec.title.toString();
 
-	int ddModeBefore = 1;
+	Optional<Value> ddModeBefore;
 	if (g_network->isSimulated() && spec.useDB) {
 		ddModeBefore = co_await readDDMode(cx);
 	}
