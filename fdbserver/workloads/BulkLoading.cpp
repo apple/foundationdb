@@ -64,18 +64,10 @@ struct BulkLoading : TestWorkload {
 	UID jobId = deterministicRandom()->randomUniqueID();
 	bool initializeBulkLoadMetadata = deterministicRandom()->coinflip();
 
-	// This workload is not compatible with following workload because they will race in changing the DD mode
-	// This workload is not compatible with RandomRangeLock for the conflict in range lock
+	// RandomMoveKeys disables data distribution, which this workload needs, and RandomRangeLock conflicts with the
+	// range lock this workload takes
 	void disableFailureInjectionWorkloads(std::set<std::string>& out) const override {
-		out.insert({ "RandomMoveKeys",
-		             "DataLossRecovery",
-		             "PerpetualWiggleStatsWorkload",
-		             "PhysicalShardMove",
-		             "StorageCorruption",
-		             "StorageServerCheckpointRestoreTest",
-		             "ValidateStorage",
-		             "RandomRangeLock",
-		             "BulkDumping" });
+		out.insert({ "RandomMoveKeys", "RandomRangeLock" });
 	}
 
 	explicit BulkLoading(WorkloadContext const& wcx) : TestWorkload(wcx), enabled(true), pass(true) {}

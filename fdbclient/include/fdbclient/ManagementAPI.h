@@ -163,7 +163,23 @@ Future<Void> checkDatabaseLock(Reference<ReadYourWritesTransaction> tr, UID id);
 
 Future<Void> advanceVersion(Database cx, Version v);
 
+// Sets the data distribution mode and returns the previous one. While holds exist (see holdDDMode), the mode is
+// recorded and takes effect once the last hold is released
 Future<int> setDDMode(Database cx, int mode);
+
+// Sets the data distribution mode in tr, or clears it (data distribution on) when mode is empty, and returns the
+// previous mode. Holds are respected the same way as in setDDMode
+Future<int> setDDModeInTransaction(Transaction* tr, Optional<int> mode);
+
+// Disables data distribution (mode 0) or data moves (mode 2) on behalf of owner until releaseDDMode(cx, owner). Data
+// distribution stays in the most restrictive mode any owner holds, so independent callers can't re-enable it for each
+// other. Holding again with the same owner replaces its mode
+Future<Void> holdDDMode(Database cx, Key owner, int mode = 0);
+
+// Releases the hold of owner, if any. Once no holds remain, the mode returns to the last value set by setDDMode
+Future<Void> releaseDDMode(Database cx, Key owner);
+
+Future<std::vector<Key>> getDDModeHolders(Database cx);
 
 Future<Void> forceRecovery(Reference<IClusterConnectionRecord> clusterFile, Standalone<StringRef> dcId);
 

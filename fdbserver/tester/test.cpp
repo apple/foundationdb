@@ -210,6 +210,16 @@ Future<Void> changeConfiguration(Database cx, std::vector<TesterInterface> teste
 	co_return;
 }
 
+// A workload must release its data distribution holds before its test ends, otherwise the consistency check and quiet
+// database wait for data distribution forever. Report leaked holds and release them so later checks still run
+Future<Void> releaseLeakedDDModeHolds(Database cx, std::string testName) {
+	std::vector<Key> holders = co_await getDDModeHolders(cx);
+	for (auto const& owner : holders) {
+		TraceEvent(SevError, "TestLeakedDDModeHold").detail("TestName", testName).detail("Owner", owner);
+		co_await releaseDDMode(cx, owner);
+	}
+}
+
 Future<bool> runTest(Database cx,
                      std::vector<TesterInterface> testers,
                      TestSpec spec,
@@ -277,6 +287,10 @@ Future<bool> runTest(Database cx,
 			}
 
 			co_await delay(1.0);
+		}
+
+		if (g_network->isSimulated()) {
+			co_await releaseLeakedDDModeHolds(cx, name);
 		}
 
 		TraceEvent("TestProgress").log("runTest: invoking checkConsistencyScanAfterTest()");

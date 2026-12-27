@@ -73,7 +73,6 @@ private:
 
 	bool enabled;
 	double testDuration;
-	int oldDDMode = 1;
 	DDEnabledState ddEnabledState;
 	DatabaseConfiguration configuration;
 	DataDistributionSnapshot initialData;
@@ -130,7 +129,7 @@ private:
 	}
 
 	Future<Void> startImpl(Database cx) {
-		oldDDMode = co_await setDDMode(cx, 0);
+		co_await holdDDMode(cx, Key(StringRef(NAME)));
 		Error error;
 		try {
 			co_await timeoutError(startAndVerify(cx), testDuration);
@@ -141,7 +140,7 @@ private:
 			error = e;
 		}
 
-		co_await setDDMode(cx, oldDDMode);
+		co_await releaseDDMode(cx, Key(StringRef(NAME)));
 		if (error.isValid()) {
 			throw error;
 		}

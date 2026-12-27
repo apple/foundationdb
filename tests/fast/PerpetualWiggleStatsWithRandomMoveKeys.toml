@@ -1,0 +1,13 @@
+[[test]]
+testTitle = 'PerpetualWiggleStatsWithRandomMoveKeys'
+useDB = true
+runFailureWorkloads = false
+
+    [[test.workload]]
+    testName = 'PerpetualWiggleStatsWorkload'
+
+    # Disables data distribution for longer than PerpetualWiggleStatsWorkload's start phase, so the two workloads
+    # change the data distribution mode in overlapping windows
+    [[test.workload]]
+    testName = 'RandomMoveKeys'
+    testDuration = 120.0

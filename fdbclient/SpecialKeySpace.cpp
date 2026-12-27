@@ -2699,16 +2699,17 @@ Future<RangeResult> DataDistributionImpl::getRange(ReadYourWritesTransaction* ry
 	return DataDistributionGetRangeActor(ryw, getKeyRange().begin, kr);
 }
 
-Future<Optional<std::string>> DataDistributionImpl::commit(ReadYourWritesTransaction* ryw) {
+static Future<Optional<std::string>> dataDistributionCommitActor(ReadYourWritesTransaction* ryw, KeyRangeRef kr) {
 	// there are two valid keys in the range
 	// <prefix>/mode -> dataDistributionModeKey, the value is only allowed to be set as "0"(disable) or "1"(enable)
 	// <prefix>/rebalance_ignored -> rebalanceDDIgnoreKey, value is unused thus empty
 	ryw->getTransaction().setOption(FDBTransactionOptions::RAW_ACCESS);
 
 	Optional<std::string> msg;
-	KeyRangeRef kr = getKeyRange();
 	Key modeKey = "mode"_sr.withPrefix(kr.begin);
 	Key rebalanceIgnoredKey = "rebalance_ignored"_sr.withPrefix(kr.begin);
+	// Absent when the mode isn't changed; contains an empty Optional when the mode key is cleared
+	Optional<Optional<int>> newMode;
 	auto ranges = ryw->getSpecialKeySpaceWriteMap().containedRanges(kr);
 	for (auto iter = ranges.begin(); iter != ranges.end(); ++iter) {
 		if (!iter->value().first)
@@ -2717,20 +2718,8 @@ Future<Optional<std::string>> DataDistributionImpl::commit(ReadYourWritesTransac
 			if (iter->range() == singleKeyRange(modeKey)) {
 				try {
 					int mode = boost::lexical_cast<int>(iter->value().second.get().toString());
-					Value modeVal = BinaryWriter::toValue(mode, Unversioned());
 					if (mode == 0 || mode == 1 || mode == 2) {
-						// Whenever configuration changes or DD related system keyspace is changed,
-						// actor must grab the moveKeysLockOwnerKey and update moveKeysLockWriteKey.
-						// This prevents concurrent write to the same system keyspace.
-						// When the owner of the DD related system keyspace changes, DD will reboot
-						BinaryWriter wrMyOwner(Unversioned());
-						wrMyOwner << dataDistributionModeLock;
-						ryw->getTransaction().set(moveKeysLockOwnerKey, wrMyOwner.toValue());
-						BinaryWriter wrLastWrite(Unversioned());
-						wrLastWrite << deterministicRandom()->randomUniqueID();
-						ryw->getTransaction().set(moveKeysLockWriteKey, wrLastWrite.toValue());
-						// set mode
-						ryw->getTransaction().set(dataDistributionModeKey, modeVal);
+						newMode = Optional<int>(mode);
 					} else {
 						msg = ManagementAPIError::toJsonString(false,
 						                                       "datadistribution",
@@ -2765,12 +2754,21 @@ Future<Optional<std::string>> DataDistributionImpl::commit(ReadYourWritesTransac
 		} else {
 			// clear
 			if (iter->range().contains(modeKey))
-				ryw->getTransaction().clear(dataDistributionModeKey);
+				newMode = Optional<int>();
 			else if (iter->range().contains(rebalanceIgnoredKey))
 				ryw->getTransaction().clear(rebalanceDDIgnoreKey);
 		}
 	}
-	return msg;
+	if (newMode.present() && !msg.present()) {
+		// Takes the move keys lock so data distribution restarts with the new mode, and keeps it disabled while any
+		// holdDDMode holder remains
+		co_await setDDModeInTransaction(&ryw->getTransaction(), newMode.get());
+	}
+	co_return msg;
+}
+
+Future<Optional<std::string>> DataDistributionImpl::commit(ReadYourWritesTransaction* ryw) {
+	return dataDistributionCommitActor(ryw, getKeyRange());
 }
 
 // Clears the special management api keys excludeLocality and failedLocality.

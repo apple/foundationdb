@@ -69,15 +69,9 @@ struct ValidateStorage : TestWorkload {
 	// We disable failure injection because there is an irrelevant issue:
 	// Remote tLog is failed to rejoin to CC
 	// Once this issue is fixed, we should be able to enable the failure injection
-	// This workload is not compatible with following workload because they will race in changing the DD mode
+	// RandomMoveKeys disables data distribution, which the audits need
 	void disableFailureInjectionWorkloads(std::set<std::string>& out) const override {
-		out.insert({ "RandomMoveKeys",
-		             "DataLossRecovery",
-		             "PerpetualWiggleStatsWorkload",
-		             "PhysicalShardMove",
-		             "StorageCorruption",
-		             "StorageServerCheckpointRestoreTest",
-		             "Attrition" });
+		out.insert({ "RandomMoveKeys", "Attrition" });
 	}
 
 	void validationFailed(ErrorOr<Optional<Value>> expectedValue, ErrorOr<Optional<Value>> actualValue) {

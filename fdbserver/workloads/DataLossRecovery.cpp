@@ -110,7 +110,7 @@ struct DataLossRecoveryWorkload : TestWorkload {
 
 		// Reenable DD and exclude address as fail, so that [key, endKey) will be dropped and moved to a new team.
 		// Expect read to return 'value not found'.
-		co_await setDDMode(cx, 1);
+		co_await releaseDDMode(cx, Key(StringRef(NAME)));
 		co_await exclude(cx, address);
 		TraceEvent("DataLossRecovery").detail("Phase", "Excluded");
 		co_await readAndVerify(cx, key, Optional<Value>());
@@ -206,7 +206,7 @@ struct DataLossRecoveryWorkload : TestWorkload {
 	// Returns the address of the single SS of the new team.
 	Future<NetworkAddress> disableDDAndMoveShard(Database cx, KeyRange keys) {
 		// Disable DD to avoid DD undoing of our move.
-		co_await setDDMode(cx, 0);
+		co_await holdDDMode(cx, Key(StringRef(NAME)));
 		TraceEvent("DataLossRecovery").detail("Phase", "DisabledDD");
 		NetworkAddress addr;
 

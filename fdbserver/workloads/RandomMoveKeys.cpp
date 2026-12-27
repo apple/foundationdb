@@ -77,12 +77,12 @@ struct MoveKeysWorkload : FailureInjectionWorkload {
 				co_await tr.onError(err);
 			}
 
-			int oldMode = co_await setDDMode(cx, 0);
+			Key holdOwner(fmt::format("RandomMoveKeys/{}", deterministicRandom()->randomUniqueID().toString()));
+			co_await holdDDMode(cx, holdOwner);
 			TraceEvent("RMKStartModeSetting").log();
 			co_await timeout(reportErrors(worker(cx), "MoveKeysWorkloadWorkerError"), testDuration, Void());
-			// Always set the DD mode back, even if we die with an error
 			TraceEvent("RMKDoneMoving").log();
-			co_await setDDMode(cx, oldMode);
+			co_await releaseDDMode(cx, holdOwner);
 			TraceEvent("RMKDoneModeSetting").log();
 		}
 	}

@@ -76,7 +76,7 @@ struct PhysicalShardMoveWorkLoad : TestWorkload {
 	}
 
 	Future<Void> _start(Database cx) {
-		co_await setDDMode(cx, 0);
+		co_await holdDDMode(cx, Key(StringRef(NAME)));
 		std::vector<UID> teamA;
 		std::map<Key, Value> kvs({ { "TestKeyA"_sr, "TestValueA"_sr },
 		                           { "TestKeyAB"_sr, "TestValueAB"_sr },
@@ -238,10 +238,7 @@ struct PhysicalShardMoveWorkLoad : TestWorkload {
 			TraceEvent("TestStorageServerShards", teamA[teamIdx]).detail("Shards", describe(shards));
 		}
 
-		{
-			int _ = co_await setDDMode(cx, 1);
-			(void)_;
-		}
+		co_await releaseDDMode(cx, Key(StringRef(NAME)));
 
 		co_await validateData(cx, KeyRangeRef("TestKeyA"_sr, "TestKeyF"_sr), &kvs);
 		TraceEvent("TestValueVerified").log();

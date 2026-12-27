@@ -43,7 +43,7 @@ struct StorageCorruptionWorkload : TestWorkload {
 	void disableFailureInjectionWorkloads(std::set<std::string>& out) const override { out.insert("all"); }
 
 	Future<Void> _start(Database cx) {
-		co_await setDDMode(cx, 0);
+		co_await holdDDMode(cx, Key(StringRef(NAME)));
 		bugInjector.enable();
 		co_await delay(testDuration);
 		bug->corruptionProbability = 0.0;
@@ -55,7 +55,7 @@ struct StorageCorruptionWorkload : TestWorkload {
 				                                  TraceEvent("NegativeTestSuccess");
 			                                  }
 		                                  });
-		co_await setDDMode(cx, 1);
+		co_await releaseDDMode(cx, Key(StringRef(NAME)));
 	}
 
 	Future<Void> start(Database const& cx) override {

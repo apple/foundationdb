@@ -79,7 +79,7 @@ struct SSCheckpointRestoreWorkload : TestWorkload {
 		std::vector<std::pair<KeyRange, CheckpointMetaData>> records;
 
 		TraceEvent("TestCheckpointRestoreBegin");
-		co_await setDDMode(cx, 0);
+		co_await holdDDMode(cx, Key(StringRef(NAME)));
 		Version version = co_await writeAndVerify(cx, key, oldValue);
 
 		TraceEvent("TestCreatingCheckpoint").detail("Range", testRange);
@@ -198,7 +198,7 @@ struct SSCheckpointRestoreWorkload : TestWorkload {
 		Future<Void> close = kvStore->onClosed();
 		kvStore->dispose();
 		co_await close;
-		co_await setDDMode(cx, 1);
+		co_await releaseDDMode(cx, Key(StringRef(NAME)));
 	}
 
 	Future<Void> readAndVerify(Database cx, Key key, ErrorOr<Optional<Value>> expectedValue) {

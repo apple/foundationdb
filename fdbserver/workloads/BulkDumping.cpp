@@ -66,18 +66,10 @@ struct BulkDumping : TestWorkload {
 	double jobCompletionTimeout = 1800.0; // Timeout for waiting on bulk dump/load job completion
 	double jobSubmitTimeout = 60.0; // Timeout for submitBulkDumpJob/submitBulkLoadJob operations
 
-	// This workload is not compatible with following workload because they will race in changing the DD mode
-	// This workload is not compatible with RandomRangeLock for the conflict in range lock
+	// RandomMoveKeys disables data distribution, which this workload needs, and RandomRangeLock conflicts with the
+	// range lock this workload takes
 	void disableFailureInjectionWorkloads(std::set<std::string>& out) const override {
-		out.insert({ "RandomMoveKeys",
-		             "DataLossRecovery",
-		             "PerpetualWiggleStatsWorkload",
-		             "PhysicalShardMove",
-		             "StorageCorruption",
-		             "StorageServerCheckpointRestoreTest",
-		             "ValidateStorage",
-		             "RandomRangeLock",
-		             "BulkLoading" });
+		out.insert({ "RandomMoveKeys", "RandomRangeLock" });
 	}
 
 	explicit BulkDumping(WorkloadContext const& wcx)

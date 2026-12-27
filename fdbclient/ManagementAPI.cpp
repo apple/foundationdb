@@ -2115,34 +2115,79 @@ Future<bool> setHealthyZone(Database cx, StringRef zoneId, double seconds, bool 
 	}
 }
 
+namespace {
+
+// Holds on data distribution, one key per owner. While any hold exists, dataDistributionModeKey stores the combined
+// mode and ddModeBaseKey stores the value it had before the first hold, updated by later setDDMode calls. Binaries
+// that only read dataDistributionModeKey therefore still see the effective mode
+const KeyRangeRef ddModeHoldKeys("\xff/ddModeHolds/"_sr, "\xff/ddModeHolds0"_sr);
+const KeyRef ddModeBaseKey = "\xff/ddModeBase"_sr;
+
+int decodeDDMode(Optional<Value> const& value) {
+	if (!value.present() || value.get().empty()) {
+		return 1;
+	}
+	return BinaryReader::fromStringRef<int>(value.get(), Unversioned());
+}
+
+// Mode 0 disables data distribution, mode 2 (security mode) only disables data moves, so 0 wins over 2 and 2 over 1
+int combineDDModes(int mode, int held) {
+	if (mode == 0 || held == 0) {
+		return 0;
+	}
+	return held == 2 ? 2 : mode;
+}
+
+int combineDDModes(int base, RangeResult const& holds) {
+	int mode = base;
+	for (auto const& kv : holds) {
+		mode = combineDDModes(mode, BinaryReader::fromStringRef<int>(kv.value, Unversioned()));
+	}
+	return mode;
+}
+
+// Takes the move keys lock on behalf of the mode change so the running data distributor restarts and reads the new mode
+void bumpDDModeLock(Transaction& tr) {
+	tr.set(moveKeysLockOwnerKey, BinaryWriter::toValue(dataDistributionModeLock, Unversioned()));
+	tr.set(moveKeysLockWriteKey, BinaryWriter::toValue(deterministicRandom()->randomUniqueID(), Unversioned()));
+}
+
+void setTxnOptionsForDDMode(Transaction& tr) {
+	tr.setOption(FDBTransactionOptions::LOCK_AWARE);
+	tr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+	tr.setOption(FDBTransactionOptions::PRIORITY_SYSTEM_IMMEDIATE);
+}
+
+} // namespace
+
+Future<int> setDDModeInTransaction(Transaction* tr, Optional<int> mode) {
+	Optional<Value> current = co_await tr->get(dataDistributionModeKey);
+	RangeResult holds = co_await tr->getRange(ddModeHoldKeys, CLIENT_KNOBS->TOO_MANY);
+	ASSERT(!holds.more && holds.size() < CLIENT_KNOBS->TOO_MANY);
+	bumpDDModeLock(*tr);
+	if (holds.empty()) {
+		if (mode.present()) {
+			tr->set(dataDistributionModeKey, BinaryWriter::toValue(mode.get(), Unversioned()));
+		} else {
+			tr->clear(dataDistributionModeKey);
+		}
+		co_return decodeDDMode(current);
+	}
+	// Holders keep data distribution in their mode; record the requested one for when the last of them releases
+	int oldMode = decodeDDMode(co_await tr->get(ddModeBaseKey));
+	tr->set(ddModeBaseKey, mode.present() ? BinaryWriter::toValue(mode.get(), Unversioned()) : Value());
+	tr->set(dataDistributionModeKey, BinaryWriter::toValue(combineDDModes(mode.orDefault(1), holds), Unversioned()));
+	TraceEvent(SevWarn, "SetDDModeWhileHeld").detail("Mode", mode.orDefault(1)).detail("Holds", holds.size());
+	co_return oldMode;
+}
+
 Future<int> setDDMode(Database cx, int mode) {
 	Transaction tr(cx);
-	int oldMode = -1;
-	BinaryWriter wr(Unversioned());
-	wr << mode;
-
 	while (true) {
 		Error err;
 		try {
-			tr.setOption(FDBTransactionOptions::LOCK_AWARE);
-			tr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-			tr.setOption(FDBTransactionOptions::PRIORITY_SYSTEM_IMMEDIATE);
-			Optional<Value> old = co_await tr.get(dataDistributionModeKey);
-			if (oldMode < 0) {
-				oldMode = 1;
-				if (old.present()) {
-					BinaryReader rd(old.get(), Unversioned());
-					rd >> oldMode;
-				}
-			}
-			BinaryWriter wrMyOwner(Unversioned());
-			wrMyOwner << dataDistributionModeLock;
-			tr.set(moveKeysLockOwnerKey, wrMyOwner.toValue());
-			BinaryWriter wrLastWrite(Unversioned());
-			wrLastWrite << deterministicRandom()->randomUniqueID();
-			tr.set(moveKeysLockWriteKey, wrLastWrite.toValue());
-
-			tr.set(dataDistributionModeKey, wr.toValue());
+			setTxnOptionsForDDMode(tr);
+			int oldMode = co_await setDDModeInTransaction(&tr, mode);
 			if (mode) {
 				// set DDMode to 1 will enable all disabled parts, for instance the SS failure monitors.
 				// set DDMode to 2 is a security mode which disables data moves but allows auditStorage part
@@ -2161,6 +2206,112 @@ Future<int> setDDMode(Database cx, int mode) {
 			err = e;
 		}
 		TraceEvent("SetDDModeRetrying").error(err);
+		co_await tr.onError(err);
+	}
+}
+
+Future<Void> holdDDMode(Database cx, Key owner, int mode) {
+	ASSERT(mode == 0 || mode == 2);
+	Transaction tr(cx);
+	Key holdKey = owner.withPrefix(ddModeHoldKeys.begin);
+	while (true) {
+		Error err;
+		try {
+			setTxnOptionsForDDMode(tr);
+			Optional<Value> current = co_await tr.get(dataDistributionModeKey);
+			RangeResult holds = co_await tr.getRange(ddModeHoldKeys, CLIENT_KNOBS->TOO_MANY);
+			ASSERT(!holds.more && holds.size() < CLIENT_KNOBS->TOO_MANY);
+			int base;
+			if (holds.empty()) {
+				base = decodeDDMode(current);
+				// An empty base means the mode key was absent, so the last release clears it again
+				tr.set(ddModeBaseKey, current.present() ? current.get() : Value());
+			} else {
+				base = decodeDDMode(co_await tr.get(ddModeBaseKey));
+			}
+			RangeResult others;
+			for (auto const& kv : holds) {
+				if (kv.key != holdKey) {
+					others.push_back_deep(others.arena(), kv);
+				}
+			}
+			int effective = combineDDModes(combineDDModes(base, others), mode);
+			tr.set(holdKey, BinaryWriter::toValue(mode, Unversioned()));
+			if (!current.present() || effective != decodeDDMode(current)) {
+				bumpDDModeLock(tr);
+				tr.set(dataDistributionModeKey, BinaryWriter::toValue(effective, Unversioned()));
+			}
+			co_await tr.commit();
+			TraceEvent("DDModeHeld").detail("Owner", owner).detail("Mode", mode).detail("EffectiveMode", effective);
+			co_return;
+		} catch (Error& e) {
+			err = e;
+		}
+		co_await tr.onError(err);
+	}
+}
+
+Future<Void> releaseDDMode(Database cx, Key owner) {
+	Transaction tr(cx);
+	Key holdKey = owner.withPrefix(ddModeHoldKeys.begin);
+	while (true) {
+		Error err;
+		try {
+			setTxnOptionsForDDMode(tr);
+			Optional<Value> current = co_await tr.get(dataDistributionModeKey);
+			RangeResult holds = co_await tr.getRange(ddModeHoldKeys, CLIENT_KNOBS->TOO_MANY);
+			ASSERT(!holds.more && holds.size() < CLIENT_KNOBS->TOO_MANY);
+			RangeResult others;
+			bool found = false;
+			for (auto const& kv : holds) {
+				if (kv.key == holdKey) {
+					found = true;
+				} else {
+					others.push_back_deep(others.arena(), kv);
+				}
+			}
+			if (!found) {
+				co_return;
+			}
+			Optional<Value> base = co_await tr.get(ddModeBaseKey);
+			tr.clear(holdKey);
+			int effective = combineDDModes(decodeDDMode(base), others);
+			if (others.empty()) {
+				tr.clear(ddModeBaseKey);
+			}
+			if (effective != decodeDDMode(current)) {
+				bumpDDModeLock(tr);
+			}
+			if (others.empty() && (!base.present() || base.get().empty())) {
+				tr.clear(dataDistributionModeKey);
+			} else {
+				tr.set(dataDistributionModeKey, BinaryWriter::toValue(effective, Unversioned()));
+			}
+			co_await tr.commit();
+			TraceEvent("DDModeReleased").detail("Owner", owner).detail("EffectiveMode", effective);
+			co_return;
+		} catch (Error& e) {
+			err = e;
+		}
+		co_await tr.onError(err);
+	}
+}
+
+Future<std::vector<Key>> getDDModeHolders(Database cx) {
+	Transaction tr(cx);
+	while (true) {
+		Error err;
+		try {
+			setTxnOptionsForDDMode(tr);
+			RangeResult holds = co_await tr.getRange(ddModeHoldKeys, CLIENT_KNOBS->TOO_MANY);
+			std::vector<Key> owners;
+			for (auto const& kv : holds) {
+				owners.push_back(kv.key.removePrefix(ddModeHoldKeys.begin));
+			}
+			co_return owners;
+		} catch (Error& e) {
+			err = e;
+		}
 		co_await tr.onError(err);
 	}
 }

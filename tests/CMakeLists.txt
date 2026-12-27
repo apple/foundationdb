@@ -257,6 +257,7 @@ if(WITH_PYTHON)
   add_fdb_test(TEST_FILES fast/GetRangeStreamSelectorConflicts.toml)
 
   add_fdb_test(TEST_FILES fast/PerpetualWiggleStats.toml)
+  add_fdb_test(TEST_FILES fast/PerpetualWiggleStatsWithRandomMoveKeys.toml)
   add_fdb_test(TEST_FILES fast/PrivateEndpoints.toml)
   add_fdb_test(TEST_FILES fast/ProtocolVersion.toml)
   add_fdb_test(TEST_FILES fast/RandomSelector.toml)
