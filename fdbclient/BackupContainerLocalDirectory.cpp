@@ -19,6 +19,7 @@
  */
 
 #include "BackupContainerLocalDirectory.h"
+#include "fdbrpc/AsyncFileCancelCheck.h"
 #include "fdbrpc/AsyncFileEncrypted.h"
 #include "fdbrpc/AsyncFileReadAhead.h"
 #include "flow/IAsyncFile.h"
@@ -273,7 +274,8 @@ Future<Reference<IAsyncFile>> BackupContainerLocalDirectory::readFile(const std:
 #endif
 	Future<Reference<IAsyncFile>> f = IAsyncFileSystem::filesystem()->open(fullPath, flags, 0644);
 	// Skip encryption for properties/ folder
-	if (usesEncryption() && !StringRef(path).startsWith("properties/"_sr)) {
+	const bool encrypted = usesEncryption() && !StringRef(path).startsWith("properties/"_sr);
+	if (encrypted) {
 		f = encryptedFile(f, AsyncFileEncrypted::Mode::READ_ONLY);
 	}
 
@@ -296,7 +298,14 @@ Future<Reference<IAsyncFile>> BackupContainerLocalDirectory::readFile(const std:
 			int readAhead = deterministicRandom()->randomInt(0, 3);
 			int reads = deterministicRandom()->randomInt(1, 3);
 			int cacheSize = deterministicRandom()->randomInt(0, 3);
-			return makeReference<AsyncFileReadAheadCache>(fr, blockSize, readAhead, reads, cacheSize);
+			Reference<IAsyncFile> readAheadFile =
+			    makeReference<AsyncFileReadAheadCache>(fr, blockSize, readAhead, reads, cacheSize);
+			// The read-ahead cache only exists in simulation and stops cleanly when its caller is cancelled. Without
+			// encryption, callers in production read the file directly, so check them as such
+			if (!encrypted && AsyncFileCancelCheck::enabled()) {
+				return AsyncFileCancelCheck::wrap(readAheadFile);
+			}
+			return readAheadFile;
 		});
 	}
 
@@ -313,7 +322,8 @@ Future<Reference<IBackupFile>> BackupContainerLocalDirectory::writeFile(const st
 	std::string temp = fullPath + "." + deterministicRandom()->randomUniqueID().toString() + ".temp";
 	Future<Reference<IAsyncFile>> f = IAsyncFileSystem::filesystem()->open(temp, flags, 0644);
 	// Skip encryption for properties/ folder
-	if (usesEncryption() && !StringRef(path).startsWith("properties/"_sr)) {
+	const bool encrypted = usesEncryption() && !StringRef(path).startsWith("properties/"_sr);
+	if (encrypted) {
 		f = encryptedFile(f, AsyncFileEncrypted::Mode::APPEND_ONLY);
 	}
 	return map(f, [=](Reference<IAsyncFile> file) -> Reference<IBackupFile> {
