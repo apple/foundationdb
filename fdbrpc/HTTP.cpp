@@ -405,7 +405,14 @@ Future<Void> readHTTPData(HTTPData<std::string>* r,
 			{
 				// Read the line that contains the chunk length as text in hex
 				size_t lineLen = co_await read_delimited_into_string(conn, "\r\n", &r->content, *pos);
-				int chunkLen = strtol(r->content.substr(*pos, lineLen).c_str(), nullptr, 16);
+				std::string chunkLenStr = r->content.substr(*pos, lineLen);
+			char* end = nullptr;
+			errno = 0;
+			long chunkLenLong = strtol(chunkLenStr.c_str(), &end, 16);
+			if (errno != 0 || end == chunkLenStr.c_str() || (*end != '\0' && *end != ';') || chunkLenLong < 0 || chunkLenLong > INT_MAX) {
+				throw http_bad_response();
+			}
+			int chunkLen = static_cast<int>(chunkLenLong);
 
 				// Instead of advancing pos, erase the chunk length header line (line length + delimiter size) from the
 				// content buffer
