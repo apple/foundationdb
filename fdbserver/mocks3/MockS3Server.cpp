@@ -1327,41 +1327,11 @@ public:
 			return Void();
 		}
 
-		// Collect all matching objects first
-		std::vector<std::pair<std::string, const ObjectData*>> matchingObjects;
-		for (const auto& objectPair : bucketIter->second) {
-			const std::string& objectName = objectPair.first;
-			const ObjectData& objectData = objectPair.second;
-
-			// Apply prefix filter
-			if (!prefix.empty() && objectName.find(prefix) != 0) {
-				continue;
-			}
-
-			matchingObjects.push_back({ objectName, &objectData });
-		}
-
-		// Sort objects by name for consistent pagination
-		std::sort(matchingObjects.begin(), matchingObjects.end());
-
-		// Find starting point for pagination
-		size_t startIndex = 0;
-		if (!marker.empty()) {
-			for (size_t i = 0; i < matchingObjects.size(); i++) {
-				if (matchingObjects[i].first > marker) {
-					startIndex = i;
-					break;
-				}
-			}
-		} else if (!continuationToken.empty()) {
-			// Simple continuation token implementation (just use the last object name)
-			for (size_t i = 0; i < matchingObjects.size(); i++) {
-				if (matchingObjects[i].first > continuationToken) {
-					startIndex = i;
-					break;
-				}
-			}
-		}
+		bool v2 = queryParams.contains("list-type") && queryParams.at("list-type") == "2";
+		const auto& cursor = v2 ? continuationToken : marker;
+		const auto& objects = bucketIter->second;
+		// The mock uses the last key as its cursor, even if it has since been deleted.
+		auto it = cursor.empty() || cursor < prefix ? objects.lower_bound(prefix) : objects.upper_bound(cursor);
 
 		// Build list of objects for this page
 		std::string xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListBucketResult>\n";
@@ -1375,11 +1345,9 @@ public:
 
 		int count = 0;
 		std::string lastKey;
-		size_t totalMatching = matchingObjects.size();
-
-		for (size_t i = startIndex; i < matchingObjects.size() && count < maxKeys; i++) {
-			const std::string& objectName = matchingObjects[i].first;
-			const ObjectData* objectData = matchingObjects[i].second;
+		for (; it != objects.end() && it->first.starts_with(prefix) && count < maxKeys; ++it) {
+			const std::string& objectName = it->first;
+			const ObjectData* objectData = &it->second;
 
 			xml += "<Contents>\n";
 			xml += "<Key>" + objectName + "</Key>\n";
@@ -1394,11 +1362,12 @@ public:
 		}
 
 		// Determine if there are more results
-		bool isTruncated = (startIndex + count) < totalMatching;
+		bool isTruncated = count > 0 && it != objects.end() && it->first.starts_with(prefix);
 		xml += "<IsTruncated>" + std::string(isTruncated ? "true" : "false") + "</IsTruncated>\n";
 
-		if (isTruncated && !lastKey.empty()) {
-			xml += "<NextMarker>" + lastKey + "</NextMarker>\n";
+		if (isTruncated) {
+			xml += v2 ? "<NextContinuationToken>" + lastKey + "</NextContinuationToken>\n"
+			          : "<NextMarker>" + lastKey + "</NextMarker>\n";
 		}
 
 		xml += "</ListBucketResult>";
@@ -1409,8 +1378,6 @@ public:
 		    .detail("Bucket", bucket)
 		    .detail("Prefix", prefix)
 		    .detail("ObjectCount", count)
-		    .detail("StartIndex", startIndex)
-		    .detail("TotalMatching", totalMatching)
 		    .detail("IsTruncated", isTruncated)
 		    .detail("NextMarker", isTruncated ? lastKey : "");
 
@@ -1654,6 +1621,54 @@ Future<Void> startMockS3Server(NetworkAddress listenAddress) {
 		TraceEvent(SevError, "MockS3ServerStartError").error(e).detail("ListenAddress", listenAddress.toString());
 		throw;
 	}
+}
+
+TEST_CASE("/MockS3Server/listPagination") {
+	auto& buckets = getGlobalStorage().buckets;
+	static constexpr char bucket[] = "list-pagination-test";
+	auto& objects = buckets[bucket];
+	for (auto key : { "a", "p/1", "p/2", "p/3", "p/4", "p/5", "q" }) {
+		objects.emplace(key, MockS3GlobalStorage::ObjectData("value"));
+	}
+
+	auto list = [](bool v2, std::string cursor) -> Future<std::string> {
+		MockS3ServerImpl server;
+		std::map<std::string, std::string> params = { { "prefix", "p/" }, { "max-keys", "2" } };
+		if (v2) {
+			params["list-type"] = "2";
+		}
+		params[v2 ? "continuation-token" : "marker"] = cursor;
+		UnsentPacketQueue body;
+		auto response = makeReference<HTTP::OutgoingResponse>();
+		response->data.content = &body;
+		co_await MockS3ServerImpl::handleListObjects(&server, {}, response, bucket, params);
+		std::string xml;
+		for (SendBuffer* b = body.getUnsent(); b; b = b->next) {
+			xml.append(reinterpret_cast<const char*>(b->data()), b->bytes_written);
+		}
+		co_return xml;
+	};
+
+	auto legacy = co_await list(false, "");
+	ASSERT(legacy.find("<NextMarker>p/2</NextMarker>") != std::string::npos);
+	for (int page = 0; page < 3; ++page) {
+		auto xml = co_await list(true, page == 0 ? "" : "p/" + std::to_string(2 * page));
+		for (int key = 1; key <= 5; ++key) {
+			bool found = xml.find("<Key>p/" + std::to_string(key) + "</Key>") != std::string::npos;
+			ASSERT_EQ(found, (key - 1) / 2 == page);
+		}
+		if (page < 2) {
+			std::string last = "p/" + std::to_string(2 * (page + 1));
+			ASSERT(xml.find("<NextContinuationToken>" + last + "</NextContinuationToken>") != std::string::npos);
+			objects.erase(last);
+		} else {
+			ASSERT(xml.find("<IsTruncated>false</IsTruncated>") != std::string::npos);
+			ASSERT(xml.find("<Key>q</Key>") == std::string::npos);
+		}
+	}
+	auto pastEnd = co_await list(true, "z");
+	ASSERT(pastEnd.find("<Contents>") == std::string::npos);
+	buckets.erase(bucket);
 }
 
 TEST_CASE("/MockS3Server/multipartCompletionMetadata") {
