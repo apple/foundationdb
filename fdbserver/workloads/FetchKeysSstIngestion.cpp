@@ -155,8 +155,6 @@ struct FetchKeysSstIngestionWorkload : TestWorkload {
 	DatabaseConfiguration configuration;
 	MoveKeysLock moveKeysLock;
 	FlowLock moveKeysLockRefresh;
-	FlowLock startMoveKeysParallelismLock;
-	FlowLock finishMoveKeysParallelismLock;
 
 	bool pass = true;
 	int mismatchesReported = 0;
@@ -169,7 +167,7 @@ struct FetchKeysSstIngestionWorkload : TestWorkload {
 
 	explicit FetchKeysSstIngestionWorkload(WorkloadContext const& wcx)
 	  : TestWorkload(wcx), enabled(!clientId && g_network->isSimulated()), verifyLock(1), moveKeysLockRefresh(1),
-	    startMoveKeysParallelismLock(5), finishMoveKeysParallelismLock(5), scenarioRuns(ScenarioCount, 0) {
+	    scenarioRuns(ScenarioCount, 0) {
 		testDuration = getOption(options, "testDuration"_sr, 120.0);
 		nodeCount = std::max(1, getOption(options, "nodeCount"_sr, 20000));
 		writerCount = std::clamp(getOption(options, "writerCount"_sr, 4), 1, nodeCount);
@@ -723,7 +721,9 @@ struct FetchKeysSstIngestionWorkload : TestWorkload {
 	MoveKeysParams moveKeysParams(KeyRange keys,
 	                              const std::vector<UID>& team,
 	                              const MoveKeysLock& lock,
-	                              const DDEnabledState* ddEnabledState) {
+	                              const DDEnabledState* ddEnabledState,
+	                              FlowLock* startMoveKeysParallelismLock,
+	                              FlowLock* finishMoveKeysParallelismLock) {
 		const UID dataMoveId = newDataMoveId(deterministicRandom()->randomUInt64(),
 		                                     AssignEmptyRange(false),
 		                                     DataMoveType::LOGICAL,
@@ -736,8 +736,8 @@ struct FetchKeysSstIngestionWorkload : TestWorkload {
 			                      team,
 			                      lock,
 			                      Promise<Void>(),
-			                      &startMoveKeysParallelismLock,
-			                      &finishMoveKeysParallelismLock,
+			                      startMoveKeysParallelismLock,
+			                      finishMoveKeysParallelismLock,
 			                      false,
 			                      UID(),
 			                      ddEnabledState,
@@ -750,8 +750,8 @@ struct FetchKeysSstIngestionWorkload : TestWorkload {
 		                      team,
 		                      lock,
 		                      Promise<Void>(),
-		                      &startMoveKeysParallelismLock,
-		                      &finishMoveKeysParallelismLock,
+		                      startMoveKeysParallelismLock,
+		                      finishMoveKeysParallelismLock,
 		                      false,
 		                      UID(),
 		                      ddEnabledState,
@@ -785,7 +785,17 @@ struct FetchKeysSstIngestionWorkload : TestWorkload {
 			Error err;
 			try {
 				DDEnabledState ddEnabledState;
-				co_await moveKeys(cx, moveKeysParams(keys, team, lock, &ddEnabledState));
+				// Each move has its own locks: cleaning up a conflicting move takes a second permit while
+				// startMoveShards holds the first, so moves sharing one lock can all wait on each other.
+				FlowLock startMoveKeysParallelismLock(2);
+				FlowLock finishMoveKeysParallelismLock(1);
+				co_await moveKeys(cx,
+				                  moveKeysParams(keys,
+				                                 team,
+				                                 lock,
+				                                 &ddEnabledState,
+				                                 &startMoveKeysParallelismLock,
+				                                 &finishMoveKeysParallelismLock));
 				TraceEvent("FetchKeysSstIngestionMoved").detail("Range", keys).detail("Team", describe(team));
 				co_return;
 			} catch (Error& e) {
@@ -1026,30 +1036,38 @@ struct FetchKeysSstIngestionWorkload : TestWorkload {
 		}
 	}
 
-	// All pending SST files on the disks of live processes. Storage servers write them under
-	// <data folder>/serverFetchKeysSstFolder.
+	// All pending SST files on the disks of live processes. Each storage server writes them under
+	// <data folder>/serverFetchKeysSstFolder/<storage server ID>.
 	std::set<std::string> pendingSstFiles() const {
 		std::set<std::string> files;
 		for (ISimulator::ProcessInfo* process : g_simulator->getAllProcesses()) {
 			if (process->failed || process->rebooting) {
 				continue;
 			}
-			const std::string folder = joinPath(process->dataFolder, serverFetchKeysSstFolder);
-			if (!directoryExists(folder)) {
+			const std::string root = joinPath(process->dataFolder, serverFetchKeysSstFolder);
+			if (!directoryExists(root)) {
 				continue;
 			}
-			for (const auto& file : platform::listFiles(folder)) {
-				files.insert(joinPath(folder, file));
+			for (const auto& serverFolder : platform::listDirectories(root)) {
+				if (serverFolder == "." || serverFolder == "..") {
+					continue;
+				}
+				const std::string folder = joinPath(root, serverFolder);
+				for (const auto& file : platform::listFiles(folder)) {
+					files.insert(joinPath(folder, file));
+				}
 			}
 		}
 		return files;
 	}
 
-	// Fails the test if a pending SST file stays on disk for pendingSstFileTimeout seconds. A running fetch holds
-	// files for a short time; a file that doesn't go away was neither ingested nor deleted.
+	// Fails the test if a pending SST file that exists when the check starts is still on disk after
+	// pendingSstFileTimeout seconds. A running fetch holds files for a short time; a file that doesn't go away was
+	// neither ingested nor deleted. Files that later fetches write aren't watched: data can keep moving, for example
+	// during a perpetual wiggle, so there may never be a moment with no pending files.
 	Future<Void> checkPendingSstFilesRemoved() {
 		std::set<std::string> lingering = pendingSstFiles();
-		double since = now();
+		const double since = now();
 		while (!lingering.empty()) {
 			if (now() - since >= pendingSstFileTimeout) {
 				for (const auto& file : lingering) {
@@ -1066,12 +1084,7 @@ struct FetchKeysSstIngestionWorkload : TestWorkload {
 			                      current.begin(),
 			                      current.end(),
 			                      std::inserter(stillThere, stillThere.begin()));
-			if (stillThere.empty()) {
-				lingering = current;
-				since = now();
-			} else {
-				lingering = std::move(stillThere);
-			}
+			lingering = std::move(stillThere);
 		}
 	}
 

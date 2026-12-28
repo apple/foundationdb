@@ -179,7 +179,7 @@ rocksdb::Status IngestSSTFileSetBuilder::abort() {
 	rocksdb::Status firstError;
 	for (const std::string& path : paths) {
 		rocksdb::Status s = options.env->DeleteFile(path);
-		if (!s.ok() && !s.IsNotFound() && firstError.ok()) {
+		if (!s.ok() && !s.IsNotFound() && !s.IsPathNotFound() && firstError.ok()) {
 			firstError = s;
 		}
 	}

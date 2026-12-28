@@ -167,11 +167,19 @@ public:
 	// still running, the data it writes is deleted too.
 	virtual Future<Void> abortPendingSSTFiles(std::string pathPrefix) { throw not_implemented(); }
 
+	// Deletes the pending SST files of every pathPrefix. Runs after the store's earlier calls, so an add or ingest that
+	// is already queued finishes first.
+	virtual Future<Void> abortAllPendingSSTFiles() { throw not_implemented(); }
+
 	// Clears `range` like clear(). Returns whether it wrote a clear.
 	virtual bool clearIfNotEmpty(KeyRangeRef range) {
 		clear(range);
 		return true;
 	}
+
+	// Like clear(), but always deletes the whole range, including keys that an ingest adds before the next commit.
+	// clear() may delete only the keys that are in the store at the time of the call.
+	virtual void forceClearRange(KeyRangeRef range) { clear(range); }
 
 	/*
 	Concurrency contract
