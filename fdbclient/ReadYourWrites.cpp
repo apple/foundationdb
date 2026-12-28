@@ -184,6 +184,9 @@ public:
 	// doesn't do that.
 
 	static Future<Optional<Value>> readThrough(ReadYourWritesTransaction* ryw, GetValueReq read, Snapshot snapshot) {
+		if (!snapshot) {
+			ryw->approximateSize += 2 * read.key.expectedSize() + 1 + sizeof(KeyRangeRef);
+		}
 		return ryw->tr.get(read.key, snapshot);
 	}
 
@@ -206,8 +209,10 @@ public:
 				                                     : KeyRef(ryw->arena, read.key.getKey()),
 				                    keyAfter(key, ryw->arena));
 			}
-			if (!range.empty())
+			if (!range.empty()) {
+				ryw->approximateSize += range.expectedSize() + sizeof(KeyRangeRef);
 				ryw->tr.addReadConflictRange(range);
+			}
 		}
 		co_return key;
 	}
@@ -1322,20 +1327,14 @@ public:
 	}
 
 	static Future<Void> watch(ReadYourWritesTransaction* ryw, Key key) {
-		Future<Optional<Value>> val;
 		Future<Void> watchFuture;
 		Reference<Watch> watch(new Watch(key));
 		Promise<Void> done;
 
 		ryw->reading.add(done.getFuture());
 
-		if (!ryw->options.readYourWritesDisabled) {
-			ryw->watchMap[key].push_back(watch);
-			val = readWithConflictRange(ryw, GetValueReq(key), Snapshot::False);
-		} else {
-			ryw->approximateSize += 2 * key.expectedSize() + 1;
-			val = ryw->tr.get(key);
-		}
+		ryw->watchMap[key].push_back(watch);
+		auto val = readWithConflictRange(ryw, GetValueReq(key), Snapshot::False);
 
 		try {
 			co_await (ryw->resetPromise.getFuture() || success(val) || watch->onChangeTrigger.getFuture());
