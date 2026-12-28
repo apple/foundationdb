@@ -391,6 +391,10 @@ def _encode(value, nested=False):
         elif value > 0:
             if value >= _size_limits[-1]:
                 length = (_bit_length(value) + 7) // 8
+                if length > 0xFF:
+                    raise ValueError(
+                        "Integer magnitude is too large (more than 255 bytes)"
+                    )
                 data = [int2byte(POS_INT_END), int2byte(length)]
                 for i in _range(length - 1, -1, -1):
                     data.append(int2byte((value >> (8 * i)) & 0xFF))
@@ -401,6 +405,10 @@ def _encode(value, nested=False):
         else:
             if -value >= _size_limits[-1]:
                 length = (_bit_length(value) + 7) // 8
+                if length > 0xFF:
+                    raise ValueError(
+                        "Integer magnitude is too large (more than 255 bytes)"
+                    )
                 value += (1 << (length * 8)) - 1
                 data = [int2byte(NEG_INT_START), int2byte(length ^ 0xFF)]
                 for i in _range(length - 1, -1, -1):

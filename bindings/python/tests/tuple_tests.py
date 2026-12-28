@@ -212,6 +212,25 @@ def tupleTest(N=10000):
     return True
 
 
+def oversizedIntegerTest():
+    largest = 2**(255*8) - 1
+    for value in (largest, -largest):
+        if unpack(pack((value,))) != (value,):
+            print("Integer of 255 bytes did not round trip")
+            return False
+
+    for value in (largest + 1, -largest - 1):
+        try:
+            pack((value,))
+        except ValueError:
+            continue
+        print("Packed an integer larger than 255 bytes")
+        return False
+
+    print("Oversized integer check OK")
+    return True
+
+
 # test:
 # a = ('\x00a', -2, 'b\x01', 12345, '')
 # assert(a==fdbtuple.unpack(fdbtuple.pack(a)))
@@ -219,3 +238,4 @@ def tupleTest(N=10000):
 
 if __name__ == "__main__":
     assert tupleTest(10000)
+    assert oversizedIntegerTest()
