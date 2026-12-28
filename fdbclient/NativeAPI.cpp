@@ -4877,29 +4877,27 @@ Future<Void> Transaction::commitMutations() {
 		if (trState->options.readOnly)
 			return transaction_read_only();
 
+		const size_t mutationBytes = tr.transaction.mutations.expectedSize();
+		const size_t readConflictBytes = tr.transaction.read_conflict_ranges.expectedSize();
+		const size_t writeConflictBytes = tr.transaction.write_conflict_ranges.expectedSize();
+		const size_t transactionSize = mutationBytes + readConflictBytes + writeConflictBytes;
 		trState->cx->mutationsPerCommit.addSample(tr.transaction.mutations.size());
-		trState->cx->bytesPerCommit.addSample(tr.transaction.mutations.expectedSize());
+		trState->cx->bytesPerCommit.addSample(mutationBytes);
 		if (trState->options.tags.size())
 			tr.tagSet = trState->options.tags;
 
-		size_t transactionSize = getSize();
 		if (transactionSize > (uint64_t)FLOW_KNOBS->PACKET_WARNING) {
 			TraceEvent(SevWarn, "LargeTransaction")
 			    .suppressFor(1.0)
 			    .detail("Size", transactionSize)
 			    .detail("NumMutations", tr.transaction.mutations.size())
-			    .detail("ReadConflictSize", tr.transaction.read_conflict_ranges.expectedSize())
-			    .detail("WriteConflictSize", tr.transaction.write_conflict_ranges.expectedSize())
+			    .detail("ReadConflictSize", readConflictBytes)
+			    .detail("WriteConflictSize", writeConflictBytes)
 			    .detail("DebugIdentifier", trState->trLogInfo ? trState->trLogInfo->identifier : "");
 		}
 
-		if (!apiVersionAtLeast(300)) {
-			transactionSize =
-			    tr.transaction.mutations.expectedSize(); // Old API versions didn't account for conflict ranges when
-			                                             // determining whether to throw transaction_too_large
-		}
-
-		if (transactionSize > trState->options.sizeLimit) {
+		// API versions before 300 excluded conflict ranges from the transaction size limit.
+		if ((apiVersionAtLeast(300) ? transactionSize : mutationBytes) > trState->options.sizeLimit) {
 			return transaction_too_large();
 		}
 
@@ -5953,10 +5951,8 @@ double ClientTagThrottleData::throttleDuration() const {
 	return std::min(expiration - now(), capacity / tpsRate);
 }
 
-uint32_t Transaction::getSize() {
-	auto s = tr.transaction.mutations.expectedSize() + tr.transaction.read_conflict_ranges.expectedSize() +
-	         tr.transaction.write_conflict_ranges.expectedSize();
-	return s;
+size_t Transaction::getSize() {
+	return tr.transaction.expectedSize();
 }
 
 Future<Void> Transaction::onError(Error const& e) {

@@ -455,7 +455,7 @@ public:
 
 	Future<uint64_t> getProtocolVersion();
 
-	uint32_t getSize();
+	size_t getSize();
 	[[nodiscard]] Future<Void> onError(Error const& e);
 	void flushTrLogsIfEnabled();
 
