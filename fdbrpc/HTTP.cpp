@@ -30,6 +30,8 @@
 #include "md5/md5.h"
 #include "libb64/encode.h"
 #include <cctype>
+#include <cerrno>
+#include <climits>
 #include <sstream>
 #include "flow/IConnection.h"
 
