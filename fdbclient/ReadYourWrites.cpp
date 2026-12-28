@@ -848,7 +848,9 @@ public:
 
 		result.readToBegin = readToBegin;
 		result.readThroughEnd = !result.more && readThroughEnd;
-		result.arena().dependsOn(ryw->arena);
+		if (!result.empty()) {
+			result.arena().dependsOn(ryw->arena);
+		}
 
 		co_return result;
 	}
@@ -1166,7 +1168,9 @@ public:
 
 		result.readToBegin = !result.more && readToBegin;
 		result.readThroughEnd = readThroughEnd;
-		result.arena().dependsOn(ryw->arena);
+		if (!result.empty()) {
+			result.arena().dependsOn(ryw->arena);
+		}
 
 		co_return result;
 	}
@@ -2797,6 +2801,22 @@ void ReadYourWritesTransaction::debugTrace(BaseTraceEvent&& event) {
 
 void ReadYourWritesTransaction::debugPrint(std::string const& message) {
 	debugMessages.push_back(message);
+}
+
+TEST_CASE("/fdbclient/ReadYourWrites/emptyRangeReleasesArena") {
+	auto db = DatabaseContext::create(
+	    makeReference<AsyncVar<ClientDBInfo>>(), Never(), LocalityData(), EnableLocalityLoadBalance::False);
+	for (auto reverse : { Reverse::False, Reverse::True }) {
+		ReadYourWritesTransaction tr(db);
+		std::string value(10000, 'x');
+		tr.set("a"_sr, StringRef(value));
+		tr.clear(KeyRangeRef("b"_sr, normalKeys.end));
+		auto result = tr.getRange(KeyRangeRef("c"_sr, "d"_sr), 10, Snapshot::True, reverse).get();
+		ASSERT(result.empty());
+		ASSERT(!result.more);
+		ASSERT(result.arena().getSize() < value.size());
+	}
+	return Void();
 }
 
 TEST_CASE("/fdbclient/ReadYourWrites/versionstampOffsetBounds") {
