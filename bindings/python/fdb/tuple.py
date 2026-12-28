@@ -105,6 +105,9 @@ class SingleFloat(object):
         return "SingleFloat(" + str(self.value) + ")"
 
     def __hash__(self):
+        if math.isnan(self.value):
+            # Hash the same NaN bits that _compare_floats uses for equality.
+            return hash(struct.pack(">d", self.value))
         # Left-circulate the child hash to make hash(self) != hash(self.value)
         v_hash = hash(self.value)
         if v_hash >= 0:
