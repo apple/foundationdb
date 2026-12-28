@@ -137,7 +137,7 @@ private:
 // options need references to them.
 SharedRocksDBState::SharedRocksDBState(UID id)
   : id(id), closing(false), blockCache(initialBlockCache()),
-    ingestPartitionerFactory(SERVER_KNOBS->ROCKSDB_INGEST_SST_PARTITIONER
+    ingestPartitionerFactory(SERVER_KNOBS->FETCH_KEYS_USE_SST_INGESTION
                                  ? std::make_shared<RocksDBRangeTransfer::IngestSSTPartitionerFactory>()
                                  : nullptr),
     dbOptions(initialDbOptions()), cfOptions(initialCfOptions()), readOptions(initialReadOptions()),
@@ -1386,7 +1386,8 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 		// Deleting files can bring back keys that were already deleted. For example, the old value of key "apple" is
 		// in a file that is only partly inside the range, so that file stays. The later delete of "apple" is in a file
 		// fully inside the range, so that file is deleted. Then "apple" has its old value again. So after deleting the
-		// files, this deletes any key left in the range. Usually there is none, and nothing is written.
+		// files, this deletes any key left in the range. Usually there is none, and nothing is written. If the read
+		// fails, it deletes the range anyway.
 		rocksdb::Status deleteKeysBroughtBack(KeyRangeRef range) {
 			rocksdb::ReadOptions readOptions = sharedState->getReadOptions();
 			readOptions.fill_cache = false;
@@ -1396,16 +1397,19 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 			readOptions.iterate_upper_bound = &endSlice;
 			auto cursor = std::unique_ptr<rocksdb::Iterator>(db->NewIterator(readOptions, cf));
 			cursor->Seek(beginSlice);
-			if (!cursor->status().ok() || !cursor->Valid()) {
-				return cursor->status();
+			const rocksdb::Status readStatus = cursor->status();
+			if (readStatus.ok() && !cursor->Valid()) {
+				return readStatus;
 			}
-			CODE_PROBE(true, "Deleting the files of a range brought back deleted keys, so they were deleted again");
-			TraceEvent("RocksDBDeleteFilesInRangeKeysBroughtBack", id).detail("Range", range);
+			if (readStatus.ok()) {
+				CODE_PROBE(true, "Deleting the files of a range brought back deleted keys, so they were deleted again");
+				TraceEvent("RocksDBDeleteFilesInRangeKeysBroughtBack", id).detail("Range", range);
+			} else {
+				logRocksDBError(id, readStatus, "DeleteFilesInRangeReadLeftKeys", SevWarnAlways);
+			}
 			rocksdb::WriteOptions options;
 			options.sync = !SERVER_KNOBS->ROCKSDB_UNSAFE_AUTO_FSYNC;
-			rocksdb::Status s = db->DeleteRange(options, cf, beginSlice, endSlice);
-			readIterPool->update();
-			return s;
+			return db->DeleteRange(options, cf, beginSlice, endSlice);
 		}
 
 		void action(DeleteFilesInRangeAction& a) {
@@ -1413,6 +1417,7 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 			if (s.ok()) {
 				s = deleteKeysBroughtBack(a.range);
 			}
+			readIterPool->update();
 			if (!s.ok()) {
 				logRocksDBError(id, s, "DeleteFilesInRange");
 				a.done.sendError(statusToError(s));
@@ -1467,6 +1472,25 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 		void action(AbortPendingSSTFilesAction& a) {
 			deletePendingSSTFiles(a.pathPrefix);
 			a.done.send(Void());
+		}
+
+		struct AbortAllPendingSSTFilesAction : TypedAction<Writer, AbortAllPendingSSTFilesAction> {
+			double getTimeEstimate() const override { return SERVER_KNOBS->COMMIT_TIME_ESTIMATE; }
+
+			ThreadReturnPromise<Void> done;
+		};
+
+		void action(AbortAllPendingSSTFilesAction& a) {
+			CODE_PROBE(!pendingSSTFiles.empty(),
+			           "Storage server restart deleted pending SST files of cancelled fetches");
+			deleteAllPendingSSTFiles();
+			a.done.send(Void());
+		}
+
+		void deleteAllPendingSSTFiles() {
+			while (!pendingSSTFiles.empty()) {
+				deletePendingSSTFiles(pendingSSTFiles.begin()->first);
+			}
 		}
 
 		// Deletes the pending SST files under `pathPrefix`, if any, and removes them from pendingSSTFiles. A file that
@@ -1827,9 +1851,7 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 		};
 		void action(CloseAction& a) {
 			readIterPool.reset();
-			while (!pendingSSTFiles.empty()) {
-				deletePendingSSTFiles(pendingSSTFiles.begin()->first);
-			}
+			deleteAllPendingSSTFiles();
 			if (db == nullptr) {
 				a.done.send(Void());
 				return;
@@ -2493,18 +2515,24 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 		return openFuture;
 	}
 
-	void set(KeyValueRef kv, const Arena*) override {
-		if (writeBatch == nullptr) {
-			writeBatch.reset(new rocksdb::WriteBatch(
-			    0, // reserved_bytes default:0
-			    0, // max_bytes default:0
-			    SERVER_KNOBS->ROCKSDB_WRITEBATCH_PROTECTION_BYTES_PER_KEY, // protection_bytes_per_key
-			    0 /* default_cf_ts_sz default:0 */));
-			keysSet.clear();
-			maxDeletes = SERVER_KNOBS->ROCKSDB_SINGLEKEY_DELETES_MAX;
-			deletesPerCommit = 0;
-			deleteRangesPerCommit = 0;
+	// Starts a new write batch if there is none, and resets the per-batch delete tracking.
+	void startWriteBatchIfNeeded() {
+		if (writeBatch != nullptr) {
+			return;
 		}
+		writeBatch.reset(new rocksdb::WriteBatch(
+		    0, // reserved_bytes default:0
+		    0, // max_bytes default:0
+		    SERVER_KNOBS->ROCKSDB_WRITEBATCH_PROTECTION_BYTES_PER_KEY, // protection_bytes_per_key
+		    0 /* default_cf_ts_sz default:0 */));
+		keysSet.clear();
+		maxDeletes = SERVER_KNOBS->ROCKSDB_SINGLEKEY_DELETES_MAX;
+		deletesPerCommit = 0;
+		deleteRangesPerCommit = 0;
+	}
+
+	void set(KeyValueRef kv, const Arena*) override {
+		startWriteBatchIfNeeded();
 		ASSERT(defaultFdbCF != nullptr);
 		writeBatch->Put(defaultFdbCF, toSlice(kv.key), toSlice(kv.value));
 		if (SERVER_KNOBS->ROCKSDB_SINGLEKEY_DELETES_ON_CLEARRANGE) {
@@ -2513,17 +2541,7 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 	}
 
 	void clear(KeyRangeRef keyRange, const Arena*) override {
-		if (writeBatch == nullptr) {
-			writeBatch.reset(new rocksdb::WriteBatch(
-			    0, // reserved_bytes default:0
-			    0, // max_bytes default:0
-			    SERVER_KNOBS->ROCKSDB_WRITEBATCH_PROTECTION_BYTES_PER_KEY, // protection_bytes_per_key
-			    0 /* default_cf_ts_sz default:0 */));
-			keysSet.clear();
-			maxDeletes = SERVER_KNOBS->ROCKSDB_SINGLEKEY_DELETES_MAX;
-			deletesPerCommit = 0;
-			deleteRangesPerCommit = 0;
-		}
+		startWriteBatchIfNeeded();
 
 		ASSERT(defaultFdbCF != nullptr);
 		// Number of deletes to rocksdb = counters.deleteKeyReqs + convertedDeleteKeyReqs;
@@ -2632,6 +2650,14 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 		}
 		clear(range, nullptr);
 		return true;
+	}
+
+	void forceClearRange(KeyRangeRef range) override {
+		startWriteBatchIfNeeded();
+		ASSERT(defaultFdbCF != nullptr);
+		++counters.deleteRangeReqs;
+		writeBatch->DeleteRange(defaultFdbCF, toSlice(range.begin), toSlice(range.end));
+		++deleteRangesPerCommit;
 	}
 
 	static bool overloaded(const uint64_t estPendCompactBytes, const uint64_t numImmutableMemtables) {
@@ -2918,6 +2944,13 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 
 	Future<Void> abortPendingSSTFiles(std::string pathPrefix) override {
 		auto a = new Writer::AbortPendingSSTFilesAction(std::move(pathPrefix));
+		auto res = a->done.getFuture();
+		writeThread->post(a);
+		return res;
+	}
+
+	Future<Void> abortAllPendingSSTFiles() override {
+		auto a = new Writer::AbortAllPendingSSTFilesAction();
 		auto res = a->done.getFuture();
 		writeThread->post(a);
 		return res;

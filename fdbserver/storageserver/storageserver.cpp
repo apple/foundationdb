@@ -627,6 +627,7 @@ struct StorageServerDisk {
 	void writeKeyValue(KeyValueRef kv);
 	void clearRange(KeyRangeRef keys);
 	bool clearRangeIfNotEmpty(KeyRangeRef keys);
+	void forceClearRange(KeyRangeRef keys);
 
 	Future<Void> addRange(KeyRangeRef range, std::string id) {
 		return storage->addRange(range, id, !SERVER_KNOBS->SHARDED_ROCKSDB_DELAY_COMPACTION_FOR_DATA_MOVE);
@@ -1161,6 +1162,9 @@ public:
 	CoalescedKeyRangeMap<Version> newestDirtyVersion; // Similar to newestAvailableVersion, but includes (only) keys
 	                                                  // that were only partly available (due to cancelled fetchKeys)
 
+	// The version at which each range was last removed from this server, for deleteFilesInRemovedRange().
+	CoalescedKeyRangeMap<Version> newestRemovalVersion;
+
 	// The following are in rough order from newest to oldest
 	Version lastTLogVersion, lastVersionWithData, restoredVersion, prevVersion;
 	NotifiedVersion version;
@@ -1402,6 +1406,8 @@ public:
 	std::string fetchedCheckpointFolder;
 	std::string bulkDumpFolder;
 	std::string bulkLoadFolder;
+	// <folder>/serverFetchKeysSstFolder/<thisServerID>. A worker can run more than one storage server in the same
+	// folder, and each one deletes this folder's files when it starts, so each needs a folder of its own.
 	std::string fetchKeysSstFolder;
 
 	// defined only during splitMutations()/addMutation()
@@ -1571,6 +1577,7 @@ public:
 
 		newestAvailableVersion.insert(allKeys, invalidVersion);
 		newestDirtyVersion.insert(allKeys, invalidVersion);
+		newestRemovalVersion.insert(allKeys, invalidVersion);
 		if (storage->shardAware()) {
 			addShard(ShardInfo::newShard(this, StorageServerShard::notAssigned(allKeys)));
 		} else {
@@ -7595,7 +7602,9 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 	// downloads its file without conflict, so we add fetchKeysID to the bulkLoadLocalDir.
 	PromiseStream<Key> destroyedFeeds;
 	bool useSstIngestion = false;
-	std::string pendingSSTPathPrefix; // Where this fetch's blocks are being written; empty when nothing is pending.
+	// The pending SST files this fetch writes its blocks to; empty when there are none. Cleared only after their ingest
+	// finishes.
+	std::string pendingSSTPathPrefix;
 	int64_t pendingSSTBytes = 0;
 	int pendingSSTGroups = 0;
 	int64_t skippedEmptyClears = 0;
@@ -8033,9 +8042,10 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 						KeyRange blockRange(KeyRangeRef(blockBegin, blockEnd));
 						if (useSstIngestion) {
 							// First clear the block's range in the store, as replaceRange() does, so no old keys are
-							// left there. Skip the clear when the range has no keys: a clear writes a delete into
-							// RocksDB's memtable, RocksDB flushes it to level 0 before ingesting, and the ingested
-							// files would then go into level 0 above it, instead of the last level.
+							// left there. Skip the clear when the range has no keys: clear() can still write a range
+							// delete (for example when this commit already has ROCKSDB_SINGLEKEY_DELETES_MAX deletes),
+							// RocksDB flushes it to level 0 before ingesting, and the ingested files would then go
+							// into level 0 above it, instead of the last level.
 							// Then write the block's new keys into pending SST files, instead of the write batch.
 							if (!data->storage.clearRangeIfNotEmpty(blockRange)) {
 								CODE_PROBE(true, "fetchKeys skipped the clear of a block range with no keys");
@@ -8043,7 +8053,6 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 							}
 							if (!blockData.empty()) {
 								if (pendingSSTPathPrefix.empty()) {
-									platform::createDirectory(data->fetchKeysSstFolder);
 									pendingSSTPathPrefix = joinPath(
 									    data->fetchKeysSstFolder,
 									    format("%s-%d.sst", fetchKeysID.toString().c_str(), pendingSSTGroups++));
@@ -8053,9 +8062,14 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 								pendingSSTBytes += expectedBlockSize;
 								if (pendingSSTBytes >= SERVER_KNOBS->FETCH_KEYS_SST_INGESTION_FILE_BYTES) {
 									CODE_PROBE(true, "fetchKeys ingested a group of pending SST files before the end");
+									// As for the last ingest below, don't hold the fetch slot while the ingest waits.
+									// Take it back before reading the next block.
+									holdingFKPL.release();
 									co_await ingestFetchedSstFiles(data, pendingSSTPathPrefix);
 									pendingSSTPathPrefix.clear();
 									pendingSSTBytes = 0;
+									co_await data->fetchKeysParallelismLock.take(TaskPriority::DefaultYield);
+									holdingFKPL = FlowLock::Releaser(data->fetchKeysParallelismLock);
 								}
 							}
 						} else {
@@ -8186,6 +8200,9 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 		// Ingest what is still pending. After a split, this is the part of the range this fetch keeps.
 		if (!pendingSSTPathPrefix.empty()) {
 			CODE_PROBE(true, "fetchKeys ingested its last pending SST files after the fetch loop");
+			// The ingest can wait for minutes, for last-level retries and for room in level 0. Holding the fetch slot
+			// then would stop other fetches on this storage server from starting.
+			holdingFKPL.release();
 			co_await ingestFetchedSstFiles(data, pendingSSTPathPrefix);
 			pendingSSTPathPrefix.clear();
 		}
@@ -8364,7 +8381,14 @@ Future<Void> fetchKeys(StorageServer* data, AddingShard* shard) {
 		}
 		if (e.code() == error_code_actor_cancelled && !data->shuttingDown && shard->phase >= AddingShard::Fetching) {
 			if (shard->phase < AddingShard::FetchingCF) {
-				data->storage.clearRange(keys);
+				if (!pendingSSTPathPrefix.empty()) {
+					// An ingest of this fetch may not have run yet. clearRange() deletes only the keys that are in the
+					// store now, so it would miss the keys that ingest adds. forceClearRange() deletes the whole range
+					// after that ingest runs.
+					data->storage.forceClearRange(keys);
+				} else {
+					data->storage.clearRange(keys);
+				}
 				++data->counters.kvSystemClearRanges;
 				data->byteSampleApplyClear(keys, invalidVersion);
 			} else {
@@ -9663,11 +9687,19 @@ void changeServerKeys(StorageServer* data,
 			// sooner. It runs in the background, after the clear is on disk, and is skipped if the range was moved back
 			// to this server in the meantime.
 			KeyRange removed = *r;
+			data->newestRemovalVersion.insert(removed, removalVersion);
 			data->actors.add(deleteFilesInRemovedRange(
 			    data->storage.getKeyValueStore(),
 			    removed,
 			    data->durableVersion.whenAtLeast(removalVersion),
-			    [data, removed]() {
+			    [data, removed, removalVersion]() {
+				    // Removed again since: the range was given back to this server in between, so its files may hold
+				    // data from then. The later removal deletes the files once its own clear is durable.
+				    for (auto& removal : data->newestRemovalVersion.intersectingRanges(removed)) {
+					    if (removal.value() != removalVersion) {
+						    return false;
+					    }
+				    }
 				    // Reassigned in the meantime: files in the range may hold newly fetched data.
 				    auto shards = data->shards.intersectingRanges(removed);
 				    for (auto it = shards.begin(); it != shards.end(); ++it) {
@@ -11713,6 +11745,14 @@ bool StorageServerDisk::clearRangeIfNotEmpty(KeyRangeRef keys) {
 	return true;
 }
 
+void StorageServerDisk::forceClearRange(KeyRangeRef keys) {
+	storage->forceClearRange(keys);
+	++(*kvClearRanges);
+	if (keys.singleKeyRange()) {
+		++(*kvClearSingleKey);
+	}
+}
+
 void StorageServerDisk::writeKeyValue(KeyValueRef kv) {
 	storage->set(kv);
 	*kvCommitLogicalBytes += kv.expectedSize();
@@ -13492,7 +13532,7 @@ Future<Void> storageServer(IKeyValueStore* persistentData,
 	self.fetchedCheckpointFolder = joinPath(self.folder, fetchedCheckpointFolder);
 	self.bulkDumpFolder = joinPath(self.folder, serverBulkDumpFolder);
 	self.bulkLoadFolder = joinPath(self.folder, serverBulkLoadFolder);
-	self.fetchKeysSstFolder = joinPath(self.folder, serverFetchKeysSstFolder);
+	self.fetchKeysSstFolder = joinPath(joinPath(self.folder, serverFetchKeysSstFolder), self.thisServerID.toString());
 	self.actors.add(rocksdbLogCleaner(folder));
 
 	{
@@ -13514,6 +13554,11 @@ Future<Void> storageServer(IKeyValueStore* persistentData,
 			clearFileFolder(self.bulkDumpFolder, self.thisServerID, /*ignoreError=*/false);
 			clearFileFolder(self.bulkLoadFolder, self.thisServerID, /*ignoreError=*/false);
 			clearFileFolder(self.fetchKeysSstFolder, self.thisServerID, /*ignoreError=*/false);
+			if (self.storage.getKeyValueStore()->supportsPendingSSTIngestion()) {
+				// fetchKeys needs this folder but must not create it: it handles a block right inside tryGetRange()'s
+				// send, so a throw there destroys the transaction tryGetRange is still using.
+				platform::createDirectory(self.fetchKeysSstFolder);
+			}
 
 			if (seedTag == invalidTag) {
 				ssi.startAcceptingRequests();
@@ -13619,7 +13664,7 @@ Future<Void> storageServer(IKeyValueStore* persistentData,
 	self.fetchedCheckpointFolder = joinPath(self.folder, fetchedCheckpointFolder);
 	self.bulkDumpFolder = joinPath(self.folder, serverBulkDumpFolder);
 	self.bulkLoadFolder = joinPath(self.folder, serverBulkLoadFolder);
-	self.fetchKeysSstFolder = joinPath(self.folder, serverFetchKeysSstFolder);
+	self.fetchKeysSstFolder = joinPath(joinPath(self.folder, serverFetchKeysSstFolder), self.thisServerID.toString());
 
 	if (!directoryExists(self.checkpointFolder)) {
 		TraceEvent(SevWarnAlways, "SSRebootCheckpointDirNotExists", self.thisServerID);
@@ -13632,7 +13677,6 @@ Future<Void> storageServer(IKeyValueStore* persistentData,
 
 	clearFileFolder(self.bulkDumpFolder, self.thisServerID, /*ignoreError=*/false);
 	clearFileFolder(self.bulkLoadFolder, self.thisServerID, /*ignoreError=*/false);
-	clearFileFolder(self.fetchKeysSstFolder, self.thisServerID, /*ignoreError=*/false);
 
 	self.actors.add(rocksdbLogCleaner(folder));
 	Error err;
@@ -13653,6 +13697,18 @@ Future<Void> storageServer(IKeyValueStore* persistentData,
 		}
 
 		++self.counters.kvCommits;
+
+		// After please_reboot the store stays open, and an add or ingest of a fetch that the reboot cancelled may still
+		// be queued. Wait for them, and delete their files, before deleting the folder; otherwise they fail on missing
+		// files. Waiting also puts the keys they ingested in the store before restoreDurableState() clears the ranges
+		// that aren't available, so the clear deletes those keys too.
+		if (self.storage.getKeyValueStore()->supportsPendingSSTIngestion()) {
+			co_await self.storage.getKeyValueStore()->abortAllPendingSSTFiles();
+		}
+		clearFileFolder(self.fetchKeysSstFolder, self.thisServerID, /*ignoreError=*/false);
+		if (self.storage.getKeyValueStore()->supportsPendingSSTIngestion()) {
+			platform::createDirectory(self.fetchKeysSstFolder);
+		}
 
 		bool ok = co_await self.storage.restoreDurableState();
 		if (!ok) {
