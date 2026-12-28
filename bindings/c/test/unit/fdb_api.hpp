@@ -283,8 +283,7 @@ public:
 	                              fdb_bool_t snapshot,
 	                              fdb_bool_t reverse);
 
-	// WARNING: This feature is considered experimental at this time. It is only allowed when using snapshot isolation
-	// AND disabling read-your-writes. Returns a future which will be set to an FDBKeyValue array.
+	// WARNING: This feature is experimental. It requires serializable isolation with read-your-writes enabled.
 	MappedKeyValueArrayFuture get_mapped_range(const uint8_t* begin_key_name,
 	                                           int begin_key_name_length,
 	                                           fdb_bool_t begin_or_equal,
