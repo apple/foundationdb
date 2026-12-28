@@ -415,7 +415,7 @@ public:
 	                                                                 Snapshot snapshot) {
 		if (ryw->options.readYourWritesDisabled) {
 			return readWithConflictRangeThrough(ryw, req, snapshot);
-		} else if (snapshot && ryw->options.snapshotRywEnabled <= 0) {
+		} else if (snapshot && (ryw->options.snapshotRywEnabled <= 0 || ryw->rywState->writes.empty())) {
 			return readWithConflictRangeSnapshot(ryw, req);
 		}
 		return readWithConflictRangeRYW(ryw, req, snapshot);
