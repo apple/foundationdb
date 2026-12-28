@@ -1539,6 +1539,58 @@ Key bulkLoadOwnerKeyFor(const UID& jobId) {
 	return wr.toValue();
 }
 
+// Bulk job operator control
+const KeyRangeRef bulkDumpControlKeys = KeyRangeRef("\xff/bulkDumpControl/"_sr, "\xff/bulkDumpControl0"_sr);
+const KeyRef bulkDumpControlPrefix = bulkDumpControlKeys.begin;
+
+const KeyRangeRef bulkLoadControlKeys = KeyRangeRef("\xff/bulkLoadControl/"_sr, "\xff/bulkLoadControl0"_sr);
+const KeyRef bulkLoadControlPrefix = bulkLoadControlKeys.begin;
+
+Key bulkDumpControlKeyFor(const UID& jobId) {
+	BinaryWriter wr(Unversioned());
+	wr.serializeBytes(bulkDumpControlPrefix);
+	wr << jobId;
+	return wr.toValue();
+}
+
+Key bulkLoadControlKeyFor(const UID& jobId) {
+	BinaryWriter wr(Unversioned());
+	wr.serializeBytes(bulkLoadControlPrefix);
+	wr << jobId;
+	return wr.toValue();
+}
+
+const KeyRangeRef bulkDumpAdmittedKeys = KeyRangeRef("\xff/bulkDumpAdmitted/"_sr, "\xff/bulkDumpAdmitted0"_sr);
+const KeyRef bulkDumpAdmittedPrefix = bulkDumpAdmittedKeys.begin;
+
+Key bulkDumpAdmittedKeyFor(const UID& jobId) {
+	BinaryWriter wr(Unversioned());
+	wr.serializeBytes(bulkDumpAdmittedPrefix);
+	wr << jobId;
+	return wr.toValue();
+}
+
+const KeyRangeRef bulkLoadAdmittedKeys = KeyRangeRef("\xff/bulkLoadAdmitted/"_sr, "\xff/bulkLoadAdmitted0"_sr);
+const KeyRef bulkLoadAdmittedPrefix = bulkLoadAdmittedKeys.begin;
+
+Key bulkLoadAdmittedKeyFor(const UID& jobId) {
+	BinaryWriter wr(Unversioned());
+	wr.serializeBytes(bulkLoadAdmittedPrefix);
+	wr << jobId;
+	return wr.toValue();
+}
+
+Value bulkJobControlStateValue(const BulkJobControlState& controlState) {
+	return ObjectWriter::toValue(controlState, IncludeVersion());
+}
+
+BulkJobControlState decodeBulkJobControlState(const ValueRef& value) {
+	BulkJobControlState controlState;
+	ObjectReader reader(value, IncludeVersion());
+	reader.deserialize(controlState);
+	return controlState;
+}
+
 // Range Lock
 const std::string rangeLockNameForBulkLoad = "BulkLoad";
 

@@ -1179,4 +1179,33 @@ BulkLoadJobState createBulkLoadJob(const UID& dumpJobIdToLoad,
                                    const KeyRange& range,
                                    const std::string& jobRoot,
                                    const BulkLoadTransportMethod& transportMethod);
+
+// Operator control over a running bulkdump or bulkload job. Every default must mean "no control applied",
+// because the record is absent for jobs no operator has touched.
+struct BulkJobControlState {
+	constexpr static FileIdentifier file_identifier = 1384512;
+
+	// While paused, data distribution admits no new tasks; tasks already admitted run to completion.
+	bool paused = false;
+
+	// Absolute wall-clock time by which the job should aim to finish; zero means unpaced. Reserved so the
+	// persisted format need not change when admission pacing lands: nothing reads or sets it yet.
+	double targetEndTime = 0;
+
+	BulkJobControlState() = default;
+
+	bool isPaused() const { return paused; }
+
+	bool hasTargetEndTime() const { return targetEndTime > 0; }
+
+	std::string toString() const {
+		return "BulkJobControlState: [Paused]: " + std::string(paused ? "true" : "false") +
+		       ", [TargetEndTime]: " + std::to_string(targetEndTime);
+	}
+
+	template <class Ar>
+	void serialize(Ar& ar) {
+		serializer(ar, paused, targetEndTime);
+	}
+};
 #endif
