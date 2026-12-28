@@ -173,6 +173,7 @@ ERROR( cdc_proxy_failed, 1254, "Cluster recovery terminating because a CDCProxy 
 ERROR( cdc_tlog_peek_reply_too_large, 1255, "TLog CDC peek reply exceeds configured byte limit" )
 ERROR( bulkload_range_under_backup, 1256, "BulkLoad range is covered by a running backup or DR; stop it before loading" )
 ERROR( backup_range_under_bulkload, 1257, "Backup or DR range is being bulkloaded; retry once the load finishes" )
+ERROR( range_lock_disabled, 1258, "Range locking is not enabled on this cluster" )
 
 // 15xx Platform errors
 ERROR( platform_error, 1500, "Platform error" )
