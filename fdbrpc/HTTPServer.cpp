@@ -23,13 +23,11 @@
 #include "flow/Trace.h"
 #include "fdbrpc/simulator.h"
 
-#include <memory>
-
 Future<Void> callbackHandler(Reference<IConnection> conn,
                              Future<Void> readRequestDone,
                              Reference<HTTP::IRequestHandler> requestHandler,
                              Reference<HTTP::IncomingRequest> req,
-                             std::shared_ptr<FlowMutex> mutex) {
+                             Reference<FlowLock> responseLock) {
 	auto response = makeReference<HTTP::OutgoingResponse>();
 	UnsentPacketQueue content;
 	response->data.content = &content;
@@ -58,13 +56,13 @@ Future<Void> callbackHandler(Reference<IConnection> conn,
 			throw e;
 		}
 	}
-	// take out response mutex to ensure no parallel writers to response connection
+	// take out response lock to ensure no parallel writers to response connection
 	// FIXME: is this necessary? I think it is
-	FlowMutex::Lock lock = co_await mutex->take();
+	co_await responseLock->takeNoYield();
+	FlowLock::Releaser releaser(*responseLock);
 	try {
 		co_await response->write(conn);
 	} catch (Error& e) {
-		lock.release();
 		if (e.code() == error_code_connection_failed) {
 			// connection back to client failed, end. They will retry if they still need the response.
 			TraceEvent("HTTPServerConnHandlerResponseError").errorUnsuppressed(e);
@@ -73,7 +71,6 @@ Future<Void> callbackHandler(Reference<IConnection> conn,
 		TraceEvent("HTTPServerConnHandlerResponseUnexpectedError").errorUnsuppressed(e);
 		throw e;
 	}
-	lock.release();
 }
 
 Future<Void> connectionHandler(Reference<HTTP::SimServerContext> server,
@@ -82,7 +79,7 @@ Future<Void> connectionHandler(Reference<HTTP::SimServerContext> server,
 	try {
 		// TODO do we actually have multiple requests on a connection? how does this work
 		// Request callbacks in server->actors can outlive this connection handler.
-		auto responseMutex = std::make_shared<FlowMutex>();
+		auto responseLock = makeReference<FlowLock>(1);
 		Future<Void> readPrevRequest = Future<Void>(Void());
 		co_await conn->acceptHandshake();
 		while (true) {
@@ -91,7 +88,7 @@ Future<Void> connectionHandler(Reference<HTTP::SimServerContext> server,
 			co_await conn->onReadable();
 			auto req = makeReference<HTTP::IncomingRequest>();
 			readPrevRequest = req->read(conn, false);
-			server->actors.add(callbackHandler(conn, readPrevRequest, requestHandler, req, responseMutex));
+			server->actors.add(callbackHandler(conn, readPrevRequest, requestHandler, req, responseLock));
 		}
 	} catch (Error& e) {
 		if (e.code() != error_code_actor_cancelled) {
