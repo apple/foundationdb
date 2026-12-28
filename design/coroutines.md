@@ -280,6 +280,9 @@ Future<Void> waitForSignal(Future<Void> signal, NoThrowOnCancel = {}) {
 ```
 
 Cancellation runs normal RAII cleanup for locals in scope, but it does not enter the coroutine's `catch` handlers.
+This applies while the coroutine is suspended. If it is cancelled while running (for example, something it calls drops
+the last reference to its future), its frame can't be destroyed, so its next `co_await` throws `actor_cancelled` as in
+other coroutines.
 Observers of its returned future still receive `actor_cancelled`. `NoThrowOnCancel` and `Uncancellable` are mutually
 exclusive, and neither marker is supported by `AsyncGenerator`.
 

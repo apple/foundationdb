@@ -1274,6 +1274,42 @@ TEST_CASE("/flow/coro/YieldedAsyncMap/errorsPropagate") {
 	}
 }
 
+// brokenPromiseToNever is NoThrowOnCancel: dropping its result destroys the frame, which must release the input.
+TEST_CASE("/flow/coro/brokenPromiseToNever/cancelReleasesInput") {
+	Promise<int> p;
+	{
+		Future<int> f = brokenPromiseToNever(p.getFuture());
+		ASSERT(p.getFutureReferenceCount() > 0);
+	}
+	ASSERT_EQ(p.getFutureReferenceCount(), 0);
+	return Void();
+}
+
+// Values and errors other than cancellation still pass through, and broken_promise still becomes Never.
+TEST_CASE("/flow/coro/brokenPromiseToNever/resultsPropagate") {
+	{
+		Promise<int> p;
+		Future<int> f = brokenPromiseToNever(p.getFuture());
+		p.send(5);
+		ASSERT(f.isReady() && f.get() == 5);
+	}
+	{
+		Promise<int> p;
+		Future<int> f = brokenPromiseToNever(p.getFuture());
+		p.sendError(io_error());
+		ASSERT(f.isError() && f.getError().code() == error_code_io_error);
+	}
+	{
+		Future<int> f;
+		{
+			Promise<int> p;
+			f = brokenPromiseToNever(p.getFuture());
+		}
+		ASSERT(!f.isReady());
+	}
+	return Void();
+}
+
 TEST_CASE("/flow/coro/AsyncVar/basic") {
 	AsyncVar<int> av;
 	Future<Void> ch = av.onChange();
@@ -1476,6 +1512,28 @@ AsyncResult<Void> noThrowOnCancelAsyncResult(Future<Void> signal, int* cleanupCo
 	co_return;
 }
 
+// Cancels its own AsyncResult while running, as a producer can when work it does synchronously completes the
+// consumer.
+AsyncResult<Void> noThrowOnCancelAsyncResultCancelSelfWhileRunning(AsyncResult<Void>* self,
+                                                                   Future<Void> signal,
+                                                                   bool* frameDestroyed,
+                                                                   bool* ranAfterFrameDestroyed,
+                                                                   bool* caughtCancel,
+                                                                   NoThrowOnCancel = {}) {
+	ScopeExit onDestroy([frameDestroyed]() { *frameDestroyed = true; });
+	co_await signal;
+	self->cancel();
+	if (*frameDestroyed) {
+		*ranAfterFrameDestroyed = true;
+	}
+	try {
+		co_await Future<Void>(Never());
+	} catch (Error& e) {
+		*caughtCancel = e.code() == error_code_actor_cancelled;
+		throw;
+	}
+}
+
 AsyncResult<int> trackedAsyncResultInt(Future<Void> signal, int value, int* cancelledCount, int* completedCount) {
 	LifetimeTracked lifetime;
 	try {
@@ -1670,6 +1728,25 @@ TEST_CASE("/flow/coro/AsyncResult/noThrowOnCancel") {
 	ASSERT(result.isReady() && result.isError() && result.getError().code() == error_code_actor_cancelled);
 	ASSERT_EQ(cleanupCount, 1);
 	ASSERT(signal.getFutureReferenceCount() == 0);
+	return Void();
+}
+
+// A running producer can't be destroyed under itself, so it is cancelled the throwing way: its next co_await throws
+// actor_cancelled, which its catch handlers see.
+TEST_CASE("/flow/coro/AsyncResult/noThrowOnCancelWhileRunning") {
+	Promise<Void> signal;
+	bool frameDestroyed = false;
+	bool ranAfterFrameDestroyed = false;
+	bool caughtCancel = false;
+	AsyncResult<Void> result;
+	result = noThrowOnCancelAsyncResultCancelSelfWhileRunning(
+	    &result, signal.getFuture(), &frameDestroyed, &ranAfterFrameDestroyed, &caughtCancel);
+
+	signal.send(Void());
+	ASSERT(!ranAfterFrameDestroyed);
+	ASSERT(frameDestroyed);
+	ASSERT(caughtCancel);
+	ASSERT(result.isReady() && result.isError() && result.getError().code() == error_code_actor_cancelled);
 	return Void();
 }
 
@@ -2271,6 +2348,47 @@ Future<Void> noThrowOnCancelReentrantCancelTest(Future<Void>* result,
 	});
 
 	co_await signal;
+}
+
+// Drops the last Future to itself while running, as a caller can when work the coroutine does (a trigger, a send)
+// synchronously completes that caller.
+Future<Void> noThrowOnCancelDropSelfWhileRunningTest(Future<Void>* self,
+                                                     Future<Void> signal,
+                                                     bool* frameDestroyed,
+                                                     bool* ranAfterFrameDestroyed,
+                                                     NoThrowOnCancel = {}) {
+	ScopeExit onDestroy([frameDestroyed]() { *frameDestroyed = true; });
+	co_await signal;
+	*self = Future<Void>();
+	if (*frameDestroyed) {
+		*ranAfterFrameDestroyed = true;
+	}
+	co_await Future<Void>(Never());
+}
+
+// Holds the only reference to its stream, so resuming it with an error releases the stream's queue.
+Future<Void> noThrowOnCancelStreamErrorTest(FutureStream<int> stream,
+                                            bool* frameDestroyed,
+                                            bool* ranAfterFrameDestroyed,
+                                            NoThrowOnCancel = {}) {
+	ScopeExit onDestroy([frameDestroyed]() { *frameDestroyed = true; });
+	try {
+		co_await std::move(stream);
+	} catch (Error& e) {
+		ASSERT(e.code() == error_code_broken_promise);
+	}
+	if (*frameDestroyed) {
+		*ranAfterFrameDestroyed = true;
+	}
+	co_await Future<Void>(Never());
+}
+
+Future<Void> dropFutureOnError(Future<Void> signal, Future<Void>* target) {
+	try {
+		co_await signal;
+	} catch (Error&) {
+	}
+	*target = Future<Void>();
 }
 
 Future<int> noThrowOnCancelValueTest(NoThrowOnCancelRecorder& recorder, Future<Void> signal, NoThrowOnCancel = {}) {
@@ -2977,6 +3095,41 @@ TEST_CASE("/flow/coro/noThrowOnCancel/reentrantCancelDuringCleanup") {
 
 	result.cancel();
 	ASSERT_EQ(cleanupCount, 1);
+	return Void();
+}
+
+TEST_CASE("/flow/coro/noThrowOnCancel/dropLastFutureWhileRunning") {
+	Promise<Void> signal;
+	Future<Void> result;
+	bool frameDestroyed = false;
+	bool ranAfterFrameDestroyed = false;
+	result =
+	    noThrowOnCancelDropSelfWhileRunningTest(&result, signal.getFuture(), &frameDestroyed, &ranAfterFrameDestroyed);
+
+	signal.send(Void());
+	// The frame may only go away once the coroutine is suspended again, never under the code that dropped it.
+	ASSERT(!ranAfterFrameDestroyed);
+	ASSERT(frameDestroyed);
+	return Void();
+}
+
+// Same as above, but the Future is dropped while the coroutine's stream callback is being removed: removing it
+// destroys the stream's queue, and the queue's onError promise wakes a waiter that drops the coroutine's Future.
+TEST_CASE("/flow/coro/noThrowOnCancel/dropLastFutureDuringCallbackRemoval") {
+	// One promise and one future reference, as a ReplyPromiseStream that a caller is waiting on onError() for.
+	auto* queue = new NotifiedQueue<int>(1, 1);
+	queue->onError = Promise<Void>();
+	Future<Void> result;
+	Future<Void> dropper = dropFutureOnError(queue->onError.getFuture(), &result);
+	bool frameDestroyed = false;
+	bool ranAfterFrameDestroyed = false;
+	result = noThrowOnCancelStreamErrorTest(FutureStream<int>(queue), &frameDestroyed, &ranAfterFrameDestroyed);
+
+	// Sends broken_promise to the coroutine but not to onError.
+	queue->delPromiseRef();
+	ASSERT(dropper.isReady());
+	ASSERT(!ranAfterFrameDestroyed);
+	ASSERT(frameDestroyed);
 	return Void();
 }
 
