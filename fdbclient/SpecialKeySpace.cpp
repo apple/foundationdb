@@ -902,12 +902,12 @@ bool parseNetWorkAddrFromKeys(ReadYourWritesTransaction* ryw,
 	return true;
 }
 
-Future<bool> checkExclusion(Database db,
-                            std::vector<AddressExclusion> addresses,
+Future<bool> checkExclusion(ReadYourWritesTransaction* ryw,
                             std::set<AddressExclusion> exclusions,
                             std::unordered_set<std::string> localities,
                             bool markFailed,
                             Optional<std::string>* msg) {
+	Database db = ryw->getDatabase();
 	StatusObject status = co_await StatusClient::statusFetcher(db);
 	std::string errorString =
 	    "ERROR: Could not calculate the impact of this exclude on the total available space in the cluster.\n"
@@ -952,17 +952,24 @@ Future<bool> checkExclusion(Database db,
 		parsedLocalities[locality_key_value.first].push_back(locality_key_value.second);
 	}
 
-	// If the exclusion marks the excluded processes as failed and the provided addresses are not empty,
-	// we will copy the input addresses into a new vector to not modify the input vector when additional
-	// addresses are added. We do this to get the excluded addresses when locality based exclusions are used
-	// with the failed flag, in this case the checkSafeExclusions will be called with the excluded addresses
-	// to verify if the exclusion can be done. In case of locality based exclusions the addresses should
-	// be empty and if the addresses are not empty, we are not using the locality based exclusion. So this
-	// step is a safeguard for future changes where the provided addresses are not empty and locality based
-	// exclusions are used.
-	std::vector<AddressExclusion> excludedAddresses;
-	if (markFailed && !addresses.empty()) {
-		excludedAddresses = addresses;
+	// Status can omit offline storage servers. Read their persisted interfaces in
+	// the transaction that writes the failure, so a concurrent change conflicts.
+	Optional<std::set<AddressExclusion>> knownLocalities;
+	if (markFailed && !localities.empty()) {
+		knownLocalities = std::set<AddressExclusion>();
+		std::vector<std::pair<std::string, std::string>> decoded;
+		decoded.reserve(localities.size());
+		for (const auto& locality : localities) {
+			decoded.push_back(decodeLocality(locality));
+		}
+		RangeResult servers = co_await ryw->getTransaction().getRange(serverListKeys, CLIENT_KNOBS->TOO_MANY);
+		if (servers.more) {
+			*msg = ManagementAPIError::toJsonString(false, "exclude failed", "Incomplete storage server list.\n");
+			co_return false;
+		}
+		for (const auto& server : servers) {
+			appendAddressesMatchingLocalities(decodeServerListValue(server.value), decoded, exclusions);
+		}
 	}
 
 	try {
@@ -972,10 +979,8 @@ Future<bool> checkExclusion(Database db,
 			bool hasLocalities = process.get("locality", localityObj);
 
 			bool excluded = process.has("excluded") && process.last().get_bool();
-			// If the process is already excluded based on the process status, we don't have to check if the process is
-			// also excluded by address or locality.
-			if (!excluded) {
-				// First check if the process is excluded based on the exclusions.
+			// A process already excluded for evacuation may now be marked failed.
+			if (!excluded || knownLocalities.present()) {
 				std::string addrStr;
 				if (!process.get("address", addrStr)) {
 					*msg =
@@ -983,33 +988,19 @@ Future<bool> checkExclusion(Database db,
 					co_return false;
 				}
 				NetworkAddress addr = NetworkAddress::parse(addrStr);
-				excluded = addressExcluded(exclusions, addr);
-
-				// If the process is not already excluded and the parsed localites have at least one entry,
-				// check if the process is excluded by localities.
-				if (!excluded && hasLocalities && !parsedLocalities.empty()) {
-					// Iterate over all excluded localites and check if the process is excluded based on the locality.
-					for (const auto& [localityKey, localityVec] : parsedLocalities) {
-						std::string localityValue;
-						if (!localityObj.get(localityKey, localityValue)) {
-							// If the locality doesn't exist in the locality object skip over it.
-							continue;
-						}
-
-						// When the process has a matching locality field, add it to the exclusion list.
-						if (std::find(localityVec.begin(), localityVec.end(), localityValue) != localityVec.end()) {
+				excluded = addressExcluded(exclusions, addr) || excluded;
+				if (hasLocalities && knownLocalities.present()) {
+					knownLocalities.get().emplace(addr.ip, addr.port);
+				}
+				if (hasLocalities && (!excluded || knownLocalities.present())) {
+					for (const auto& [key, values] : parsedLocalities) {
+						std::string value;
+						if (localityObj.get(key, value, false) &&
+						    std::find(values.begin(), values.end(), value) != values.end()) {
 							excluded = true;
-							// If the exclusion will exclude the processes as failed, we have to store the addresses of
-							// the excluded processes in this list, as the checkSafeExclusions check will work on this
-							// information.
 							if (markFailed) {
-								auto addrExclusion = AddressExclusion(addr.ip, addr.port);
-								if (std::find(excludedAddresses.begin(), excludedAddresses.end(), addrExclusion) !=
-								    excludedAddresses.end()) {
-									excludedAddresses.push_back(addrExclusion);
-								}
+								exclusions.emplace(addr.ip, addr.port);
 							}
-
 							break;
 						}
 					}
@@ -1114,8 +1105,8 @@ Future<bool> checkExclusion(Database db,
 	if (markFailed) {
 		bool safe{ false };
 		try {
-			bool _safe = co_await checkSafeExclusions(db, addresses);
-			safe = _safe;
+			safe = co_await checkSafeExclusions(
+			    db, std::vector<AddressExclusion>(exclusions.begin(), exclusions.end()), std::move(knownLocalities));
 		} catch (Error& e) {
 			if (e.code() == error_code_actor_cancelled)
 				throw;
@@ -1174,6 +1165,17 @@ void includeServers(ReadYourWritesTransaction* ryw) {
 	}
 }
 
+bool parseLocalitiesFromKeys(ReadYourWritesTransaction* ryw,
+                             bool failed,
+                             std::unordered_set<std::string>& localities,
+                             Optional<std::string>& msg);
+
+static bool exclusionForced(ReadYourWritesTransaction* ryw, const std::string& command) {
+	auto force =
+	    ryw->getSpecialKeySpaceWriteMap()[SpecialKeySpace::getManagementApiCommandOptionSpecialKey(command, "force")];
+	return force.first && force.second.present();
+}
+
 Future<Optional<std::string>> excludeCommitActor(ReadYourWritesTransaction* ryw, bool failed) {
 	// parse network addresses
 	Optional<std::string> result;
@@ -1183,12 +1185,12 @@ Future<Optional<std::string>> excludeCommitActor(ReadYourWritesTransaction* ryw,
 
 	if (!parseNetWorkAddrFromKeys(ryw, failed, addresses, exclusions, result))
 		co_return result;
-	// If force option is not set, we need to do safety check
-	auto force = ryw->getSpecialKeySpaceWriteMap()[SpecialKeySpace::getManagementApiCommandOptionSpecialKey(
-	    failed ? "failed" : "excluded", "force")];
-	// Only do safety check when we have servers to be excluded and the force option key is not set
-	if (!addresses.empty() && !(force.first && force.second.present())) {
-		bool safe = co_await checkExclusion(ryw->getDatabase(), addresses, exclusions, localities, failed, &result);
+	// The locality handler checks mixed failures together, including explicit
+	// addresses. Neither half alone necessarily violates a team's replica limit.
+	if (failed && !parseLocalitiesFromKeys(ryw, true, localities, result))
+		co_return result;
+	if (!addresses.empty() && localities.empty() && !exclusionForced(ryw, failed ? "failed" : "excluded")) {
+		bool safe = co_await checkExclusion(ryw, exclusions, localities, failed, &result);
 		if (!safe)
 			co_return result;
 	}
@@ -2854,18 +2856,15 @@ Future<Optional<std::string>> excludeLocalityCommitActor(ReadYourWritesTransacti
 	ryw->setOption(FDBTransactionOptions::PRIORITY_SYSTEM_IMMEDIATE);
 	ryw->setOption(FDBTransactionOptions::LOCK_AWARE);
 
-	// We are not parsing here over the worker list as the checkExclusion step will iterate over the status
-	// and the status will contain the same information for workers (actually a bit more information).
-	// If we fetch the workers here and in the status, we are bascially fetching the same information twice
-	// which is fine under normal circumstances, but there is no need to do that.
 	if (!parseLocalitiesFromKeys(ryw, failed, localities, result))
 		co_return result;
-	// If force option is not set, we need to do safety check
-	auto force = ryw->getSpecialKeySpaceWriteMap()[SpecialKeySpace::getManagementApiCommandOptionSpecialKey(
-	    failed ? "failed_locality" : "excluded_locality", "force")];
-	// only do safety check when we have localities to be excluded and the force option key is not set
-	if (!localities.empty() && !(force.first && force.second.present())) {
-		bool safe = co_await checkExclusion(ryw->getDatabase(), addresses, exclusions, localities, failed, &result);
+	if (failed && !parseNetWorkAddrFromKeys(ryw, true, addresses, exclusions, result))
+		co_return result;
+	// Skip the combined check only when every requested failure was forced.
+	bool force = exclusionForced(ryw, failed ? "failed_locality" : "excluded_locality") &&
+	             (addresses.empty() || exclusionForced(ryw, "failed"));
+	if (!localities.empty() && !force) {
+		bool safe = co_await checkExclusion(ryw, exclusions, localities, failed, &result);
 		if (!safe)
 			co_return result;
 	}

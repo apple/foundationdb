@@ -150,26 +150,4 @@ struct ExclusionTracker {
 			}
 		}
 	}
-
-private:
-	static void appendAddressesMatchingLocalities(StorageServerInterface const& server,
-	                                              std::vector<std::pair<std::string, std::string>> const& localities,
-	                                              std::set<AddressExclusion>& exclusions) {
-		for (auto const& locality : localities) {
-			if (!server.locality.isPresent(locality.first)) {
-				continue;
-			}
-
-			if (server.locality.get(locality.first) != locality.second) {
-				continue;
-			}
-
-			auto addresses = server.getKeyValues.getEndpoint().addresses;
-			exclusions.insert(AddressExclusion(addresses.address.ip, addresses.address.port));
-			if (addresses.secondaryAddress.present()) {
-				auto secondaryAddress = addresses.secondaryAddress.get();
-				exclusions.insert(AddressExclusion(secondaryAddress.ip, secondaryAddress.port));
-			}
-		}
-	}
 };

@@ -7247,7 +7247,9 @@ AsyncResult<std::vector<std::pair<KeyRange, CheckpointMetaData>>> getCheckpointM
 	co_return res;
 }
 
-Future<bool> checkSafeExclusions(Database cx, std::vector<AddressExclusion> exclusions) {
+Future<bool> checkSafeExclusions(Database cx,
+                                 std::vector<AddressExclusion> exclusions,
+                                 Optional<std::set<AddressExclusion>> knownLocalities) {
 	TraceEvent("ExclusionSafetyCheckBegin")
 	    .detail("NumExclusion", exclusions.size())
 	    .detail("Exclusions", describe(exclusions));
@@ -7281,7 +7283,10 @@ Future<bool> checkSafeExclusions(Database cx, std::vector<AddressExclusion> excl
 	for (int i = 0; i < leaderServers.size(); ++i) {
 		NetworkAddress leaderAddress =
 		    coordinatorList.clientLeaderServers[i].getLeader.getEndpoint().getPrimaryAddress();
-		if (leaderServers[i].isReady()) {
+		// With locality exclusions, a coordinator missing from process status cannot
+		// be counted toward the surviving quorum even if it replies.
+		if (leaderServers[i].isReady() &&
+		    (!knownLocalities.present() || addressExcluded(knownLocalities.get(), leaderAddress))) {
 			if ((std::count(
 			         exclusions.begin(), exclusions.end(), AddressExclusion(leaderAddress.ip, leaderAddress.port)) ||
 			     std::count(exclusions.begin(), exclusions.end(), AddressExclusion(leaderAddress.ip)))) {

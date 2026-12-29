@@ -577,7 +577,9 @@ AsyncResult<std::vector<std::pair<KeyRange, CheckpointMetaData>>> getCheckpointM
     double timeout = 5.0);
 
 // Checks with Data Distributor that it is safe to mark all servers in exclusions as failed
-Future<bool> checkSafeExclusions(Database cx, std::vector<AddressExclusion> exclusions);
+Future<bool> checkSafeExclusions(Database cx,
+                                 std::vector<AddressExclusion> exclusions,
+                                 Optional<std::set<AddressExclusion>> knownLocalities = {});
 
 // Measured in bytes, rounded up to the nearest page size. Multiply by fungibility ratio
 // because writes are more expensive than reads.

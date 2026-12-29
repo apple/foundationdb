@@ -1979,33 +1979,54 @@ std::pair<std::string, std::string> decodeLocality(const std::string& locality) 
 	return std::make_pair("", "");
 }
 
+void appendAddressesMatchingLocalities(StorageServerInterface const& server,
+                                       std::vector<std::pair<std::string, std::string>> const& localities,
+                                       std::set<AddressExclusion>& exclusions) {
+	for (auto const& locality : localities) {
+		if (!server.locality.isPresent(locality.first)) {
+			continue;
+		}
+
+		if (server.locality.get(locality.first) != locality.second) {
+			continue;
+		}
+
+		auto addresses = server.getValue.getEndpoint().addresses;
+		exclusions.insert(AddressExclusion(addresses.address.ip, addresses.address.port));
+		if (addresses.secondaryAddress.present()) {
+			auto secondaryAddress = addresses.secondaryAddress.get();
+			exclusions.insert(AddressExclusion(secondaryAddress.ip, secondaryAddress.port));
+		}
+		return;
+	}
+}
+
 // Returns the list of IPAddresses of the servers that match the given locality.
 // Example: locality="dcid:primary" returns all the ip addresses of the servers in the primary dc.
 std::set<AddressExclusion> getServerAddressesByLocality(
-    const std::map<std::string, StorageServerInterface> server_interfaces,
+    const std::map<std::string, StorageServerInterface>& server_interfaces,
     const std::string& locality) {
-	std::pair<std::string, std::string> locality_key_value = decodeLocality(locality);
-	std::set<AddressExclusion> locality_addresses;
-
-	for (auto& server : server_interfaces) {
-		auto locality_value = server.second.locality.get(locality_key_value.first);
-		if (!locality_value.present()) {
-			continue;
-		}
-
-		if (locality_value.get() != locality_key_value.second) {
-			continue;
-		}
-
-		auto primary_address = server.second.address();
-		locality_addresses.insert(AddressExclusion(primary_address.ip, primary_address.port));
-		if (server.second.secondaryAddress().present()) {
-			auto secondary_address = server.second.secondaryAddress().get();
-			locality_addresses.insert(AddressExclusion(secondary_address.ip, secondary_address.port));
-		}
+	const std::vector<std::pair<std::string, std::string>> decoded{ decodeLocality(locality) };
+	std::set<AddressExclusion> addresses;
+	for (const auto& [_, server] : server_interfaces) {
+		appendAddressesMatchingLocalities(server, decoded, addresses);
 	}
+	return addresses;
+}
 
-	return locality_addresses;
+TEST_CASE("/fdbclient/Exclusions/StoredLocalityAddresses") {
+	StorageServerInterface server(UID(1, 2));
+	server.locality.set("zoneid"_sr, "a"_sr);
+	NetworkAddress primary = NetworkAddress::parse("10.0.0.1:4500");
+	NetworkAddress secondary = NetworkAddress::parse("10.0.0.1:4501");
+	server.getValue = decltype(server.getValue)(Endpoint(NetworkAddressList{ primary, secondary }, UID(1, 3)));
+	std::set<AddressExclusion> addresses{ AddressExclusion(primary.ip, primary.port) };
+	appendAddressesMatchingLocalities(server, { { "zoneid", "b" } }, addresses);
+	ASSERT_EQ(addresses.size(), 1);
+	appendAddressesMatchingLocalities(server, { { "absent", "x" }, { "zoneid", "a" } }, addresses);
+	ASSERT_EQ(addresses.size(), 2);
+	ASSERT(addressExcluded(addresses, primary) && addressExcluded(addresses, secondary));
+	co_return;
 }
 
 // Returns the list of IPAddresses of the workers that match the given locality.
