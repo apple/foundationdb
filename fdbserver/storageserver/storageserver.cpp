@@ -3069,18 +3069,15 @@ KeyValueRef removePrefix(KeyValueRef const& src, Optional<KeyRef> prefix) {
 	}
 }
 
-// Combines data from base (at an older version) with sets from newer versions in [start, end) and appends the first (up
-// to) |limit| rows to output If limit<0, base and output are in descending order, and start->key()>end->key(), but
-// start is still inclusive and end is exclusive
-void merge(Arena& arena,
-           VectorRef<KeyValueRef, VecSerStrategy::String>& output,
-           VectorRef<KeyValueRef> const& vm_output,
-           RangeResult const& base,
-           int& vCount,
-           int limit,
-           bool stopAtEndOfBase,
-           int& pos,
-           int limitBytes) {
+// Append up to |limit| rows in scan order, preferring cached MVCC values on ties. A partial disk page
+// bounds the merge at its last key. Return the byte charge including the row that exhausts the budget
+int64_t merge(Arena& arena,
+              VectorRef<KeyValueRef, VecSerStrategy::String>& output,
+              VectorRef<KeyValueRef> const& vm_output,
+              RangeResult const& base,
+              int limit,
+              int& pos,
+              int limitBytes) {
 	ASSERT(limit != 0);
 	// Add a dependency of the new arena on the result from the KVS so that we don't have to copy any of the KVS
 	// results.
@@ -3090,10 +3087,11 @@ void merge(Arena& arena,
 	if (!forward)
 		limit = -limit;
 	int adjustedLimit = limit + output.size();
-	int accumulatedBytes = 0;
+	int64_t accumulatedBytes = 0;
 	KeyValueRef const* baseStart = base.begin();
 	KeyValueRef const* baseEnd = base.end();
-	while (baseStart != baseEnd && vCount > 0 && output.size() < adjustedLimit && accumulatedBytes < limitBytes) {
+	while (baseStart != baseEnd && pos < vm_output.size() && output.size() < adjustedLimit &&
+	       accumulatedBytes < limitBytes) {
 		if (forward ? baseStart->key < vm_output[pos].key : baseStart->key > vm_output[pos].key) {
 			output.push_back(arena, *baseStart++);
 		} else {
@@ -3101,7 +3099,6 @@ void merge(Arena& arena,
 			if (baseStart->key == vm_output[pos].key)
 				++baseStart;
 			++pos;
-			vCount--;
 		}
 		accumulatedBytes += sizeof(KeyValueRef) + output.end()[-1].expectedSize();
 	}
@@ -3109,14 +3106,14 @@ void merge(Arena& arena,
 		output.push_back(arena, *baseStart++);
 		accumulatedBytes += sizeof(KeyValueRef) + output.end()[-1].expectedSize();
 	}
-	if (!stopAtEndOfBase) {
-		while (vCount > 0 && output.size() < adjustedLimit && accumulatedBytes < limitBytes) {
+	if (!base.more) {
+		while (pos < vm_output.size() && output.size() < adjustedLimit && accumulatedBytes < limitBytes) {
 			output.push_back_deep(arena, vm_output[pos]);
 			accumulatedBytes += sizeof(KeyValueRef) + output.end()[-1].expectedSize();
 			++pos;
-			vCount--;
 		}
 	}
+	return accumulatedBytes;
 }
 
 static inline void copyOptionalValue(Arena* a,
@@ -3196,7 +3193,6 @@ Future<GetKeyValuesReply> readRange(StorageServer* data,
 	KeyRef readBegin;
 	KeyRef readEnd;
 	Key readBeginTemp;
-	int vCount = 0;
 	Span span("SS:readRange"_loc, parentSpan);
 	int resultLogicalSize = 0;
 	int logicalSize = 0;
@@ -3240,6 +3236,8 @@ Future<GetKeyValuesReply> readRange(StorageServer* data,
 
 			/* Traverse the PTree further, if there are no unconsumed resultCache items */
 			if (pos == resultCache.size()) {
+				resultCache.clear();
+				pos = 0;
 				if (vCurrent) {
 					auto b = vCurrent;
 					--b;
@@ -3248,12 +3246,11 @@ Future<GetKeyValuesReply> readRange(StorageServer* data,
 
 				// Read up to limit items from the view, stopping at the next clear (or the end of the range)
 				int vSize = 0;
-				while (vCurrent && vCurrent.key() < range.end && !vCurrent->isClearTo() && vCount < limit &&
+				while (vCurrent && vCurrent.key() < range.end && !vCurrent->isClearTo() && resultCache.size() < limit &&
 				       vSize < *pLimitBytes) {
 					// Store the versionedData results in resultCache
 					resultCache.emplace_back(result.arena, vCurrent.key(), vCurrent->getValue());
 					vSize += sizeof(KeyValueRef) + resultCache.cback().expectedSize();
-					++vCount;
 					++vCurrent;
 				}
 			}
@@ -3280,20 +3277,8 @@ Future<GetKeyValuesReply> readRange(StorageServer* data,
 			// merge the sets in resultCache with the sets on disk, stopping at the last key from disk if there is
 			// 'more'
 			int prevSize = result.data.size();
-			merge(result.arena,
-			      result.data,
-			      resultCache,
-			      atStorageVersion,
-			      vCount,
-			      limit,
-			      atStorageVersion.more,
-			      pos,
-			      *pLimitBytes);
+			*pLimitBytes -= merge(result.arena, result.data, resultCache, atStorageVersion, limit, pos, *pLimitBytes);
 			limit -= result.data.size() - prevSize;
-
-			for (auto i = result.data.begin() + prevSize; i != result.data.end(); i++) {
-				*pLimitBytes -= sizeof(KeyValueRef) + i->expectedSize();
-			}
 
 			if (limit <= 0 || *pLimitBytes <= 0) {
 				break;
@@ -3338,20 +3323,20 @@ Future<GetKeyValuesReply> readRange(StorageServer* data,
 
 			/* Traverse the PTree further, if there are no unconsumed resultCache items */
 			if (pos == resultCache.size()) {
+				resultCache.clear();
+				pos = 0;
 				if (vCurrent) {
 					auto b = vCurrent;
 					++b;
 					ASSERT(!b || b.key() >= readEnd);
 				}
 
-				vCount = 0;
 				int vSize = 0;
-				while (vCurrent && vCurrent.key() >= range.begin && !vCurrent->isClearTo() && vCount < -limit &&
-				       vSize < *pLimitBytes) {
+				while (vCurrent && vCurrent.key() >= range.begin && !vCurrent->isClearTo() &&
+				       resultCache.size() < -limit && vSize < *pLimitBytes) {
 					// Store the versionedData results in resultCache
 					resultCache.emplace_back(result.arena, vCurrent.key(), vCurrent->getValue());
 					vSize += sizeof(KeyValueRef) + resultCache.cback().expectedSize();
-					++vCount;
 					--vCurrent;
 				}
 			}
@@ -3376,20 +3361,8 @@ Future<GetKeyValuesReply> readRange(StorageServer* data,
 			}
 
 			int prevSize = result.data.size();
-			merge(result.arena,
-			      result.data,
-			      resultCache,
-			      atStorageVersion,
-			      vCount,
-			      limit,
-			      atStorageVersion.more,
-			      pos,
-			      *pLimitBytes);
+			*pLimitBytes -= merge(result.arena, result.data, resultCache, atStorageVersion, limit, pos, *pLimitBytes);
 			limit += result.data.size() - prevSize;
-
-			for (auto i = result.data.begin() + prevSize; i != result.data.end(); i++) {
-				*pLimitBytes -= sizeof(KeyValueRef) + i->expectedSize();
-			}
 
 			if (limit >= 0 || *pLimitBytes <= 0) {
 				break;
