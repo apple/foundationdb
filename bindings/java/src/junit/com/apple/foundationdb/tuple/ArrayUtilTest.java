@@ -201,6 +201,17 @@ class ArrayUtilTest {
 		assertArrayEquals(new byte[] {}, ByteArrayUtil.replace(src, a, new byte[] {}));
 	}
 
+	@Test
+	void replaceIgnoresPartialMatchAtEndOfSlice() {
+		byte[] src = new byte[] { 'x', 'a', 'b', 'a', 'b' };
+		byte[] pattern = new byte[] { 'a', 'b' };
+
+		assertArrayEquals(new byte[] { 'z', 'a' },
+		                  ByteArrayUtil.replace(src, 1, 3, pattern, new byte[] { 'z' }));
+		assertArrayEquals(new byte[] { 'y', 'z', 'a' },
+		                  ByteArrayUtil.replace(src, 1, 3, pattern, new byte[] { 'y', 'z' }));
+	}
+
 	/**
 	 * Test method for {@link ByteArrayUtil#split(byte[], byte[])}.
 	 */
