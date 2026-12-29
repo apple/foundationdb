@@ -126,6 +126,11 @@ if(NOT OPEN_FOR_IDE AND NOT USE_SANITIZER)
     DISABLE_LOG_DUMP
   )
 
+  add_python_venv_test(
+    NAME python_tuple_tests
+    COMMAND python ${CMAKE_CURRENT_SOURCE_DIR}/tests/tuple_tests.py
+  )
+
   add_fdbclient_test(
     NAME python_native_cdc_tests
     COMMAND python ${CMAKE_CURRENT_SOURCE_DIR}/tests/native_cdc_tests.py
