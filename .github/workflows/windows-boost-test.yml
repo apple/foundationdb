@@ -19,16 +19,25 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install Boost via vcpkg
-        shell: cmd
+        shell: pwsh
         run: |
-          vcpkg install boost-filesystem:x64-windows      ^
-                        boost-iostreams:x64-windows       ^
-                        boost-serialization:x64-windows   ^
-                        boost-system:x64-windows          ^
-                        boost-program-options:x64-windows ^
-                        boost-url:x64-windows             ^
-                        boost-context:x64-windows         ^
-                        lz4:x64-windows
+          $packages = @(
+            'boost-filesystem:x64-windows'
+            'boost-iostreams:x64-windows'
+            'boost-serialization:x64-windows'
+            'boost-system:x64-windows'
+            'boost-program-options:x64-windows'
+            'boost-url:x64-windows'
+            'boost-context:x64-windows'
+            'lz4:x64-windows'
+          )
+          vcpkg install @packages
+          if ($LASTEXITCODE -ne 0) {
+            Write-Warning "vcpkg install exited with code $LASTEXITCODE. Retrying once in 10 seconds."
+            Start-Sleep -Seconds 10
+            vcpkg install @packages
+          }
+          exit $LASTEXITCODE
 
       - name: Configure and Build FoundationDB
         shell: cmd
