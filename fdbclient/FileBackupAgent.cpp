@@ -882,6 +882,17 @@ Future<Optional<BulkDumpProgress>> getBulkDumpProgressOfBackup(Database cx, UID 
 	co_return progress;
 }
 
+static Optional<BulkLoadJobPhase> archivedBulkLoadPhase(UID jobId, const Optional<Value>& value) {
+	if (!value.present() || value.get().empty()) {
+		return {};
+	}
+	const auto job = decodeBulkLoadJobState(value.get());
+	if (!job.isValid() || job.getJobId() != jobId) {
+		return {};
+	}
+	return job.getPhase();
+}
+
 // Monitor BulkLoad job completion and update restore progress counters
 // restoreUid is used to update the RestoreConfig progress
 //
@@ -915,10 +926,18 @@ Future<bool> monitorBulkLoadJobCompletionWithProgress(Database cx,
 			// was never ingested. Consult the archived phase before declaring success.
 			// lockAware: the restore holds the database lock while it runs, so a plain read here
 			// retries on database_locked until its transaction gives up, and the caller waits forever.
-			std::vector<BulkLoadJobState> history;
+			Optional<BulkLoadJobPhase> archivedPhase;
 			Optional<Error> historyReadError;
 			try {
-				history = co_await getBulkLoadJobFromHistory(cx, lockAware);
+				auto value =
+				    co_await runRYWTransaction(cx, [jobId, lockAware](Reference<ReadYourWritesTransaction> tr) {
+					    tr->setOption(FDBTransactionOptions::READ_SYSTEM_KEYS);
+					    if (lockAware) {
+						    tr->setOption(FDBTransactionOptions::READ_LOCK_AWARE);
+					    }
+					    return tr->get(bulkLoadJobHistoryKeyFor(jobId));
+				    });
+				archivedPhase = archivedBulkLoadPhase(jobId, value);
 			} catch (Error& e) {
 				if (e.code() == error_code_actor_cancelled) {
 					throw;
@@ -929,7 +948,7 @@ Future<bool> monitorBulkLoadJobCompletionWithProgress(Database cx,
 				// Fail closed. The tempting argument is that every task reported done, so the restore is
 				// very likely fine -- but the task counters reporting completion while a task's range was
 				// never ingested is the exact failure this check exists to catch, so they cannot be the
-				// grounds for skipping it. getBulkLoadJobFromHistory retries every retryable error
+				// grounds for skipping it. The transaction retries every retryable error
 				// indefinitely, so reaching here means a non-retryable one, not a transient blip: the
 				// least safe moment to assume success.
 				//
@@ -959,13 +978,6 @@ Future<bool> monitorBulkLoadJobCompletionWithProgress(Database cx,
 			// wipes job and task metadata in the same transaction that archives -- so anything other
 			// than Complete, including a job missing from history altogether, leaves part of the key
 			// space unaccounted for and must fail the restore rather than report success.
-			Optional<BulkLoadJobPhase> archivedPhase;
-			for (const auto& job : history) {
-				if (job.getJobId() == jobId) {
-					archivedPhase = job.getPhase();
-					break;
-				}
-			}
 			if (!archivedPhase.present() || archivedPhase.get() != BulkLoadJobPhase::Complete) {
 				// A task that could not be loaded is a property of this restore, not a defect in the
 				// code, so this is not SevError: the restore failing is the signal, and a SevError
@@ -9848,5 +9860,20 @@ TEST_CASE("/backup/restore/bulkLoadRestoreRefusal") {
 	ASSERT(refusal(adjacent, Key(), Key(), full, noKey, bulkload).empty());
 	ASSERT(refusal(disjoint, Key(), Key(), full, noKey, bulkload).starts_with("--mode bulkload"));
 
+	return Void();
+}
+
+TEST_CASE("/backup/restore/archivedBulkLoadPhase") {
+	const UID id(1, 0);
+	ASSERT(!archivedBulkLoadPhase(id, {}).present());
+	ASSERT(!archivedBulkLoadPhase(id, Value()).present());
+	BulkLoadJobState job(id, "job", normalKeys, BulkLoadTransportMethod::CP);
+	job.setCompletePhase();
+	ASSERT(archivedBulkLoadPhase(id, bulkLoadJobValue(job)).get() == BulkLoadJobPhase::Complete);
+	ASSERT(!archivedBulkLoadPhase(UID(2, 0), bulkLoadJobValue(job)).present());
+	job.setErrorPhase("failed");
+	ASSERT(archivedBulkLoadPhase(id, bulkLoadJobValue(job)).get() == BulkLoadJobPhase::Error);
+	job.setCancelledPhase();
+	ASSERT(archivedBulkLoadPhase(id, bulkLoadJobValue(job)).get() == BulkLoadJobPhase::Cancelled);
 	return Void();
 }
