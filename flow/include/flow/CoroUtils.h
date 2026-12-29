@@ -31,12 +31,17 @@ template <class Parent, int Idx, class ValueType>
 struct ActorAsyncResultCallback : AsyncResultCallback<ValueType> {
 	AsyncResultState<ValueType>* state = nullptr;
 
-	void bind(AsyncResult<ValueType>& result) { state = result.resultState; }
+	void bind(AsyncResult<ValueType>&& result) {
+		state = result.resultState;
+		std::move(result).addCallbackAndClear(this);
+	}
 
 	void remove() {
-		if (state) {
-			state->clearCallback(this);
-			state = nullptr;
+		if (auto* input = std::exchange(state, nullptr)) {
+			input->clearCallback(this);
+			// Release the consumer reference transferred by addCallbackAndClear().
+			// The producer holds its own reference through complete().
+			input->delRef();
 		}
 	}
 
@@ -304,8 +309,7 @@ struct RaceImplCallback<Parent, Idx, AwaitableType, Futures...>
 			auto sf = std::get<Idx>(getParent()->futures);
 			sf.addCallbackAndClear(static_cast<ThisCallback*>(this));
 		} else {
-			ThisCallback::bind(std::get<Idx>(getParent()->futures));
-			std::move(std::get<Idx>(getParent()->futures)).addCallbackAndClear(static_cast<ThisCallback*>(this));
+			ThisCallback::bind(std::move(std::get<Idx>(getParent()->futures)));
 		}
 		if constexpr (sizeof...(Futures) > 0) {
 			RaceImplCallback<Parent, Idx + 1, Futures...>::registerCallbacks();
