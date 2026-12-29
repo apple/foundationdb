@@ -117,6 +117,7 @@ struct ResponseBase : ReferenceCounted<ResponseBase<T>> {
 struct IncomingResponse : ResponseBase<std::string> {
 	std::string toString() const; // for debugging
 	Future<Void> read(Reference<IConnection> conn, bool header_only = false);
+	Future<Void> read(Reference<IConnection> conn, const OutgoingRequest& request);
 };
 struct OutgoingResponse : ResponseBase<UnsentPacketQueue*> {
 	Future<Void> write(Reference<IConnection> conn);
