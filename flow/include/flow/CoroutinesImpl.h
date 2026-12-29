@@ -369,16 +369,17 @@ public:
 		}
 
 		if (noThrowOnCancel) {
+			// Detaching the waiter can synchronously reenter cancelProducer().
+			// Only this call may destroy the frame and complete the result.
+			auto h = producerHandle;
+			producerHandle = {};
+			producerWaitState = nullptr;
 			if (producerCancelHandler) {
-				// The handler object is inside producerHandle's coroutine frame.
-				// Clear the wait source first so it cannot resume freed storage.
+				// The handler lives in the frame, so detach it before destroying the frame.
 				auto handler = producerCancelHandler;
 				producerCancelHandler = nullptr;
 				handler->cancelWait();
 			}
-			auto h = producerHandle;
-			producerHandle = {};
-			producerWaitState = nullptr;
 			// Hold the consumer-visible state, but discard the producer frame
 			// instead of resuming it through actor_cancelled().
 			h.destroy();
