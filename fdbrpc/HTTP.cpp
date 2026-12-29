@@ -340,6 +340,8 @@ TEST_CASE("/fdbrpc/HTTP/HeaderWhitespace") {
 	ASSERT_EQ(buffer.substr(pos), "body");
 }
 
+enum class BodyMode { Framed, Optional, DeleteResponse };
+
 // buf has the http header line in it at *pos offset.
 // FIXME: should this throw a different error for http requests? Or should we rename http_bad_response to
 // http_bad_<something>?
@@ -347,7 +349,7 @@ Future<Void> readHTTPData(HTTPData<std::string>* r,
                           Reference<IConnection> conn,
                           std::string* buf,
                           size_t* pos,
-                          bool content_optional,
+                          BodyMode bodyMode,
                           bool skipCheckMD5) {
 	// Read headers
 	r->headers.clear();
@@ -371,7 +373,7 @@ Future<Void> readHTTPData(HTTPData<std::string>* r,
 
 	// If this is allowed to be a header-only response and the buffer has been fully processed then stop.  Otherwise,
 	// there must be response content.
-	if (content_optional && *pos == buf->size()) {
+	if (bodyMode == BodyMode::Optional && *pos == buf->size()) {
 		co_return;
 	}
 
@@ -446,6 +448,17 @@ Future<Void> readHTTPData(HTTPData<std::string>* r,
 		// Now truncate the buffer to just the dechunked contiguous content.
 		r->content.erase(r->contentLen);
 	} else {
+		// Preserve empty DELETE replies without framing. Any later bytes will be
+		// discarded with the connection. Both pools check for the literal "close".
+		if (bodyMode == BodyMode::DeleteResponse && *pos == buf->size() && !r->headers.contains("Content-Length") &&
+		    !r->headers.contains("Transfer-Encoding")) {
+			auto connection = r->headers.find("Connection");
+			if (connection != r->headers.end() && strcasecmp(connection->second.c_str(), "close") == 0) {
+				connection->second = "close";
+				r->contentLen = 0;
+				co_return;
+			}
+		}
 		// Some unrecogize response content scheme is being used.
 		TraceEvent(SevWarn, "HTTPUnknownContentScheme")
 		    .detail("ContentLength", r->contentLen)
@@ -535,7 +548,7 @@ Future<Void> read_http_request(Reference<HTTP::IncomingRequest> r, Reference<ICo
 	// Move position past the line found and the delimiter length
 	pos += lineLen + 2;
 
-	co_await readHTTPData(&r->data, conn, &buf, &pos, false, false);
+	co_await readHTTPData(&r->data, conn, &buf, &pos, BodyMode::Framed, false);
 }
 
 Future<Void> HTTP::IncomingRequest::read(Reference<IConnection> conn, bool header_only) {
@@ -556,7 +569,7 @@ void HTTP::OutgoingResponse::reset() {
 // Reads an HTTP response from a network connection
 // If the connection fails while being read the exception will emitted
 // If the response is not parsable or complete in some way, http_bad_response will be thrown
-Future<Void> read_http_response(Reference<HTTP::IncomingResponse> r, Reference<IConnection> conn, bool header_only) {
+Future<Void> read_http_response(Reference<HTTP::IncomingResponse> r, Reference<IConnection> conn, BodyMode bodyMode) {
 	std::string buf;
 	size_t pos = 0;
 
@@ -577,14 +590,22 @@ Future<Void> read_http_response(Reference<HTTP::IncomingResponse> r, Reference<I
 
 	bool skipCheckMD5 = r->code == 206 && FLOW_KNOBS->HTTP_RESPONSE_SKIP_VERIFY_CHECKSUM_FOR_PARTIAL_CONTENT;
 
-	// DELETE may have a framed response body. Only a no-content status lets us stop at the
-	// headers, even when the first read contains none of the body.
-	co_await readHTTPData(
-	    &r->data, conn, &buf, &pos, header_only || r->code == HTTP_STATUS_CODE_NO_CONTENT, skipCheckMD5);
+	if (r->code == HTTP_STATUS_CODE_NO_CONTENT) {
+		bodyMode = BodyMode::Optional;
+	}
+	co_await readHTTPData(&r->data, conn, &buf, &pos, bodyMode, skipCheckMD5);
 }
 
 Future<Void> HTTP::IncomingResponse::read(Reference<IConnection> conn, bool header_only) {
-	return read_http_response(Reference<HTTP::IncomingResponse>::addRef(this), conn, header_only);
+	return read_http_response(
+	    Reference<HTTP::IncomingResponse>::addRef(this), conn, header_only ? BodyMode::Optional : BodyMode::Framed);
+}
+
+Future<Void> HTTP::IncomingResponse::read(Reference<IConnection> conn, const OutgoingRequest& request) {
+	if (request.verb == HTTP_VERB_DELETE) {
+		return read_http_response(Reference<HTTP::IncomingResponse>::addRef(this), conn, BodyMode::DeleteResponse);
+	}
+	return read(conn, request.isHeaderOnlyResponse());
 }
 
 namespace {
@@ -639,22 +660,52 @@ TEST_CASE("/fdbrpc/HTTP/DeleteResponseFraming") {
 	OutgoingRequest request;
 	request.verb = HTTP_VERB_DELETE;
 	auto response = makeReference<IncomingResponse>();
-	co_await response->read(conn, request.isHeaderOnlyResponse());
+	co_await response->read(conn, request);
 	ASSERT_EQ(response->data.content, "done");
 	co_await response->read(conn);
 	ASSERT_EQ(response->data.content, "next");
-	co_await response->read(conn, request.isHeaderOnlyResponse());
+	co_await response->read(conn, request);
 	ASSERT_EQ(response->data.content, "done");
-	co_await response->read(conn, request.isHeaderOnlyResponse());
+	co_await response->read(conn, request);
 	ASSERT_EQ(response->data.content, "gone");
-	co_await response->read(conn, request.isHeaderOnlyResponse());
+	co_await response->read(conn, request);
 	ASSERT_EQ(response->code, HTTP_STATUS_CODE_NO_CONTENT);
 	ASSERT(response->data.content.empty());
 	request.verb = HTTP_VERB_HEAD;
-	co_await response->read(conn, request.isHeaderOnlyResponse());
+	co_await response->read(conn, request);
 	ASSERT_EQ(response->data.contentLen, 4);
 	ASSERT(response->data.content.empty());
 	conn->close();
+}
+
+TEST_CASE("/fdbrpc/HTTP/DeleteResponseConnectionClose") {
+	OutgoingRequest request;
+	request.verb = HTTP_VERB_DELETE;
+	auto response = makeReference<IncomingResponse>();
+	const std::pair<int, const char*> replies[] = {
+		{ 200, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" },
+		{ 404, "HTTP/1.1 404 Not Found\r\nconnection: Close\r\n\r\n" },
+	};
+	for (const auto& [code, reply] : replies) {
+		auto conn = makeReference<FragmentedResponse>(std::vector<std::string>{ reply });
+		co_await response->read(conn, request);
+		ASSERT_EQ(response->code, code);
+		ASSERT_EQ(response->data.contentLen, 0);
+		ASSERT(response->data.content.empty());
+		ASSERT_EQ(response->data.headers.at("Connection"), "close");
+		conn->close();
+	}
+
+	auto framed = makeReference<FragmentedResponse>(
+	    std::vector<std::string>{ "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 4\r\n\r\n", "done" });
+	co_await response->read(framed, request);
+	ASSERT_EQ(response->data.content, "done");
+	framed->close();
+
+	auto unframed = makeReference<FragmentedResponse>(std::vector<std::string>{ "HTTP/1.1 200 OK\r\n\r\n" });
+	auto result = co_await errorOr(response->read(unframed, request));
+	ASSERT(result.isError() && result.getError().code() == error_code_http_bad_response);
+	unframed->close();
 }
 
 // Do a request, get a Response.
@@ -716,7 +767,7 @@ Future<Reference<HTTP::IncomingResponse>> doRequestActor(Reference<IConnection> 
 
 		Reference<HTTP::IncomingResponse> r(new HTTP::IncomingResponse());
 		event.detail("IsHeaderOnlyResponse", request->isHeaderOnlyResponse());
-		Future<Void> responseReading = r->read(conn, request->isHeaderOnlyResponse());
+		Future<Void> responseReading = r->read(conn, *request);
 		event.detail("ResponseReading", responseReading.isReady());
 
 		send_start = timer();
