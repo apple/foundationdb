@@ -584,6 +584,9 @@ void cancel() override {
 - `catch` blocks inside the coroutine are **not** entered for cancellation
 - The coroutine never "sees" the cancellation — it simply ceases to exist
 
+This applies while the coroutine is suspended: if it is cancelled while
+running, its next `co_await` throws `actor_cancelled`, as in other coroutines.
+
 ---
 
 ## `AsyncResult<T>`

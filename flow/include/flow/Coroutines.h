@@ -42,7 +42,9 @@ struct Uncancellable {};
 // Marker parameter for coroutines that should destroy the coroutine frame on
 // cancellation instead of resuming it to throw actor_cancelled(). Coroutine
 // locals are cleaned up by RAII and catch blocks inside the coroutine are not
-// run for cancellation.
+// run for cancellation. This applies while the coroutine is suspended: if it is
+// cancelled while running, its next co_await throws actor_cancelled() as in
+// other coroutines.
 struct NoThrowOnCancel {};
 
 // Marker parameter for coroutines that want `co_await Future<Void>` to
