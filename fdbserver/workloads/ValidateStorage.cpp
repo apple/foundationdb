@@ -22,6 +22,7 @@
 #include "fdbclient/AuditUtils.h"
 #include "fdbclient/ManagementAPI.h"
 #include "fdbclient/NativeAPI.h"
+#include "fdbclient/RunRYWTransaction.h"
 #include "fdbserver/core/Knobs.h"
 #include "fdbserver/core/QuietDatabase.h"
 #include "fdbrpc/simulator.h"
@@ -318,6 +319,10 @@ struct ValidateStorage : TestWorkload {
 
 		co_await testAuditStorageWhenDDBackToNormalMode(cx);
 		TraceEvent("TestAuditStorageWhenDDBackToNormalModeDone");
+
+		if (g_network->isSimulated()) {
+			co_await testFilteredAuditPagination(cx);
+		}
 	}
 
 	Future<Version> populateData(Database cx, std::map<Key, Value>* kvs) {
@@ -496,6 +501,34 @@ struct ValidateStorage : TestWorkload {
 		}
 		TraceEvent("TestAuditStorageIDGeneratorEnd").detail("AuditType", type);
 		;
+	}
+
+	Future<Void> testFilteredAuditPagination(Database cx) {
+		// Use an audit type this workload does not run. In either direction, the first
+		// two-row page ends with a match, and the next page contains the other match.
+		constexpr AuditType type = AuditType::ValidateRestore;
+		co_await runRYWTransactionVoid(cx, [](Reference<ReadYourWritesTransaction> tr) -> Future<Void> {
+			tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+			for (int i = 1; i <= 4; ++i) {
+				AuditStorageState state(UID(i, 0), normalKeys, type);
+				state.setPhase(i == 2 || i == 3 ? AuditPhase::Failed : AuditPhase::Complete);
+				tr->set(auditKey(type, state.id), auditStorageStateValue(state));
+			}
+			return Void();
+		});
+		for (bool newFirst : { false, true }) {
+			auto states = co_await getAuditStates(cx, type, newFirst, 2, AuditPhase::Failed);
+			ASSERT(states.size() == 2);
+			ASSERT(states[0].id == UID(newFirst ? 3 : 2, 0));
+			ASSERT(states[1].id == UID(newFirst ? 2 : 3, 0));
+		}
+		co_await runRYWTransactionVoid(cx, [](Reference<ReadYourWritesTransaction> tr) -> Future<Void> {
+			tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+			for (int i = 1; i <= 4; ++i) {
+				tr->clear(auditKey(type, UID(i, 0)));
+			}
+			return Void();
+		});
 	}
 
 	Future<Void> testGetAuditStateWhenNoOngingAuditForType(Database cx, AuditType type) {

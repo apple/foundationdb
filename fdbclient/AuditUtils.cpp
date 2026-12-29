@@ -192,9 +192,9 @@ AsyncResult<std::vector<AuditStorageState>> getAuditStates(Database cx,
 					break;
 				}
 				if (newFirst) {
-					readEnd = res.front().key; // we are reversely reading the range
+					readEnd = res.getReadThrough(true);
 				} else {
-					readBegin = keyAfter(res.back().key);
+					readBegin = res.getReadThrough();
 				}
 				tr.reset();
 			}
