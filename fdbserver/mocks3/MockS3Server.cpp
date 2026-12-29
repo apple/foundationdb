@@ -1306,6 +1306,11 @@ public:
 
 		// Get query parameters for listing
 		std::string prefix = queryParams.contains("prefix") ? queryParams.at("prefix") : "";
+		bool encoded = queryParams.contains("encoding-type") && queryParams.at("encoding-type") == "url";
+		if (encoded) {
+			// Stored object names retain the escaped request path, while query parameters are decoded.
+			prefix = HTTP::awsV4URIEncode(prefix, false);
+		}
 		std::string delimiter = queryParams.contains("delimiter") ? queryParams.at("delimiter") : "";
 		std::string marker = queryParams.contains("marker") ? queryParams.at("marker") : "";
 		std::string continuationToken =
@@ -1338,6 +1343,9 @@ public:
 		xml += "<Name>" + bucket + "</Name>\n";
 		xml += "<Prefix>" + prefix + "</Prefix>\n";
 		xml += "<MaxKeys>" + std::to_string(maxKeys) + "</MaxKeys>\n";
+		if (encoded) {
+			xml += "<EncodingType>url</EncodingType>\n";
+		}
 
 		if (!marker.empty()) {
 			xml += "<Marker>" + marker + "</Marker>\n";
@@ -2167,6 +2175,30 @@ TEST_CASE("/MockS3Server/parseS3Request/URLEncodedParameters") {
 	ASSERT(queryParams["param"] == "value=test"); // Query parameters ARE URL decoded
 
 	return Void();
+}
+
+TEST_CASE("/MockS3Server/listEncodedNames") {
+	MockS3ServerImpl server;
+	std::string bucket, object;
+	std::map<std::string, std::string> query;
+	server.parseS3Request("/list-names-test/a%2Bb/%252F", bucket, object, query);
+	auto& buckets = getGlobalStorage().buckets;
+	buckets[bucket].emplace(object, MockS3GlobalStorage::ObjectData("plus"));
+	buckets[bucket].emplace("a%20b/%252F", MockS3GlobalStorage::ObjectData("space"));
+
+	server.parseS3Request("/list-names-test?list-type=2&encoding-type=url&prefix=a%2Bb%2F", bucket, object, query);
+	UnsentPacketQueue body;
+	auto response = makeReference<HTTP::OutgoingResponse>();
+	response->data.content = &body;
+	co_await MockS3ServerImpl::handleListObjects(&server, {}, response, bucket, query);
+	std::string xml;
+	for (SendBuffer* b = body.getUnsent(); b; b = b->next) {
+		xml.append(reinterpret_cast<const char*>(b->data()), b->bytes_written);
+	}
+	ASSERT(xml.find("<EncodingType>url</EncodingType>") != std::string::npos);
+	ASSERT(xml.find("<Key>a%2Bb/%252F</Key>") != std::string::npos);
+	ASSERT(xml.find("a%20b") == std::string::npos);
+	buckets.erase(bucket);
 }
 
 TEST_CASE("/MockS3Server/parseS3Request/EmptyPath") {

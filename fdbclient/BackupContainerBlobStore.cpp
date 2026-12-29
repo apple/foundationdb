@@ -23,7 +23,6 @@
 #include "fdbclient/IBlobStore.h"
 #include "fdbrpc/AsyncFileEncrypted.h"
 #include "fdbrpc/AsyncFileReadAhead.h"
-#include "fdbrpc/HTTP.h"
 #include "flow/Platform.h"
 #include "flow/UnitTest.h"
 
@@ -49,10 +48,9 @@ public:
 		}
 		IBlobStoreEndpoint::ListResult contents = co_await bstore->listObjects(bucket, basePath);
 		std::vector<std::string> results;
+		results.reserve(contents.objects.size());
 		for (const auto& f : contents.objects) {
-			// URL decode the object name since S3 XML responses contain URL-encoded names
-			std::string decodedName = HTTP::urlDecode(f.name);
-			results.push_back(bstore->getResourceURL(decodedName.substr(basePath.size()), params));
+			results.push_back(bstore->getResourceURL(f.name.substr(basePath.size()), params));
 		}
 		co_return results;
 	}
@@ -102,11 +100,10 @@ public:
 		IBlobStoreEndpoint::ListResult result =
 		    co_await bc->m_bstore->listObjects(bc->m_bucket, bc->dataPath(path), Optional<char>(), 0, rawPathFilter);
 		BackupContainerFileSystem::FilesAndSizesT files;
+		files.reserve(result.objects.size());
 		for (const auto& o : result.objects) {
 			ASSERT(o.name.size() >= prefixTrim);
-			// URL decode the object name since S3 XML responses contain URL-encoded names
-			std::string decodedName = HTTP::urlDecode(o.name);
-			files.push_back({ decodedName.substr(prefixTrim), o.size });
+			files.push_back({ o.name.substr(prefixTrim), o.size });
 		}
 		co_return files;
 	}

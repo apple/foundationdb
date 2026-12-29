@@ -256,6 +256,7 @@ public:
 		int64_t size;
 	};
 
+	// Object names and common prefixes are raw keys, suitable for reuse in endpoint requests.
 	struct ListResult {
 		std::vector<std::string> commonPrefixes;
 		std::vector<ObjectInfo> objects;
