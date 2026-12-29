@@ -53,11 +53,11 @@ The list ends with a 0x00 byte. Nulls within the tuple are encoded as `\x00\xff`
 
 ### **Negative arbitrary-precision Integer**
 
-Typecodes: `0x0a`, `0x0b`
-Encoding: Not defined yet  
-Status: Reserved; `0x0b` used in Python and Java
+Typecode: `0x0b` (`0x0a` remains reserved)
 
-These typecodes are reserved for encoding integers larger than 8 bytes. Presumably the type code would be followed by some encoding of the length, followed by the big endian one’s complement number. Reserving two typecodes for each of positive and negative numbers is probably overkill, but until there’s a design in place we might as well not use them. In the Python and Java implementations, `0x0b` stores negative numbers which are expressed with between 9 and 255 bytes. The first byte following the type code (`0x0b`) is a single byte expressing the number of bytes in the integer (with its bits flipped to preserve order), followed by that number of bytes representing the number in big endian order in one's complement.
+Let `n` be the number of bytes in the shortest unsigned big-endian representation of the absolute value, from 9 to 255. Write the typecode, then `0xff - n`, then the bitwise complement of every byte of that representation. Complementing both the length and the magnitude makes more negative integers sort first.
+
+For example, `-(2**64)` has a nine-byte magnitude. Its encoding is `0b f6 fe ff ff ff ff ff ff ff ff` (hex).
 
 ### **Integer**
 
@@ -85,11 +85,13 @@ There is some variation in the ability of language bindings to encode and decode
 
 ### **Positive arbitrary-precision Integer**
 
-Typecodes: `0x1d`, `0x1e`
-Encoding: Not defined yet  
-Status: Reserved; `0x1d` used in Python and Java
+Typecode: `0x1d` (`0x1e` remains reserved)
 
-These typecodes are reserved for encoding integers larger than 8 bytes. Presumably the type code would be followed by some encoding of the length, followed by the big endian one’s complement number. Reserving two typecodes for each of positive and negative numbers is probably overkill, but until there’s a design in place we might as well not use them. In the Python and Java implementations, `0x1d` stores positive numbers which are expressed with between 9 and 255 bytes. The first byte following the type code (`0x1d`) is a single byte expressing the number of bytes in the integer, followed by that number of bytes representing the number in big endian order.
+Write the typecode, then a single byte giving the length `n` of the shortest unsigned big-endian representation of the value, then those `n` bytes. The length ranges from 9 to 255.
+
+For example, `2**64` encodes as `1d 09 01 00 00 00 00 00 00 00 00` (hex).
+
+For either sign, magnitudes that fit in eight bytes use the integer typecodes above. Some Python binding versions also use the variable-length encoding with `n = 8` for `2**64 - 1` and `-(2**64 - 1)` (see [#1296](https://github.com/apple/foundationdb/issues/1296)).
 
 ### **IEEE Binary Floating Point**
 
