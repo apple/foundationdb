@@ -25,9 +25,13 @@ import functools
 import random
 import struct
 import unicodedata
+import unittest
 import uuid
+from types import SimpleNamespace
+from unittest import mock
 
 import fdb.tuple
+from fdb.subspace_impl import Subspace
 from fdb.tuple import pack, unpack, compare, int2byte, SingleFloat
 
 
@@ -212,10 +216,84 @@ def tupleTest(N=10000):
     return True
 
 
+class TupleTypeTests(unittest.TestCase):
+    class Adapted:
+        def __init__(self, value):
+            self.value = value
+
+        def as_tuple_type(self):
+            return self.value
+
+    def test_pack_and_unpack(self):
+        for value in (None, b"a\x00b", "text", -42, False, 1.25, ["nested", 7]):
+            with self.subTest(value=value):
+                adapted = (self.Adapted(value),)
+                expected = (value,)
+                self.assertEqual(pack(adapted), pack(expected))
+                self.assertEqual(unpack(pack(adapted)), unpack(pack(expected)))
+                self.assertEqual(compare(adapted, expected), 0)
+
+    def test_nested_and_subspace(self):
+        wrapped = (self.Adapted(("category", self.Adapted(None))),)
+        expected = (("category", None),)
+        self.assertEqual(pack(wrapped), pack(expected))
+        self.assertEqual(compare(wrapped, expected), 0)
+        self.assertEqual(fdb.tuple.range(wrapped), fdb.tuple.range(expected))
+        self.assertEqual(
+            Subspace(("root",))[wrapped[0]].key(),
+            Subspace(("root",))[expected[0]].key(),
+        )
+
+    def test_ordering(self):
+        self.assertEqual(compare((self.Adapted(1),), (2,)), -1)
+        self.assertEqual(compare((2,), (self.Adapted(1),)), 1)
+        self.assertEqual(compare((self.Adapted(b"a"),), ("a",)), -1)
+
+    def test_versionstamp(self):
+        stamp = fdb.tuple.Versionstamp.incomplete(7)
+        wrapped = (self.Adapted(("a", self.Adapted(stamp))),)
+        expected = (("a", stamp),)
+        self.assertTrue(fdb.tuple.has_incomplete_versionstamp(wrapped))
+        self.assertFalse(fdb.tuple.has_incomplete_versionstamp((self.Adapted(1),)))
+        # Encoding only checks whether a transaction version is an FDB Value.
+        # Provide that type without loading the native client in this tuple test.
+        with mock.patch.object(
+            fdb, "impl", SimpleNamespace(Value=type("Value", (), {})), create=True
+        ):
+            self.assertEqual(
+                fdb.tuple.pack_with_versionstamp(wrapped, prefix=b"prefix"),
+                fdb.tuple.pack_with_versionstamp(expected, prefix=b"prefix"),
+            )
+            with self.assertRaises(ValueError):
+                pack(wrapped)
+            with self.assertRaises(ValueError):
+                fdb.tuple.pack_with_versionstamp(wrapped + wrapped)
+
+    def test_invalid_return_type(self):
+        self_returning = self.Adapted(None)
+        self_returning.value = self_returning
+        for value in (object(), self.Adapted(1), self_returning):
+            with self.subTest(value=value):
+                wrapped = (self.Adapted(value),)
+                with self.assertRaises(ValueError):
+                    pack(wrapped)
+                with self.assertRaises(ValueError):
+                    compare(wrapped, (1,))
+                with self.assertRaises(ValueError):
+                    fdb.tuple.has_incomplete_versionstamp(wrapped)
+
+    def test_existing_unsupported_type(self):
+        with self.assertRaisesRegex(ValueError, "Unsupported data type"):
+            pack((object(),))
+
+
 # test:
 # a = ('\x00a', -2, 'b\x01', 12345, '')
 # assert(a==fdbtuple.unpack(fdbtuple.pack(a)))
 
 
 if __name__ == "__main__":
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(TupleTypeTests)
+    result = unittest.TextTestRunner().run(suite)
+    assert result.wasSuccessful()
     assert tupleTest(10000)
