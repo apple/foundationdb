@@ -142,6 +142,13 @@ def equalEnough(t1, t2):
 
 
 def tupleTest(N=10000):
+    for nan in (float("nan"), float("-nan")):
+        packed = pack((SingleFloat(nan),))
+        first = unpack(packed)
+        second = unpack(packed)
+        assert first == second
+        assert second in {first}
+
     someTuples = [randomTuple() for i in range(N)]
     a = sorted(someTuples, key=functools.cmp_to_key(compare))
     b = sorted(someTuples, key=pack)
