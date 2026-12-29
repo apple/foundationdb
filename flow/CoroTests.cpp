@@ -151,6 +151,101 @@ TEST_CASE("/flow/genericactors/ActorHeaderDeclarations") {
 	co_await lowPriorityDelayAfterCleared(condition, 0.0);
 }
 
+TEST_CASE("/flow/genericactors/QuorumEqualsTrue") {
+	for (int required : { 2, 3 }) {
+		Promise<bool> a, b, c;
+		Future<bool> result = quorumEqualsTrue({ a.getFuture(), b.getFuture(), c.getFuture() }, required);
+		ASSERT(!result.isReady());
+		a.send(true);
+		ASSERT(!result.isReady());
+		b.send(true);
+		ASSERT_EQ(result.isReady(), required == 2);
+		c.send(true);
+		ASSERT(result.isReady() && result.get());
+	}
+	{
+		Promise<bool> a, b, c;
+		Future<bool> result = quorumEqualsTrue({ a.getFuture(), b.getFuture(), c.getFuture() }, 2);
+		a.send(false);
+		b.send(false);
+		ASSERT(result.isReady() && !result.get());
+		c.send(true);
+	}
+	{
+		Promise<bool> a, b, c;
+		Future<bool> result = quorumEqualsTrue({ a.getFuture(), b.getFuture(), c.getFuture() }, 2);
+		a.send(true);
+		b.sendError(io_error());
+		ASSERT(result.isReady() && result.isError());
+		ASSERT_EQ(result.getError().code(), error_code_io_error);
+		c.send(true);
+	}
+	{
+		Promise<bool> a, b, c;
+		Future<bool> result = quorumEqualsTrue({ a.getFuture(), b.getFuture(), c.getFuture() }, 2);
+		result.cancel();
+		ASSERT(result.isReady() && result.isError());
+		ASSERT_EQ(result.getError().code(), error_code_actor_cancelled);
+		a.send(true);
+		b.send(false);
+		c.send(true);
+	}
+	ASSERT(quorumEqualsTrue({ Future<bool>(true), Future<bool>(true), Future<bool>(false) }, 2).get());
+	ASSERT(!quorumEqualsTrue({ Future<bool>(false), Future<bool>(true), Future<bool>(false) }, 2).get());
+	// The initial race gives the true quorum priority, even when the false
+	// quorum has already completed and the true quorum sees an error.
+	ASSERT(quorumEqualsTrue({ Future<bool>(true), Future<bool>(true), Future<bool>(io_error()) }, 2).get());
+	{
+		auto result = quorumEqualsTrue({ Future<bool>(false), Future<bool>(false), Future<bool>(io_error()) }, 2);
+		ASSERT(result.isReady() && result.isError() && result.getError().code() == error_code_io_error);
+	}
+	{
+		auto result = quorumEqualsTrue({ Future<bool>(io_error()), Future<bool>(true), Future<bool>(true) }, 2);
+		ASSERT(result.isReady() && result.isError() && result.getError().code() == error_code_io_error);
+	}
+	{
+		Promise<bool> a, b;
+		auto vote = a.getFuture();
+		Future<bool> result = quorumEqualsTrue({ vote, vote, b.getFuture() }, 2);
+		a.send(true);
+		ASSERT(result.isReady() && result.get());
+		b.send(false);
+	}
+	{
+		Promise<bool> a, b;
+		auto vote = a.getFuture();
+		{
+			Future<bool> result = quorumEqualsTrue({ vote, b.getFuture() }, 1);
+			ASSERT(!result.isReady());
+		}
+		ASSERT_EQ(vote.getFutureReferenceCount(), 1);
+		a.send(true);
+		b.send(false);
+	}
+	{
+		Promise<bool> a, b;
+		auto vote = b.getFuture();
+		Future<bool> result = quorumEqualsTrue({ Future<bool>(false), a.getFuture(), vote }, 1);
+		ASSERT(!result.isReady());
+		a.send(true);
+		ASSERT(result.isReady() && result.get());
+		// The outstanding vote remains owned by the returned coroutine.
+		ASSERT_EQ(vote.getFutureReferenceCount(), 2);
+		result = Future<bool>();
+		ASSERT_EQ(vote.getFutureReferenceCount(), 1);
+		b.send(false);
+	}
+	{
+		Promise<bool> a, b;
+		Future<bool> result = quorumEqualsTrue({ Future<bool>(false), a.getFuture(), b.getFuture() }, 1);
+		a.send(false);
+		ASSERT(!result.isReady());
+		b.send(false);
+		ASSERT(result.isReady() && !result.get());
+	}
+	co_return;
+}
+
 namespace {
 void emptyVoidActor() {}
 
