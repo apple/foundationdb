@@ -184,7 +184,6 @@ class Ratekeeper {
 	Ratekeeper(UID id, Database db);
 
 	Future<Void> configurationMonitor();
-	void updateCommitCostEstimation(UIDTransactionTagMap<TransactionCommitCostEstimation> const& costEstimation);
 	void updateRate(RatekeeperLimits* limits);
 	Future<Void> refreshStorageServerCommitCosts();
 	Future<Void> monitorServerListChange(PromiseStream<std::pair<UID, Optional<StorageServerInterface>>> serverChanges);
