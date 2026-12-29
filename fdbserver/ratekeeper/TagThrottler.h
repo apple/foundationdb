@@ -36,7 +36,6 @@ public:
 	virtual int64_t manualThrottleCount() const = 0;
 	virtual bool isAutoThrottlingEnabled() const = 0;
 	virtual Future<Void> tryUpdateAutoThrottling(StorageQueueInfo const&) = 0;
-	virtual void updateThrottling(Map<UID, StorageQueueInfo> const&) = 0;
 };
 
 class TagThrottler : public ITagThrottler {
@@ -56,5 +55,4 @@ public:
 	int64_t manualThrottleCount() const override;
 	bool isAutoThrottlingEnabled() const override;
 	Future<Void> tryUpdateAutoThrottling(StorageQueueInfo const&) override;
-	void updateThrottling(Map<UID, StorageQueueInfo> const&) override {}
 };

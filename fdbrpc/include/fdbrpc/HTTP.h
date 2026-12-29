@@ -95,9 +95,7 @@ struct RequestBase : ReferenceCounted<RequestBase<T>> {
 	std::string resource;
 	HTTPData<T> data;
 
-	bool isHeaderOnlyResponse() {
-		return verb == HTTP_VERB_HEAD || verb == HTTP_VERB_DELETE || verb == HTTP_VERB_CONNECT;
-	}
+	bool isHeaderOnlyResponse() const { return verb == HTTP_VERB_HEAD || verb == HTTP_VERB_CONNECT; }
 };
 
 // TODO: utility for constructing packet buffer from string OutgoingRequest
