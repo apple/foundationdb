@@ -20,6 +20,7 @@
 
 #include "fdbclient/NativeAPI.h"
 #include "fdbserver/core/FDBSimulatorProcessInfo.h"
+#include "fdbserver/core/QuietDatabase.h"
 #include "fdbserver/core/TesterInterface.h"
 #include "fdbserver/core/WorkerInterface.h"
 #include "fdbserver/core/FDBSimulationPolicy.h"
@@ -28,6 +29,7 @@
 #include "fdbrpc/SimulatorProcessInfo.h"
 #include "fdbclient/ManagementAPI.h"
 #include "flow/CoroUtils.h"
+#include "flow/UnitTest.h"
 
 template <>
 std::string describe(uint32_t const& item) {
@@ -38,6 +40,8 @@ struct RemoveServersSafelyWorkload : TestWorkload {
 	static constexpr auto NAME = "RemoveServersSafely";
 
 	bool enabled, killProcesses;
+	bool testLocalityFallback;
+	bool fallbackVerified = false;
 	int minMachinesToKill, maxMachinesToKill, maxSafetyCheckRetries;
 	double minDelay, maxDelay;
 	double kill1Timeout, kill2Timeout;
@@ -58,6 +62,11 @@ struct RemoveServersSafelyWorkload : TestWorkload {
 		kill1Timeout = getOption(options, "kill1Timeout"_sr, 60.0);
 		kill2Timeout = getOption(options, "kill2Timeout"_sr, 6000.0);
 		killProcesses = deterministicRandom()->random01() < 0.5;
+		testLocalityFallback = getOption(options, "testLocalityFallback"_sr, false);
+		if (testLocalityFallback) {
+			ASSERT(minMachinesToKill == 0 && maxMachinesToKill == 0 && maxSafetyCheckRetries == 0);
+			killProcesses = true;
+		}
 		if (g_network->isSimulated()) {
 			fdbSimulationPolicyState().allowLogSetKills = false;
 		}
@@ -150,7 +159,7 @@ struct RemoveServersSafelyWorkload : TestWorkload {
 		return workloadMain(cx, delay, toKill1, toKill2);
 	}
 
-	Future<bool> check(Database const& cx) override { return true; }
+	Future<bool> check(Database const& cx) override { return !enabled || !testLocalityFallback || fallbackVerified; }
 
 	void getMetrics(std::vector<PerfMetric>&) override {}
 
@@ -398,7 +407,11 @@ struct RemoveServersSafelyWorkload : TestWorkload {
 
 		// toKill2 may kill too many servers to make cluster unavailable.
 		// Get the processes in toKill2 that are safe to kill
-		killProcArray = protectServers(toKill2);
+		if (testLocalityFallback) {
+			killProcArray = co_await selectFallbackTarget(cx);
+		} else {
+			killProcArray = protectServers(toKill2);
+		}
 
 		// Update the kill networks to the killable processes
 		toKill2 = getNetworks(killProcArray);
@@ -439,6 +452,67 @@ struct RemoveServersSafelyWorkload : TestWorkload {
 		co_await includeLocalities(cx, std::vector<std::string>(), failed, true);
 		co_await includeLocalities(cx, std::vector<std::string>(), !failed, true);
 		includeAddresses(toKill2);
+		if (testLocalityFallback) {
+			bool clean = co_await checkAddressExclusions(cx, {}, UID());
+			fallbackVerified = fallbackVerified && clean;
+		}
+	}
+
+	// The fallback test needs a real, safely removable storage process, not an idle worker.
+	Future<std::vector<ISimulator::ProcessInfo*>> selectFallbackTarget(Database cx) {
+		auto storage = co_await getStorageServers(cx);
+		co_await updateProcessIds(cx);
+		for (auto const& server : storage) {
+			auto address = server.address();
+			AddressExclusion target(address.ip, address.port);
+			AddressExclusion machine(address.ip);
+			if (g_simulator->isProtectedAddress(address) || !machine_ids.contains(machine) ||
+			    getLocalitiesFromAddresses({ target }).empty()) {
+				continue;
+			}
+			auto selected = protectServers({ target });
+			if (selected.size() == 1) {
+				g_simulator->disableSwapToMachine(machine_ids.at(machine));
+				co_return selected;
+			}
+		}
+		throw operation_failed();
+	}
+
+	// Model a missing process in one refresh without changing the simulator or database.
+	static std::vector<ISimulator::ProcessInfo*> snapshotWithoutTarget(const std::vector<AddressExclusion>& addresses) {
+		ASSERT(addresses.size() == 1);
+		auto processes = getServers();
+		auto removed = std::erase_if(processes, [&](auto* p) { return addresses.front().excludes(p->address); });
+		if (removed == 1) {
+			TraceEvent("RemoveAndKill").detail("Step", "omit refresh target").detail("Addresses", describe(addresses));
+		}
+		return processes;
+	}
+
+	// A commit trace can precede a retry. Read all exclusion modes at the same version.
+	static Future<bool> checkAddressExclusions(Database cx, std::vector<AddressExclusion> expected, UID id) {
+		Transaction tr(cx);
+		while (true) {
+			Error err;
+			try {
+				tr.setOption(FDBTransactionOptions::READ_SYSTEM_KEYS);
+				tr.setOption(FDBTransactionOptions::LOCK_AWARE);
+				auto ordinary = co_await getExcludedServerList(&tr);
+				auto failed = co_await getExcludedFailedServerList(&tr);
+				auto localities = co_await getAllExcludedLocalities(&tr);
+				if (ordinary == expected && failed.empty() && localities.empty()) {
+					TraceEvent("RemoveAndKill", id)
+					    .detail("Step", expected.empty() ? "verified cleanup" : "verified fallback")
+					    .detail("Addresses", describe(ordinary));
+					co_return true;
+				}
+				co_return false;
+			} catch (Error& e) {
+				err = e;
+			}
+			co_await tr.onError(err);
+		}
 	}
 
 	std::vector<ISimulator::ProcessInfo*> killAddresses(std::set<AddressExclusion> const& killAddrs) {
@@ -511,6 +585,28 @@ struct RemoveServersSafelyWorkload : TestWorkload {
 		return killProcArray;
 	}
 
+	template <class DB>
+	static Future<Void> refreshExclusions(DB cx,
+	                                      const std::vector<AddressExclusion>& addresses,
+	                                      const std::unordered_set<std::string>& localities,
+	                                      bool markExcludeAsFailed) {
+		if (localities.empty()) {
+			// Keep every target covered before clearing stale process IDs. Only a subset was checked safe to fail.
+			co_await excludeServers(cx, addresses, false);
+		}
+		co_await includeLocalities(cx, std::vector<std::string>(), true, true);
+		co_await includeLocalities(cx, std::vector<std::string>(), false, true);
+		if (localities.empty()) {
+			TraceEvent("RemoveAndKill")
+			    .detail("Step", "switched to address exclusions")
+			    .detail("Targets", addresses.size());
+			// Address exclusions survive restarts. Only the competing removal check may finish the wait.
+			co_await Future<Void>(Never());
+		} else {
+			co_await excludeLocalities(cx, localities, markExcludeAsFailed);
+		}
+	}
+
 	// If a process is rebooted, it's processid will change. So we need to monitor
 	// such changes and re-issue the locality-based exclusion again.
 	Future<Void> checkLocalityChange(Database cx,
@@ -519,10 +615,15 @@ struct RemoveServersSafelyWorkload : TestWorkload {
 	                                 bool markExcludeAsFailed) {
 		std::unordered_set<std::string> killLocalities = origKillLocalities;
 
+		bool omitTarget = testLocalityFallback;
 		while (true) {
-			co_await delay(10.0);
-			co_await updateProcessIds(cx);
-			std::unordered_set<std::string> toKillLocalities = getLocalitiesFromAddresses(toKillArray);
+			if (!omitTarget) {
+				co_await delay(10.0);
+				co_await updateProcessIds(cx);
+			}
+			auto toKillLocalities =
+			    getLocalitiesFromAddresses(toKillArray, omitTarget ? snapshotWithoutTarget(toKillArray) : getServers());
+			omitTarget = false;
 			if (toKillLocalities == killLocalities) {
 				continue;
 			}
@@ -536,13 +637,7 @@ struct RemoveServersSafelyWorkload : TestWorkload {
 			    .detail("Failed", markExcludeAsFailed);
 			killLocalities = toKillLocalities;
 
-			// Include back the localities that are no longer in the kill list
-			bool failed = true;
-			co_await includeLocalities(cx, std::vector<std::string>(), failed, true);
-			co_await includeLocalities(cx, std::vector<std::string>(), !failed, true);
-
-			// Exclude the localities that are now in the kill list
-			co_await excludeLocalities(cx, killLocalities, markExcludeAsFailed);
+			co_await refreshExclusions(cx, toKillArray, killLocalities, markExcludeAsFailed);
 			TraceEvent("RemoveAndKill")
 			    .detail("Step", "new localities excluded")
 			    .detail("Localities", describe(killLocalities));
@@ -677,7 +772,8 @@ struct RemoveServersSafelyWorkload : TestWorkload {
 		    .detail("ClusterAvailable", g_simulator->isAvailable())
 		    .detail("MarkExcludeAsFailed", markExcludeAsFailed);
 
-		bool excludeLocalitiesInsteadOfServers = deterministicRandom()->coinflip();
+		bool excludeLocalitiesInsteadOfServers =
+		    (testLocalityFallback && !toKill.empty()) || deterministicRandom()->coinflip();
 		std::unordered_set<std::string> toKillLocalitiesFailed;
 		if (markExcludeAsFailed) {
 			toKillLocalitiesFailed = getLocalitiesFromAddresses(toKillMarkFailedArray);
@@ -701,6 +797,9 @@ struct RemoveServersSafelyWorkload : TestWorkload {
 		}
 
 		std::unordered_set<std::string> toKillLocalities = getLocalitiesFromAddresses(toKillArray);
+		if (testLocalityFallback && !toKill.empty()) {
+			ASSERT(!markExcludeAsFailed && !toKillLocalities.empty());
+		}
 		if (excludeLocalitiesInsteadOfServers && !toKillLocalities.empty()) {
 			TraceEvent("RemoveAndKill", functionId)
 			    .detail("Step", "Excluding localities without failed option")
@@ -727,6 +826,16 @@ struct RemoveServersSafelyWorkload : TestWorkload {
 			    .detail("Step", "Wait For Server Exclusion")
 			    .detail("Addresses", describe(toKill))
 			    .detail("ClusterAvailable", g_simulator->isAvailable());
+			if (testLocalityFallback) {
+				auto pending = co_await checkForExcludingServers(cx, toKillArray, false);
+				fallbackVerified = pending.size() == 1 && toKillArray.front().excludes(*pending.begin());
+				if (fallbackVerified) {
+					TraceEvent("RemoveAndKill", functionId)
+					    .detail("Step", "target still active")
+					    .detail("Addresses", describe(toKillArray))
+					    .detail("Pending", pending.size());
+				}
+			}
 			if (excludeLocalitiesInsteadOfServers) {
 				co_await (
 				    success(checkForExcludingServers(cx, toKillArray, true /* wait for exclusion */)) ||
@@ -736,6 +845,10 @@ struct RemoveServersSafelyWorkload : TestWorkload {
 				co_await checkForExcludingServers(cx, toKillArray, true /* wait for exclusion */);
 			}
 
+			if (testLocalityFallback) {
+				bool excluded = co_await checkAddressExclusions(cx, toKillArray, functionId);
+				fallbackVerified = fallbackVerified && excluded;
+			}
 			TraceEvent("RemoveAndKill", functionId)
 			    .detail("Step", "coordinators auto")
 			    .detail("DesiredCoordinators", fdbSimulationPolicyState().desiredCoordinators)
@@ -803,10 +916,11 @@ struct RemoveServersSafelyWorkload : TestWorkload {
 	// Finds the localities list that can be excluded from the safe killable addresses list.
 	// If excluding based on a particular locality of the safe process, kills any other process, that
 	// particular locality is not included in the killable localities list.
-	std::unordered_set<std::string> getLocalitiesFromAddresses(const std::vector<AddressExclusion>& addresses) {
+	std::unordered_set<std::string> getLocalitiesFromAddresses(
+	    const std::vector<AddressExclusion>& addresses,
+	    const std::vector<ISimulator::ProcessInfo*>& processes = getServers()) {
 		std::unordered_map<std::string, int> allLocalitiesCount;
 		std::unordered_map<std::string, int> killableLocalitiesCount;
-		auto processes = getServers();
 		for (const auto& processInfo : processes) {
 			std::map<std::string, std::string> localityData = processInfo->locality.getAllData();
 			for (const auto& l : localityData) {
@@ -870,5 +984,63 @@ struct RemoveServersSafelyWorkload : TestWorkload {
 		}
 	}
 };
+
+namespace {
+struct RemovalExclusions {
+	std::vector<AddressExclusion> addresses;
+	std::unordered_set<std::string> localities[2];
+	Promise<Void> addressCommit;
+
+	friend Future<Void> excludeServers(RemovalExclusions* db,
+	                                   const std::vector<AddressExclusion>& targets,
+	                                   bool failed) {
+		ASSERT(!failed);
+		db->addresses = targets;
+		return db->addressCommit.getFuture();
+	}
+
+	friend Future<Void> includeLocalities(RemovalExclusions* db,
+	                                      const std::vector<std::string>&,
+	                                      bool failed,
+	                                      bool all) {
+		ASSERT(all);
+		db->localities[failed].clear();
+		return Void();
+	}
+
+	friend Future<Void> excludeLocalities(RemovalExclusions* db,
+	                                      const std::unordered_set<std::string>& targets,
+	                                      bool failed) {
+		db->localities[failed].insert(targets.begin(), targets.end());
+		return Void();
+	}
+};
+} // namespace
+
+TEST_CASE("/fdbserver/workloads/RemoveServersSafely/refreshExclusions") {
+	const std::vector<AddressExclusion> targets{ AddressExclusion(IPAddress(1), 1), AddressExclusion(IPAddress(1), 2) };
+	const std::unordered_set<std::string> replacement{ "locality_processid:new" };
+	for (bool failed : { false, true }) {
+		RemovalExclusions db;
+		db.localities[false].insert("locality_processid:old");
+		db.localities[true].insert("locality_processid:failed");
+		co_await RemoveServersSafelyWorkload::refreshExclusions(&db, targets, replacement, failed);
+		ASSERT(db.addresses.empty());
+		ASSERT(db.localities[failed] == replacement);
+		ASSERT(db.localities[!failed].empty());
+
+		db.localities[!failed].insert("locality_processid:old");
+		const std::unordered_set<std::string> missing;
+		auto refresh = RemoveServersSafelyWorkload::refreshExclusions(&db, targets, missing, failed);
+		ASSERT(db.addresses == targets);
+		ASSERT(!refresh.isReady());
+		ASSERT(db.localities[failed] == replacement);
+		ASSERT(db.localities[!failed].count("locality_processid:old") == 1);
+
+		db.addressCommit.send(Void());
+		ASSERT(db.localities[false].empty() && db.localities[true].empty());
+		ASSERT(!refresh.isReady());
+	}
+}
 
 WorkloadFactory<RemoveServersSafelyWorkload> RemoveServersSafelyWorkloadFactory;
