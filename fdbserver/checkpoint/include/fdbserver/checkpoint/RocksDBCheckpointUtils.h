@@ -47,6 +47,9 @@ public:
 
 	virtual bool finish() = 0;
 
+	// XXH64 (16 hex chars) of the file bytes as emitted by the writer. Valid after finish() returned true.
+	virtual std::string getFileChecksum() const = 0;
+
 	virtual ~IRocksDBSstFileWriter() = default;
 };
 

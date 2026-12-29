@@ -35,6 +35,7 @@
 #include "flow/ThreadHelper.h"
 #include "flow/Histogram.h"
 #include "flow/UnitTest.h"
+#include "flow/xxhash.h"
 
 #include <memory>
 #include <tuple>
@@ -4605,6 +4606,11 @@ TEST_CASE("noSim/ShardedRocksDBCheckpoint/RocksDBSstFileWriter") {
 	}
 	anyFileCreated = sstWriter->finish();
 	ASSERT(anyFileCreated);
+	{
+		std::string written = readFileBytes(localFile, 1 << 20);
+		ASSERT_EQ(sstWriter->getFileChecksum(),
+		          format("%016llx", (unsigned long long)XXH64(written.data(), written.size(), 0)));
+	}
 	// Write kvs2 to the same sst file where kvs2 keys are different from kvs1
 	std::map<Key, Value> kvs2({ { "fa"_sr, "61"_sr },
 	                            { "fab"_sr, "612"_sr },
