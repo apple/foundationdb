@@ -1274,6 +1274,42 @@ TEST_CASE("/flow/coro/YieldedAsyncMap/errorsPropagate") {
 	}
 }
 
+// brokenPromiseToNever is NoThrowOnCancel: dropping its result destroys the frame, which must release the input.
+TEST_CASE("/flow/coro/brokenPromiseToNever/cancelReleasesInput") {
+	Promise<int> p;
+	{
+		Future<int> f = brokenPromiseToNever(p.getFuture());
+		ASSERT(p.getFutureReferenceCount() > 0);
+	}
+	ASSERT_EQ(p.getFutureReferenceCount(), 0);
+	return Void();
+}
+
+// Values and errors other than cancellation still pass through, and broken_promise still becomes Never.
+TEST_CASE("/flow/coro/brokenPromiseToNever/resultsPropagate") {
+	{
+		Promise<int> p;
+		Future<int> f = brokenPromiseToNever(p.getFuture());
+		p.send(5);
+		ASSERT(f.isReady() && f.get() == 5);
+	}
+	{
+		Promise<int> p;
+		Future<int> f = brokenPromiseToNever(p.getFuture());
+		p.sendError(io_error());
+		ASSERT(f.isError() && f.getError().code() == error_code_io_error);
+	}
+	{
+		Future<int> f;
+		{
+			Promise<int> p;
+			f = brokenPromiseToNever(p.getFuture());
+		}
+		ASSERT(!f.isReady());
+	}
+	return Void();
+}
+
 TEST_CASE("/flow/coro/AsyncVar/basic") {
 	AsyncVar<int> av;
 	Future<Void> ch = av.onChange();

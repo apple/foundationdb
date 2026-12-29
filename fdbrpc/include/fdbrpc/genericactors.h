@@ -406,14 +406,29 @@ Future<ErrorOr<X>> waitValueOrSignal(Future<X> value,
 	}
 }
 
+// Callers often stop waiting for a reply, for example the TLog requests confirmEpochLive no longer needs once it has a
+// quorum, so cancellation destroys the frame instead of throwing. The guard does the cleanup a catch block can't.
 template <class T>
-Future<T> sendCanceler(ReplyPromise<T> reply, ReliablePacket* send, Endpoint endpoint, ExplicitVoid = {}) {
-	bool didCancelReliable = false;
+Future<T> sendCanceler(ReplyPromise<T> reply,
+                       ReliablePacket* send,
+                       Endpoint endpoint,
+                       ExplicitVoid = {},
+                       NoThrowOnCancel = {}) {
+	struct CancelReliableOnExit {
+		ReliablePacket* send;
+		void cancelNow() {
+			if (send) {
+				FlowTransport::transport().cancelReliable(send);
+				send = nullptr;
+			}
+		}
+		~CancelReliableOnExit() { cancelNow(); }
+	};
+	CancelReliableOnExit cancelReliableOnExit{ send };
 	try {
 		while (true) {
 			if (IFailureMonitor::failureMonitor().permanentlyFailed(endpoint)) {
-				FlowTransport::transport().cancelReliable(send);
-				didCancelReliable = true;
+				cancelReliableOnExit.cancelNow();
 				if (IFailureMonitor::failureMonitor().knownUnauthorized(endpoint)) {
 					throw unauthorized_attempt();
 				} else {
@@ -424,15 +439,12 @@ Future<T> sendCanceler(ReplyPromise<T> reply, ReliablePacket* send, Endpoint end
 			if (res.index() == 0) {
 				T t = std::get<0>(std::move(res));
 
-				FlowTransport::transport().cancelReliable(send);
-				didCancelReliable = true;
+				cancelReliableOnExit.cancelNow();
 				co_return t;
 			}
 		}
 	} catch (Error& e) {
-		if (!didCancelReliable) {
-			FlowTransport::transport().cancelReliable(send);
-		}
+		cancelReliableOnExit.cancelNow();
 		if (e.code() == error_code_broken_promise) {
 			IFailureMonitor::failureMonitor().endpointNotFound(endpoint);
 		}

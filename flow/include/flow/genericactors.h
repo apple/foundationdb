@@ -1810,8 +1810,10 @@ Future<Void> recurringAsync(
 	}
 }
 
+// Wraps many RPC replies whose callers stop waiting, so cancellation destroys the frame instead of throwing. That also
+// drops `in`.
 template <class T>
-Future<T> brokenPromiseToNever(Future<T> in, ExplicitVoid = {}) {
+Future<T> brokenPromiseToNever(Future<T> in, ExplicitVoid = {}, NoThrowOnCancel = {}) {
 	Error err;
 	try {
 		T t = co_await in;
@@ -1820,8 +1822,8 @@ Future<T> brokenPromiseToNever(Future<T> in, ExplicitVoid = {}) {
 		err = e;
 	}
 	if (err.code() == error_code_actor_cancelled) {
-		// A cancelled output can retain this coroutine frame. Drop the pending input so its producer cannot outlive the
-		// cancelled wrapper.
+		// A cancel while suspended destroys the frame, so this only runs if cancelled while running. Drop `in` so its
+		// producer can't outlive the wrapper.
 		Future<T> dropIn(std::move(in));
 		throw err;
 	}
