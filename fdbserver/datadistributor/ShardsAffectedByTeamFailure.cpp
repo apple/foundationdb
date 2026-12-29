@@ -34,6 +34,12 @@ bool ShardsAffectedByTeamFailure::hasShards(Team team) const {
 	return it != team_shards.end() && it->first == team;
 }
 
+bool ShardsAffectedByTeamFailure::hasShard(Team team, const KeyRange& range) const {
+	// OrderByTeamKey ignores the end key, which can change during a split or merge
+	auto it = team_shards.find({ std::move(team), range });
+	return it != team_shards.end() && it->second.end == range.end;
+}
+
 int ShardsAffectedByTeamFailure::getNumberOfShards(UID ssID) const {
 	auto it = storageServerShards.find(ssID);
 	return it == storageServerShards.end() ? 0 : it->second;
@@ -250,7 +256,7 @@ void ShardsAffectedByTeamFailure::check() const {
 		auto rs = shard_teams.ranges();
 		for (auto i = rs.begin(); i != rs.end(); ++i) {
 			for (auto t = i->value().first.begin(); t != i->value().first.end(); ++t) {
-				if (!team_shards.contains(std::make_pair(*t, i->range()))) {
+				if (!hasShard(*t, i->range())) {
 					std::string teamDesc, shards;
 					for (int k = 0; k < t->servers.size(); k++)
 						teamDesc += format("%llx ", t->servers[k].first());

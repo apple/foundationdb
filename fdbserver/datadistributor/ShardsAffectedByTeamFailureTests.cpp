@@ -69,6 +69,9 @@ TEST_CASE("/DataDistributor/ShardsAffectedByTeamFailure/SplitAndMerge") {
 	ASSERT_EQ(shards.getNumberOfShards(right1), 1);
 	ASSERT_EQ(shards.getNumberOfShards(right2), 1);
 	ASSERT(shards.getShardsFor(left) == std::vector<KeyRange>{ splitRange });
+	ASSERT(shards.hasShard(left, splitRange));
+	ASSERT(!shards.hasShard(left, leftRange));
+	ASSERT(!shards.hasShard(ShardsAffectedByTeamFailure::Team(left.servers, false), splitRange));
 	ASSERT(shards.getShardsFor(right) == std::vector<KeyRange>{ splitRange });
 
 	return Void();
@@ -183,7 +186,9 @@ TEST_CASE("/DataDistributor/ShardsAffectedByTeamFailure/CancelMove") {
 	shards.moveShard(moveRange, { destination });
 	shards.defineShard(leftRange);
 
+	ASSERT(!shards.hasShard(destination, moveRange));
 	auto restored = shards.cancelMove(moveRange, { destination }, { source });
+	ASSERT(!shards.hasShard(destination, leftRange));
 	ASSERT((restored == std::vector<KeyRange>{ leftRange, rightRange }));
 	ASSERT(shards.getTeamsForFirstShard(leftRange).first == std::vector<ShardsAffectedByTeamFailure::Team>{ source });
 	ASSERT(shards.getTeamsForFirstShard(rightRange).first == std::vector<ShardsAffectedByTeamFailure::Team>{ source });

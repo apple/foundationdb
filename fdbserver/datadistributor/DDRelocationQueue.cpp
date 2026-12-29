@@ -2704,25 +2704,22 @@ Future<bool> rebalanceReadLoad(DDQueue* self,
 	traceEvent->detail("ShardReadBandwidth", metrics.bytesReadPerKSecond)
 	    .detail("ShardReadOps", metrics.opsReadPerKSecond);
 
-	//  Verify the shard is still in ShardsAffectedByTeamFailure
-	shards = self->shardsAffectedByTeamFailure->getShardsFor(
-	    ShardsAffectedByTeamFailure::Team(sourceTeam->getServerIDs(), primary));
-	for (int i = 0; i < shards.size(); i++) {
-		if (shard == shards[i]) {
-			UID traceId = deterministicRandom()->randomUniqueID();
-			self->output.send(RelocateShard(shard, moveReason, RelocateReason::REBALANCE_READ, traceId));
-			traceEvent->detail("TraceId", traceId);
-
-			auto serverIds = sourceTeam->getServerIDs();
-			self->updateLastAsSource(serverIds);
-
-			self->serverCounter.increaseForTeam(
-			    serverIds, RelocateReason::REBALANCE_READ, DDQueue::ServerCounter::ProposedSource);
-			co_return true;
-		}
+	if (!self->shardsAffectedByTeamFailure->hasShard(
+	        ShardsAffectedByTeamFailure::Team(sourceTeam->getServerIDs(), primary), shard)) {
+		traceEvent->detail("SkipReason", "ShardNotPresent");
+		co_return false;
 	}
-	traceEvent->detail("SkipReason", "ShardNotPresent");
-	co_return false;
+
+	UID traceId = deterministicRandom()->randomUniqueID();
+	self->output.send(RelocateShard(shard, moveReason, RelocateReason::REBALANCE_READ, traceId));
+	traceEvent->detail("TraceId", traceId);
+
+	auto serverIds = sourceTeam->getServerIDs();
+	self->updateLastAsSource(serverIds);
+
+	self->serverCounter.increaseForTeam(
+	    serverIds, RelocateReason::REBALANCE_READ, DDQueue::ServerCounter::ProposedSource);
+	co_return true;
 }
 
 // Move a random shard from sourceTeam if sourceTeam has much more data than provided destTeam
@@ -2783,23 +2780,19 @@ static Future<bool> rebalanceTeams(DDQueue* self,
 		co_return false;
 	}
 
-	// Verify the shard is still in ShardsAffectedByTeamFailure
-	shards = self->shardsAffectedByTeamFailure->getShardsFor(
-	    ShardsAffectedByTeamFailure::Team(sourceTeam->getServerIDs(), primary));
-	for (int i = 0; i < shards.size(); i++) {
-		if (moveShard == shards[i]) {
-			UID traceId = deterministicRandom()->randomUniqueID();
-			self->output.send(RelocateShard(moveShard, moveReason, RelocateReason::REBALANCE_DISK, traceId));
-			traceEvent->detail("TraceId", traceId);
-
-			self->serverCounter.increaseForTeam(
-			    sourceTeam->getServerIDs(), RelocateReason::REBALANCE_DISK, DDQueue::ServerCounter::ProposedSource);
-			co_return true;
-		}
+	if (!self->shardsAffectedByTeamFailure->hasShard(
+	        ShardsAffectedByTeamFailure::Team(sourceTeam->getServerIDs(), primary), moveShard)) {
+		traceEvent->detail("SkipReason", "ShardNotPresent");
+		co_return false;
 	}
 
-	traceEvent->detail("SkipReason", "ShardNotPresent");
-	co_return false;
+	UID traceId = deterministicRandom()->randomUniqueID();
+	self->output.send(RelocateShard(moveShard, moveReason, RelocateReason::REBALANCE_DISK, traceId));
+	traceEvent->detail("TraceId", traceId);
+
+	self->serverCounter.increaseForTeam(
+	    sourceTeam->getServerIDs(), RelocateReason::REBALANCE_DISK, DDQueue::ServerCounter::ProposedSource);
+	co_return true;
 }
 
 Future<SrcDestTeamPair> getSrcDestTeams(DDQueue* self,
