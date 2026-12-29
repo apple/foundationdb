@@ -461,16 +461,6 @@ int64_t getLowWatermark(std::stringstream& zoneInfoStream) {
 }
 
 void getMachineRAMInfoImpl(MachineRAMInfo& memInfo) {
-	std::ifstream zoneInfoFileStream("/proc/zoneinfo", std::ifstream::in);
-	int64_t lowWatermark = 0;
-	if (!zoneInfoFileStream.good()) {
-		TraceEvent(SevWarnAlways, "GetMachineZoneInfo").GetLastError();
-	} else {
-		std::stringstream zoneInfoStream;
-		zoneInfoStream << zoneInfoFileStream.rdbuf();
-		lowWatermark = getLowWatermark(zoneInfoStream) * 4; // Convert from 4K pages to KB
-	}
-
 	std::ifstream fileStream("/proc/meminfo", std::ifstream::in);
 	if (!fileStream.good()) {
 		TraceEvent(SevError, "GetMachineMemInfo").GetLastError();
@@ -495,6 +485,17 @@ void getMachineRAMInfoImpl(MachineRAMInfo& memInfo) {
 	if (request["MemAvailable:"_sr] != -1) {
 		memInfo.available = 1024 * (request["MemAvailable:"_sr] - usedSwap);
 	} else {
+		// Read only if needed, since the size of /proc/zoneinfo grows with the number of CPUs.
+		std::ifstream zoneInfoFileStream("/proc/zoneinfo", std::ifstream::in);
+		int64_t lowWatermark = 0;
+		if (!zoneInfoFileStream.good()) {
+			TraceEvent(SevWarnAlways, "GetMachineZoneInfo").GetLastError();
+		} else {
+			std::stringstream zoneInfoStream;
+			zoneInfoStream << zoneInfoFileStream.rdbuf();
+			lowWatermark = getLowWatermark(zoneInfoStream) * 4; // Convert from 4K pages to KB
+		}
+
 		memInfo.available =
 		    1024 * (std::max<int64_t>(0,
 		                              (memFree - lowWatermark) + std::max(pageCache - lowWatermark, pageCache / 2) +
