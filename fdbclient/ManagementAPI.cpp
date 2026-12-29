@@ -20,6 +20,7 @@
 
 #include <cinttypes>
 #include <cstddef>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -2791,63 +2792,132 @@ Future<Void> setBulkLoadFinalizeTransaction(Transaction* tr, KeyRange range, UID
 	    tr, bulkLoadTaskPrefix, bulkLoadTaskState.getRange(), bulkLoadTaskStateValue(bulkLoadTaskState));
 }
 
-// This is the only place to update job history map. So, we check the number of job history entries here is sufficient
-// to maintain that the number of jobs in the history is no more than BULKLOAD_JOB_HISTORY_COUNT_MAX.
+namespace {
+// Reserve a slot for the job being archived, even when it reuses an ID. History is
+// keyed by ID, so the oldest jobs may be on any page.
+class BulkLoadHistoryRetention {
+public:
+	BulkLoadHistoryRetention(UID newId, int limit) : newId(newId), limit(limit) { ASSERT(limit > 0); }
+
+	void consider(UID id, double submitTime) {
+		if (id == newId) {
+			return;
+		}
+		recent.emplace(submitTime, id);
+		if (recent.size() == limit) {
+			overfull = evicted.present();
+			evicted = recent.begin()->second;
+			recent.erase(recent.begin());
+		}
+	}
+
+	std::vector<KeyRange> evictions() const {
+		if (!evicted.present()) {
+			return {};
+		}
+		if (!overfull) {
+			return { singleKeyRange(bulkLoadJobHistoryKeyFor(evicted.get())) };
+		}
+
+		// Older versions could grow the history without bound. Clear the gaps between
+		// retained keys so the number of mutations is bounded by the configured limit.
+		std::set<Key> keep;
+		for (const auto& [time, id] : recent) {
+			keep.insert(bulkLoadJobHistoryKeyFor(id));
+		}
+		std::vector<KeyRange> ranges;
+		Key begin = bulkLoadJobHistoryKeys.begin;
+		for (const auto& key : keep) {
+			ranges.emplace_back(KeyRangeRef(begin, key));
+			begin = keyAfter(key);
+		}
+		ranges.emplace_back(KeyRangeRef(begin, bulkLoadJobHistoryKeys.end));
+		return ranges;
+	}
+
+private:
+	const UID newId;
+	const size_t limit;
+	std::set<std::pair<double, UID>> recent;
+	Optional<UID> evicted;
+	bool overfull = false;
+};
+} // namespace
+
 Future<Void> addBulkLoadJobToHistory(Transaction* tr, BulkLoadJobState jobState) {
-	Key newJobKey = bulkLoadJobHistoryKeyFor(jobState.getJobId());
-	RangeResult jobHistoryResult;
-	Optional<BulkLoadJobState> oldestJobState; // Set to remove when the job history is full.
-	Key beginKey = bulkLoadJobHistoryKeys.begin;
-	Key endKey = bulkLoadJobHistoryKeys.end;
+	const int limit = CLIENT_KNOBS->BULKLOAD_JOB_HISTORY_COUNT_MAX;
+	if (limit <= 0) {
+		// Do not leave stale outcomes behind when a job ID is reused with history disabled.
+		tr->clear(bulkLoadJobHistoryKeys);
+		co_return;
+	}
+	BulkLoadHistoryRetention retention(jobState.getJobId(), limit);
+	const GetRangeLimits pageLimit(GetRangeLimits::ROW_LIMIT_UNLIMITED, CLIENT_KNOBS->REPLY_BYTE_LIMIT);
+	Key begin = bulkLoadJobHistoryKeys.begin;
 	while (true) {
-		jobHistoryResult.clear();
-		jobHistoryResult =
-		    co_await tr->getRange(KeyRangeRef(beginKey, endKey), CLIENT_KNOBS->BULKLOAD_JOB_HISTORY_COUNT_MAX * 2);
-		// Set limit twice the max count to check the number of jobs in the history is no more than the max
-		// count.
-		for (int i = 0; i < jobHistoryResult.size(); i++) {
-			ASSERT_WE_THINK(!jobHistoryResult[i].value.empty());
-			if (jobHistoryResult[i].value.empty()) {
+		RangeResult page = co_await tr->getRange(KeyRangeRef(begin, bulkLoadJobHistoryKeys.end), pageLimit);
+		for (const auto& row : page) {
+			ASSERT_WE_THINK(!row.value.empty());
+			if (row.value.empty()) {
 				TraceEvent(SevError, "DDBulkLoadJobHistoryHasEmptyValue", jobState.getJobId());
 				continue;
 			}
-			BulkLoadJobState jobStateInHistory = decodeBulkLoadJobState(jobHistoryResult[i].value);
-			ASSERT_WE_THINK(jobStateInHistory.isValid());
-			if (!jobStateInHistory.isValid()) {
+			BulkLoadJobState job = decodeBulkLoadJobState(row.value);
+			ASSERT_WE_THINK(job.isValid());
+			if (!job.isValid()) {
 				TraceEvent(SevError, "DDBulkLoadJobHistoryInvalidState", jobState.getJobId())
-				    .detail("JobState", jobStateInHistory.toString());
+				    .detail("JobState", job.toString());
 				continue;
 			}
-			if (jobStateInHistory.getJobId() == jobState.getJobId()) {
-				tr->set(newJobKey, bulkLoadJobValue(jobState));
-				// BulkLoad job with the same jobId can run for multiple times, we only keep the latest one
-				// in the history.
-				co_return;
-			}
-			if (jobHistoryResult.size() > CLIENT_KNOBS->BULKLOAD_JOB_HISTORY_COUNT_MAX) {
-				TraceEvent(SevError, "DDBulkLoadJobHistoryCountExceed", jobState.getJobId())
-				    .detail("JobHistoryCount", jobHistoryResult.size())
-				    .detail("More", jobHistoryResult.more);
-			}
-			if (jobHistoryResult.size() >= CLIENT_KNOBS->BULKLOAD_JOB_HISTORY_COUNT_MAX && oldestJobState.present() &&
-			    jobStateInHistory.getSubmitTime() < oldestJobState.get().getSubmitTime()) {
-				oldestJobState = jobStateInHistory;
-			}
+			retention.consider(job.getJobId(), job.getSubmitTime());
 		}
-		if (jobHistoryResult.more) {
-			beginKey = keyAfter(jobHistoryResult.back().key);
-			continue;
-		} else {
+		if (!page.more) {
 			break;
 		}
+		begin = page.getReadThrough();
 	}
-	if (oldestJobState.present()) {
-		tr->clear(bulkLoadJobHistoryKeyFor(oldestJobState.get().getJobId()));
+	for (const auto& range : retention.evictions()) {
+		tr->clear(range);
 	}
-	tr->set(newJobKey, bulkLoadJobValue(jobState));
+	tr->set(bulkLoadJobHistoryKeyFor(jobState.getJobId()), bulkLoadJobValue(jobState));
+}
+
+TEST_CASE("/ManagementAPI/BulkLoadHistoryRetention") {
+	const UID a(1, 0), b(2, 0), c(3, 0), d(4, 0);
+	BulkLoadHistoryRetention retention(d, 2);
+	retention.consider(a, 3);
+	ASSERT(retention.evictions().empty());
+	retention.consider(b, 1);
+	auto ranges = retention.evictions();
+	ASSERT(ranges.size() == 1 && ranges.front() == singleKeyRange(bulkLoadJobHistoryKeyFor(b)));
+
+	// Continue into an overfull history. An even newer job on the next page displaces a.
+	retention.consider(c, 4);
+	ranges = retention.evictions();
+	ASSERT(ranges.size() == 2);
+	ASSERT(ranges.front().contains(bulkLoadJobHistoryKeyFor(a)));
+	ASSERT(ranges.front().contains(bulkLoadJobHistoryKeyFor(b)));
+	for (const auto& range : ranges) {
+		ASSERT(!range.contains(bulkLoadJobHistoryKeyFor(c)));
+	}
+
+	BulkLoadHistoryRetention replace(b, 2);
+	replace.consider(a, 2);
+	replace.consider(b, 1);
+	ASSERT(replace.evictions().empty());
+
+	BulkLoadHistoryRetention one(c, 1);
+	one.consider(a, 1);
+	one.consider(b, 2);
+	ranges = one.evictions();
+	ASSERT(ranges.size() == 1 && ranges.front() == bulkLoadJobHistoryKeys);
+	return Void();
 }
 
 AsyncResult<std::vector<BulkLoadJobState>> getBulkLoadJobFromHistory(Database cx, bool lockAware) {
+	if (CLIENT_KNOBS->BULKLOAD_JOB_HISTORY_COUNT_MAX <= 0) {
+		co_return std::vector<BulkLoadJobState>{};
+	}
 	RangeResult jobHistoryResult;
 	Key beginKey = bulkLoadJobHistoryKeys.begin;
 	Key endKey = bulkLoadJobHistoryKeys.end;
