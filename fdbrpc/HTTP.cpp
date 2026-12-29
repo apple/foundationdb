@@ -288,8 +288,11 @@ Future<size_t> read_delimited_into_string(Reference<IConnection> conn,
 }
 
 // Reads from conn (as needed) until there are at least len bytes starting at pos in buf
-Future<Void> read_fixed_into_string(Reference<IConnection> conn, int len, std::string* buf, size_t pos) {
-	int stop_size = pos + len;
+Future<Void> read_fixed_into_string(Reference<IConnection> conn, int64_t len, std::string* buf, size_t pos) {
+	if (len < 0 || len > INT_MAX) { 		
+		throw http_bad_response(); 	
+	}
+	size_t stop_size = pos + size_t(len);
 	while (buf->size() < stop_size) {
 		co_await read_into_string(conn, buf, FLOW_KNOBS->HTTP_READ_SIZE);
 	}
