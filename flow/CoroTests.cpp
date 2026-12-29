@@ -51,6 +51,30 @@ Future<Void> holdPriorityMultiLock(Reference<PriorityMultiLock> pml, Future<Void
 	co_await signal;
 }
 
+static Future<Void> reacquireDuringGrant(Reference<PriorityMultiLock> pml) {
+	auto lock = co_await pml->lock(1);
+	ASSERT(!pml->tryLock(0).present());
+	ASSERT_EQ(pml->getRunnersCount(), 1);
+	ASSERT_EQ(pml->getRunnersCount(1), 1);
+	auto next = pml->lock(0);
+	ASSERT(!next.isReady());
+	lock.release();
+	auto nested = co_await next;
+	ASSERT_EQ(pml->getRunnersCount(0), 1);
+	nested.release();
+}
+
+TEST_CASE("/flow/coro/PriorityMultiLock/reentrantGrant") {
+	auto pml = makeReference<PriorityMultiLock>(1, std::vector<int>{ 1, 1 });
+	auto first = pml->tryLock(0);
+	auto waiter = reacquireDuringGrant(pml);
+	ASSERT(!waiter.isReady());
+	first.get().release();
+	co_await waiter;
+	ASSERT_EQ(pml->getRunnersCount(), 0);
+	ASSERT_EQ(pml->getWaitersCount(), 0);
+}
+
 TEST_CASE("/flow/coro/PriorityMultiLock/tryLock") {
 	auto pml = makeReference<PriorityMultiLock>(1, std::vector<int>{ 1, 1 });
 	Optional<PriorityMultiLock::Releaser> first = pml->tryLock(0);
