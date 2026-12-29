@@ -45,6 +45,8 @@ struct ProcessInfo : NonCopyable {
 	std::string coordinationFolder;
 	std::string dataFolder;
 	MachineInfo* machine;
+	// the first octet of the process's simulated IP, distinguishing e.g. a DR cluster from the primary
+	int cluster = -1;
 	NetworkAddressList addresses;
 	NetworkAddress address;
 	LocalityData locality;

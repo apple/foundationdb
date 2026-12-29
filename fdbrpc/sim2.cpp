@@ -1235,6 +1235,16 @@ private:
 
 #define g_sim2 ((Sim2&)(*g_simulator))
 
+// The inverse of makeIPAddressForSim's first part, which is the cluster
+static int simClusterId(IPAddress const& ip) {
+	if (ip.isV4()) {
+		return ip.toV4() >> 24;
+	}
+	uint16_t firstPart;
+	memcpy(&firstPart, ip.toV6().data() + 8, sizeof(firstPart));
+	return firstPart >> 8;
+}
+
 class Sim2 final : public ISimulator, public INetworkConnections {
 public:
 	double now() const override { return time; }
@@ -1676,6 +1686,7 @@ public:
 			m->listenerMap[address] = makeReference<Sim2Listener>(m, address);
 			addressMap[address] = m;
 		}
+		m->cluster = simClusterId(ip);
 		m->machine = &machine;
 		machine.processes.push_back(m);
 		currentlyRebootingProcesses.erase(addresses.address);
@@ -1698,6 +1709,7 @@ public:
 		    .detail("Name", name)
 		    .detail("Address", m->address)
 		    .detail("MachineId", m->locality.machineId())
+		    .detail("Cluster", m->cluster)
 		    .detail("Excluded", m->excluded)
 		    .detail("Cleared", m->cleared)
 		    .detail("DrProcess", m->drProcess);
