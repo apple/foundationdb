@@ -225,10 +225,11 @@ public class ByteArrayUtil extends FastByteComparisons {
 		byte patternFirst = pattern[0];
 		int lastPosition = offset;
 		int currentPosition = offset;
+		int end = offset + length;
 		int newLength = 0;
 		int replacementLength = replacement == null ? 0 : replacement.length;
 
-		while(currentPosition < offset + length) {
+		while(currentPosition <= end - pattern.length) {
 			if(src[currentPosition] == patternFirst && regionEquals(src, currentPosition, pattern)) {
 				if(dest != null) {
 					dest.put(src, lastPosition, currentPosition - lastPosition);
@@ -245,9 +246,9 @@ public class ByteArrayUtil extends FastByteComparisons {
 			}
 		}
 
-		newLength += currentPosition - lastPosition;
+		newLength += end - lastPosition;
 		if(dest != null) {
-			dest.put(src, lastPosition, currentPosition - lastPosition);
+			dest.put(src, lastPosition, end - lastPosition);
 		}
 
 		return newLength;
