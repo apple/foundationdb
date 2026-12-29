@@ -75,24 +75,21 @@ public:
 				TraceEvent("StorageServerStuck", server->collection->getDistributorId())
 				    .detail("ServerId", server->id.toString())
 				    .detail("LastUpdate", server->metrics.get().lastUpdate);
-				server->ssVersionTooFarBehind.set(true);
-				server->collection->addLaggingStorageServer(server->lastKnownInterface.locality.zoneId().get());
+				server->setLagging(true);
 			}
 		} else if (server->metrics.get().versionLag > SERVER_KNOBS->DD_SS_FAILURE_VERSIONLAG) {
 			if (!server->ssVersionTooFarBehind.get()) {
 				TraceEvent(SevWarn, "SSVersionDiffLarge", server->collection->getDistributorId())
 				    .detail("ServerId", server->id.toString())
 				    .detail("VersionLag", server->metrics.get().versionLag);
-				server->ssVersionTooFarBehind.set(true);
-				server->collection->addLaggingStorageServer(server->lastKnownInterface.locality.zoneId().get());
+				server->setLagging(true);
 			}
 		} else if (server->metrics.get().versionLag < SERVER_KNOBS->DD_SS_ALLOWED_VERSIONLAG) {
 			if (server->ssVersionTooFarBehind.get()) {
 				TraceEvent("SSVersionDiffNormal", server->collection->getDistributorId())
 				    .detail("ServerId", server->id.toString())
 				    .detail("VersionLag", server->metrics.get().versionLag);
-				server->ssVersionTooFarBehind.set(false);
-				server->collection->removeLaggingStorageServer(server->lastKnownInterface.locality.zoneId().get());
+				server->setLagging(false);
 			}
 		}
 
@@ -226,9 +223,24 @@ void TCServerInfo::cancel() {
 	collection = nullptr;
 }
 
+void TCServerInfo::setLagging(bool lagging) {
+	ASSERT(lagging != ssVersionTooFarBehind.get());
+	ssVersionTooFarBehind.set(lagging);
+	const Key zone = lastKnownInterface.locality.zoneId().get();
+	if (lagging) {
+		collection->updateLaggingStorageServerZone({}, zone);
+	} else {
+		collection->updateLaggingStorageServerZone(zone, {});
+	}
+}
+
 void TCServerInfo::updateLastKnown(StorageServerInterface const& ssi, ProcessClass processClass) {
+	const auto oldZone = lastKnownInterface.locality.zoneId();
 	lastKnownInterface = ssi;
 	lastKnownClass = processClass;
+	if (ssVersionTooFarBehind.get()) {
+		collection->updateLaggingStorageServerZone(oldZone.get(), ssi.locality.zoneId().get());
+	}
 }
 
 Future<Void> TCServerInfo::updateStoreType() {
@@ -288,7 +300,7 @@ void TCServerInfo::markTeamUnhealthy(int teamIndex) {
 
 TCServerInfo::~TCServerInfo() {
 	if (collection && ssVersionTooFarBehind.get() && !lastKnownInterface.isTss()) {
-		collection->removeLaggingStorageServer(lastKnownInterface.locality.zoneId().get());
+		collection->updateLaggingStorageServerZone(lastKnownInterface.locality.zoneId().get(), {});
 	}
 }
 

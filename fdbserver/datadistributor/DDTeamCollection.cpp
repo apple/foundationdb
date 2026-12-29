@@ -4789,21 +4789,23 @@ DDTeamCollection::~DDTeamCollection() {
 	//    .detail("ServerTrackerDestroyed", server_info.size());
 }
 
-void DDTeamCollection::addLaggingStorageServer(Key zoneId) {
-	lagging_zones[zoneId]++;
-	if (lagging_zones.size() > std::max(1, configuration.storageTeamSize - 1) && !disableFailingLaggingServers.get())
-		disableFailingLaggingServers.set(true);
-}
-
-void DDTeamCollection::removeLaggingStorageServer(Key zoneId) {
-	auto iter = lagging_zones.find(zoneId);
-	ASSERT(iter != lagging_zones.end());
-	iter->second--;
-	ASSERT_GE(iter->second, 0);
-	if (iter->second == 0)
-		lagging_zones.erase(iter);
-	if (lagging_zones.size() <= std::max(1, configuration.storageTeamSize - 1) && disableFailingLaggingServers.get())
-		disableFailingLaggingServers.set(false);
+void DDTeamCollection::updateLaggingStorageServerZone(Optional<Key> oldZone, Optional<Key> newZone) {
+	if (oldZone == newZone) {
+		return;
+	}
+	if (oldZone.present()) {
+		auto iter = lagging_zones.find(oldZone.get());
+		ASSERT(iter != lagging_zones.end());
+		ASSERT_GT(iter->second, 0);
+		if (--iter->second == 0) {
+			lagging_zones.erase(iter);
+		}
+	}
+	if (newZone.present()) {
+		++lagging_zones[newZone.get()];
+	}
+	// A zone change must not notify trackers about a transient change in the number of lagging zones.
+	disableFailingLaggingServers.set(lagging_zones.size() > std::max(1, configuration.storageTeamSize - 1));
 }
 
 bool DDTeamCollection::isWigglePausedServer(const UID& server) const {
@@ -6603,6 +6605,43 @@ public:
 		return testTeamCollection(teamSize, policy, processCount, shardsAffectedByTeamFailure);
 	}
 
+	static void LaggingServerChangesZone() {
+		auto collection = testTeamCollection(2, makeReference<PolicyOne>(), 0);
+		StorageServerInterface ssi;
+		ssi.uniqueID = UID(1, 0);
+		ssi.locality.set("zoneid"_sr, Key("A"_sr));
+		auto server =
+		    makeReference<TCServerInfo>(ssi, collection.get(), ProcessClass(), true, collection->storageServerSet);
+		server->setLagging(true);
+		collection->updateLaggingStorageServerZone({}, Key("C"_sr));
+		ASSERT(collection->disableFailingLaggingServers.get());
+
+		auto policyChanged = collection->disableFailingLaggingServers.onChange();
+		ssi.locality.set("zoneid"_sr, Key("B"_sr));
+		server->updateLastKnown(ssi, ProcessClass());
+		ASSERT(!policyChanged.isReady());
+		ASSERT(!collection->lagging_zones.contains("A"_sr));
+		ASSERT_EQ(collection->lagging_zones.at("B"_sr), 1);
+		server->setLagging(false);
+		ASSERT(!collection->disableFailingLaggingServers.get());
+		ASSERT(!collection->lagging_zones.contains("B"_sr));
+
+		// Merge and then split lagging zones. Remove the server before it recovers.
+		server->setLagging(true);
+		ssi.locality.set("zoneid"_sr, Key("C"_sr));
+		server->updateLastKnown(ssi, ProcessClass());
+		ASSERT(!collection->disableFailingLaggingServers.get());
+		ASSERT_EQ(collection->lagging_zones.at("C"_sr), 2);
+		ssi.locality.set("zoneid"_sr, Key("A"_sr));
+		server->updateLastKnown(ssi, ProcessClass());
+		ASSERT(collection->disableFailingLaggingServers.get());
+		ASSERT_EQ(collection->lagging_zones.at("C"_sr), 1);
+		server = Reference<TCServerInfo>();
+		ASSERT(!collection->disableFailingLaggingServers.get());
+		ASSERT_EQ(collection->lagging_zones.size(), 1);
+		ASSERT_EQ(collection->lagging_zones.at("C"_sr), 1);
+	}
+
 	static void HighestTeamPriorityByRegion() {
 		auto primary = testTeamCollection(1, makeReference<PolicyOne>(), 0);
 		auto remote = testTeamCollection(1, makeReference<PolicyOne>(), 0);
@@ -8024,6 +8063,11 @@ TEST_CASE("DataDistribution/AddAllTeams/isExhaustive") {
 TEST_CASE("/DataDistribution/AddAllTeams/withLimit") {
 	DDTeamCollectionUnitTest::AddAllTeams_withLimit();
 	co_return;
+}
+
+TEST_CASE("/DataDistribution/LaggingServerChangesZone") {
+	DDTeamCollectionUnitTest::LaggingServerChangesZone();
+	return Void();
 }
 
 TEST_CASE("/DataDistribution/HighestTeamPriorityByRegion") {
