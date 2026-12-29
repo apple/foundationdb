@@ -404,6 +404,20 @@ Future<T> timeoutChoose(Future<T> what, Future<Void> end, T timedoutValue) {
 	}
 }
 
+// Copy a shared winning payload directly into the optional result, without an
+// intermediate race variant. Own both inputs in locals until the choice completes.
+template <class T>
+Future<Optional<T>> timeoutOptionalChoose(Future<T> what, double time, TaskPriority taskID) {
+	Future<T> pending(std::move(what));
+	Future<Void> timer = delay(time, taskID);
+	Optional<T> result;
+	co_await Choose()
+	    .When(pending, [&](T const& value) { result.withDefault(value); })
+	    .When(timer, [](Void const&) {})
+	    .run();
+	co_return std::move(result);
+}
+
 // Waits for the first input Future/FutureStream/ThreadFutureStream to become ready and returns its value in a
 // variant whose index matches the winning argument. If multiple inputs are already ready, the lowest-index argument
 // wins; for streams, the next queued element is consumed. Errors and explicit cancellation propagate to the returned

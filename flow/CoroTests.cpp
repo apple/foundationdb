@@ -151,6 +151,84 @@ TEST_CASE("/flow/genericactors/ActorHeaderDeclarations") {
 	co_await lowPriorityDelayAfterCleared(condition, 0.0);
 }
 
+
+namespace {
+struct TimeoutCopyCounter {
+	static inline int copies = 0;
+	int value = 42;
+
+	TimeoutCopyCounter() = default;
+	TimeoutCopyCounter(const TimeoutCopyCounter& other) : value(other.value) { ++copies; }
+	TimeoutCopyCounter(TimeoutCopyCounter&&) = default;
+	TimeoutCopyCounter& operator=(const TimeoutCopyCounter& other) {
+		value = other.value;
+		++copies;
+		return *this;
+	}
+	TimeoutCopyCounter& operator=(TimeoutCopyCounter&&) = default;
+};
+} // namespace
+
+TEST_CASE("/flow/genericactors/TimeoutPayloadCopies") {
+	{
+		Promise<TimeoutCopyCounter> promise;
+		auto shared = promise.getFuture();
+		auto result = timeout(shared, 10.0);
+		TimeoutCopyCounter::copies = 0;
+		promise.send(TimeoutCopyCounter());
+		ASSERT(result.isReady() && result.get().present());
+		ASSERT_EQ(result.get().get().value, 42);
+		ASSERT_EQ(shared.get().value, 42);
+		ASSERT_EQ(TimeoutCopyCounter::copies, 1);
+	}
+	{
+		Promise<std::vector<TimeoutCopyCounter>> promise;
+		auto shared = promise.getFuture();
+		Future<Optional<std::vector<TimeoutCopyCounter>>> result = timeout(shared, 10.0);
+		ASSERT(!result.isReady());
+		TimeoutCopyCounter::copies = 0;
+		promise.send(std::vector<TimeoutCopyCounter>(128));
+		ASSERT(result.isReady() && result.get().present());
+		ASSERT_EQ(result.get().get().size(), 128);
+		ASSERT_EQ(shared.get().size(), 128);
+		fmt::print("pending payload copies={}\n", TimeoutCopyCounter::copies);
+		ASSERT_EQ(TimeoutCopyCounter::copies, 128);
+	}
+	{
+		Future<std::vector<TimeoutCopyCounter>> ready(std::vector<TimeoutCopyCounter>(128));
+		TimeoutCopyCounter::copies = 0;
+		auto result = timeout(ready, 10.0);
+		ASSERT(result.isReady() && result.get().present());
+		ASSERT_EQ(result.get().get().size(), 128);
+		ASSERT_EQ(ready.get().size(), 128);
+		fmt::print("ready payload copies={}\n", TimeoutCopyCounter::copies);
+		ASSERT_EQ(TimeoutCopyCounter::copies, 128);
+	}
+	{
+		Promise<std::vector<TimeoutCopyCounter>> promise;
+		auto result = timeout(promise.getFuture(), 0.0);
+		co_await delay(0.01);
+		ASSERT(result.isReady() && !result.get().present());
+		promise.send(std::vector<TimeoutCopyCounter>(1));
+	}
+	{
+		Promise<std::vector<TimeoutCopyCounter>> promise;
+		auto result = timeout(promise.getFuture(), 10.0);
+		promise.sendError(io_error());
+		ASSERT(result.isReady() && result.isError());
+		ASSERT_EQ(result.getError().code(), error_code_io_error);
+	}
+	{
+		Promise<std::vector<TimeoutCopyCounter>> promise;
+		auto result = timeout(promise.getFuture(), 10.0);
+		result.cancel();
+		ASSERT(result.isReady() && result.isError());
+		ASSERT_EQ(result.getError().code(), error_code_actor_cancelled);
+		promise.send(std::vector<TimeoutCopyCounter>(1));
+	}
+	co_return;
+}
+
 namespace {
 void emptyVoidActor() {}
 

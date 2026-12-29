@@ -56,6 +56,9 @@ template <class... Futures>
 template <class T>
 Future<T> timeoutChoose(Future<T> what, Future<Void> end, T timedoutValue);
 
+template <class T>
+Future<Optional<T>> timeoutOptionalChoose(Future<T> what, double time, TaskPriority taskID);
+
 #ifdef _MSC_VER
 #pragma warning(disable : 4355) // 'this' : used in base member initializer list
 #endif
@@ -233,12 +236,8 @@ Future<Optional<T>> timeout(Future<T> what,
                             double time,
                             TaskPriority taskID = TaskPriority::DefaultDelay,
                             ExplicitVoid = {}) {
-	Future<Void> end = delay(time, taskID);
-	auto res = co_await race(std::move(what), std::move(end));
-	if (res.index() == 0) {
-		co_return std::get<0>(std::move(res));
-	}
-	co_return Optional<T>();
+	// Return the helper's future directly to avoid copying an awaited Optional.
+	return timeoutOptionalChoose(std::move(what), time, taskID);
 }
 
 template <class T>
