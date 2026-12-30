@@ -1374,6 +1374,7 @@ AsyncResult<std::string> getLayerStatus(Reference<ReadYourWritesTransaction> tr,
                                         std::string id,
                                         ProgramExe exe,
                                         Database dest,
+                                        BackupStatusAgents& statusAgents,
                                         Snapshot snapshot = Snapshot::False) {
 	// This process will write a document that looks like this:
 	// { backup : { $expires : {<subdoc>}, version: <version from approximately 30 seconds from now> }
@@ -1427,7 +1428,7 @@ AsyncResult<std::string> getLayerStatus(Reference<ReadYourWritesTransaction> tr,
 		for (auto& p : diffObj)
 			totalBlobStats.create(p.first + ".$sum") = p.second;
 
-		FileBackupAgent fba;
+		FileBackupAgent& fba = statusAgents.fileAgent();
 		std::vector<KeyBackedTag> backupTags = co_await getAllBackupTags(tr, snapshot);
 		std::vector<Future<Optional<Version>>> tagLastRestorableVersions;
 		std::vector<Future<EBackupState>> tagStates;
@@ -1551,7 +1552,7 @@ AsyncResult<std::string> getLayerStatus(Reference<ReadYourWritesTransaction> tr,
 		}
 		o.create("encryption_keys") = keysArr;
 	} else if (exe == ProgramExe::DR_AGENT) {
-		DatabaseBackupAgent dba;
+		DatabaseBackupAgent& dba = statusAgents.databaseAgent();
 		auto tr2 = makeReference<ReadYourWritesTransaction>(dest);
 		tr2->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
 		tr2->setOption(FDBTransactionOptions::LOCK_AWARE);
@@ -1717,6 +1718,7 @@ Future<Void> statusUpdateActor(Database statusUpdateDest,
 	std::string instanceKey = rootKey + "/" + "agent-" + id;
 	auto tr = makeReference<ReadYourWritesTransaction>(statusUpdateDest);
 	Future<Void> pollRateUpdater;
+	BackupStatusAgents statusAgents;
 
 	// In order to report a useful networkAddress to the cluster's layer status JSON object, determine which local
 	// network interface IP will be used to talk to the cluster.  This is a blocking call, so it is only done once,
@@ -1774,7 +1776,7 @@ Future<Void> statusUpdateActor(Database statusUpdateDest,
 					tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
 					tr->setOption(FDBTransactionOptions::LOCK_AWARE);
 					AsyncResult<std::string> asyncResultStatusDoc =
-					    getLayerStatus(tr, localIP, name, id, exe, taskDest, Snapshot::True);
+					    getLayerStatus(tr, localIP, name, id, exe, taskDest, statusAgents, Snapshot::True);
 					co_await cleanupStatus(tr, rootKey, name, id);
 					std::string statusdoc = co_await std::move(asyncResultStatusDoc);
 					tr->set(instanceKey, statusdoc);
