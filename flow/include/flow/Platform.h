@@ -449,7 +449,10 @@ std::vector<std::string> listFiles(std::string const& directory, std::string con
 std::vector<std::string> listDirectories(std::string const& directory);
 
 void findFilesRecursively(std::string const& path, std::vector<std::string>& out);
-AsyncResult<Void> findFilesRecursivelyAsync(std::string path, std::vector<std::string>* out);
+// If provided, test each child directory's full path before descending into it.
+AsyncResult<Void> findFilesRecursivelyAsync(std::string path,
+                                            std::vector<std::string>* out,
+                                            std::function<bool(std::string const&)> directoryFilter = {});
 
 // Tag the given file as "temporary", i.e. not really needing commits to disk
 void makeTemporary(const char* filename);

@@ -99,9 +99,21 @@ private:
 	int m_blockSize;
 };
 
-static Future<BackupContainerFileSystem::FilesAndSizesT> listFiles_impl(std::string path, std::string m_path) {
+static Future<BackupContainerFileSystem::FilesAndSizesT>
+listFiles_impl(std::string path, std::string m_path, std::function<bool(std::string const&)> folderPathFilter) {
+	// Backup filters use paths from the container root, including the listing prefix (e.g. "plogs/").
+	std::function<bool(std::string const&)> directoryFilter;
+	if (folderPathFilter) {
+		directoryFilter = [trim = m_path.size() + 1, filter = std::move(folderPathFilter)](const std::string& dir) {
+			auto relative = dir.substr(trim);
+#ifdef _WIN32
+			std::replace(relative.begin(), relative.end(), '\\', '/');
+#endif
+			return filter(relative);
+		};
+	}
 	std::vector<std::string> files;
-	co_await platform::findFilesRecursivelyAsync(joinPath(m_path, path), &files);
+	co_await platform::findFilesRecursivelyAsync(joinPath(m_path, path), &files, std::move(directoryFilter));
 
 	BackupContainerFileSystem::FilesAndSizesT results;
 
@@ -334,9 +346,9 @@ Future<Void> BackupContainerLocalDirectory::deleteFile(const std::string& path) 
 
 Future<BackupContainerFileSystem::FilesAndSizesT> BackupContainerLocalDirectory::listFiles(
     const std::string& path,
-    std::function<bool(std::string const&)>) {
+    std::function<bool(std::string const&)> folderPathFilter) {
 	validatePathInContainer(path, m_path, /*allowContainerRoot=*/true);
-	return listFiles_impl(path, m_path);
+	return listFiles_impl(path, m_path, std::move(folderPathFilter));
 }
 
 Future<Void> BackupContainerLocalDirectory::deleteContainer(int* pNumDeleted) {
@@ -357,6 +369,41 @@ Future<Void> BackupContainerLocalDirectory::deleteContainer(int* pNumDeleted) {
 
 std::string BackupContainerLocalDirectory::getLocation() const {
 	return "file://" + m_path;
+}
+
+TEST_CASE("/backup/containers/localdir/filterSubdirectories") {
+	auto url = format("file://%s/fdb_backups/%llx", params.getDataDir().c_str(), timer_int());
+	auto bc = makeReference<BackupContainerLocalDirectory>(url, Optional<std::string>(), 0);
+	co_await bc->create();
+
+	// Two partitioned logs on opposite sides of a version directory boundary.
+	constexpr Version boundary = 100000000000LL;
+	auto left = co_await bc->writeTaggedLogFile(boundary - 1, boundary + 1, 10, 0, 1);
+	co_await left->finish();
+	auto right = co_await bc->writeTaggedLogFile(boundary + 1, boundary + 2, 10, 0, 1);
+	co_await right->finish();
+
+	auto all = co_await bc->listFiles("plogs/", nullptr);
+	ASSERT_EQ(all.size(), 2);
+	// Reject the common parent. Its two child directories must never reach the filter.
+	std::vector<std::string> visited;
+	auto skipped = co_await bc->listFiles("plogs/", [&](const std::string& dir) {
+		visited.push_back(dir);
+		return false;
+	});
+	ASSERT(skipped.empty());
+	ASSERT_EQ(visited.size(), 1);
+	ASSERT_EQ(visited.front(), "plogs/0000");
+
+	auto selected = co_await bc->listFiles("plogs/", [](const std::string& dir) { return dir != "plogs/0000/0000"; });
+	ASSERT_EQ(selected.size(), 1);
+	ASSERT_EQ(basename(selected.front().first), basename(right->getFileName()));
+
+	// The log starting in the previous directory still covers the requested version.
+	auto logs = co_await bc->listLogFiles(boundary, boundary, MutationLogType::PARTITIONED_LOG);
+	ASSERT_EQ(logs.size(), 1);
+	ASSERT_EQ(logs.front().beginVersion, boundary - 1);
+	co_await bc->deleteContainer(nullptr);
 }
 
 TEST_CASE("/backup/containers/localdir/rejectsEscapingPaths") {
