@@ -31,6 +31,7 @@
 #include "fdbclient/ManagementAPI.h"
 #include "fdbclient/StatusClient.h"
 #include "flow/CoroUtils.h"
+#include "flow/UnitTest.h"
 
 // This actor tests failover with remote tlogs being in sync with primary but with remote storage servers lagging
 // behind the primary. Failover shouldn't complete until the remote storage servers also get in sync with the primary.
@@ -185,24 +186,15 @@ struct FailoverWithSSLagWorkload : TestWorkload {
 		co_return ssLagInVersions;
 	}
 
-	Future<Void> waitForRemoteDataCenterToLag(Database cx) {
-		Future<Optional<Version>> ssLag = Never();
+	static Future<Void> waitForRemoteDataCenterToLag(auto fetchLag, auto pollDelay) {
 		while (true) {
-			auto choice = co_await race(delay(5.0), ssLag);
-			if (choice.index() == 0) {
-
-				// Fetch SS lag every 5s.
-				ssLag = fetchStorageServerLag(cx);
-			} else if (choice.index() == 1) {
-				Optional<Version> versionLag = std::get<1>(choice);
-
-				if (versionLag.present() && versionLag.get() >= SERVER_KNOBS->MAX_VERSION_DIFFERENCE) {
-					TraceEvent("SSLag").detail("Versions", versionLag.get());
-					co_return;
-				}
-				ssLag = Never();
-			} else {
-				UNREACHABLE();
+			// The polling interval is not a deadline. Status has its own timeout and can take
+			// longer than five seconds while the remote servers are clogged.
+			co_await pollDelay();
+			auto versionLag = co_await fetchLag();
+			if (versionLag.present() && versionLag.get() >= SERVER_KNOBS->MAX_VERSION_DIFFERENCE) {
+				TraceEvent("SSLag").detail("Versions", versionLag.get());
+				co_return;
 			}
 		}
 	}
@@ -306,7 +298,8 @@ struct FailoverWithSSLagWorkload : TestWorkload {
 		}
 
 		// Wait until the data center/storage server lag goes above the threshold.
-		co_await waitForRemoteDataCenterToLag(cx);
+		co_await waitForRemoteDataCenterToLag([this, cx] { return fetchStorageServerLag(cx); },
+		                                      [] { return delay(5.0); });
 
 		// Initiate failover and verify that it doesn't complete until the data center/
 		// storage server lag gets below the threshold.
@@ -315,3 +308,59 @@ struct FailoverWithSSLagWorkload : TestWorkload {
 };
 
 WorkloadFactory<FailoverWithSSLagWorkload> FailoverWithSSLagWorkloadFactory;
+
+TEST_CASE("/fdbserver/workloads/FailoverWithSSLag/slowStatus") {
+	Promise<Void> interval;
+	Promise<Optional<Version>> reply;
+	int requests = 0;
+	auto waiting = FailoverWithSSLagWorkload::waitForRemoteDataCenterToLag(
+	    [&] {
+		    ++requests;
+		    return reply.getFuture();
+	    },
+	    [&] { return interval.getFuture(); });
+
+	ASSERT(requests == 0);
+	Promise<Void> firstInterval;
+	firstInterval.swap(interval);
+	firstInterval.send(Void());
+	ASSERT(requests == 1);
+	Promise<Void> secondInterval;
+	secondInterval.swap(interval);
+	secondInterval.send(Void());
+	ASSERT(requests == 1 && !waiting.isReady());
+	reply.send(Optional<Version>(SERVER_KNOBS->MAX_VERSION_DIFFERENCE));
+	ASSERT(waiting.isReady() && !waiting.isError());
+	return Void();
+}
+
+TEST_CASE("/fdbserver/workloads/FailoverWithSSLag/retryAndCancel") {
+	Promise<Void> interval;
+	Promise<Optional<Version>> reply;
+	int requests = 0;
+	auto waiting = FailoverWithSSLagWorkload::waitForRemoteDataCenterToLag(
+	    [&] {
+		    ++requests;
+		    return reply.getFuture();
+	    },
+	    [&] { return interval.getFuture(); });
+
+	for (auto sample : { Optional<Version>(), Optional<Version>(SERVER_KNOBS->MAX_VERSION_DIFFERENCE - 1) }) {
+		Promise<Void> elapsed;
+		elapsed.swap(interval);
+		elapsed.send(Void());
+		ASSERT(reply.getFutureReferenceCount() > 0);
+		reply.send(sample);
+		ASSERT(!waiting.isReady() && interval.getFutureReferenceCount() > 0);
+		reply.reset();
+	}
+
+	Promise<Void> elapsed;
+	elapsed.swap(interval);
+	elapsed.send(Void());
+	ASSERT(requests == 3 && reply.getFutureReferenceCount() > 0);
+	waiting.cancel();
+	ASSERT(waiting.isError() && waiting.getError().code() == error_code_actor_cancelled);
+	ASSERT(reply.getFutureReferenceCount() == 0);
+	return Void();
+}
