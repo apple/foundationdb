@@ -84,18 +84,135 @@ Future<Void> waitForMost(std::vector<Future<ErrorOr<Void>>> futures,
 	co_await (delay((now() - startTime) * waitMultiplierForSlowFutures) || waitForAll(successFutures));
 }
 
-Future<bool> quorumEqualsTrue(std::vector<Future<bool>> futures, int required) {
-	std::vector<Future<Void>> true_futures;
-	std::vector<Future<Void>> false_futures;
-	true_futures.reserve(futures.size());
-	false_futures.reserve(futures.size());
-	for (int i = 0; i < futures.size(); i++) {
-		true_futures.push_back(onEqual(futures[i], true));
-		false_futures.push_back(onEqual(futures[i], false));
+namespace {
+class QuorumVoteState;
+
+// Observe each pending vote directly, without a coroutine for either outcome.
+struct QuorumVoteCallback final : Callback<bool> {
+	QuorumVoteState* head = nullptr;
+	bool registered = false;
+
+	QuorumVoteCallback() { prev = next = nullptr; }
+
+	// Unregister before releasing the input, which can run other callbacks.
+	void detach() {
+		if (registered) {
+			registered = false;
+			remove();
+			prev = next = nullptr;
+		}
+	}
+	void fire(bool const& value) override;
+	void error(Error e) override;
+};
+
+// Decide the result once either threshold is reached or any pending vote fails.
+class QuorumVoteState final : public SAV<bool>, public FastAllocated<QuorumVoteState> {
+	int trueNeeded;
+	int falseNeeded;
+	bool finished = false;
+	std::vector<QuorumVoteCallback> callbacks;
+
+public:
+	using FastAllocated<QuorumVoteState>::operator new;
+	using FastAllocated<QuorumVoteState>::operator delete;
+
+	// Register only votes that were not already counted by the ready-input scan.
+	QuorumVoteState(const std::vector<Future<bool>>& futures, int trueNeeded, int falseNeeded)
+	  : SAV<bool>(1, 1), trueNeeded(trueNeeded), falseNeeded(falseNeeded), callbacks(futures.size()) {
+		for (int i = 0; i < futures.size(); ++i) {
+			if (!futures[i].isReady()) {
+				callbacks[i].head = this;
+				callbacks[i].registered = true;
+				Future<bool> future = futures[i];
+				future.addCallbackAndClear(&callbacks[i]);
+			}
+		}
 	}
 
-	auto res = co_await race(quorum(true_futures, required), quorum(false_futures, futures.size() - required + 1));
-	co_return res.index() == 0;
+	void destroy() override { delete this; }
+
+	void cancel() override { fail(actor_cancelled()); }
+
+	// Count a single vote and finish as soon as its outcome is decided.
+	void vote(bool value) {
+		if (finished)
+			return;
+		if (--(value ? trueNeeded : falseNeeded) == 0) {
+			finish();
+			sendAndDelPromiseRef(value);
+		}
+	}
+
+	// Propagate the first decisive error, including explicit cancellation.
+	void fail(Error e) {
+		if (finished)
+			return;
+		finish();
+		sendErrorAndDelPromiseRef(e);
+	}
+
+private:
+	void finish() {
+		// Detaching the last reference can cancel an input and reenter this
+		// state through another input. Ignore those callbacks once decided.
+		finished = true;
+		for (auto& callback : callbacks)
+			callback.detach();
+	}
+};
+
+void QuorumVoteCallback::fire(bool const& value) {
+	// Keep the state alive even if releasing the input reenters it.
+	const bool vote = value;
+	auto* state = head;
+	state->addPromiseRef();
+	detach();
+	state->vote(vote);
+	state->delPromiseRef();
+}
+
+// Forward a vote error with the same lifetime protection used on success.
+void QuorumVoteCallback::error(Error e) {
+	auto* state = head;
+	state->addPromiseRef();
+	detach();
+	state->fail(e);
+	state->delPromiseRef();
+}
+
+// Resolve already-ready votes before allocating observers for pending votes.
+Future<bool> quorumEqualsTrueDirect(const std::vector<Future<bool>>& futures, int required) {
+	ASSERT(required > 0 && required <= futures.size());
+
+	int trueNeeded = required;
+	int falseNeeded = futures.size() - required + 1;
+	// In the original race the true quorum is the first argument. When
+	// initially ready, its success or first error has priority over the false
+	// quorum. Preserve that order rather than returning on an early false vote.
+	for (const auto& future : futures) {
+		if (future.isReady()) {
+			if (future.isError())
+				return future.getError();
+			if (future.get()) {
+				if (--trueNeeded == 0)
+					return true;
+			} else {
+				--falseNeeded;
+			}
+		}
+	}
+	if (falseNeeded <= 0)
+		return false;
+
+	// One direct callback per unresolved vote; no suspended onEqual actors.
+	return Future<bool>(new QuorumVoteState(futures, trueNeeded, falseNeeded));
+}
+} // namespace
+
+Future<bool> quorumEqualsTrue(std::vector<Future<bool>> futures, int required) {
+	// Keep the input futures owned by the returned coroutine, as before.
+	co_return co_await quorumEqualsTrueDirect(futures, required);
 }
 
 Future<bool> shortCircuitAny(std::vector<Future<bool>> f) {
