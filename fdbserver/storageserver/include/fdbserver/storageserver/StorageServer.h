@@ -30,6 +30,10 @@ class IKeyValueStore;
 struct InitializeStorageReply;
 struct ServerDBInfo;
 
+// The folder, inside a worker's data folder, that holds one folder per storage server, named by its ID, for the pending
+// SST files of its running fetches.
+inline const std::string serverFetchKeysSstFolder = "fetchKeysSstFiles";
+
 Future<Void> storageServer(IKeyValueStore* persistentData,
                            StorageServerInterface ssi,
                            Tag seedTag,
