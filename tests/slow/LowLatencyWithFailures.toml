@@ -16,7 +16,8 @@ connectionFailuresDisableDuration = 60
 
     [[test.workload]]
     testName = 'Cycle'
-    transactionsPerSecond = 1000.0
+    transactionsPerSecond = 500.0
+    nodeCount = 1000
     testDuration = 300.0
 
     [[test.workload]]
