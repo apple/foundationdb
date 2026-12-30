@@ -227,6 +227,23 @@ def test_value_truthiness(db):
     assert tr.get_key(fdb.KeySelector.first_greater_or_equal(present))
 
 
+def test_value_contains(db):
+    key = b"\x02value-contains-key"
+    part = b"\x02value-contains-part"
+
+    # Nothing is committed; the reads below see the transaction's own writes.
+    tr = db.create_transaction()
+    tr[key] = b"name=ada;role=admin"
+    tr[part] = b"admin"
+
+    assert b"admin" in tr[key]
+    assert b"a" in tr[key]
+    assert ord("a") in tr[key]
+    assert tr[part] in tr[key]
+    assert b"guest" not in tr[key]
+    assert b"contains" in tr.get_key(fdb.KeySelector.first_greater_or_equal(key))
+
+
 def test_get_client_status(db):
     @fdb.transactional
     def simple_txn(tr):
@@ -282,6 +299,8 @@ def run_unit_tests(db):
         test_predicates()
         log("test_value_truthiness")
         test_value_truthiness(db)
+        log("test_value_contains")
+        test_value_contains(db)
         log("test_size_limit_option")
         test_size_limit_option(db)
         log("test_get_approximate_size")

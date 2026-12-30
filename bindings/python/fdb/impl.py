@@ -1082,6 +1082,11 @@ class FutureString(LazyFuture):
     def __ne__(self, rhs):
         return not self == rhs
 
+    def __contains__(self, item):
+        if isinstance(item, FutureString):
+            item = item.value
+        return item in self.value
+
     def __bool__(self):
         return bool(self.value)
 
