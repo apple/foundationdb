@@ -5824,14 +5824,11 @@ Future<Void> mapSubquery(StorageServer* data,
                          GetMappedKeyValuesRequest* pOriginalReq,
                          Arena* pArena,
                          bool isRangeQuery,
-                         KeyValueRef* it,
                          MappedKeyValueRef* kvm,
                          Key mappedKey) {
 	if (isRangeQuery) {
 		// Use the mappedKey as the prefix of the range query.
 		GetRangeReqAndResultRef getRange = co_await quickGetKeyValues(data, mappedKey, version, pArena, pOriginalReq);
-		kvm->key = it->key;
-		kvm->value = it->value;
 		kvm->reqAndResult = getRange;
 	} else {
 		GetValueReqAndResultRef getValue = co_await quickGetValue(data, mappedKey, version, pArena, pOriginalReq);
@@ -5893,9 +5890,8 @@ Future<GetMappedKeyValuesReply> mapKeyValues(StorageServer* data,
 		for (int i = 0; i + offset < sz && i < SERVER_KNOBS->MAX_PARALLEL_QUICK_GET_VALUE; i++) {
 			KeyValueRef* it = &input.data[i + offset];
 			MappedKeyValueRef* kvm = &kvms[i];
-			// Clear key value to the default.
-			kvm->key = ""_sr;
-			kvm->value = ""_sr;
+			kvm->key = it->key;
+			kvm->value = it->value;
 			Key mappedKey = mappedKeyPlan.constructMappedKey(*it);
 			// Make sure the mappedKey is always available, so that it's good even we want to get key asynchronously.
 			result.arena.dependsOn(mappedKey.arena());
@@ -5904,7 +5900,7 @@ Future<GetMappedKeyValuesReply> mapKeyValues(StorageServer* data,
 			//          << ", mappedKey:" << printable(mappedKey) << std::endl;
 
 			subqueries.push_back(mapSubquery(
-			    data, input.version, pOriginalReq, &result.arena, mappedKeyPlan.isRangeQuery(), it, kvm, mappedKey));
+			    data, input.version, pOriginalReq, &result.arena, mappedKeyPlan.isRangeQuery(), kvm, mappedKey));
 		}
 		co_await waitForAll(subqueries);
 		if (pOriginalReq->options.present() && pOriginalReq->options.get().debugID.present()) {
@@ -5927,16 +5923,7 @@ Future<GetMappedKeyValuesReply> mapKeyValues(StorageServer* data,
 		}
 	}
 
-	int resultSize = result.data.size();
-	if (resultSize > 0) {
-		// keep index for boundary index entries, so that caller can use it as a continuation.
-		result.data[0].key = input.data[0].key;
-		result.data[0].value = input.data[0].value;
-
-		result.data.back().key = input.data[resultSize - 1].key;
-		result.data.back().value = input.data[resultSize - 1].value;
-	}
-	result.more = input.more || resultSize < sz;
+	result.more = input.more || result.data.size() < sz;
 	if (pOriginalReq->options.present() && pOriginalReq->options.get().debugID.present()) {
 		g_traceBatch.addEvent("TransactionDebug",
 		                      pOriginalReq->options.get().debugID.get().first(),
