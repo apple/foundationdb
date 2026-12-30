@@ -712,6 +712,14 @@ def datadistribution(logger):
     assert output5 == "Data distribution is disabled for rebalance."
     output6 = run_fdbcli_command("datadistribution", "enable", "rebalance")
     assert output6 == "Data distribution is enabled for rebalance."
+    for invalid_args in [
+        ("datadistribution", "disable"),
+        ("datadistribution", "enable"),
+        ("datadistribution", "on", "extra"),
+        ("datadistribution", "off", "extra"),
+    ]:
+        usage_output = run_fdbcli_command(*invalid_args)
+        assert usage_output.startswith("Usage: datadistribution")
     time.sleep(1)
 
 
