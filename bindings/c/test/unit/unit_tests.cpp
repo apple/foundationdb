@@ -1089,6 +1089,51 @@ TEST_CASE("fdb_transaction_get_mapped_range") {
 	}
 }
 
+TEST_CASE("fdb_transaction_get_mapped_range_rejects_unrepresentable_results") {
+	// The first index entry has a complete result. The second exceeds the local
+	// storage server's default QUICK_GET_KEY_VALUES_LIMIT of 2000 rows.
+	std::map<std::string, std::string> data{ { indexEntryKey(40), EMPTY },
+		                                     { indexEntryKey(41), EMPTY },
+		                                     { recordKey(40, 0), recordValue(40, 0) } };
+	for (int i = 0; i < 2001; ++i) {
+		data[recordKey(41, i)] = EMPTY;
+	}
+	insert_data(db, data);
+
+	std::string begin = indexEntryKey(40);
+	std::string end = indexEntryKey(42);
+	fdb::Transaction tr(db);
+	auto read = [&](const Tuple& mapper, int limit) {
+		auto packed = mapper.pack();
+		return tr.get_mapped_range(FDB_KEYSEL_FIRST_GREATER_OR_EQUAL((const uint8_t*)begin.data(), begin.size()),
+		                           FDB_KEYSEL_FIRST_GREATER_OR_EQUAL((const uint8_t*)end.data(), end.size()),
+		                           packed.begin(),
+		                           packed.size(),
+		                           limit,
+		                           0,
+		                           FDB_STREAMING_MODE_WANT_ALL,
+		                           0,
+		                           false,
+		                           false);
+	};
+	auto mapper = Tuple::makeTuple(prefix, RECORD, "{K[3]}"_sr, "{...}"_sr);
+	auto page = read(mapper, 1);
+	REQUIRE(wait_future(page) == 0);
+	const FDBMappedKeyValue* rows;
+	int count;
+	fdb_bool_t more;
+	fdb_check(page.get(&rows, &count, &more));
+	REQUIRE(count == 1);
+	CHECK(more);
+	CHECK(rows[0].getRange.m_size == 1);
+
+	// Errors must be visible on the future, before callers extract the array.
+	auto incomplete = read(mapper, 0);
+	CHECK(wait_future(incomplete) == error_code_quick_get_key_values_has_more);
+	auto point = read(Tuple::makeTuple(prefix, RECORD, "{K[3]}"_sr, 0), 0);
+	CHECK(wait_future(point) == error_code_unsupported_operation);
+}
+
 TEST_CASE("fdb_transaction_get_mapped_range_missing_all_secondary") {
 	const int TOTAL_RECORDS = 20;
 	fillInRecords(TOTAL_RECORDS);

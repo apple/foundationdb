@@ -1110,16 +1110,32 @@ extern "C" DLLEXPORT FDBFuture* fdb_transaction_get_mapped_range(FDBTransaction*
 	FDBFuture* r = validate_and_update_parameters(limit, target_bytes, mode, iteration, reverse);
 	if (r != nullptr)
 		return r;
-	return (
-	    FDBFuture*)(TXN(tr)
-	                    ->getMappedRange(
-	                        KeySelectorRef(KeyRef(begin_key_name, begin_key_name_length), begin_or_equal, begin_offset),
-	                        KeySelectorRef(KeyRef(end_key_name, end_key_name_length), end_or_equal, end_offset),
-	                        StringRef(mapper_name, mapper_name_length),
-	                        GetRangeLimits(limit, target_bytes),
-	                        snapshot,
-	                        reverse)
-	                    .extractPtr());
+	auto source = TXN(tr)->getMappedRange(
+	    KeySelectorRef(KeyRef(begin_key_name, begin_key_name_length), begin_or_equal, begin_offset),
+	    KeySelectorRef(KeyRef(end_key_name, end_key_name_length), end_or_equal, end_offset),
+	    StringRef(mapper_name, mapper_name_length),
+	    GetRangeLimits(limit, target_bytes),
+	    snapshot,
+	    reverse);
+	// FDBMappedKeyValue can only represent complete secondary ranges. Fail the
+	// future so that multiversion clients see the error before extracting the array.
+	auto result = mapThreadFuture<MappedRangeResult, MappedRangeResult>(
+	    source, [](ErrorOr<MappedRangeResult> rows) -> ErrorOr<MappedRangeResult> {
+		    if (rows.isError()) {
+			    return rows;
+		    }
+		    for (const auto& row : rows.get()) {
+			    const auto* range = std::get_if<GetRangeReqAndResultRef>(&row.reqAndResult);
+			    if (!range) {
+				    return unsupported_operation();
+			    }
+			    if (range->result.more) {
+				    return quick_get_key_values_has_more();
+			    }
+		    }
+		    return rows;
+	    });
+	return (FDBFuture*)result.extractPtr();
 }
 
 FDBFuture* fdb_transaction_get_range_selector_v13(FDBTransaction* tr,
