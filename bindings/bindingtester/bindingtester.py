@@ -79,6 +79,11 @@ API_VERSIONS = [
     900,
 ]
 
+# This assertion is unconditional, including when an installed Python
+# binding is used because the in-tree binding has no generated
+# fdb/apiversion.py. Main need not support an older installed binding:
+# use a binding matching this checkout's latest API version, or run the
+# binding tester from the corresponding release branch.
 assert (
     API_VERSIONS[-1] == FDB_API_VERSION
 ), "Bindingtester API version list must be updated to include all supported versions"
@@ -431,10 +436,8 @@ class TestRunner(object):
             thread.insert_operations(self.db, subspace)
 
     def _run_tester(self, test):
-        params = test.cmd.split(" ") + [
-            self.args.instruction_prefix,
-            str(self.args.api_version),
-        ]
+        command = test.cmd.split(" ") if isinstance(test.cmd, str) else test.cmd
+        params = [*command, self.args.instruction_prefix, str(self.args.api_version)]
         if self.args.cluster_file is not None:
             params += [self.args.cluster_file]
 
