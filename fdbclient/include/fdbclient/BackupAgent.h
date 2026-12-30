@@ -22,6 +22,7 @@
 
 #include <ctime>
 #include <climits>
+#include <optional>
 
 #include "flow/flow.h"
 #include "fdbclient/NativeAPI.h"
@@ -561,6 +562,30 @@ public:
 
 	Reference<TaskBucket> taskBucket;
 	Reference<FutureBucket> futureBucket;
+};
+
+// A status writer reads metadata repeatedly without dispatching tasks. Keep its
+// lazily constructed agents for the writer's lifetime: each TaskBucket registers
+// counters with a unique ID in the process-wide metric collection.
+class BackupStatusAgents {
+public:
+	FileBackupAgent& fileAgent() {
+		if (!file) {
+			file.emplace();
+		}
+		return *file;
+	}
+
+	DatabaseBackupAgent& databaseAgent() {
+		if (!database) {
+			database.emplace();
+		}
+		return *database;
+	}
+
+private:
+	std::optional<FileBackupAgent> file;
+	std::optional<DatabaseBackupAgent> database;
 };
 
 using RangeResultWithVersion = std::pair<RangeResult, Version>;

@@ -45,6 +45,8 @@
 #include "fdbclient/TaskBucket.h"
 #include "FileBackupAgentFileFormat.h"
 #include "flow/network.h"
+#include "flow/ScopeExit.h"
+#include "flow/TDMetric.h"
 #include "flow/Trace.h"
 #include "flow/UnitTest.h"
 #include "flow/Util.h"
@@ -9806,6 +9808,34 @@ Future<EBackupState> FileBackupAgent::waitBackup(Database cx,
 
 Future<Void> FileBackupAgent::changePause(Database db, bool pause) {
 	return FileBackupAgentImpl::changePause(this, db, pause);
+}
+
+TEST_CASE("/backup/status/reuseAgents") {
+	TDMetricCollection metricCollection;
+	auto previousMetrics = g_network->global(INetwork::enTDMetrics);
+	g_network->setGlobal(INetwork::enTDMetrics, &metricCollection);
+	ScopeExit restoreMetrics([previousMetrics]() { g_network->setGlobal(INetwork::enTDMetrics, previousMetrics); });
+	auto* metrics = &metricCollection;
+	BackupStatusAgents statusAgents;
+	const auto initialSize = metrics->metricMap.size();
+
+	// Constructing either agent registers TaskBucket counters once.
+	auto& file = statusAgents.fileAgent();
+	ASSERT_EQ(metrics->metricMap.size(), initialSize + 5);
+	const auto filePauseKey = file.taskBucket->getPauseKey();
+	for (int i = 0; i < 100; ++i) {
+		ASSERT_EQ(statusAgents.fileAgent().taskBucket->getPauseKey(), filePauseKey);
+		ASSERT_EQ(metrics->metricMap.size(), initialSize + 5);
+	}
+
+	auto& database = statusAgents.databaseAgent();
+	ASSERT_EQ(metrics->metricMap.size(), initialSize + 10);
+	const auto databasePauseKey = database.taskBucket->getPauseKey();
+	for (int i = 0; i < 100; ++i) {
+		ASSERT_EQ(statusAgents.databaseAgent().taskBucket->getPauseKey(), databasePauseKey);
+		ASSERT_EQ(metrics->metricMap.size(), initialSize + 10);
+	}
+	co_return;
 }
 
 TEST_CASE("/backup/restore/bulkLoadRestoreRefusal") {
