@@ -30,6 +30,8 @@
 #include "md5/md5.h"
 #include "libb64/encode.h"
 #include <cctype>
+#include <cerrno>
+#include <climits>
 #include <sstream>
 #include "flow/IConnection.h"
 
@@ -286,8 +288,11 @@ Future<size_t> read_delimited_into_string(Reference<IConnection> conn,
 }
 
 // Reads from conn (as needed) until there are at least len bytes starting at pos in buf
-Future<Void> read_fixed_into_string(Reference<IConnection> conn, int len, std::string* buf, size_t pos) {
-	int stop_size = pos + len;
+Future<Void> read_fixed_into_string(Reference<IConnection> conn, int64_t len, std::string* buf, size_t pos) {
+	if (len < 0 || len > INT_MAX) { 		
+		throw http_bad_response(); 	
+	}
+	size_t stop_size = pos + size_t(len);
 	while (buf->size() < stop_size) {
 		co_await read_into_string(conn, buf, FLOW_KNOBS->HTTP_READ_SIZE);
 	}
@@ -403,7 +408,14 @@ Future<Void> readHTTPData(HTTPData<std::string>* r,
 			{
 				// Read the line that contains the chunk length as text in hex
 				size_t lineLen = co_await read_delimited_into_string(conn, "\r\n", &r->content, *pos);
-				int chunkLen = strtol(r->content.substr(*pos, lineLen).c_str(), nullptr, 16);
+				std::string chunkLenStr = r->content.substr(*pos, lineLen);
+			char* end = nullptr;
+			errno = 0;
+			long chunkLenLong = strtol(chunkLenStr.c_str(), &end, 16);
+			if (errno != 0 || end == chunkLenStr.c_str() || (*end != '\0' && *end != ';') || chunkLenLong < 0 || chunkLenLong > INT_MAX) {
+				throw http_bad_response();
+			}
+			int chunkLen = static_cast<int>(chunkLenLong);
 
 				// Instead of advancing pos, erase the chunk length header line (line length + delimiter size) from the
 				// content buffer
