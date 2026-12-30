@@ -1,6 +1,4 @@
-Sphinx==6.2.1
-sphinx-bootstrap-theme==0.8.1
-sphinxcontrib-jquery==4.1
-docutils==0.19
-Jinja2==3.1.6
-urllib3<3
+docutils==0.23.1
+jinja2==3.1.6
+shibuya==2026.7.12
+sphinx==9.2.0
