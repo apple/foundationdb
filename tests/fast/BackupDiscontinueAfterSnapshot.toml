@@ -1,0 +1,16 @@
+testClass = "Backup"
+
+[configuration]
+simpleConfig = true
+buggify = false
+faultInjection = false
+
+[[test]]
+testTitle = 'BackupDiscontinueAfterSnapshot'
+simBackupAgents = 'BackupToFile'
+runFailureWorkloads = false
+waitForQuiescenceEnd = false
+runConsistencyCheck = false
+
+    [[test.workload]]
+    testName = 'BackupDiscontinueAfterSnapshot'
