@@ -1024,6 +1024,40 @@ def throttle(logger):
     # TODO : test manual throttling, not easy to do now
 
 
+def throttle_list_limit_arguments():
+    # LIMIT may be followed by trailing whitespace or by another command
+    for command in [
+        "throttle list all 5",
+        "throttle list all 5 ",
+        "throttle list throttled 5; throttle list recommended 5",
+    ]:
+        result = subprocess.run(
+            command_template + [command], capture_output=True, env=fdbcli_env
+        )
+        assert result.returncode == 0, (command, result.stdout, result.stderr)
+        assert b"failed to parse limit" not in result.stderr, (
+            command,
+            result.stdout,
+            result.stderr,
+        )
+
+    for command in [
+        "throttle list all 5x",
+        "throttle list all x",
+        'throttle list all ""',
+        "throttle list all 4294967296",
+    ]:
+        result = subprocess.run(
+            command_template + [command], capture_output=True, env=fdbcli_env
+        )
+        assert result.returncode != 0, (command, result.stdout, result.stderr)
+        assert b"ERROR: failed to parse limit" in result.stderr, (
+            command,
+            result.stdout,
+            result.stderr,
+        )
+
+
 def wait_for_database_fully_recovered(logger):
     # Database availability precedes full recovery and is not sufficient before tests that
     # make assertions about recovery generations.
@@ -1619,6 +1653,7 @@ if __name__ == "__main__":
         clearrange_prefix()
         # TODO: re-enable once stable
         # throttle()
+        throttle_list_limit_arguments()
         triggerddteaminfolog()
         versionepoch()
         integer_options()
