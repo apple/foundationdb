@@ -152,6 +152,8 @@ public:
 		std::string upload_id = co_await getUploadID();
 		std::string etag = co_await m_bstore->uploadPart(
 		    m_bucket, m_object, upload_id, p->number, &p->content, p->length, p->checksumString);
+		// An uploaded part is not sent again.
+		p->content.discardAll();
 		co_return etag;
 	}
 
