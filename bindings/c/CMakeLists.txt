@@ -187,6 +187,7 @@ if(NOT WIN32)
     add_library(trace_partial_file_suffix_test OBJECT ${TRACE_PARTIAL_FILE_SUFFIX_TEST_SRCS})
     add_library(disconnected_timeout_unit_tests OBJECT ${DISCONNECTED_TIMEOUT_UNIT_TEST_SRCS})
     add_library(fdb_c_client_config_tester OBJECT test/client_config_tester.cpp)
+    add_library(mako_shm_layout_test OBJECT test/mako/shm_layout_test.cpp)
   else()
     add_executable(fdb_c_performance_test test/performance_test.c test/test.h)
     add_executable(fdb_c_ryw_benchmark test/ryw_benchmark.c test/test.h)
@@ -208,6 +209,7 @@ if(NOT WIN32)
     strip_debug_symbols(fdb_c_txn_size_test)
     strip_debug_symbols(fdb_c_client_memory_test)
     add_executable(fdb_c_client_config_tester test/client_config_tester.cpp)
+    add_executable(mako_shm_layout_test test/mako/shm_layout_test.cpp)
   endif()
 
   target_link_libraries(fdb_c_performance_test PRIVATE fdb_c Threads::Threads)
@@ -231,6 +233,8 @@ if(NOT WIN32)
   target_link_libraries(disconnected_timeout_unit_tests PRIVATE fdb_c Threads::Threads doctest)
   target_link_libraries(fdb_c_client_config_tester PRIVATE SimpleOpt fdb_cpp fdb_c fdbclient Threads::Threads fmt::fmt)
   target_include_directories(fdb_c_client_config_tester PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR}/foundationdb/)
+  # Header-only checks of mako's shared memory layout, built even when BUILD_MAKO is off
+  target_link_libraries(mako_shm_layout_test PRIVATE fdb_cpp flow rapidjson doctest)
 
   if(BUILD_MAKO)
     # do not set RPATH for mako
@@ -271,6 +275,7 @@ if(NOT WIN32)
     add_fdbclient_test(
       NAME fdb_c_setup_tests
       COMMAND $<TARGET_FILE:fdb_c_setup_tests>)
+    add_test(NAME mako_shm_layout_test COMMAND $<TARGET_FILE:mako_shm_layout_test>)
     if(NOT USE_SANITIZER)
       if(APPLE)
         set(FDB_BLOB_GRANULE_LIBRARY_PATH_ENV "DYLD_LIBRARY_PATH")
