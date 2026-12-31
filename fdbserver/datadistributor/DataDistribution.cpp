@@ -2461,10 +2461,16 @@ Future<Void> finalizeBulkLoadJob(Reference<DataDistributor> self) {
 			BulkLoadJobState currentJobState =
 			    co_await getBulkLoadJob(&tr, jobState.getJobId(), jobState.getJobRange());
 			hasError = hasError && (currentJobState.getPhase() == BulkLoadJobPhase::Error);
-			bulkLoadTaskResult = co_await krmGetRanges(&tr, bulkLoadTaskPrefix, KeyRangeRef(beginKey, endKey));
+			// Acknowledge a bounded batch of tasks per transaction rather than one: a large job has tens of
+			// thousands of tasks, and the job stays running until every one is acknowledged.
+			bulkLoadTaskResult = co_await krmGetRanges(&tr,
+			                                           bulkLoadTaskPrefix,
+			                                           KeyRangeRef(beginKey, endKey),
+			                                           SERVER_KNOBS->DD_BULKLOAD_TASK_METADATA_READ_SIZE);
 			if (bulkLoadTaskResult.empty()) {
 				break;
 			}
+			int finalizedTasks = 0;
 			for (int i = 0; i < static_cast<int>(bulkLoadTaskResult.size()) - 1; i++) {
 				ASSERT(!bulkLoadTaskResult[i].value.empty());
 				existTask = decodeBulkLoadTaskState(bulkLoadTaskResult[i].value);
@@ -2499,9 +2505,9 @@ Future<Void> finalizeBulkLoadJob(Reference<DataDistributor> self) {
 					}
 					// Persist metadata and turn on traffic
 					co_await setBulkLoadFinalizeTransaction(&tr, existTask.getRange(), existTask.getTaskId());
+					finalizedTasks++;
 				}
 				lastKey = bulkLoadTaskResult[i + 1].key;
-				break; // We actively break because we do not want transaction large
 			}
 			if (hasError) {
 				jobState.setErrorPhase("BulkLoadTask Error.");
@@ -2528,6 +2534,7 @@ Future<Void> finalizeBulkLoadJob(Reference<DataDistributor> self) {
 			    .detail("JobCompleteRange", jobCompleteRange)
 			    .detail("CommitVersion", commitVersion)
 			    .detail("AllFinish", allFinish)
+			    .detail("FinalizedTasks", finalizedTasks)
 			    .detail("JobID", jobState.getJobId())
 			    .detail("JobRange", jobState.getJobRange())
 			    .detail("ExistTaskJobID", existTask.getJobId())
