@@ -916,6 +916,15 @@ void LogSystemConsumer::pop(Version upTo, Tag tag, Version durableKnownCommitted
 			}
 		}
 	}
+	// TLogs must observe a pop strictly past recoverAt to release the old generation.
+	// Only skip coalescing after storage has authorized this exact version. Publish
+	// all outstandingPops entries first, as the signal can resume the senders inline.
+	if (tag.locality >= 0 && !ls.oldLogData.empty() && upTo > ls.oldLogData.front().recoverAt) {
+		auto it = ls.recoveryPopReady.find(tag);
+		if (it != ls.recoveryPopReady.end() && it->second.canBeSet()) {
+			it->second.send(Void());
+		}
+	}
 }
 
 Future<Void> LogSystemConsumer::waitForPopped(Version upTo, Tag tag, int8_t popLocality) {

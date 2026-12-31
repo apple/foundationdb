@@ -881,6 +881,7 @@ public:
 	                                            // bound, this is a lower bound.
 	int CC_MAX_EXCLUSION_DUE_TO_HEALTH; // The max number of degraded servers to exclude by Cluster Controller due to
 	                                    // degraded health.
+	bool CC_ENABLE_STALLED_LOG_PUSH_RECOVERY; // Opt in to early recovery and prompt pops for a reduced log team.
 	bool CC_HEALTH_TRIGGER_RECOVERY; // If true, cluster controller will kill the master to trigger recovery when
 	                                 // detecting degraded servers. If false, cluster controller only prints a warning.
 	double CC_TRACKING_HEALTH_RECOVERY_INTERVAL; // The number of recovery count should not exceed
