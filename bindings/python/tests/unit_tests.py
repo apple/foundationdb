@@ -24,6 +24,7 @@ import sys
 import time
 import traceback
 import json
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import fdb
 
@@ -256,8 +257,33 @@ def test_range_split_points(db):
             assert len(split_points) <= limit + 2
 
 
+def test_directory_pathlib(db):
+    root = fdb.directory.create(db, Path("pathlib-test"))
+    try:
+        child = root.create_or_open(db, Path("parent") / "child")
+        assert child.get_path() == ("pathlib-test", "parent", "child")
+        assert root.open(db, ("parent", "child")).key() == child.key()
+        assert root.list(db, Path("parent")) == ["child"]
+        assert not root.exists(db, "parent/child")
+        root.move(db, Path("parent/child"), PureWindowsPath("parent", "renamed"))
+        assert root.exists(db, Path("parent/renamed"))
+        root.remove(db, Path("parent/renamed"))
+        assert not root.exists(db, ("parent", "renamed"))
+        for path in (PurePosixPath("/parent"), PureWindowsPath("C:/parent")):
+            try:
+                root.exists(db, path)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("Expected an anchored path to be rejected")
+    finally:
+        root.remove(db)
+
+
 def run_unit_tests(db):
     try:
+        log("test_directory_pathlib")
+        test_directory_pathlib(db)
         log("test_db_options")
         test_db_options(db)
         log("test_options")

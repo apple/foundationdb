@@ -23,6 +23,7 @@
 import random
 import struct
 import threading
+from pathlib import PurePath
 
 from fdb import impl as _impl
 import fdb.tuple
@@ -212,9 +213,7 @@ class Directory:
         return self._path
 
     def _tuplify_path(self, path):
-        if not isinstance(path, tuple):
-            path = (path,)
-        return path
+        return _to_unicode_path(path)
 
     def _partition_subpath(self, path, directory_layer=None):
         directory_layer = directory_layer or self._directory_layer
@@ -250,7 +249,9 @@ class DirectoryLayer(Directory):
         """Opens the directory with the given path.
 
         If the directory does not exist, it is created (creating parent
-        directories if necessary).
+        directories if necessary). A relative pathlib path supplies one
+        directory name per component. A string is a single directory name,
+        even if it contains a slash.
 
         If layer is specified, it is checked against the layer of an existing
         directory or set as the layer of a new directory.
@@ -611,6 +612,11 @@ class DirectoryLayer(Directory):
 
 
 def _to_unicode_path(path):
+    if isinstance(path, PurePath):
+        if path.anchor:
+            raise ValueError("Directory paths must be relative")
+        return path.parts
+
     if isinstance(path, bytes):
         path = path.decode()
 
