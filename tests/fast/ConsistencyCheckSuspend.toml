@@ -1,0 +1,9 @@
+[[test]]
+testTitle = 'ConsistencyCheckSuspend'
+timeout = 600
+
+    [[test.workload]]
+    testName = 'ConsistencyCheck'
+
+    [[test.workload]]
+    testName = 'ConsistencyCheckSuspend'

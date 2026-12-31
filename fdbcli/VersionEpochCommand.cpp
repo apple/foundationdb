@@ -115,7 +115,9 @@ Future<bool> versionEpochCommandActor(Reference<IDatabase> db, Database cx, std:
 				} catch (Error& e) {
 					err = e;
 				}
-				co_await safeThreadFutureToFuture(tr->onError(err));
+				if (err.isValid()) {
+					co_await safeThreadFutureToFuture(tr->onError(err));
+				}
 			}
 		} else if ((tokens.size() == 2 && tokencmp(tokens[1], "enable")) ||
 		           (tokens.size() == 3 && tokencmp(tokens[1], "set"))) {
@@ -146,7 +148,9 @@ Future<bool> versionEpochCommandActor(Reference<IDatabase> db, Database cx, std:
 				} catch (Error& e) {
 					err = e;
 				}
-				co_await safeThreadFutureToFuture(tr->onError(err));
+				if (err.isValid()) {
+					co_await safeThreadFutureToFuture(tr->onError(err));
+				}
 			}
 		} else if (tokens.size() == 2 && tokencmp(tokens[1], "commit")) {
 			Optional<VersionInfo> versionInfo = co_await getVersionInfo(db);

@@ -421,7 +421,9 @@ Future<bool> unthrottleMatchingThrottles(Reference<DB> db,
 		} catch (Error& e) {
 			err = e;
 		}
-		co_await safeThreadFutureToFuture(tr->onError(err));
+		if (err.isValid()) {
+			co_await safeThreadFutureToFuture(tr->onError(err));
+		}
 	}
 }
 
