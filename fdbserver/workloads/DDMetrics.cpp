@@ -32,8 +32,8 @@ struct DDMetricsWorkload : TestWorkload {
 		startDelay = getOption(options, "beginPoll"_sr, 10.0);
 	}
 
-	Future<int> getHighPriorityRelocationsInFlight(Database cx, DDMetricsWorkload* self) {
-		WorkerInterface masterWorker = co_await getMasterWorker(cx, self->dbInfo);
+	Future<int> getHighPriorityRelocationsInFlight(Database cx) {
+		WorkerInterface masterWorker = co_await getMasterWorker(cx, dbInfo);
 
 		TraceEvent("GetHighPriorityReliocationsInFlight").detail("Stage", "ContactingMaster");
 		TraceEventFields md =
@@ -43,18 +43,18 @@ struct DDMetricsWorkload : TestWorkload {
 		co_return relocations;
 	}
 
-	Future<Void> work(Database cx, DDMetricsWorkload* self) {
+	Future<Void> work(Database cx) {
 		try {
-			TraceEvent("DDMetricsWaiting").detail("StartDelay", self->startDelay);
-			co_await delay(self->startDelay);
+			TraceEvent("DDMetricsWaiting").detail("StartDelay", startDelay);
+			co_await delay(startDelay);
 			TraceEvent("DDMetricsStarting").log();
 			double startTime = now();
 			while (true) {
 				co_await delay(2.5);
-				int dif = co_await self->getHighPriorityRelocationsInFlight(cx, self);
+				int dif = co_await getHighPriorityRelocationsInFlight(cx);
 				TraceEvent("DDMetricsCheck").detail("DIF", dif);
 				if (dif == 0) {
-					self->ddDone = now() - startTime;
+					ddDone = now() - startTime;
 					co_return;
 				}
 			}
@@ -63,7 +63,7 @@ struct DDMetricsWorkload : TestWorkload {
 		}
 	}
 
-	Future<Void> start(Database const& cx) override { return clientId == 0 ? work(cx, this) : Void(); }
+	Future<Void> start(Database const& cx) override { return clientId == 0 ? work(cx) : Void(); }
 
 	Future<bool> check(Database const& cx) override { return true; }
 

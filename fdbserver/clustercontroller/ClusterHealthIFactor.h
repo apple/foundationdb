@@ -98,4 +98,11 @@ public:
 	Future<Level> fetchLevel(Reference<IWorkerEventProvider const> workerEventProvider, TrackCodeProbes) override;
 };
 
+// Evaluates replication lag between the primary and remote regions.
+class DatacenterLagFactor final : public IFactor {
+public:
+	std::string_view getName() const override;
+	Future<Level> fetchLevel(Reference<IWorkerEventProvider const> workerEventProvider, TrackCodeProbes) override;
+};
+
 } // namespace cluster_health

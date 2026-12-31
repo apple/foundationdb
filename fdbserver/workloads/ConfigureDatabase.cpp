@@ -280,7 +280,7 @@ struct ConfigureDatabaseWorkload : TestWorkload {
 			storageEngineExcludeTypes.push_back((int)SimulationStorageEngine::SHARDED_ROCKSDB);
 		}
 		if (clientId == 0) {
-			clients.push_back(timeout(singleDB(this, cx), testDuration, Void()));
+			clients.push_back(timeout(singleDB(cx), testDuration, Void()));
 			co_await waitForAll(clients);
 		}
 	}
@@ -374,17 +374,17 @@ struct ConfigureDatabaseWorkload : TestWorkload {
 		return i ? i : -1;
 	}
 
-	Future<Void> singleDB(ConfigureDatabaseWorkload* self, Database cx) {
+	Future<Void> singleDB(Database cx) {
 		Transaction tr;
 		while (true) {
 			if (g_simulator->speedUpSimulation) {
 				co_return;
 			}
 			int randomChoice{ 0 };
-			if (self->allowTestStorageMigration) {
+			if (allowTestStorageMigration) {
 				randomChoice = (deterministicRandom()->random01() < 0.375) ? deterministicRandom()->randomInt(0, 3)
 				                                                           : deterministicRandom()->randomInt(4, 9);
-			} else if (self->storageMigrationCompatibleConf) {
+			} else if (storageMigrationCompatibleConf) {
 				randomChoice = (deterministicRandom()->random01() < 3.0 / 7) ? deterministicRandom()->randomInt(0, 3)
 				                                                             : deterministicRandom()->randomInt(4, 8);
 			} else {
@@ -437,7 +437,7 @@ struct ConfigureDatabaseWorkload : TestWorkload {
 				//TraceEvent("ConfigureTestQuorumBegin");
 				auto ch = autoQuorumChange();
 				std::string desiredClusterName = "NewName%d";
-				if (!self->allowDescriptorChange) {
+				if (!allowDescriptorChange) {
 					// if configuration does not allow changing the descriptor, pass empty string (keep old descriptor)
 					desiredClusterName = "";
 				}
@@ -450,9 +450,8 @@ struct ConfigureDatabaseWorkload : TestWorkload {
 				int storeType = 0;
 				while (true) {
 					storeType = deterministicRandom()->randomInt(0, 6);
-					if (std::find(self->storageEngineExcludeTypes.begin(),
-					              self->storageEngineExcludeTypes.end(),
-					              storeType) == self->storageEngineExcludeTypes.end()) {
+					if (std::find(storageEngineExcludeTypes.begin(), storageEngineExcludeTypes.end(), storeType) ==
+					    storageEngineExcludeTypes.end()) {
 						break;
 					}
 				}
@@ -486,7 +485,7 @@ struct ConfigureDatabaseWorkload : TestWorkload {
 				// Some configurations will be invalid, and that's fine.
 				int length = sizeof(logTypes) / sizeof(logTypes[0]);
 
-				if (self->downgradeTest1) {
+				if (downgradeTest1) {
 					length -= 1;
 				}
 
@@ -497,7 +496,7 @@ struct ConfigureDatabaseWorkload : TestWorkload {
 				    backupTypes[deterministicRandom()->randomInt(0, sizeof(backupTypes) / sizeof(backupTypes[0]))],
 				    false);
 			} else if (randomChoice == 8) {
-				if (self->allowTestStorageMigration) {
+				if (allowTestStorageMigration) {
 					CODE_PROBE(true, "storage migration type change");
 
 					// randomly configuring perpetual_storage_wiggle_locality

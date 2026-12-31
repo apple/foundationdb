@@ -76,17 +76,17 @@ struct AsyncFileWorkload : TestWorkload {
 	Future<bool> check(Database const& cx) override;
 
 	// Opens a file for AsyncFile operations.  If the path is empty, then creates a file and fills it with random data
-	Future<Void> openFile(AsyncFileWorkload* self, int64_t flags, int64_t mode, uint64_t size, bool fillFile = false) {
+	Future<Void> openFile(int64_t flags, int64_t mode, uint64_t size, bool fillFile = false) {
 		RandomByteGenerator rbg;
 
-		if (self->fileHandle.getPtr() != nullptr) {
-			self->fileHandle->file = Reference<IAsyncFile>(nullptr);
+		if (fileHandle.getPtr() != nullptr) {
+			fileHandle->file = Reference<IAsyncFile>(nullptr);
 			co_await delay(0.1);
 		}
 
-		bool fileCreated = self->path.empty();
+		bool fileCreated = path.empty();
 		if (fileCreated) {
-			self->path = "asyncfile." + deterministicRandom()->randomUniqueID().toString();
+			path = "asyncfile." + deterministicRandom()->randomUniqueID().toString();
 			flags &= ~IAsyncFile::OPEN_READONLY;
 			flags |= IAsyncFile::OPEN_READWRITE | IAsyncFile::OPEN_CREATE;
 		} else if (fillFile) {
@@ -94,17 +94,17 @@ struct AsyncFileWorkload : TestWorkload {
 			flags |= IAsyncFile::OPEN_READWRITE;
 		}
 
-		if (self->unbufferedIO)
+		if (unbufferedIO)
 			flags |= IAsyncFile::OPEN_UNBUFFERED;
-		if (self->uncachedIO)
+		if (uncachedIO)
 			flags |= IAsyncFile::OPEN_UNCACHED;
 
 		try {
-			Reference<IAsyncFile> file = co_await IAsyncFileSystem::filesystem()->open(self->path, flags, 0666);
-			if (self->fileHandle.getPtr() == nullptr)
-				self->fileHandle = makeReference<AsyncFileHandle>(file, self->path, fileCreated);
+			Reference<IAsyncFile> file = co_await IAsyncFileSystem::filesystem()->open(path, flags, 0666);
+			if (fileHandle.getPtr() == nullptr)
+				fileHandle = makeReference<AsyncFileHandle>(file, path, fileCreated);
 			else
-				self->fileHandle->file = file;
+				fileHandle->file = file;
 
 			if (fileCreated || fillFile) {
 				int64_t oldSize = co_await file->size();
@@ -114,13 +114,13 @@ struct AsyncFileWorkload : TestWorkload {
 					co_await file->truncate(newSize);
 
 				int chunkSize = 4 << 16;
-				Reference<AsyncFileBuffer> data = self->allocateBuffer(chunkSize);
+				Reference<AsyncFileBuffer> data = allocateBuffer(chunkSize);
 				int64_t i{ 0 };
 				Future<Void> lastWrite = Void();
 				for (i = oldSize & ~(chunkSize - 1); i < newSize; i += chunkSize) {
 					if (i >> 30 != (i + (chunkSize)) >> 30) // each GB
 						printf("Building test file: %d GB\n", int((i + (chunkSize)) >> 30));
-					if (self->fillRandom)
+					if (fillRandom)
 						rbg.writeRandomBytesToBuffer(data->buffer, chunkSize);
 					auto w = lastWrite;
 					lastWrite = file->write(data->buffer, chunkSize, i);

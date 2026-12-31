@@ -46,7 +46,7 @@ struct FailoverWithSSLagWorkload : TestWorkload {
 		enabled =
 		    !clientId && g_network->isSimulated(); // only do this on the "first" client, and only when in simulation
 		testDuration = getOption(options, "testDuration"_sr, 400.0);
-		testSuccess = true;
+		testSuccess = !enabled;
 		fdbSimulationPolicyState().usableRegions = 2;
 	}
 
@@ -56,7 +56,7 @@ struct FailoverWithSSLagWorkload : TestWorkload {
 
 	Future<Void> start(Database const& cx) override {
 		if (enabled) {
-			return timeout(reportErrors(clogClient(this, cx), "FailoverWithSSLagError"), testDuration, Void());
+			return timeout(reportErrors(clogClient(cx), "FailoverWithSSLagError"), testDuration, Void());
 		}
 		return Void();
 	}
@@ -218,7 +218,46 @@ struct FailoverWithSSLagWorkload : TestWorkload {
 		TraceEvent("FailoverComplete").log();
 	}
 
+	// The primary key can change before the new log system has recovered. At that point lag
+	// measures the opposite direction and can still include the recovery version jump.
+	Future<bool> checkRecoveredStorageLag(LogEpoch oldEpoch) {
+		while (true) {
+			auto changed = dbInfo->onChange();
+			const auto dc = dbInfo->get().master.locality.dcId();
+			const LogEpoch epoch = dbInfo->get().logSystemConfig.epoch;
+			if (epoch <= oldEpoch || !dc.present() || dc.get() != "1"_sr ||
+			    dbInfo->get().recoveryState != RecoveryState::FULLY_RECOVERED || !dbInfo->get().ratekeeper.present()) {
+				co_await changed;
+				continue;
+			}
+
+			// Ask the current Ratekeeper directly. Status may still contain a previous sample.
+			auto metrics =
+			    brokenPromiseToNever(dbInfo->get().ratekeeper.get().getSSVersionLag.getReply(GetSSVersionLagRequest()));
+			auto result = co_await race(changed, metrics);
+			if (changed.isReady()) {
+				continue;
+			}
+			const auto& sample = std::get<1>(result);
+			if (sample.maxPrimarySSVersion <= 0 || sample.maxRemoteSSVersion <= 0) {
+				co_await delay(SERVER_KNOBS->VERSION_LAG_METRIC_INTERVAL);
+				continue;
+			}
+
+			// The first measurable lag after recovery must pass. Never retry a high reading.
+			const Version lag = sample.maxPrimarySSVersion - sample.maxRemoteSSVersion;
+			TraceEvent("FailoverRecoveredStorageLag")
+			    .detail("Epoch", epoch)
+			    .detail("PrimaryVersion", sample.maxPrimarySSVersion)
+			    .detail("RemoteVersion", sample.maxRemoteSSVersion)
+			    .detail("Versions", lag)
+			    .detail("Limit", SERVER_KNOBS->MAX_VERSION_DIFFERENCE);
+			co_return lag < SERVER_KNOBS->MAX_VERSION_DIFFERENCE;
+		}
+	}
+
 	Future<Void> doFailover(Database cx) {
+		const LogEpoch oldEpoch = dbInfo->get().logSystemConfig.epoch;
 		bool connectionsClogged = true;
 		bool failoverCompleted = false;
 		while (true) {
@@ -245,13 +284,7 @@ struct FailoverWithSSLagWorkload : TestWorkload {
 				}
 				failoverCompleted = true;
 
-				// Verify that the storage server lag has gone below the threshold.
-				Future<Optional<Version>> ssLag = fetchStorageServerLag(cx);
-				Optional<Version> versionLag = co_await ssLag;
-				if (versionLag.present() && versionLag.get() >= SERVER_KNOBS->MAX_VERSION_DIFFERENCE) {
-					TraceEvent("SSLag").detail("Versions", versionLag.get());
-					testSuccess = false;
-				}
+				testSuccess = co_await checkRecoveredStorageLag(oldEpoch);
 				co_return;
 			} else {
 				UNREACHABLE();
@@ -259,25 +292,25 @@ struct FailoverWithSSLagWorkload : TestWorkload {
 		}
 	}
 
-	Future<Void> clogClient(FailoverWithSSLagWorkload* self, Database cx) {
-		while (self->dbInfo->get().recoveryState < RecoveryState::FULLY_RECOVERED) {
-			co_await self->dbInfo->onChange();
+	Future<Void> clogClient(Database cx) {
+		while (dbInfo->get().recoveryState < RecoveryState::FULLY_RECOVERED) {
+			co_await dbInfo->onChange();
 		}
 
 		// Clog connections between remote tlogs and storage servers.
-		if (!self->findAndClogRemoteStorages(self->testDuration)) {
+		if (!findAndClogRemoteStorages(testDuration)) {
 			// Couldn't find remote tlogs/storage servers. Probably configuration will
 			// need to be adjusted.
-			self->testSuccess = false;
+			testSuccess = false;
 			co_return;
 		}
 
 		// Wait until the data center/storage server lag goes above the threshold.
-		co_await self->waitForRemoteDataCenterToLag(cx);
+		co_await waitForRemoteDataCenterToLag(cx);
 
 		// Initiate failover and verify that it doesn't complete until the data center/
 		// storage server lag gets below the threshold.
-		co_await self->doFailover(cx);
+		co_await doFailover(cx);
 	}
 };
 

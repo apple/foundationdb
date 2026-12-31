@@ -745,7 +745,7 @@ Future<Void> forward(Reference<AsyncVar<T> const> from, AsyncTrigger* to) {
 
 class Debouncer : NonCopyable {
 public:
-	explicit Debouncer(double delay) { worker = debounceWorker(this, delay); }
+	explicit Debouncer(double delay) { worker = debounceWorker(delay); }
 	Debouncer(Debouncer&& at) = default;
 	Debouncer& operator=(Debouncer&& at) = default;
 	Future<Void> onTrigger() { return output.onChange(); }
@@ -756,16 +756,16 @@ private:
 	AsyncVar<Void> output;
 	Future<Void> worker;
 
-	Future<Void> debounceWorker(Debouncer* self, double bounceTime) {
+	Future<Void> debounceWorker(double bounceTime) {
 		while (true) {
-			co_await self->input.onChange();
+			co_await input.onChange();
 			while (true) {
-				auto res = co_await race(self->input.onChange(), delay(bounceTime));
+				auto res = co_await race(input.onChange(), delay(bounceTime));
 				if (res.index() == 1) {
 					break;
 				}
 			}
-			self->output.setUnconditional(Void());
+			output.setUnconditional(Void());
 		}
 	}
 };
@@ -2021,7 +2021,7 @@ struct FlowLock : NonCopyable, public ReferenceCounted<FlowLock> {
 	// FlowLock implements a nonblocking critical section: there can be only a limited number of clients executing code
 	// between wait(take()) and release(). Not thread safe. take() returns only when the number of holders of the lock
 	// is fewer than the number of permits, and release() makes the caller no longer a holder of the lock. release()
-	// only runs waiting take()rs after the caller wait()s
+	// only runs waiting take()rs after the caller wait()s, except for takeNoYield() takers, which run inside release().
 
 	struct Releaser : NonCopyable {
 		FlowLock* lock;
@@ -2061,6 +2061,16 @@ struct FlowLock : NonCopyable, public ReferenceCounted<FlowLock> {
 			return safeYieldActor(taskID, amount);
 		}
 		return takeActor(taskID, amount);
+	}
+	// Like take(), but never yields: not when permits are available and not when woken from the queue, so a woken
+	// taker runs on the stack of the release() that granted it. Callers that can chain many such wake-ups must bound
+	// the depth themselves. The permits taken must still be released. A woken taker does not observe kill().
+	Future<Void> takeNoYield(int64_t amount = 1) {
+		if (active + amount <= permits || active == 0) {
+			active += amount;
+			return Void();
+		}
+		return takeActor(TaskPriority::DefaultYield, amount, false);
 	}
 	void release(int64_t amount = 1) {
 		ASSERT((active > 0 || amount == 0) && active - amount >= 0);
@@ -2104,7 +2114,7 @@ private:
 	int64_t active;
 	Promise<Void> broken_on_destruct;
 
-	Future<Void> takeActor(TaskPriority taskID, int64_t amount) {
+	Future<Void> takeActor(TaskPriority taskID, int64_t amount, bool yieldOnWake = true) {
 		auto it = takers.emplace(takers.end(), Promise<Void>(), amount);
 
 		try {
@@ -2115,6 +2125,9 @@ private:
 				release(0);
 			}
 			throw;
+		}
+		if (!yieldOnWake) {
+			co_return;
 		}
 		try {
 			double duration =

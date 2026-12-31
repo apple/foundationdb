@@ -46,7 +46,7 @@ struct Increment : TestWorkload {
 	Future<Void> start(Database const& cx) override {
 		for (int c = 0; c < actorCount; c++)
 			clients.push_back(
-			    timeout(incrementClient(cx->clone(), this, actorCount / transactionsPerSecond), testDuration, Void()));
+			    timeout(incrementClient(cx->clone(), actorCount / transactionsPerSecond), testDuration, Void()));
 		return delay(testDuration);
 	}
 	Future<bool> check(Database const& cx) override {
@@ -56,7 +56,7 @@ struct Increment : TestWorkload {
 		if (errors)
 			TraceEvent(SevError, "TestFailure").detail("Reason", "There were client errors.");
 		clients.clear();
-		return incrementCheck(cx->clone(), this, !errors);
+		return incrementCheck(cx->clone(), !errors);
 	}
 	void getMetrics(std::vector<PerfMetric>& m) override {
 		m.push_back(transactions.getMetric());
@@ -70,7 +70,7 @@ struct Increment : TestWorkload {
 
 	static Key intToTestKey(int i) { return StringRef(format("%016d", i)); }
 
-	Future<Void> incrementClient(Database cx, Increment* self, double delay) {
+	Future<Void> incrementClient(Database cx, double delay) {
 		double lastTime = now();
 		try {
 			while (true) {
@@ -81,36 +81,35 @@ struct Increment : TestWorkload {
 				while (true) {
 					Error err;
 					try {
-						tr.atomicOp(intToTestKey(deterministicRandom()->randomInt(0, self->nodeCount / 2)),
+						tr.atomicOp(intToTestKey(deterministicRandom()->randomInt(0, nodeCount / 2)),
 						            "\x01"_sr,
 						            MutationRef::AddValue);
-						tr.atomicOp(
-						    intToTestKey(deterministicRandom()->randomInt(self->nodeCount / 2, self->nodeCount)),
-						    "\x01"_sr,
-						    MutationRef::AddValue);
+						tr.atomicOp(intToTestKey(deterministicRandom()->randomInt(nodeCount / 2, nodeCount)),
+						            "\x01"_sr,
+						            MutationRef::AddValue);
 						co_await tr.commit();
 						break;
 					} catch (Error& e) {
 						err = e;
 					}
 					if (err.code() == error_code_transaction_too_old)
-						++self->tooOldRetries;
+						++tooOldRetries;
 					else if (err.code() == error_code_not_committed)
-						++self->commitFailedRetries;
+						++commitFailedRetries;
 					co_await tr.onError(err);
-					++self->retries;
+					++retries;
 				}
-				++self->transactions;
-				self->totalLatency += now() - tstart;
+				++transactions;
+				totalLatency += now() - tstart;
 			}
 		} catch (Error& e) {
 			TraceEvent(SevError, "IncrementClient").error(e);
 			throw;
 		}
 	}
-	bool incrementCheckData(const VectorRef<KeyValueRef>& data, Version v, Increment* self) {
-		CODE_PROBE(self->transactions.getValue(), "incrementCheckData transaction has value");
-		if (self->transactions.getValue() && data.empty()) {
+	bool incrementCheckData(const VectorRef<KeyValueRef>& data, Version v) {
+		CODE_PROBE(transactions.getValue(), "incrementCheckData transaction has value");
+		if (transactions.getValue() && data.empty()) {
 			TraceEvent(SevError, "TestFailure")
 			    .detail("Reason", "No successful increments")
 			    .detail("Before", nodeCount)
@@ -139,21 +138,19 @@ struct Increment : TestWorkload {
 		}
 		return true;
 	}
-	Future<bool> incrementCheck(Database cx, Increment* self, bool ok) {
-		if (self->transactions.getMetric().value() < self->testDuration * self->minExpectedTransactionsPerSecond) {
+	Future<bool> incrementCheck(Database cx, bool ok) {
+		if (transactions.getMetric().value() < testDuration * minExpectedTransactionsPerSecond) {
 			TraceEvent(SevWarnAlways, "TestFailure")
 			    .detail("Reason", "Rate below desired rate")
 			    .detail("File", __FILE__)
-			    .detail(
-			        "Details",
-			        format("%.2f",
-			               self->transactions.getMetric().value() / (self->transactionsPerSecond * self->testDuration)))
-			    .detail("TransactionsAchieved", self->transactions.getMetric().value())
-			    .detail("MinTransactionsExpected", self->testDuration * self->minExpectedTransactionsPerSecond)
-			    .detail("TransactionGoal", self->transactionsPerSecond * self->testDuration);
+			    .detail("Details",
+			            format("%.2f", transactions.getMetric().value() / (transactionsPerSecond * testDuration)))
+			    .detail("TransactionsAchieved", transactions.getMetric().value())
+			    .detail("MinTransactionsExpected", testDuration * minExpectedTransactionsPerSecond)
+			    .detail("TransactionGoal", transactionsPerSecond * testDuration);
 			ok = false;
 		}
-		if (!self->clientId) {
+		if (!clientId) {
 			// One client checks the validity of the cycle
 			Transaction tr(cx);
 			int retryCount = 0;
@@ -162,9 +159,9 @@ struct Increment : TestWorkload {
 				try {
 					Version v = co_await tr.getReadVersion();
 					RangeResult data = co_await tr.getRange(firstGreaterOrEqual(intToTestKey(0)),
-					                                        firstGreaterOrEqual(intToTestKey(self->nodeCount)),
-					                                        self->nodeCount + 1);
-					ok = self->incrementCheckData(data, v, self) && ok;
+					                                        firstGreaterOrEqual(intToTestKey(nodeCount)),
+					                                        nodeCount + 1);
+					ok = incrementCheckData(data, v) && ok;
 					break;
 				} catch (Error& e) {
 					err = e;

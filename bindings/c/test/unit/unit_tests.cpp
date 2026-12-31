@@ -1219,7 +1219,7 @@ TEST_CASE("fdb_transaction_get_range reverse") {
 			std::string data_value = it->second;
 
 			CHECK(data_key.compare(results_it->first /*key*/) == 0);
-			CHECK(data[data_key].compare(results_it->second /*value*/) == 0);
+			CHECK(data_value.compare(results_it->second /*value*/) == 0);
 		}
 		break;
 	}

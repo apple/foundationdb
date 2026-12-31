@@ -62,6 +62,8 @@ struct RestoreBackupWorkload : TestWorkload {
 	bool reportBackupMetrics;
 	std::vector<PerfMetric> backupMetrics;
 	BackupSteps::BackupVersion version;
+	// Range file restore when unset.
+	Optional<RestoreMode> restoreMode;
 	// Fail unless the backup is completed and has nothing registered with the cluster before the restore starts.
 	bool requireBackupStopped;
 	// Compare the RangeDigest of the restored ranges with that of the live data before it was cleared. Needs an
@@ -77,6 +79,10 @@ struct RestoreBackupWorkload : TestWorkload {
 	// false only traces) while any backup or DR logs part of the restored ranges: its log would copy the restore's
 	// writes.
 	bool useExistingBackup;
+	// Delete the backup container once the restore (and the digest check) has succeeded, then check that it is gone.
+	// A failed run leaves the container in place for inspection. Only for a backup this workload stopped itself: an
+	// existing backup may still be writing to its container.
+	bool deleteContainerWhenDone;
 	// The version to restore to: the latest restorable one when invalid, else a version inside the restorable window
 	// of the backup, given directly or as the fraction of that window (0 is its start, 1 its end).
 	Version targetVersion;
@@ -89,6 +95,10 @@ struct RestoreBackupWorkload : TestWorkload {
 		tag = getOption(options, "tag"_sr, "default"_sr);
 		delayFor = getOption(options, "delayFor"_sr, 10.0);
 		version = BackupSteps::parseBackupVersion(getOption(options, "version"_sr, "v1"_sr));
+		Standalone<StringRef> restoreModeName = getOption(options, "restoreMode"_sr, ""_sr);
+		if (!restoreModeName.empty()) {
+			restoreMode = BackupSteps::parseRestoreMode(restoreModeName);
+		}
 		stopWhenDone.set(getOption(options, "stopWhenDone"_sr, false));
 		requireBackupStopped = getOption(options, "requireBackupStopped"_sr, true);
 		restoreRanges = BackupRangeSpec::readOptionalRanges(options, "restoreRanges"_sr, "restoreRangePrefix"_sr);
@@ -100,10 +110,15 @@ struct RestoreBackupWorkload : TestWorkload {
 		verifyDigest = getOption(options, "verifyDigest"_sr, false);
 		digestTimeoutSeconds = getOption(options, "digestTimeoutSeconds"_sr, 1800.0);
 		useExistingBackup = getOption(options, "useExistingBackup"_sr, false);
+		deleteContainerWhenDone = getOption(options, "deleteContainerWhenDone"_sr, false);
 		targetVersion = getOption(options, "targetVersion"_sr, static_cast<int64_t>(::invalidVersion));
 		double fraction = getOption(options, "targetVersionFraction"_sr, std::numeric_limits<double>::quiet_NaN());
 		if (!std::isnan(fraction)) {
 			targetVersionFraction = fraction;
+		}
+		if (deleteContainerWhenDone && useExistingBackup) {
+			TraceEvent(SevWarnAlways, "RestoreBackupDeleteExistingBackupInvalidOptions").detail("Tag", tag);
+			throw test_specification_invalid();
 		}
 		if (restoreRandomBytes < 0 || (restoreRandomBytes > 0 && !useExistingBackup)) {
 			TraceEvent(SevWarnAlways, "RestoreBackupRandomRangeInvalidOptions")
@@ -315,12 +330,24 @@ struct RestoreBackupWorkload : TestWorkload {
 	}
 
 	Future<Void> _start(Database cx) {
+		co_await BackupSteps::startMockS3ForLocalUrl(backupDir.toString());
 		co_await delay(delayFor);
 		if (useExistingBackup) {
 			co_await openExistingBackup();
 		} else {
 			co_await waitOnBackup(cx);
 			co_await confirmBackupStopped(cx);
+		}
+		if (version != BackupSteps::BackupVersion::V1) {
+			// A spec that names a version must be restoring a backup of that version.
+			BackupDescription desc = co_await backupContainer->describeBackup();
+			if (desc.mutationLogType != BackupSteps::mutationLogTypeOf(version)) {
+				TraceEvent(SevWarnAlways, "RestoreBackupLogTypeMismatch")
+				    .detail("Tag", tag)
+				    .detail("ExpectedLogType", mutationLogTypeToString(BackupSteps::mutationLogTypeOf(version)))
+				    .detail("ContainerLogType", mutationLogTypeToString(desc.mutationLogType));
+				throw restore_error();
+			}
 		}
 		if (reportBackupMetrics) {
 			try {
@@ -338,6 +365,20 @@ struct RestoreBackupWorkload : TestWorkload {
 			restoreTarget = co_await resolveTargetVersion();
 		}
 		Standalone<VectorRef<KeyRangeRef>> ranges = co_await getRangesToRestore(cx, restoreTarget);
+		// A bulk load restore has limits of its own; find out before anything is cleared.
+		if (restoreMode.orDefault(RestoreMode::RANGEFILE) == RestoreMode::BULKLOAD) {
+			Optional<std::string> refusal = FileBackupAgent::bulkLoadRestoreRefusal(tag,
+			                                                                        ranges,
+			                                                                        addPrefix,
+			                                                                        removePrefix,
+			                                                                        OnlyApplyMutationLogs::False,
+			                                                                        encryptionKeyFileName,
+			                                                                        /*useRangeFileRestore=*/false);
+			if (refusal.present()) {
+				TraceEvent(SevWarnAlways, "RestoreBackupBulkLoadRefused").detail("Reason", refusal.get());
+				throw restore_error();
+			}
+		}
 		// An in-place restore overwrites live keys: it clears exactly the ranges it restores and takes the database
 		// lock. With a prefix change the destination must already be empty, so nothing is cleared and the restore
 		// must not block other clients or restores.
@@ -391,6 +432,7 @@ struct RestoreBackupWorkload : TestWorkload {
 		spec.removePrefix = removePrefix;
 		spec.lockDB = lockDB;
 		spec.encryptionKeyFileName = encryptionKeyFileName;
+		spec.restoreMode = restoreMode;
 		spec.targetVersion = restoreTarget;
 		Version restoredVersion = co_await BackupSteps::restoreBackup(cx, &backupAgent, version, spec);
 		restoreDuration = now() - restoreStart;
@@ -403,6 +445,29 @@ struct RestoreBackupWorkload : TestWorkload {
 			// The digests are taken over settled data distribution, so a difference is a failure.
 			verifyDigestsEqual(ranges, digestsBefore, digestsAfter);
 		}
+		if (deleteContainerWhenDone) {
+			co_await deleteBackupContainer();
+		}
+	}
+
+	Future<Void> deleteBackupContainer() {
+		int numDeleted = 0;
+		std::string url = backupContainer->getURL();
+		co_await backupContainer->deleteContainer(&numDeleted);
+		// The restore has just read the container, so deleting nothing means the delete did not do its job.
+		bool stillExists = co_await backupContainer->exists();
+		if (stillExists || numDeleted <= 0) {
+			TraceEvent(SevError, "RestoreBackupContainerDeleteFailed")
+			    .detail("Tag", tag)
+			    .detail("Url", url)
+			    .detail("NumDeleted", numDeleted)
+			    .detail("StillExists", stillExists);
+			throw operation_failed();
+		}
+		TraceEvent("RestoreBackupContainerDeleted")
+		    .detail("Tag", tag)
+		    .detail("Url", url)
+		    .detail("NumDeleted", numDeleted);
 	}
 
 	Future<Void> setup(Database const& cx) override { return Void(); }

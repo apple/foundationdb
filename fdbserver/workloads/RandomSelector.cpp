@@ -47,10 +47,10 @@ struct RandomSelectorWorkload : TestWorkload {
 		fail = false;
 	}
 
-	Future<Void> setup(Database const& cx) override { return randomSelectorSetup(cx->clone(), this); }
+	Future<Void> setup(Database const& cx) override { return randomSelectorSetup(cx->clone()); }
 
 	Future<Void> start(Database const& cx) override {
-		clients.push_back(timeout(randomSelectorClient(cx->clone(), this), testDuration, Void()));
+		clients.push_back(timeout(randomSelectorClient(cx->clone()), testDuration, Void()));
 		return delay(testDuration);
 	}
 
@@ -64,16 +64,16 @@ struct RandomSelectorWorkload : TestWorkload {
 		m.push_back(retries.getMetric());
 	}
 
-	Future<Void> randomSelectorSetup(Database cx, RandomSelectorWorkload* self) {
+	Future<Void> randomSelectorSetup(Database cx) {
 		Value myValue = StringRef(format("%d", deterministicRandom()->randomInt(0, 10000000)));
 		Transaction tr(cx);
 		std::string clientID;
 
-		clientID = format("%08d", self->clientId);
+		clientID = format("%08d", clientId);
 		while (true) {
 			Error err;
 			try {
-				for (int i = 0; i < self->maxOffset; i++) {
+				for (int i = 0; i < maxOffset; i++) {
 					tr.set(StringRef(clientID + "a/" + format("%010d", i)), myValue);
 					tr.set(StringRef(clientID + "c/" + format("%010d", i)), myValue);
 					tr.set(StringRef(clientID + "e/" + format("%010d", i)), myValue);
@@ -88,7 +88,7 @@ struct RandomSelectorWorkload : TestWorkload {
 		}
 	}
 
-	Future<Void> randomSelectorClient(Database cx, RandomSelectorWorkload* self) {
+	Future<Void> randomSelectorClient(Database cx) {
 		int i{ 0 };
 		int j{ 0 };
 		std::string clientID;
@@ -105,7 +105,7 @@ struct RandomSelectorWorkload : TestWorkload {
 		Reverse reverse = Reverse::False;
 		Error error;
 
-		clientID = format("%08d", self->clientId);
+		clientID = format("%08d", clientId);
 
 		while (true) {
 			Transaction tr(cx);
@@ -115,10 +115,8 @@ struct RandomSelectorWorkload : TestWorkload {
 				try {
 					tr.clear(KeyRangeRef(StringRef(clientID + "b/"), StringRef(clientID + "c/")));
 					tr.clear(KeyRangeRef(StringRef(clientID + "d/"), StringRef(clientID + "e/")));
-					for (i = 0;
-					     i < deterministicRandom()->randomInt(self->minInitialAmount, self->maxInitialAmount + 1);
-					     i++) {
-						myKeyA = format("%010d", deterministicRandom()->randomInt(0, self->maxKeySpace + 1));
+					for (i = 0; i < deterministicRandom()->randomInt(minInitialAmount, maxInitialAmount + 1); i++) {
+						myKeyA = format("%010d", deterministicRandom()->randomInt(0, maxKeySpace + 1));
 						myValue = format("%d", deterministicRandom()->randomInt(0, 10000000));
 						tr.set(StringRef(clientID + "b/" + myKeyA), myValue);
 						tr.set(StringRef(clientID + "d/" + myKeyA), myValue);
@@ -137,12 +135,12 @@ struct RandomSelectorWorkload : TestWorkload {
 
 			Error err;
 			try {
-				for (i = 0; i < deterministicRandom()->randomInt(self->minOperationsPerTransaction,
-				                                                 self->maxOperationsPerTransaction + 1);
+				for (i = 0;
+				     i < deterministicRandom()->randomInt(minOperationsPerTransaction, maxOperationsPerTransaction + 1);
 				     i++) {
 					j = deterministicRandom()->randomInt(0, 16);
 					if (j < 3) {
-						myKeyA = format("%010d", deterministicRandom()->randomInt(0, self->maxKeySpace + 1));
+						myKeyA = format("%010d", deterministicRandom()->randomInt(0, maxKeySpace + 1));
 						myValue = format("%d", deterministicRandom()->randomInt(0, 10000000));
 
 						//TraceEvent("RYOWset").detail("Key",myKeyA).detail("Value",myValue);
@@ -161,7 +159,7 @@ struct RandomSelectorWorkload : TestWorkload {
 							co_await tr.onError(err);
 						}
 					} else if (j < 4) {
-						myKeyA = format("%010d", deterministicRandom()->randomInt(0, self->maxKeySpace + 1));
+						myKeyA = format("%010d", deterministicRandom()->randomInt(0, maxKeySpace + 1));
 						//TraceEvent("RYOWclear").detail("Key",myKeyA);
 						trRYOW.clear(StringRef(clientID + "b/" + myKeyA));
 
@@ -179,8 +177,8 @@ struct RandomSelectorWorkload : TestWorkload {
 						}
 
 					} else if (j < 5) {
-						int a = deterministicRandom()->randomInt(1, self->maxKeySpace + 1);
-						int b = deterministicRandom()->randomInt(1, self->maxKeySpace + 1);
+						int a = deterministicRandom()->randomInt(1, maxKeySpace + 1);
+						int b = deterministicRandom()->randomInt(1, maxKeySpace + 1);
 						myKeyA = format("%010d", std::min(a, b) - 1);
 						myKeyB = format("%010d", std::max(a, b));
 
@@ -202,7 +200,7 @@ struct RandomSelectorWorkload : TestWorkload {
 							co_await tr.onError(err);
 						}
 					} else if (j < 6) {
-						myKeyA = format("%010d", deterministicRandom()->randomInt(0, self->maxKeySpace + 1));
+						myKeyA = format("%010d", deterministicRandom()->randomInt(0, maxKeySpace + 1));
 
 						Optional<Value> getTest1;
 
@@ -225,7 +223,7 @@ struct RandomSelectorWorkload : TestWorkload {
 										            getTest1.present() ? printable(getTest1.get()) : "Not Present")
 										    .detail("Regular",
 										            getTest2.present() ? printable(getTest2.get()) : "Not Present");
-										self->fail = true;
+										this->fail = true;
 									}
 
 									tr.reset();
@@ -238,7 +236,7 @@ struct RandomSelectorWorkload : TestWorkload {
 							}
 						}
 					} else if (j < 7) {
-						myKeyA = format("%010d", deterministicRandom()->randomInt(0, self->maxKeySpace + 1));
+						myKeyA = format("%010d", deterministicRandom()->randomInt(0, maxKeySpace + 1));
 						myRandomIDKey = format("%010d", deterministicRandom()->randomInt(0, 1000000000));
 						myValue = format("%d", deterministicRandom()->randomInt(0, 10000000));
 						//TraceEvent("RYOWadd").detail("Key",myKeyA).detail("Value", "\\x01");
@@ -266,7 +264,7 @@ struct RandomSelectorWorkload : TestWorkload {
 							}
 						}
 					} else if (j < 8) {
-						myKeyA = format("%010d", deterministicRandom()->randomInt(0, self->maxKeySpace + 1));
+						myKeyA = format("%010d", deterministicRandom()->randomInt(0, maxKeySpace + 1));
 						myRandomIDKey = format("%010d", deterministicRandom()->randomInt(0, 1000000000));
 						myValue = format("%d", deterministicRandom()->randomInt(0, 10000000));
 						//TraceEvent("RYOWappendIfFits").detail("Key",myKeyA).detail("Value", myValue);
@@ -295,7 +293,7 @@ struct RandomSelectorWorkload : TestWorkload {
 							}
 						}
 					} else if (j < 9) {
-						myKeyA = format("%010d", deterministicRandom()->randomInt(0, self->maxKeySpace + 1));
+						myKeyA = format("%010d", deterministicRandom()->randomInt(0, maxKeySpace + 1));
 						myRandomIDKey = format("%010d", deterministicRandom()->randomInt(0, 1000000000));
 						myValue = format("%d", deterministicRandom()->randomInt(0, 10000000));
 						//TraceEvent("RYOWand").detail("Key",myKeyA).detail("Value", myValue);
@@ -323,7 +321,7 @@ struct RandomSelectorWorkload : TestWorkload {
 							}
 						}
 					} else if (j < 10) {
-						myKeyA = format("%010d", deterministicRandom()->randomInt(0, self->maxKeySpace + 1));
+						myKeyA = format("%010d", deterministicRandom()->randomInt(0, maxKeySpace + 1));
 						myRandomIDKey = format("%010d", deterministicRandom()->randomInt(0, 1000000000));
 						myValue = format("%d", deterministicRandom()->randomInt(0, 10000000));
 						//TraceEvent("RYOWor").detail("Key",myKeyA).detail("Value", myValue);
@@ -351,7 +349,7 @@ struct RandomSelectorWorkload : TestWorkload {
 							}
 						}
 					} else if (j < 11) {
-						myKeyA = format("%010d", deterministicRandom()->randomInt(0, self->maxKeySpace + 1));
+						myKeyA = format("%010d", deterministicRandom()->randomInt(0, maxKeySpace + 1));
 						myRandomIDKey = format("%010d", deterministicRandom()->randomInt(0, 1000000000));
 						myValue = format("%d", deterministicRandom()->randomInt(0, 10000000));
 						//TraceEvent("RYOWxor").detail("Key",myKeyA).detail("Value", myValue);
@@ -379,7 +377,7 @@ struct RandomSelectorWorkload : TestWorkload {
 							}
 						}
 					} else if (j < 12) {
-						myKeyA = format("%010d", deterministicRandom()->randomInt(0, self->maxKeySpace + 1));
+						myKeyA = format("%010d", deterministicRandom()->randomInt(0, maxKeySpace + 1));
 						myRandomIDKey = format("%010d", deterministicRandom()->randomInt(0, 1000000000));
 						myValue = format("%d", deterministicRandom()->randomInt(0, 10000000));
 						//TraceEvent("RYOWmax").detail("Key",myKeyA).detail("Value", myValue);
@@ -407,7 +405,7 @@ struct RandomSelectorWorkload : TestWorkload {
 							}
 						}
 					} else if (j < 13) {
-						myKeyA = format("%010d", deterministicRandom()->randomInt(0, self->maxKeySpace + 1));
+						myKeyA = format("%010d", deterministicRandom()->randomInt(0, maxKeySpace + 1));
 						myRandomIDKey = format("%010d", deterministicRandom()->randomInt(0, 1000000000));
 						myValue = format("%d", deterministicRandom()->randomInt(0, 10000000));
 						//TraceEvent("RYOWmin").detail("Key",myKeyA).detail("Value", myValue);
@@ -435,7 +433,7 @@ struct RandomSelectorWorkload : TestWorkload {
 							}
 						}
 					} else if (j < 14) {
-						myKeyA = format("%010d", deterministicRandom()->randomInt(0, self->maxKeySpace + 1));
+						myKeyA = format("%010d", deterministicRandom()->randomInt(0, maxKeySpace + 1));
 						myRandomIDKey = format("%010d", deterministicRandom()->randomInt(0, 1000000000));
 						myValue = format("%d", deterministicRandom()->randomInt(0, 10000000));
 						//TraceEvent("RYOWbytemin").detail("Key",myKeyA).detail("Value", myValue);
@@ -463,7 +461,7 @@ struct RandomSelectorWorkload : TestWorkload {
 							}
 						}
 					} else if (j < 15) {
-						myKeyA = format("%010d", deterministicRandom()->randomInt(0, self->maxKeySpace + 1));
+						myKeyA = format("%010d", deterministicRandom()->randomInt(0, maxKeySpace + 1));
 						myRandomIDKey = format("%010d", deterministicRandom()->randomInt(0, 1000000000));
 						myValue = format("%d", deterministicRandom()->randomInt(0, 10000000));
 						//TraceEvent("RYOWbytemax").detail("Key",myKeyA).detail("Value", myValue);
@@ -491,17 +489,16 @@ struct RandomSelectorWorkload : TestWorkload {
 							}
 						}
 					} else {
-						int a = deterministicRandom()->randomInt(1, self->maxKeySpace + 1);
-						int b = deterministicRandom()->randomInt(1, self->maxKeySpace + 1);
+						int a = deterministicRandom()->randomInt(1, maxKeySpace + 1);
+						int b = deterministicRandom()->randomInt(1, maxKeySpace + 1);
 						myKeyA = format("%010d", std::min(a, b) - 1);
 						myKeyB = format("%010d", std::max(a, b));
 						onEqualA = deterministicRandom()->randomInt(0, 2) != 0;
 						onEqualB = deterministicRandom()->randomInt(0, 2) != 0;
-						offsetA = deterministicRandom()->randomInt(-1 * self->maxOffset / 2, self->maxOffset / 2);
-						offsetB = deterministicRandom()->randomInt(-1 * self->maxOffset / 2, self->maxOffset / 2);
-						randomLimit = deterministicRandom()->randomInt(0, 2 * self->maxOffset + self->maxKeySpace);
-						randomByteLimit =
-						    deterministicRandom()->randomInt(0, (self->maxOffset + self->maxKeySpace) * 512);
+						offsetA = deterministicRandom()->randomInt(-1 * maxOffset / 2, maxOffset / 2);
+						offsetB = deterministicRandom()->randomInt(-1 * maxOffset / 2, maxOffset / 2);
+						randomLimit = deterministicRandom()->randomInt(0, 2 * maxOffset + maxKeySpace);
+						randomByteLimit = deterministicRandom()->randomInt(0, (maxOffset + maxKeySpace) * 512);
 						reverse.set(deterministicRandom()->coinflip());
 
 						//TraceEvent("RYOWgetRange").detail("KeyA", myKeyA).detail("KeyB", myKeyB).detail("OnEqualA",onEqualA).detail("OnEqualB",onEqualB).detail("OffsetA",offsetA).detail("OffsetB",offsetB).detail("RandomLimit",randomLimit).detail("RandomByteLimit", randomByteLimit).detail("Reverse", reverse);
@@ -537,7 +534,7 @@ struct RandomSelectorWorkload : TestWorkload {
 									    .detail("Bytes2", getRangeTest2.expectedSize())
 									    .detail("Reverse", reverse);
 									fail = true;
-									self->fail = true;
+									this->fail = true;
 								}
 								for (int k = 0; k < std::min(getRangeTest1.size(), getRangeTest2.size()); k++) {
 									if (getRangeTest1[k].value != getRangeTest2[k].value) {
@@ -553,7 +550,7 @@ struct RandomSelectorWorkload : TestWorkload {
 										    .detail("ValueB", valueB)
 										    .detail("Reverse", reverse);
 										fail = true;
-										self->fail = true;
+										this->fail = true;
 									}
 								}
 								if (fail) {
@@ -584,7 +581,7 @@ struct RandomSelectorWorkload : TestWorkload {
 
 				co_await trRYOW.commit();
 
-				++self->transactions;
+				++transactions;
 
 				Transaction finalTransaction(cx);
 
@@ -592,14 +589,14 @@ struct RandomSelectorWorkload : TestWorkload {
 					Error err;
 					try {
 						RangeResult finalTest1 = co_await finalTransaction.getRange(
-						    KeyRangeRef(StringRef(clientID + "b/"), StringRef(clientID + "c/")), self->maxKeySpace);
+						    KeyRangeRef(StringRef(clientID + "b/"), StringRef(clientID + "c/")), maxKeySpace);
 						RangeResult finalTest2 = co_await finalTransaction.getRange(
-						    KeyRangeRef(StringRef(clientID + "d/"), StringRef(clientID + "e/")), self->maxKeySpace);
+						    KeyRangeRef(StringRef(clientID + "d/"), StringRef(clientID + "e/")), maxKeySpace);
 
 						if (finalTest1.size() != finalTest2.size()) {
 							TraceEvent(SevError, "RanSelTestFailure")
 							    .detail("Reason", "The final results did not match sizes");
-							self->fail = true;
+							this->fail = true;
 						}
 						for (int k = 0; k < finalTest1.size(); k++) {
 							if (finalTest1[k].value != finalTest2[k].value) {
@@ -610,7 +607,7 @@ struct RandomSelectorWorkload : TestWorkload {
 								    .detail("KeyB", printable(finalTest2[k].key))
 								    .detail("ValueB", printable(finalTest2[k].value))
 								    .detail("Reverse", reverse);
-								self->fail = true;
+								this->fail = true;
 							}
 						}
 						break;
@@ -625,7 +622,7 @@ struct RandomSelectorWorkload : TestWorkload {
 			if (err.isValid()) {
 				co_await trRYOW.onError(err);
 			}
-			++self->retries;
+			++retries;
 		}
 	}
 };

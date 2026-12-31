@@ -73,7 +73,7 @@ struct ClientMetricWorkload : TestWorkload {
 
 	Future<Void> _start(Database cx) {
 		try {
-			clients.push_back(timeout(runner(cx, this), testDuration, Void()));
+			clients.push_back(timeout(runner(cx), testDuration, Void()));
 			co_await waitForAll(clients);
 		} catch (Error& e) {
 			TraceEvent("ClientMetricError::_start").error(e);
@@ -174,10 +174,7 @@ struct ClientMetricWorkload : TestWorkload {
 		std::cout << "writeRandomKeys finish, written=" << cnt << std::endl;
 	}
 
-	Future<uint64_t> writeKeysAndGetLatencyVersion(Database cx,
-	                                               ClientMetricWorkload* self,
-	                                               int numKeys,
-	                                               uint64_t previousVS) {
+	Future<uint64_t> writeKeysAndGetLatencyVersion(Database cx, int numKeys, uint64_t previousVS) {
 		int retry = 0;
 		int max_retry = 50;
 		int keysLimit = 1;
@@ -190,9 +187,9 @@ struct ClientMetricWorkload : TestWorkload {
 				ASSERT(false);
 			}
 			// write random keys to generate some latency metrics
-			co_await self->writeRandomKeys(cx, numKeys);
+			co_await writeRandomKeys(cx, numKeys);
 			// get the latest latency metric and parse its version stamp
-			RangeResult r = co_await self->latencyRangeQuery(cx, keysLimit, true);
+			RangeResult r = co_await latencyRangeQuery(cx, keysLimit, true);
 			if (r.empty()) {
 				// latency metrics might not be present due to transaction batching, retry a few times
 				++retry;
@@ -216,20 +213,20 @@ struct ClientMetricWorkload : TestWorkload {
 	//      write some random keys, check the latency metric and the latest version stamp vs1
 	//      write some other random keys, check the latency metric and latest version stamp again vs2
 	//      vs2 should be strictly larger than vs1, to verify new latency metrics are added
-	Future<Void> runner(Database cx, ClientMetricWorkload* self) {
+	Future<Void> runner(Database cx) {
 		try {
 			int initialWrites = deterministicRandom()->randomInt(100, 200);
 			int secondWrites = deterministicRandom()->randomInt(100, 200);
 
 			uint64_t zeroVS = 0;
-			uint64_t vs1 = co_await self->writeKeysAndGetLatencyVersion(cx, self, initialWrites, zeroVS);
+			uint64_t vs1 = co_await writeKeysAndGetLatencyVersion(cx, initialWrites, zeroVS);
 			std::cout << "vs1=" << vs1 << std::endl;
 			ASSERT(vs1 > zeroVS);
 
-			uint64_t vs2 = co_await self->writeKeysAndGetLatencyVersion(cx, self, secondWrites, vs1);
+			uint64_t vs2 = co_await writeKeysAndGetLatencyVersion(cx, secondWrites, vs1);
 			std::cout << "vs2=" << vs2 << std::endl;
 			ASSERT(vs2 > vs1);
-			self->observedAdvancingMetrics = true;
+			observedAdvancingMetrics = true;
 
 		} catch (Error& e) {
 			TraceEvent("ClientMetricError").error(e);

@@ -449,8 +449,12 @@ func (f *futureStringSlice) Get() ([]string, error) {
 
 	ret := make([]string, int(count))
 
+	// The C client does not align this array for pointers, so copy each element
+	// into an aligned variable before using it.
+	var str *C.char
 	for i := 0; i < int(count); i++ {
-		ret[i] = C.GoString((*C.char)(*(**C.char)(unsafe.Pointer(uintptr(unsafe.Pointer(strings)) + uintptr(i*8)))))
+		C.memcpy(unsafe.Pointer(&str), unsafe.Pointer(uintptr(unsafe.Pointer(strings))+uintptr(i)*unsafe.Sizeof(str)), C.size_t(unsafe.Sizeof(str)))
+		ret[i] = C.GoString(str)
 	}
 
 	return ret, nil

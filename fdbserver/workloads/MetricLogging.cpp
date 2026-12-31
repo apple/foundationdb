@@ -62,7 +62,7 @@ struct MetricLoggingWorkload : TestWorkload {
 
 	Future<Void> start(Database const& cx) override {
 		for (int c = 0; c < actorCount; c++)
-			clients.push_back(timeout(MetricLoggingClient(cx, this, clientId, c), testDuration, Void()));
+			clients.push_back(timeout(MetricLoggingClient(cx, clientId, c), testDuration, Void()));
 		return waitForAll(clients);
 	}
 
@@ -76,16 +76,16 @@ struct MetricLoggingWorkload : TestWorkload {
 		m.emplace_back("Changes/sec", changes.getValue() / testDuration, Averaged::False);
 	}
 
-	Future<Void> MetricLoggingClient(Database cx, MetricLoggingWorkload* self, int clientId, int actorId) {
+	Future<Void> MetricLoggingClient(Database cx, int clientId, int actorId) {
 		BinaryWriter writer(Unversioned());
 		while (true) {
 			for (int i = 0; i < 100; i++) {
-				if (self->testBool) {
-					self->boolMetrics[self->changes.getValue() % self->metricCount]->toggle();
+				if (testBool) {
+					boolMetrics[changes.getValue() % metricCount]->toggle();
 				} else {
-					self->int64Metrics[self->changes.getValue() % self->metricCount] = (self->changes.getValue());
+					int64Metrics[changes.getValue() % metricCount] = (changes.getValue());
 				}
-				++self->changes;
+				++changes;
 			}
 			co_await yield();
 		}

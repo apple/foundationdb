@@ -54,11 +54,11 @@ struct DDBalanceWorkload : TestWorkload {
 		currentbin = deterministicRandom()->randomInt(0, binCount);
 	}
 
-	Future<Void> setup(Database const& cx) override { return ddbalanceSetup(cx, this); }
+	Future<Void> setup(Database const& cx) override { return ddbalanceSetup(cx); }
 
 	Future<Void> start(Database const& cx) override {
 		for (int c = 0; c < moversPerClient; c++)
-			clients.push_back(timeout(ddBalanceMover(cx, this, c), testDuration, Void()));
+			clients.push_back(timeout(ddBalanceMover(cx, c), testDuration, Void()));
 		co_await waitForAll(clients);
 	}
 
@@ -95,17 +95,17 @@ struct DDBalanceWorkload : TestWorkload {
 			tr->set(key, val);
 	}
 
-	Future<Void> ddbalanceSetupRange(Database cx, DDBalanceWorkload* self, int begin, int end) {
+	Future<Void> ddbalanceSetupRange(Database cx, int begin, int end) {
 		Transaction tr(cx);
 		while (true) {
 			Error err;
 			try {
 				std::vector<Future<Void>> setActors;
 				for (int n = begin; n < end; n++) {
-					int objectnum = n / self->moversPerClient;
-					int moverid = n % self->moversPerClient;
-					setActors.push_back(self->setKeyIfNotPresent(
-					    &tr, self->key(self->currentbin, objectnum, moverid, self->clientId), self->value(objectnum)));
+					int objectnum = n / moversPerClient;
+					int moverid = n % moversPerClient;
+					setActors.push_back(
+					    setKeyIfNotPresent(&tr, key(currentbin, objectnum, moverid, clientId), value(objectnum)));
 				}
 				co_await waitForAll(setActors);
 				co_await tr.commit();
@@ -117,25 +117,25 @@ struct DDBalanceWorkload : TestWorkload {
 		}
 	}
 
-	Future<Void> ddbalanceSetup(Database cx, DDBalanceWorkload* self) {
+	Future<Void> ddbalanceSetup(Database cx) {
 		int i{ 0 };
 		std::vector<int> order;
 
-		for (int o = 0; o <= self->nodesPerActor * self->actorsPerClient / 10; o++)
+		for (int o = 0; o <= nodesPerActor * actorsPerClient / 10; o++)
 			order.push_back(o * 10);
 
 		deterministicRandom()->randomShuffle(order);
 		for (i = 0; i < order.size();) {
 			std::vector<Future<Void>> fs;
 			for (int j = 0; j < 100 && i < order.size(); j++) {
-				fs.push_back(self->ddbalanceSetupRange(cx, self, order[i], order[i] + 10));
+				fs.push_back(ddbalanceSetupRange(cx, order[i], order[i] + 10));
 				i++;
 			}
 			co_await waitForAll(fs);
 		}
 
-		if (self->warmingDelay > 0) {
-			co_await timeout(databaseWarmer(cx), self->warmingDelay, Void());
+		if (warmingDelay > 0) {
+			co_await timeout(databaseWarmer(cx), warmingDelay, Void());
 		}
 	}
 
@@ -146,7 +146,6 @@ struct DDBalanceWorkload : TestWorkload {
 	}
 
 	Future<Void> ddBalanceWorker(Database cx,
-	                             DDBalanceWorkload* self,
 	                             int moverId,
 	                             int sourceBin,
 	                             int destinationBin,
@@ -168,9 +167,9 @@ struct DDBalanceWorkload : TestWorkload {
 				moves = 0;
 				Error err;
 				try {
-					for (j = 0; i < end && j < self->writesPerTransaction; j++) {
-						Key myKey = self->key(sourceBin, i, moverId, self->clientId);
-						Key nextKey = self->key(destinationBin, i, moverId, self->clientId);
+					for (j = 0; i < end && j < writesPerTransaction; j++) {
+						Key myKey = key(sourceBin, i, moverId, clientId);
+						Key nextKey = key(destinationBin, i, moverId, clientId);
 						moves++;
 						i++;
 
@@ -181,7 +180,7 @@ struct DDBalanceWorkload : TestWorkload {
 							tr.clear(myKey);
 						} else {
 							TraceEvent("KeyNotPresent")
-							    .detail("ClientId", self->clientId)
+							    .detail("ClientId", clientId)
 							    .detail("MoverId", moverId)
 							    .detail("CurrentBin", sourceBin)
 							    .detail("NextBin", destinationBin);
@@ -193,16 +192,16 @@ struct DDBalanceWorkload : TestWorkload {
 					err = e;
 				}
 				co_await tr.onError(err);
-				if (self->shouldRecord(clientBegin))
-					++self->retries;
+				if (shouldRecord(clientBegin))
+					++retries;
 				i = startvalue;
 			}
 
 			tr = Transaction();
-			if (self->shouldRecord(clientBegin)) {
-				self->operations += 3LL * moves;
+			if (shouldRecord(clientBegin)) {
+				operations += 3LL * moves;
 				double latency = now() - tstart;
-				self->latencies.addSample(latency);
+				latencies.addSample(latency);
 			}
 		}
 
@@ -210,7 +209,7 @@ struct DDBalanceWorkload : TestWorkload {
 			TraceEvent(SevError, "LostKeys")
 			    .detail("MaxMoved", maxMovedAmount)
 			    .detail("ShouldHaveMoved", end - begin)
-			    .detail("ClientId", self->clientId)
+			    .detail("ClientId", clientId)
 			    .detail("MoverId", moverId)
 			    .detail("CurrentBin", sourceBin)
 			    .detail("NextBin", destinationBin);
@@ -218,8 +217,8 @@ struct DDBalanceWorkload : TestWorkload {
 		}
 	}
 
-	Future<Void> ddBalanceMover(Database cx, DDBalanceWorkload* self, int moverId) {
-		int currentBin = self->currentbin;
+	Future<Void> ddBalanceMover(Database cx, int moverId) {
+		int currentBin = currentbin;
 		int nextBin = 0;
 		int key_space_drift = 0;
 
@@ -227,29 +226,28 @@ struct DDBalanceWorkload : TestWorkload {
 		double lastTime = now();
 
 		while (true) {
-			nextBin = deterministicRandom()->randomInt(key_space_drift, self->binCount + key_space_drift);
+			nextBin = deterministicRandom()->randomInt(key_space_drift, binCount + key_space_drift);
 			while (nextBin == currentBin)
-				nextBin = deterministicRandom()->randomInt(key_space_drift, self->binCount + key_space_drift);
+				nextBin = deterministicRandom()->randomInt(key_space_drift, binCount + key_space_drift);
 
 			std::vector<Future<Void>> fs;
-			fs.reserve(self->actorsPerClient / self->moversPerClient);
-			for (int i = 0; i < self->actorsPerClient / self->moversPerClient; i++) {
-				fs.push_back(self->ddBalanceWorker(cx,
-				                                   self,
-				                                   moverId,
-				                                   currentBin,
-				                                   nextBin,
-				                                   i * self->nodesPerActor,
-				                                   (i + 1) * self->nodesPerActor,
-				                                   clientBegin,
-				                                   &lastTime,
-				                                   1.0 / self->transactionsPerSecond));
+			fs.reserve(actorsPerClient / moversPerClient);
+			for (int i = 0; i < actorsPerClient / moversPerClient; i++) {
+				fs.push_back(ddBalanceWorker(cx,
+				                             moverId,
+				                             currentBin,
+				                             nextBin,
+				                             i * nodesPerActor,
+				                             (i + 1) * nodesPerActor,
+				                             clientBegin,
+				                             &lastTime,
+				                             1.0 / transactionsPerSecond));
 			}
 			co_await waitForAll(fs);
 
 			currentBin = nextBin;
-			key_space_drift += self->keySpaceDriftFactor;
-			++self->bin_shifts;
+			key_space_drift += keySpaceDriftFactor;
+			++bin_shifts;
 		}
 	}
 };

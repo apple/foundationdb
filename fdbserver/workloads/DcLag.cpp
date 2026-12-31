@@ -61,7 +61,7 @@ struct DcLagWorkload : TestWorkload {
 	Future<Void> setup(Database const& cx) override { return Void(); }
 	Future<Void> start(Database const& cx) override {
 		if (g_network->isSimulated() && enabled)
-			return timeout(reportErrors(clogClient(this, cx), "DcLagError"), testDuration, Void());
+			return timeout(reportErrors(clogClient(cx), "DcLagError"), testDuration, Void());
 		else
 			return Void();
 	}
@@ -148,19 +148,19 @@ struct DcLagWorkload : TestWorkload {
 		co_return seconds;
 	}
 
-	Future<Void> clogClient(DcLagWorkload* self, Database cx) {
-		co_await delay(self->startDelay);
+	Future<Void> clogClient(Database cx) {
+		co_await delay(startDelay);
 
-		while (self->dbInfo->get().recoveryState < RecoveryState::FULLY_RECOVERED) {
-			co_await self->dbInfo->onChange();
+		while (dbInfo->get().recoveryState < RecoveryState::FULLY_RECOVERED) {
+			co_await dbInfo->onChange();
 		}
 
 		double startTime = now();
-		double workloadEnd = now() + self->testDuration;
+		double workloadEnd = now() + testDuration;
 		TraceEvent("DcLag").detail("StartTime", startTime).detail("EndTime", workloadEnd);
 
 		// Clog and wait for recovery to happen
-		if (!self->clogTlog(self->testDuration)) {
+		if (!clogTlog(testDuration)) {
 			co_return; // skip the test if no satellite found
 		}
 
@@ -182,7 +182,7 @@ struct DcLagWorkload : TestWorkload {
 				}
 				if (lagged && lag.present() && lag.get() < 5.0) {
 					TraceEvent("DcLagRecovered");
-					self->unclogAll();
+					unclogAll();
 					co_return;
 				}
 				status = Never();

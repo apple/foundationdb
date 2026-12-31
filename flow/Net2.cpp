@@ -143,6 +143,7 @@ private:
 	                             TaskPriority priority,
 	                             TaskPriority lastPriority,
 	                             double now);
+	Future<std::vector<NetworkAddress>> resolveTCPEndpointImpl(std::string host, std::string service);
 
 public:
 	Net2(const TLSConfig& tlsConfig, bool useThreadPool, bool useMetrics);
@@ -1996,11 +1997,18 @@ void Net2::trackAtPriority(TaskPriority priority, double now) {
 	}
 }
 
+static int slowTaskBin(int64_t elapsed) {
+	constexpr double firstBinTicks = 1e6;
+	if (elapsed < firstBinTicks) {
+		return 0;
+	}
+	return std::min<int>(NetworkMetrics::SLOW_EVENT_BINS - 1, static_cast<int>(std::log2(elapsed / firstBinTicks)));
+}
+
 void Net2::checkForSlowTask(int64_t tscBegin, int64_t tscEnd, double duration, TaskPriority priority) {
 	int64_t elapsed = tscEnd - tscBegin;
 	if (elapsed > FLOW_KNOBS->TSC_YIELD_TIME && tscBegin > 0) {
-		int i = std::min<double>(NetworkMetrics::SLOW_EVENT_BINS - 1, log(elapsed / 1e6) / log(2.));
-		++networkInfo.metrics.countSlowEvents[i];
+		++networkInfo.metrics.countSlowEvents[slowTaskBin(elapsed)];
 		int64_t warnThreshold = g_network->isSimulated() ? 10e9 : 500e6;
 
 		// printf("SlowTask: %d, %d yields\n", (int)(elapsed/1e6), numYields);
@@ -2157,8 +2165,8 @@ Future<Reference<IUDPSocket>> Net2::createUDPSocket(bool isV6) {
 	return UDPSocket::connect(&reactor.ios, Optional<NetworkAddress>(), isV6);
 }
 
-static Future<std::vector<NetworkAddress>> resolveTCPEndpoint_impl(Net2* self, std::string host, std::string service) {
-	tcp::resolver tcpResolver(self->reactor.ios);
+Future<std::vector<NetworkAddress>> Net2::resolveTCPEndpointImpl(std::string host, std::string service) {
+	tcp::resolver tcpResolver(reactor.ios);
 	Promise<std::vector<NetworkAddress>> promise;
 	Future<std::vector<NetworkAddress>> result = promise.getFuture();
 
@@ -2197,7 +2205,7 @@ static Future<std::vector<NetworkAddress>> resolveTCPEndpoint_impl(Net2* self, s
 }
 
 Future<std::vector<NetworkAddress>> Net2::resolveTCPEndpoint(const std::string& host, const std::string& service) {
-	return resolveTCPEndpoint_impl(this, host, service);
+	return resolveTCPEndpointImpl(host, service);
 }
 
 static Future<Void> coordinatorDNSCacheRefresh(Net2* self) {
@@ -2227,7 +2235,7 @@ static Future<Void> coordinatorDNSCacheRefresh(Net2* self) {
 			}
 
 			try {
-				std::vector<NetworkAddress> newAddrs = co_await resolveTCPEndpoint_impl(self, host, service);
+				std::vector<NetworkAddress> newAddrs = co_await self->resolveTCPEndpoint(host, service);
 				self->dnsCache.update(host, service, newAddrs);
 			} catch (Error& e) {
 				if (e.code() == error_code_actor_cancelled) {
@@ -2255,9 +2263,9 @@ Future<std::vector<NetworkAddress>> Net2::resolveTCPEndpointWithDNSCache(const s
 		if (cache.present()) {
 			return cache.get();
 		}
-		return cacheResolvedTCPEndpoint(&dnsCache, host, service, resolveTCPEndpoint_impl(this, host, service));
+		return cacheResolvedTCPEndpoint(&dnsCache, host, service, resolveTCPEndpointImpl(host, service));
 	}
-	return resolveTCPEndpoint_impl(this, host, service);
+	return resolveTCPEndpointImpl(host, service);
 }
 
 TEST_CASE("/flow/Net2/DNSCacheArgumentLifetime") {
@@ -2504,6 +2512,15 @@ THREAD_HANDLE startThreadF(F func) {
 	};
 	Thing* t = new Thing(std::move(func));
 	return g_network->startThread(Thing::start, t);
+}
+
+TEST_CASE("flow/Net2/SlowTaskBin") {
+	ASSERT(N2::slowTaskBin(9600) == 0);
+	ASSERT(N2::slowTaskBin(1000000) == 0);
+	ASSERT(N2::slowTaskBin(1999999) == 0);
+	ASSERT(N2::slowTaskBin(2000000) == 1);
+	ASSERT(N2::slowTaskBin(100000000000LL) == NetworkMetrics::SLOW_EVENT_BINS - 1);
+	return Void();
 }
 
 TEST_CASE("flow/Net2/ThreadSafeQueue/Interface") {

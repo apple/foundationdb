@@ -24,7 +24,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/prometheus/client_golang/prometheus"
-	"k8s.io/utils/pointer"
+	"k8s.io/utils/ptr"
 )
 
 var _ = Describe("Testing monitor metrics", func() {
@@ -62,7 +62,7 @@ var _ = Describe("Testing monitor metrics", func() {
 
 				var versions []string
 				for _, family := range families {
-					if !strings.HasSuffix(pointer.StringDeref(family.Name, ""), stagedVersionMetricName) {
+					if !strings.HasSuffix(ptr.Deref(family.Name, ""), stagedVersionMetricName) {
 						continue
 					}
 
@@ -100,7 +100,7 @@ var _ = Describe("Testing monitor metrics", func() {
 
 				result := map[string][2]string{}
 				for _, family := range families {
-					if !strings.HasSuffix(pointer.StringDeref(family.Name, ""), runningBinaryMetricName) {
+					if !strings.HasSuffix(ptr.Deref(family.Name, ""), runningBinaryMetricName) {
 						continue
 					}
 
@@ -170,7 +170,7 @@ var _ = Describe("Testing monitor metrics", func() {
 
 				for _, metric := range metrics {
 					Expect(metric.Metric).To(HaveLen(1))
-					name := pointer.StringDeref(metric.Name, "")
+					name := ptr.Deref(metric.Name, "")
 					if strings.HasSuffix(name, configurationChangeCountMetricName) {
 						Expect(*metric.Metric[0].Counter.Value).To(BeNumerically("==", 1))
 						continue
@@ -197,7 +197,7 @@ var _ = Describe("Testing monitor metrics", func() {
 
 					for _, metric := range metrics {
 						Expect(metric.Metric).To(HaveLen(1))
-						name := pointer.StringDeref(metric.Name, "")
+						name := ptr.Deref(metric.Name, "")
 						if strings.HasSuffix(name, configurationChangeCountMetricName) {
 							Expect(*metric.Metric[0].Counter.Value).To(BeNumerically("==", 2))
 							continue
@@ -224,7 +224,7 @@ var _ = Describe("Testing monitor metrics", func() {
 					Expect(metrics).To(HaveLen(3))
 
 					for _, metric := range metrics {
-						name := pointer.StringDeref(metric.Name, "")
+						name := ptr.Deref(metric.Name, "")
 						if strings.HasSuffix(name, desiredVersionMetricName) {
 							Expect(metric.Metric).To(HaveLen(2))
 							for _, versionMetric := range metric.Metric {
@@ -261,7 +261,7 @@ var _ = Describe("Testing monitor metrics", func() {
 
 				for _, metric := range metrics {
 					Expect(metric.Metric).To(HaveLen(1))
-					name := pointer.StringDeref(metric.Name, "")
+					name := ptr.Deref(metric.Name, "")
 					if strings.HasSuffix(name, restartCountMetricName) {
 						Expect(*metric.Metric[0].Counter.Value).To(BeNumerically("==", 1))
 						Expect(metric.Metric[0].Label).To(HaveLen(1))
@@ -291,7 +291,7 @@ var _ = Describe("Testing monitor metrics", func() {
 
 					for _, metric := range metrics {
 						Expect(metric.Metric).To(HaveLen(1))
-						name := pointer.StringDeref(metric.Name, "")
+						name := ptr.Deref(metric.Name, "")
 						if strings.HasSuffix(name, restartCountMetricName) {
 							Expect(*metric.Metric[0].Counter.Value).To(BeNumerically("==", 2))
 							Expect(metric.Metric[0].Label).To(HaveLen(1))
@@ -321,7 +321,7 @@ var _ = Describe("Testing monitor metrics", func() {
 					Expect(metrics).To(HaveLen(5))
 
 					for _, metric := range metrics {
-						name := pointer.StringDeref(metric.Name, "")
+						name := ptr.Deref(metric.Name, "")
 						if strings.HasSuffix(name, runningVersionMetricName) {
 							Expect(metric.Metric).To(HaveLen(2))
 							for _, versionMetric := range metric.Metric {
@@ -359,7 +359,7 @@ var _ = Describe("Testing monitor metrics", func() {
 					Expect(metrics).To(HaveLen(5))
 
 					for _, metric := range metrics {
-						name := pointer.StringDeref(metric.Name, "")
+						name := ptr.Deref(metric.Name, "")
 
 						if strings.HasSuffix(name, restartCountMetricName) {
 							Expect(metric.Metric).To(HaveLen(2))

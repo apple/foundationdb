@@ -782,7 +782,6 @@ struct QuietDatabaseChecker {
 	  : maxDDRunTime(maxDDRunTime), timeoutEvent({ "Timeout"_sr, "TracedTooManyLines"_sr }, timeoutCallback) {}
 
 	void logFailure(StringRef name, StringRef msg, Error const& e) {
-		std::string reasons = fmt::format("{}", fmt::join(lastFailReasons, ", "));
 		TraceEvent(SevError, "QuietDatabaseFailure")
 		    .error(e)
 		    .detail("EventName", name)

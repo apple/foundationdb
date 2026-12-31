@@ -60,7 +60,7 @@ struct ClogTlogWorkload : TestWorkload {
 	Future<Void> setup(Database const& cx) override { return Void(); }
 	Future<Void> start(Database const& cx) override {
 		if (g_network->isSimulated() && enabled)
-			return timeout(reportErrors(clogClient(this, cx), "ClogTlogError"), testDuration, Void());
+			return timeout(reportErrors(clogClient(cx), "ClogTlogError"), testDuration, Void());
 		else
 			return Void();
 	}
@@ -154,30 +154,30 @@ struct ClogTlogWorkload : TestWorkload {
 		}
 	}
 
-	Future<Void> clogClient(ClogTlogWorkload* self, Database cx) {
+	Future<Void> clogClient(Database cx) {
 		if (deterministicRandom()->coinflip()) {
-			self->useDisconnection = true;
+			useDisconnection = true;
 		}
 
 		// Let cycle workload issue some transactions.
 		co_await delay(20.0);
 
-		while (self->dbInfo->get().recoveryState < RecoveryState::FULLY_RECOVERED) {
-			co_await self->dbInfo->onChange();
+		while (dbInfo->get().recoveryState < RecoveryState::FULLY_RECOVERED) {
+			co_await dbInfo->onChange();
 		}
 
 		double startTime = now();
-		double workloadEnd = now() + self->testDuration - 10;
+		double workloadEnd = now() + testDuration - 10;
 		TraceEvent("ClogTlog").detail("StartTime", startTime).detail("EndTime", workloadEnd);
 
 		// Clog and wait for recovery to happen
-		self->clogTlog(workloadEnd - now());
-		while (self->dbInfo->get().recoveryState == RecoveryState::FULLY_RECOVERED) {
-			co_await self->dbInfo->onChange();
+		clogTlog(workloadEnd - now());
+		while (dbInfo->get().recoveryState == RecoveryState::FULLY_RECOVERED) {
+			co_await dbInfo->onChange();
 		}
 
 		bool useGrayFailureToRecover = false;
-		if (deterministicRandom()->coinflip() && self->useDisconnection) {
+		if (deterministicRandom()->coinflip() && useDisconnection) {
 			// Use gray failure instead of exclusion to recover the cluster.
 			TraceEvent("ClogTLogUseGrayFailreToRecover").log();
 			useGrayFailureToRecover = true;
@@ -186,21 +186,21 @@ struct ClogTlogWorkload : TestWorkload {
 		// start exclusion and wait for fully recovery. When using gray failure, the cluster should recover by itself
 		// eventually.
 		Future<Void> excludeLog = useGrayFailureToRecover ? Never() : excludeFailedLog(cx);
-		Future<Void> onChange = self->dbInfo->onChange();
+		Future<Void> onChange = dbInfo->onChange();
 		while (true) {
 			auto choice = co_await race(onChange, delayUntil(workloadEnd));
 			if (choice.index() == 0) {
 
-				if (self->dbInfo->get().recoveryState == RecoveryState::FULLY_RECOVERED) {
+				if (dbInfo->get().recoveryState == RecoveryState::FULLY_RECOVERED) {
 					TraceEvent("ClogDoneFullyRecovered").log();
-					self->unclogAll();
+					unclogAll();
 					co_return;
 				}
-				onChange = self->dbInfo->onChange();
+				onChange = dbInfo->onChange();
 			} else if (choice.index() == 1) {
 
 				// Expect to reach fully recovered state before workload ends
-				TraceEvent(SevError, "ClogTLogFailure").detail("RecoveryState", self->dbInfo->get().recoveryState);
+				TraceEvent(SevError, "ClogTLogFailure").detail("RecoveryState", dbInfo->get().recoveryState);
 				co_return;
 			} else {
 				UNREACHABLE();

@@ -94,14 +94,14 @@ struct QueuePushWorkload : TestWorkload {
 
 	Future<Void> start(Database const& cx) override {
 		for (int i = 0; i < actorCount; i++) {
-			clients.push_back(writeClient(cx, this));
+			clients.push_back(writeClient(cx));
 		}
 
 		co_await timeout(waitForAll(clients), testDuration, Void());
 		clients.clear();
 	}
 
-	Future<Void> writeClient(Database cx, QueuePushWorkload* self) {
+	Future<Void> writeClient(Database cx) {
 		while (true) {
 			Transaction tr(cx);
 			while (true) {
@@ -109,44 +109,44 @@ struct QueuePushWorkload : TestWorkload {
 				try {
 					double start = now();
 					co_await tr.getReadVersion();
-					self->GRVLatencies.addSample(now() - start);
+					GRVLatencies.addSample(now() - start);
 
 					// Get the last key in the database with a snapshot read
 					Key lastKey;
 
-					if (self->forward) {
-						Key _lastKey = co_await tr.getKey(lastLessThan(self->endingKey), Snapshot::True);
+					if (forward) {
+						Key _lastKey = co_await tr.getKey(lastLessThan(endingKey), Snapshot::True);
 						lastKey = _lastKey;
 						if (lastKey.empty())
-							lastKey = self->startingKey;
+							lastKey = startingKey;
 					} else {
-						Key _lastKey = co_await tr.getKey(firstGreaterThan(self->startingKey), Snapshot::True);
+						Key _lastKey = co_await tr.getKey(firstGreaterThan(startingKey), Snapshot::True);
 						lastKey = _lastKey;
 						if (!normalKeys.contains(lastKey))
-							lastKey = self->endingKey;
+							lastKey = endingKey;
 					}
 
 					std::pair<int, int> unpacked = valuesForKey(lastKey);
 
-					if (self->forward) {
+					if (forward) {
 						tr.set(keyForIndex(unpacked.first + unpacked.second, deterministicRandom()->randomInt(1, 1000)),
-						       StringRef(self->valueString));
+						       StringRef(valueString));
 					} else {
 						tr.set(keyForIndex(unpacked.first - unpacked.second, deterministicRandom()->randomInt(1, 1000)),
-						       StringRef(self->valueString));
+						       StringRef(valueString));
 					}
 
 					start = now();
 					co_await tr.commit();
-					self->commitLatencies.addSample(now() - start);
+					commitLatencies.addSample(now() - start);
 					break;
 				} catch (Error& e) {
 					err = e;
 				}
 				co_await tr.onError(err);
-				++self->retries;
+				++retries;
 			}
-			++self->transactions;
+			++transactions;
 		}
 	}
 };

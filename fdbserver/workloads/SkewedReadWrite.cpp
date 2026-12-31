@@ -177,14 +177,14 @@ struct SkewedReadWriteWorkload : ReadWriteCommon {
 	}
 
 	template <class Trans>
-	Future<Void> readOp(Trans* tr, std::vector<int64_t> keys, SkewedReadWriteWorkload* self, bool shouldRecord) {
+	Future<Void> readOp(Trans* tr, std::vector<int64_t> keys, bool shouldRecord) {
 		if (keys.empty())
 			co_return;
 
 		std::vector<Future<Void>> readers;
 		for (int op = 0; op < keys.size(); op++) {
-			++self->totalReadsMetric;
-			readers.push_back(self->logLatency(tr->get(self->keyForIndex(keys[op])), shouldRecord));
+			++totalReadsMetric;
+			readers.push_back(logLatency(tr->get(keyForIndex(keys[op])), shouldRecord));
 		}
 
 		co_await waitForAll(readers);
@@ -195,10 +195,9 @@ struct SkewedReadWriteWorkload : ReadWriteCommon {
 		for (int c = 0; c < actorCount; c++) {
 			Future<Void> worker;
 			if (useRYW) {
-				worker =
-				    randomReadWriteClient<ReadYourWritesTransaction>(cx, this, actorCount / transactionsPerSecond, c);
+				worker = randomReadWriteClient<ReadYourWritesTransaction>(cx, actorCount / transactionsPerSecond, c);
 			} else {
-				worker = randomReadWriteClient<Transaction>(cx, this, actorCount / transactionsPerSecond, c);
+				worker = randomReadWriteClient<Transaction>(cx, actorCount / transactionsPerSecond, c);
 			}
 			clients.push_back(worker);
 		}
@@ -258,7 +257,7 @@ struct SkewedReadWriteWorkload : ReadWriteCommon {
 	}
 
 	template <class Trans>
-	Future<Void> randomReadWriteClient(Database cx, SkewedReadWriteWorkload* self, double delay, int clientIndex) {
+	Future<Void> randomReadWriteClient(Database cx, double delay, int clientIndex) {
 		double lastTime = now();
 		double GRVStartTime{ 0 };
 		UID debugID;
@@ -267,25 +266,24 @@ struct SkewedReadWriteWorkload : ReadWriteCommon {
 			co_await poisson(&lastTime, delay);
 
 			double tstart = now();
-			bool aTransaction = deterministicRandom()->random01() > self->alpha;
+			bool aTransaction = deterministicRandom()->random01() > alpha;
 
 			std::vector<int64_t> keys;
 			std::vector<Value> values;
 			std::vector<KeyRange> extra_ranges;
-			int reads = aTransaction ? self->readsPerTransactionA : self->readsPerTransactionB;
-			int writes = aTransaction ? self->writesPerTransactionA : self->writesPerTransactionB;
+			int reads = aTransaction ? readsPerTransactionA : readsPerTransactionB;
+			int writes = aTransaction ? writesPerTransactionA : writesPerTransactionB;
 			keys.reserve(reads > 0 ? reads : 0);
 			for (int op = 0; op < reads; op++)
-				keys.push_back(self->getRandomKey(self->nodeCount));
+				keys.push_back(getRandomKey(nodeCount));
 
 			values.reserve(writes);
 			for (int op = 0; op < writes; op++)
-				values.push_back(self->randomValue());
+				values.push_back(randomValue());
 
 			Trans tr(cx);
 
-			if (tstart - self->clientBegin > self->debugTime &&
-			    tstart - self->clientBegin <= self->debugTime + self->debugInterval) {
+			if (tstart - clientBegin > debugTime && tstart - clientBegin <= debugTime + debugInterval) {
 				debugID = deterministicRandom()->randomUniqueID();
 				tr.debugTransaction(debugID);
 				g_traceBatch.addEvent("TransactionDebug", debugID.first(), "ReadWrite.randomReadWriteClient.Before");
@@ -293,56 +291,56 @@ struct SkewedReadWriteWorkload : ReadWriteCommon {
 				debugID = UID();
 			}
 
-			self->transactionSuccessMetric->retries = 0;
-			self->transactionSuccessMetric->commitLatency = -1;
+			transactionSuccessMetric->retries = 0;
+			transactionSuccessMetric->commitLatency = -1;
 
 			while (true) {
 				Error err;
 				try {
 					GRVStartTime = now();
-					self->transactionFailureMetric->startLatency = -1;
+					transactionFailureMetric->startLatency = -1;
 
 					double grvLatency = now() - GRVStartTime;
-					self->transactionSuccessMetric->startLatency = grvLatency * 1e9;
-					self->transactionFailureMetric->startLatency = grvLatency * 1e9;
-					if (self->shouldRecord())
-						self->GRVLatencies.addSample(grvLatency);
+					transactionSuccessMetric->startLatency = grvLatency * 1e9;
+					transactionFailureMetric->startLatency = grvLatency * 1e9;
+					if (shouldRecord())
+						GRVLatencies.addSample(grvLatency);
 
 					double readStart = now();
-					co_await self->readOp(&tr, keys, self, self->shouldRecord());
+					co_await readOp(&tr, keys, shouldRecord());
 
 					double readLatency = now() - readStart;
-					if (self->shouldRecord())
-						self->fullReadLatencies.addSample(readLatency);
+					if (shouldRecord())
+						fullReadLatencies.addSample(readLatency);
 
 					if (!writes)
 						break;
 
 					for (int op = 0; op < writes; op++)
-						tr.set(self->keyForIndex(self->getRandomKey(self->nodeCount, false), false), values[op]);
+						tr.set(keyForIndex(getRandomKey(nodeCount, false), false), values[op]);
 
 					double commitStart = now();
 					co_await tr.commit();
 
 					double commitLatency = now() - commitStart;
-					self->transactionSuccessMetric->commitLatency = commitLatency * 1e9;
-					if (self->shouldRecord())
-						self->commitLatencies.addSample(commitLatency);
+					transactionSuccessMetric->commitLatency = commitLatency * 1e9;
+					if (shouldRecord())
+						commitLatencies.addSample(commitLatency);
 
 					break;
 				} catch (Error& e) {
 					err = e;
 				}
-				self->transactionFailureMetric->errorCode = err.code();
-				self->transactionFailureMetric->log();
+				transactionFailureMetric->errorCode = err.code();
+				transactionFailureMetric->log();
 
 				co_await tr.onError(err);
 
-				++self->transactionSuccessMetric->retries;
-				++self->totalRetriesMetric;
+				++transactionSuccessMetric->retries;
+				++totalRetriesMetric;
 
-				if (self->shouldRecord())
-					++self->retries;
+				if (shouldRecord())
+					++this->retries;
 			}
 
 			if (debugID != UID())
@@ -351,16 +349,16 @@ struct SkewedReadWriteWorkload : ReadWriteCommon {
 			tr = Trans();
 
 			double transactionLatency = now() - tstart;
-			self->transactionSuccessMetric->totalLatency = transactionLatency * 1e9;
-			self->transactionSuccessMetric->log();
+			transactionSuccessMetric->totalLatency = transactionLatency * 1e9;
+			transactionSuccessMetric->log();
 
-			if (self->shouldRecord()) {
+			if (shouldRecord()) {
 				if (aTransaction)
-					++self->aTransactions;
+					++aTransactions;
 				else
-					++self->bTransactions;
+					++bTransactions;
 
-				self->latencies.addSample(transactionLatency);
+				latencies.addSample(transactionLatency);
 			}
 		}
 	}

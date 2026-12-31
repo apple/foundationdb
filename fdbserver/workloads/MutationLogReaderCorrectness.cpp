@@ -69,31 +69,31 @@ struct MutationLogReaderCorrectnessWorkload : TestWorkload {
 
 	Future<Void> start(Database const& cx) override {
 		if (enabled) {
-			return _start(cx, this);
+			return _start(cx);
 		}
 		return Void();
 	}
 
-	Future<Void> _start(Database cx, MutationLogReaderCorrectnessWorkload* self) {
+	Future<Void> _start(Database cx) {
 		Transaction tr(cx);
 		int iStart = 0;
 		int batchSize = 1000;
-		fmt::print("Records: {}\n", self->records);
-		fmt::print("BeginVersion: {}\n", self->beginVersion);
-		fmt::print("EndVersion: {}\n", self->endVersion);
+		fmt::print("Records: {}\n", records);
+		fmt::print("BeginVersion: {}\n", beginVersion);
+		fmt::print("EndVersion: {}\n", endVersion);
 
-		while (iStart < self->records) {
+		while (iStart < records) {
 			while (true) {
 				Error err;
 				try {
 					tr.reset();
 					tr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
 
-					int iEnd = std::min(iStart + batchSize, self->records);
+					int iEnd = std::min(iStart + batchSize, records);
 
 					for (int i = iStart; i < iEnd; ++i) {
-						Key key = self->recordKey(i);
-						Value value = self->recordValue(i);
+						Key key = recordKey(i);
+						Value value = recordValue(i);
 						tr.set(key, value);
 					}
 
@@ -108,7 +108,7 @@ struct MutationLogReaderCorrectnessWorkload : TestWorkload {
 		}
 
 		Reference<MutationLogReader> reader = co_await MutationLogReader::Create(
-		    cx, self->beginVersion, self->endVersion, self->uid, backupLogKeys.begin, /*pipelineDepth=*/1);
+		    cx, beginVersion, endVersion, uid, backupLogKeys.begin, /*pipelineDepth=*/1);
 
 		int nextExpectedRecord = 0;
 
@@ -117,13 +117,13 @@ struct MutationLogReaderCorrectnessWorkload : TestWorkload {
 				Standalone<RangeResultRef> results = co_await reader->getNext();
 
 				for (const auto& rec : results) {
-					Key expectedKey = self->recordKey(nextExpectedRecord);
-					Value expectedValue = self->recordValue(nextExpectedRecord);
+					Key expectedKey = recordKey(nextExpectedRecord);
+					Value expectedValue = recordValue(nextExpectedRecord);
 
 					bool keyMatch = rec.key == expectedKey;
 					bool valueMatch = rec.value == expectedValue;
 
-					if (self->debug) {
+					if (debug) {
 						if (!keyMatch) {
 							printf("key:            %s\n", rec.key.printable().c_str());
 							printf("expected key:   %s\n", expectedKey.printable().c_str());
@@ -145,10 +145,10 @@ struct MutationLogReaderCorrectnessWorkload : TestWorkload {
 			}
 		}
 
-		printf("records expected: %d\n", self->records);
+		printf("records expected: %d\n", records);
 		printf("records found:    %d\n", nextExpectedRecord);
 
-		ASSERT_EQ(nextExpectedRecord, self->records);
+		ASSERT_EQ(nextExpectedRecord, records);
 	}
 
 	Future<bool> check(Database const& cx) override { return true; }

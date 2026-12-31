@@ -65,7 +65,7 @@ struct GcGenerationsWorkload : TestWorkload {
 	Future<Void> setup(Database const& cx) override { return Void(); }
 	Future<Void> start(Database const& cx) override {
 		if (g_network->isSimulated() && enabled)
-			return timeout(reportErrors(gcGenerationsTestClient(this, cx), "GcGenerationsError"), testDuration, Void());
+			return timeout(reportErrors(gcGenerationsTestClient(cx), "GcGenerationsError"), testDuration, Void());
 		else
 			return Void();
 	}
@@ -93,7 +93,7 @@ struct GcGenerationsWorkload : TestWorkload {
 		cloggedDcId.reset();
 	}
 
-	Future<Void> clogRemoteDc(GcGenerationsWorkload* self, Database cx) {
+	Future<Void> clogRemoteDc(Database cx) {
 		Optional<ClusterConnectionString> csOptional = co_await getConnectionString(cx);
 		std::vector<NetworkAddress> coordinators;
 		if (csOptional.present()) {
@@ -113,10 +113,10 @@ struct GcGenerationsWorkload : TestWorkload {
 		auto& simPolicy = fdbSimulationPolicyState();
 		Optional<Standalone<StringRef>> inactiveDcId = simPolicy.remoteDcId;
 		// A region failover can make the configured remote DC the active primary. Always partition the inactive DC.
-		if (self->dbInfo->get().master.locality.dcId() == inactiveDcId) {
+		if (dbInfo->get().master.locality.dcId() == inactiveDcId) {
 			inactiveDcId = simPolicy.primaryDcId;
 		}
-		self->cloggedDcId = inactiveDcId;
+		cloggedDcId = inactiveDcId;
 
 		std::vector<IPAddress> ips; // all non-remote process IPs
 		std::vector<IPAddress> remoteIps; // all remote process IPs
@@ -136,8 +136,8 @@ struct GcGenerationsWorkload : TestWorkload {
 			for (const auto& remoteIp : remoteIps) {
 				g_simulator->clogPair(ip, remoteIp, 10000);
 				g_simulator->clogPair(remoteIp, ip, 10000);
-				self->cloggedPairs.emplace_back(ip, remoteIp);
-				self->cloggedPairs.emplace_back(remoteIp, ip);
+				cloggedPairs.emplace_back(ip, remoteIp);
+				cloggedPairs.emplace_back(remoteIp, ip);
 			}
 		}
 
@@ -146,11 +146,10 @@ struct GcGenerationsWorkload : TestWorkload {
 		    .detail("CloggedRemoteProcess", describe(remoteIps));
 	}
 
-	bool isMasterInCloggedDc(GcGenerationsWorkload* self) {
-		auto masterAddr = self->dbInfo->get().master.address();
+	bool isMasterInCloggedDc() {
+		auto masterAddr = dbInfo->get().master.address();
 		auto* masterProc = g_simulator->getProcessByAddress(masterAddr);
-		return !masterProc || !masterProc->locality.dcId().present() ||
-		       masterProc->locality.dcId() == self->cloggedDcId;
+		return !masterProc || !masterProc->locality.dcId().present() || masterProc->locality.dcId() == cloggedDcId;
 	}
 
 	// Wait for the DB to reach ACCEPTING_COMMITS. If rebootCloggedDcMaster is true and
@@ -159,12 +158,12 @@ struct GcGenerationsWorkload : TestWorkload {
 	// never complete), but must be disabled once that DC is unclogged — otherwise
 	// every CC re-election that lands there triggers another reboot, producing
 	// a tight loop that prevents recovery from ever reaching ACCEPTING_COMMITS.
-	Future<Void> dbAvailable(GcGenerationsWorkload* self, bool rebootCloggedDcMaster) {
-		while (self->dbInfo->get().recoveryState < RecoveryState::ACCEPTING_COMMITS) {
-			co_await self->dbInfo->onChange();
-			if (rebootCloggedDcMaster && self->dbInfo->get().recoveryState < RecoveryState::ACCEPTING_COMMITS &&
-			    self->isMasterInCloggedDc(self)) {
-				auto masterAddr = self->dbInfo->get().master.address();
+	Future<Void> dbAvailable(bool rebootCloggedDcMaster) {
+		while (dbInfo->get().recoveryState < RecoveryState::ACCEPTING_COMMITS) {
+			co_await dbInfo->onChange();
+			if (rebootCloggedDcMaster && dbInfo->get().recoveryState < RecoveryState::ACCEPTING_COMMITS &&
+			    isMasterInCloggedDc()) {
+				auto masterAddr = dbInfo->get().master.address();
 				auto* masterProc = g_simulator->getProcessByAddress(masterAddr);
 				TraceEvent("DbAvailableRebootRemoteMaster").detail("MasterAddr", masterAddr);
 				if (masterProc) {
@@ -174,8 +173,8 @@ struct GcGenerationsWorkload : TestWorkload {
 		}
 	}
 
-	Future<Void> generateMultipleTxnGenerations(GcGenerationsWorkload* self, Database cx) {
-		co_await self->clogRemoteDc(self, cx);
+	Future<Void> generateMultipleTxnGenerations(Database cx) {
+		co_await clogRemoteDc(cx);
 		int successfulReboots = 0;
 		while (successfulReboots < 6) {
 			// Re-enable connection failures each iteration to keep the partition active.
@@ -187,16 +186,16 @@ struct GcGenerationsWorkload : TestWorkload {
 			co_await delay(30);
 			TraceEvent("WaitingForDbAvailable")
 			    .detail("Iteration", successfulReboots)
-			    .detail("RecoveryState", self->dbInfo->get().recoveryState);
-			co_await self->dbAvailable(self, /*rebootCloggedDcMaster=*/true);
+			    .detail("RecoveryState", dbInfo->get().recoveryState);
+			co_await dbAvailable(/*rebootCloggedDcMaster=*/true);
 
 			// Only reboot the master if it's in the active DC. If it's in the clogged
 			// DC, recovery will stall because the master can't communicate with active
 			// DC processes. Force a new master election before retrying.
-			const bool forcedRetry = self->forceCloggedDcMasterRetry;
-			self->forceCloggedDcMasterRetry = false;
-			if (forcedRetry || self->isMasterInCloggedDc(self)) {
-				auto masterAddr = self->dbInfo->get().master.address();
+			const bool forcedRetry = forceCloggedDcMasterRetry;
+			forceCloggedDcMasterRetry = false;
+			if (forcedRetry || isMasterInCloggedDc()) {
+				auto masterAddr = dbInfo->get().master.address();
 				auto* masterProc = g_simulator->getProcessByAddress(masterAddr);
 				TraceEvent("RetryingRemoteDcMaster")
 				    .detail("Iteration", successfulReboots)
@@ -208,52 +207,51 @@ struct GcGenerationsWorkload : TestWorkload {
 				continue;
 			}
 
-			const LogEpoch previousEpoch = self->dbInfo->get().logSystemConfig.epoch;
-			const int previousGenerationCount = self->dbInfo->get().logSystemConfig.oldTLogs.size();
-			auto masterAddr = self->dbInfo->get().master.address();
+			const LogEpoch previousEpoch = dbInfo->get().logSystemConfig.epoch;
+			const int previousGenerationCount = dbInfo->get().logSystemConfig.oldTLogs.size();
+			auto masterAddr = dbInfo->get().master.address();
 			TraceEvent("RebootingPrimaryDcMaster").detail("Iteration", successfulReboots).detail("Master", masterAddr);
 			g_simulator->rebootProcess(g_simulator->getProcessByAddress(masterAddr), ISimulator::KillType::Reboot);
 
 			// Wait for recovery to create a new generation.
-			while (self->dbInfo->get().logSystemConfig.epoch <= previousEpoch ||
-			       self->dbInfo->get().recoveryState < RecoveryState::RECOVERY_TRANSACTION) {
-				co_await self->dbInfo->onChange();
+			while (dbInfo->get().logSystemConfig.epoch <= previousEpoch ||
+			       dbInfo->get().recoveryState < RecoveryState::RECOVERY_TRANSACTION) {
+				co_await dbInfo->onChange();
 			}
 			TraceEvent("CurrentGenerations")
 			    .detail("Iteration", successfulReboots)
 			    .detail("PreviousEpoch", previousEpoch)
-			    .detail("NewEpoch", self->dbInfo->get().logSystemConfig.epoch)
+			    .detail("NewEpoch", dbInfo->get().logSystemConfig.epoch)
 			    .detail("PreviousCount", previousGenerationCount)
-			    .detail("NewCount", self->dbInfo->get().logSystemConfig.oldTLogs.size());
-			ASSERT(self->dbInfo->get().logSystemConfig.epoch > previousEpoch);
+			    .detail("NewCount", dbInfo->get().logSystemConfig.oldTLogs.size());
+			ASSERT(dbInfo->get().logSystemConfig.epoch > previousEpoch);
 			++successfulReboots;
 		}
-		TraceEvent("AfterMultipleRecovery")
-		    .detail("OldGenerationCount", self->dbInfo->get().logSystemConfig.oldTLogs.size());
+		TraceEvent("AfterMultipleRecovery").detail("OldGenerationCount", dbInfo->get().logSystemConfig.oldTLogs.size());
 	}
 
-	Future<Void> gcGenerationsTestClient(GcGenerationsWorkload* self, Database cx) {
-		co_await delay(self->startDelay);
+	Future<Void> gcGenerationsTestClient(Database cx) {
+		co_await delay(startDelay);
 
-		TraceEvent("WaitingForDbAvailable").detail("RecoveryState", self->dbInfo->get().recoveryState);
-		while (self->dbInfo->get().recoveryState < RecoveryState::ACCEPTING_COMMITS) {
-			co_await self->dbInfo->onChange();
+		TraceEvent("WaitingForDbAvailable").detail("RecoveryState", dbInfo->get().recoveryState);
+		while (dbInfo->get().recoveryState < RecoveryState::ACCEPTING_COMMITS) {
+			co_await dbInfo->onChange();
 		}
 
 		double startTime = now();
-		double workloadEnd = now() + self->testDuration;
+		double workloadEnd = now() + testDuration;
 		TraceEvent("GcGenerations").detail("StartTime", startTime).detail("EndTime", workloadEnd);
 
 		// Block TLog recovery while creating generations to test generation accumulation during recovery
-		ScopeExit cleanup([self]() {
-			self->unclogAll();
+		ScopeExit cleanup([this]() {
+			unclogAll();
 			disableConnectionFailures("GcGenerations");
 			fdbSimulationPolicyState().disableTLogRecoveryFinish = false;
 		});
 		fdbSimulationPolicyState().disableTLogRecoveryFinish = true;
 
-		co_await self->generateMultipleTxnGenerations(self, cx);
-		self->unclogAll();
+		co_await generateMultipleTxnGenerations(cx);
+		unclogAll();
 		disableConnectionFailures("GcGenerations");
 
 		// Unblock TLogs before waiting for generation reduction.
@@ -270,25 +268,25 @@ struct GcGenerationsWorkload : TestWorkload {
 		// Retry periodically until oldTLogs is reduced.
 		// Note: the remote DC is unclogged now, so any master (including remote DC)
 		// can coordinate recovery. No need for the primary-DC-only guard here.
-		while (self->dbInfo->get().logSystemConfig.oldTLogs.size() > 1) {
-			co_await self->dbAvailable(self, /*rebootCloggedDcMaster=*/false);
-			auto masterAddr = self->dbInfo->get().master.address();
+		while (dbInfo->get().logSystemConfig.oldTLogs.size() > 1) {
+			co_await dbAvailable(/*rebootCloggedDcMaster=*/false);
+			auto masterAddr = dbInfo->get().master.address();
 			TraceEvent("RebootMasterForGC").detail("Master", masterAddr);
 			g_simulator->rebootProcess(g_simulator->getProcessByAddress(masterAddr), ISimulator::KillType::Reboot);
 			// Give this recovery cycle time to GC before retrying.
 			co_await delay(60);
-			co_await self->dbAvailable(self, /*rebootCloggedDcMaster=*/false);
+			co_await dbAvailable(/*rebootCloggedDcMaster=*/false);
 			TraceEvent("GcGenerationsWaitingForReduction")
-			    .detail("OldTLogs", self->dbInfo->get().logSystemConfig.oldTLogs.size())
-			    .detail("RecoveryState", self->dbInfo->get().recoveryState);
+			    .detail("OldTLogs", dbInfo->get().logSystemConfig.oldTLogs.size())
+			    .detail("RecoveryState", dbInfo->get().recoveryState);
 		}
 
-		TraceEvent("WaitingForDbFullyRecovered").detail("RecoveryState", self->dbInfo->get().recoveryState);
-		while (self->dbInfo->get().recoveryState != RecoveryState::FULLY_RECOVERED) {
-			co_await self->dbInfo->onChange();
+		TraceEvent("WaitingForDbFullyRecovered").detail("RecoveryState", dbInfo->get().recoveryState);
+		while (dbInfo->get().recoveryState != RecoveryState::FULLY_RECOVERED) {
+			co_await dbInfo->onChange();
 		}
 
-		self->completed = true;
+		completed = true;
 		TraceEvent("GcGenerationsWorkloadFinish").log();
 	}
 };

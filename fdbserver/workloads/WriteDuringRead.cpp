@@ -121,7 +121,7 @@ struct WriteDuringReadWorkload : TestWorkload {
 
 	Future<Void> start(Database const& cx) override {
 		if (clientId == 0)
-			return loadAndRun(cx, this);
+			return loadAndRun(cx);
 		return Void();
 	}
 
@@ -162,21 +162,19 @@ struct WriteDuringReadWorkload : TestWorkload {
 	                              Snapshot snapshot,
 	                              bool readYourWritesDisabled,
 	                              bool snapshotRYWDisabled,
-	                              WriteDuringReadWorkload* self,
 	                              bool* doingCommit,
 	                              int64_t* memLimit) {
 		UID randomID = nondeterministicRandom()->randomUniqueID();
 		//TraceEvent("WDRGetKey", randomID);
 		try {
-			Key memRes = self->memoryGetKey(readYourWritesDisabled || (snapshot && snapshotRYWDisabled)
-			                                    ? &self->lastCommittedDatabase
-			                                    : &self->memoryDatabase,
-			                                key);
+			Key memRes = memoryGetKey(
+			    readYourWritesDisabled || (snapshot && snapshotRYWDisabled) ? &lastCommittedDatabase : &memoryDatabase,
+			    key);
 			*memLimit -= memRes.expectedSize();
 			Key _res = co_await tr->getKey(key, snapshot);
 			Key res = _res;
 			*memLimit += memRes.expectedSize();
-			if (self->useSystemKeys && res > self->getKeyForIndex(self->nodes))
+			if (useSystemKeys && res > getKeyForIndex(nodes))
 				res = allKeys.end;
 			if (res != memRes) {
 				TraceEvent(SevError, "WDRGetKeyWrongResult", randomID)
@@ -186,7 +184,7 @@ struct WriteDuringReadWorkload : TestWorkload {
 				    .detail("Snapshot", snapshot)
 				    .detail("MemoryResult", memRes)
 				    .detail("DbResult", res);
-				self->success = false;
+				success = false;
 			}
 			co_return;
 		} catch (Error& e) {
@@ -239,7 +237,6 @@ struct WriteDuringReadWorkload : TestWorkload {
 	                                Reverse reverse,
 	                                bool readYourWritesDisabled,
 	                                bool snapshotRYWDisabled,
-	                                WriteDuringReadWorkload* self,
 	                                bool* doingCommit,
 	                                int64_t* memLimit) {
 		UID randomID = nondeterministicRandom()->randomUniqueID();
@@ -249,9 +246,8 @@ struct WriteDuringReadWorkload : TestWorkload {
 		   reverse).detail("ReadYourWritesDisabled", readYourWritesDisabled);*/
 
 		try {
-			Standalone<VectorRef<KeyValueRef>> memRes = self->memoryGetRange(
-			    readYourWritesDisabled || (snapshot && snapshotRYWDisabled) ? &self->lastCommittedDatabase
-			                                                                : &self->memoryDatabase,
+			Standalone<VectorRef<KeyValueRef>> memRes = memoryGetRange(
+			    readYourWritesDisabled || (snapshot && snapshotRYWDisabled) ? &lastCommittedDatabase : &memoryDatabase,
 			    begin,
 			    end,
 			    limit,
@@ -263,11 +259,10 @@ struct WriteDuringReadWorkload : TestWorkload {
 
 			int systemKeyCount = 0;
 			bool resized = false;
-			if (self->useSystemKeys) {
+			if (useSystemKeys) {
 				if (!reverse) {
 					int newSize =
-					    std::lower_bound(
-					        res.begin(), res.end(), self->getKeyForIndex(self->nodes), KeyValueRef::OrderByKey()) -
+					    std::lower_bound(res.begin(), res.end(), getKeyForIndex(nodes), KeyValueRef::OrderByKey()) -
 					    res.begin();
 					if (newSize != res.size()) {
 						res.resize(res.arena(), newSize);
@@ -275,7 +270,7 @@ struct WriteDuringReadWorkload : TestWorkload {
 					}
 				} else {
 					for (; systemKeyCount < res.size(); systemKeyCount++)
-						if (res[systemKeyCount].key < self->getKeyForIndex(self->nodes))
+						if (res[systemKeyCount].key < getKeyForIndex(nodes))
 							break;
 					if (systemKeyCount > 0) {
 						res = RangeResultRef(VectorRef<KeyValueRef>(&res[systemKeyCount], res.size() - systemKeyCount),
@@ -302,7 +297,7 @@ struct WriteDuringReadWorkload : TestWorkload {
 					    .detail("DbSize", res.size())
 					    .detail("ReadYourWritesDisabled", readYourWritesDisabled);
 
-					self->success = false;
+					success = false;
 					co_return;
 				}
 
@@ -326,7 +321,7 @@ struct WriteDuringReadWorkload : TestWorkload {
 						    .detail("MemoryResultValueSize", memRes[i].value.size())
 						    .detail("DbResultValueSize", res[i].value.size())
 						    .detail("ReadYourWritesDisabled", readYourWritesDisabled);
-						self->success = false;
+						success = false;
 						co_return;
 					}
 				}
@@ -350,7 +345,7 @@ struct WriteDuringReadWorkload : TestWorkload {
 					    .detail("More", res.more)
 					    .detail("SystemKeyCount", systemKeyCount);
 
-					self->success = false;
+					success = false;
 					co_return;
 				}
 
@@ -375,7 +370,7 @@ struct WriteDuringReadWorkload : TestWorkload {
 						    .detail("DbResultValueSize", res[i].value.size())
 						    .detail("ReadYourWritesDisabled", readYourWritesDisabled)
 						    .detail("More", res.more);
-						self->success = false;
+						success = false;
 						co_return;
 					}
 				}
@@ -406,16 +401,14 @@ struct WriteDuringReadWorkload : TestWorkload {
 	                           Snapshot snapshot,
 	                           bool readYourWritesDisabled,
 	                           bool snapshotRYWDisabled,
-	                           WriteDuringReadWorkload* self,
 	                           bool* doingCommit,
 	                           int64_t* memLimit) {
 		UID randomID = nondeterministicRandom()->randomUniqueID();
 		//TraceEvent("WDRGet", randomID);
 		try {
-			Optional<Value> memRes = self->memoryGet(readYourWritesDisabled || (snapshot && snapshotRYWDisabled)
-			                                             ? &self->lastCommittedDatabase
-			                                             : &self->memoryDatabase,
-			                                         key);
+			Optional<Value> memRes = memoryGet(
+			    readYourWritesDisabled || (snapshot && snapshotRYWDisabled) ? &lastCommittedDatabase : &memoryDatabase,
+			    key);
 			*memLimit -= memRes.expectedSize();
 			Optional<Value> res = co_await tr->get(key, snapshot);
 			*memLimit += memRes.expectedSize();
@@ -426,7 +419,7 @@ struct WriteDuringReadWorkload : TestWorkload {
 				    .detail("MemoryResult", memRes.present() ? memRes.get().size() : -1)
 				    .detail("DbResult", res.present() ? res.get().size() : -1)
 				    .detail("RywDisable", readYourWritesDisabled);
-				self->success = false;
+				success = false;
 			}
 			co_return;
 		} catch (Error& e) {
@@ -444,7 +437,6 @@ struct WriteDuringReadWorkload : TestWorkload {
 	Future<Void> watchAndCompare(ReadYourWritesTransaction* tr,
 	                             Key key,
 	                             bool readYourWritesDisabled,
-	                             WriteDuringReadWorkload* self,
 	                             bool* doingCommit,
 	                             int64_t* memLimit) {
 		UID randomID = nondeterministicRandom()->randomUniqueID();
@@ -454,15 +446,15 @@ struct WriteDuringReadWorkload : TestWorkload {
 
 		//TraceEvent("WDRWatch", randomID).detail("Key", key);
 		try {
-			int changeNum = self->changeCount[key];
-			Optional<Value> memRes = self->memoryGet(&self->memoryDatabase, key);
+			int changeNum = changeCount[key];
+			Optional<Value> memRes = memoryGet(&memoryDatabase, key);
 			*memLimit -= memRes.expectedSize();
 
 			// This if block prevents formatting issues with clang-format
 			if (1) {
-				auto choice = co_await race(tr->watch(key), self->finished.onTrigger());
+				auto choice = co_await race(tr->watch(key), finished.onTrigger());
 				if (choice.index() == 0) {
-					if (changeNum == self->changeCount[key]) {
+					if (changeNum == changeCount[key]) {
 						TraceEvent(SevError, "WDRWatchWrongResult", randomID)
 						    .detail("Reason", "Triggered without changing")
 						    .detail("Key", key)
@@ -471,7 +463,7 @@ struct WriteDuringReadWorkload : TestWorkload {
 					}
 				} else if (choice.index() == 1) {
 
-					Optional<Value> memRes2 = self->memoryGet(&self->memoryDatabase, key);
+					Optional<Value> memRes2 = memoryGet(&memoryDatabase, key);
 					if (memRes != memRes2) {
 						TraceEvent(SevError, "WDRWatchWrongResult", randomID)
 						    .detail("Reason", "Changed without triggering")
@@ -500,7 +492,6 @@ struct WriteDuringReadWorkload : TestWorkload {
 	}
 
 	Future<Void> commitAndUpdateMemory(ReadYourWritesTransaction* tr,
-	                                   WriteDuringReadWorkload* self,
 	                                   bool* cancelled,
 	                                   bool readYourWritesDisabled,
 	                                   bool snapshotRYWDisabled,
@@ -517,7 +508,7 @@ struct WriteDuringReadWorkload : TestWorkload {
 				tr->getWriteConflicts(&transactionConflicts);
 
 				auto transactionRanges = transactionConflicts.ranges();
-				auto addedRanges = self->addedConflicts.ranges();
+				auto addedRanges = addedConflicts.ranges();
 				auto transactionIter = transactionRanges.begin();
 				auto addedIter = addedRanges.begin();
 
@@ -555,12 +546,12 @@ struct WriteDuringReadWorkload : TestWorkload {
 			}
 
 			int64_t txnSize = tr->getApproximateSize();
-			std::map<Key, Value> committedDB = self->memoryDatabase;
+			std::map<Key, Value> committedDB = memoryDatabase;
 			*doingCommit = true;
 			co_await tr->commit();
 			*doingCommit = false;
-			self->finished.trigger();
-			self->dataWritten += txnSize;
+			finished.trigger();
+			dataWritten += txnSize;
 
 			// It's not legal to set readYourWritesDisabled after performing
 			// reads on a transaction, even if all those reads have completed
@@ -574,16 +565,16 @@ struct WriteDuringReadWorkload : TestWorkload {
 				tr->setOption(FDBTransactionOptions::READ_AHEAD_DISABLE);
 			if (useBatchPriority)
 				tr->setOption(FDBTransactionOptions::PRIORITY_BATCH);
-			if (self->useSystemKeys)
+			if (useSystemKeys)
 				tr->setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-			tr->addWriteConflictRange(self->conflictRange);
-			self->addedConflicts.insert(allKeys, false);
-			self->addedConflicts.insert(self->conflictRange, true);
+			tr->addWriteConflictRange(conflictRange);
+			addedConflicts.insert(allKeys, false);
+			addedConflicts.insert(conflictRange, true);
 			*startTime = now();
 			tr->setOption(FDBTransactionOptions::TIMEOUT, timebombStr);
 
 			//TraceEvent("WDRCommitSuccess", randomID).detail("CommittedVersion", tr->getCommittedVersion());
-			self->lastCommittedDatabase = committedDB;
+			lastCommittedDatabase = committedDB;
 
 			co_return;
 		} catch (Error& e) {
@@ -632,24 +623,23 @@ struct WriteDuringReadWorkload : TestWorkload {
 		}
 	}
 
-	Future<Void> loadAndRun(Database cx, WriteDuringReadWorkload* self) {
+	Future<Void> loadAndRun(Database cx) {
 		double startTime = now();
 		while (true) {
-			co_await self->writeBarrier(cx);
+			co_await writeBarrier(cx);
 
-			int keysPerBatch =
-			    std::min<int64_t>(1000,
-			                      1 + CLIENT_KNOBS->TRANSACTION_SIZE_LIMIT / 6 /
-			                              (self->getKeyForIndex(self->nodes).size() + self->valueSizeRange.second));
-			self->memoryDatabase = std::map<Key, Value>();
-			for (int i = 0; i < self->nodes; i += keysPerBatch) {
+			int keysPerBatch = std::min<int64_t>(1000,
+			                                     1 + CLIENT_KNOBS->TRANSACTION_SIZE_LIMIT / 6 /
+			                                             (getKeyForIndex(nodes).size() + valueSizeRange.second));
+			memoryDatabase = std::map<Key, Value>();
+			for (int i = 0; i < nodes; i += keysPerBatch) {
 				Transaction tr(cx);
 				while (true) {
 					Error err;
 					try {
-						if (now() - startTime > self->testDuration || self->dataWritten >= self->maximumDataWritten)
+						if (now() - startTime > testDuration || dataWritten >= maximumDataWritten)
 							co_return;
-						if (self->useSystemKeys)
+						if (useSystemKeys)
 							tr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
 
 						int64_t txnSize = 0;
@@ -657,19 +647,19 @@ struct WriteDuringReadWorkload : TestWorkload {
 							tr.clear(normalKeys);
 						}
 
-						int end = std::min(self->nodes, i + keysPerBatch);
-						tr.clear(KeyRangeRef(self->getKeyForIndex(i), self->getKeyForIndex(end)));
-						self->memoryDatabase.erase(self->memoryDatabase.lower_bound(self->getKeyForIndex(i)),
-						                           self->memoryDatabase.lower_bound(self->getKeyForIndex(end)));
+						int end = std::min(nodes, i + keysPerBatch);
+						tr.clear(KeyRangeRef(getKeyForIndex(i), getKeyForIndex(end)));
+						memoryDatabase.erase(memoryDatabase.lower_bound(getKeyForIndex(i)),
+						                     memoryDatabase.lower_bound(getKeyForIndex(end)));
 
 						for (int j = i; j < end; j++) {
-							if (deterministicRandom()->random01() < self->initialKeyDensity) {
-								Key key = self->getKeyForIndex(j);
+							if (deterministicRandom()->random01() < initialKeyDensity) {
+								Key key = getKeyForIndex(j);
 								if (key.size() <= getMaxWriteKeySize(key, false)) {
-									Value value = self->getRandomValue();
+									Value value = getRandomValue();
 									value =
 									    value.substr(0, std::min<int>(value.size(), CLIENT_KNOBS->VALUE_SIZE_LIMIT));
-									self->memoryDatabase[key] = value;
+									memoryDatabase[key] = value;
 									tr.set(key, value);
 									int64_t rowSize = key.expectedSize() + value.expectedSize();
 									txnSize += rowSize;
@@ -677,7 +667,7 @@ struct WriteDuringReadWorkload : TestWorkload {
 							}
 						}
 						co_await tr.commit();
-						self->dataWritten += txnSize;
+						dataWritten += txnSize;
 						//TraceEvent("WDRInitBatch").detail("I", i).detail("CommittedVersion", tr.getCommittedVersion());
 						break;
 					} catch (Error& e) {
@@ -686,26 +676,24 @@ struct WriteDuringReadWorkload : TestWorkload {
 					co_await tr.onError(err);
 				}
 			}
-			self->lastCommittedDatabase = self->memoryDatabase;
-			self->addedConflicts.insert(allKeys, false);
+			lastCommittedDatabase = memoryDatabase;
+			addedConflicts.insert(allKeys, false);
 			//TraceEvent("WDRInit");
 
 			while (true) {
-				co_await delay(now() - startTime > self->slowModeStart ||
+				co_await delay(now() - startTime > slowModeStart ||
 				                       (g_network->isSimulated() && g_simulator->speedUpSimulation)
 				                   ? 1.0
 				                   : 0.1);
 				try {
-					co_await self->randomTransaction(
-					    (self->useExtraDB && deterministicRandom()->random01() < 0.5) ? self->extraDB : cx,
-					    self,
-					    startTime);
+					co_await randomTransaction((useExtraDB && deterministicRandom()->random01() < 0.5) ? extraDB : cx,
+					                           startTime);
 				} catch (Error& e) {
 					if (e.code() != error_code_not_committed)
 						throw;
 					break;
 				}
-				if (now() - startTime > self->testDuration || self->dataWritten >= self->maximumDataWritten)
+				if (now() - startTime > testDuration || dataWritten >= maximumDataWritten)
 					co_return;
 			}
 		}
@@ -784,7 +772,7 @@ struct WriteDuringReadWorkload : TestWorkload {
 		return Value();
 	}
 
-	Future<Void> randomTransaction(Database cx, WriteDuringReadWorkload* self, double testStartTime) {
+	Future<Void> randomTransaction(Database cx, double testStartTime) {
 		ReadYourWritesTransaction tr(cx);
 		bool readYourWritesDisabled = deterministicRandom()->random01() < 0.5;
 		bool readAheadDisabled = deterministicRandom()->random01() < 0.5;
@@ -821,7 +809,7 @@ struct WriteDuringReadWorkload : TestWorkload {
 		memcpy(data, &timebomb, 8);
 
 		while (true) {
-			if (now() - testStartTime > self->testDuration) {
+			if (now() - testStartTime > testDuration) {
 				co_return;
 			}
 
@@ -835,74 +823,68 @@ struct WriteDuringReadWorkload : TestWorkload {
 				tr.setOption(FDBTransactionOptions::READ_AHEAD_DISABLE);
 			if (useBatchPriority)
 				tr.setOption(FDBTransactionOptions::PRIORITY_BATCH);
-			if (self->useSystemKeys)
+			if (useSystemKeys)
 				tr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
 			tr.setOption(FDBTransactionOptions::TIMEOUT, timebombStr);
-			tr.addWriteConflictRange(self->conflictRange);
-			self->addedConflicts.insert(self->conflictRange, true);
+			tr.addWriteConflictRange(conflictRange);
+			addedConflicts.insert(conflictRange, true);
 			{
 				Error err;
 				try {
 					int numWaits = deterministicRandom()->randomInt(1, 5);
 					for (int i = 0; i < numWaits && memLimit > 0; ++i) {
 						//TraceEvent("WDROps").detail("Count", i).detail("Max", numWaits).detail("ReadYourWritesDisabled",readYourWritesDisabled);
-						int numOps = deterministicRandom()->randomInt(1, self->numOps);
+						int numOps = deterministicRandom()->randomInt(1, this->numOps);
 						for (int j = 0; j < numOps && memLimit > 0; ++j) {
 							if (commits.getResult().isError())
 								throw commits.getResult().getError();
 							try {
 								int operationType = deterministicRandom()->randomInt(0, 21);
 								if (operationType == 0 && !disableGetKey) {
-									operations.push_back(
-									    self->getKeyAndCompare(&tr,
-									                           self->getRandomKeySelector(),
-									                           Snapshot{ deterministicRandom()->coinflip() },
-									                           readYourWritesDisabled,
-									                           snapshotRYWDisabled,
-									                           self,
-									                           &doingCommit,
-									                           &memLimit));
+									operations.push_back(getKeyAndCompare(&tr,
+									                                      getRandomKeySelector(),
+									                                      Snapshot{ deterministicRandom()->coinflip() },
+									                                      readYourWritesDisabled,
+									                                      snapshotRYWDisabled,
+									                                      &doingCommit,
+									                                      &memLimit));
 								} else if (operationType == 1 && !disableGetRange) {
 									operations.push_back(
-									    self->getRangeAndCompare(&tr,
-									                             self->getRandomKeySelector(),
-									                             self->getRandomKeySelector(),
-									                             self->getRandomLimits(),
-									                             Snapshot{ deterministicRandom()->coinflip() },
-									                             Reverse{ deterministicRandom()->coinflip() },
-									                             readYourWritesDisabled,
-									                             snapshotRYWDisabled,
-									                             self,
-									                             &doingCommit,
-									                             &memLimit));
+									    getRangeAndCompare(&tr,
+									                       getRandomKeySelector(),
+									                       getRandomKeySelector(),
+									                       getRandomLimits(),
+									                       Snapshot{ deterministicRandom()->coinflip() },
+									                       Reverse{ deterministicRandom()->coinflip() },
+									                       readYourWritesDisabled,
+									                       snapshotRYWDisabled,
+									                       &doingCommit,
+									                       &memLimit));
 								} else if (operationType == 2 && !disableGet) {
-									operations.push_back(
-									    self->getAndCompare(&tr,
-									                        self->getRandomKey(),
-									                        Snapshot{ deterministicRandom()->coinflip() },
-									                        readYourWritesDisabled,
-									                        snapshotRYWDisabled,
-									                        self,
-									                        &doingCommit,
-									                        &memLimit));
+									operations.push_back(getAndCompare(&tr,
+									                                   getRandomKey(),
+									                                   Snapshot{ deterministicRandom()->coinflip() },
+									                                   readYourWritesDisabled,
+									                                   snapshotRYWDisabled,
+									                                   &doingCommit,
+									                                   &memLimit));
 								} else if (operationType == 3 && !disableCommit) {
-									if (!self->rarelyCommit || deterministicRandom()->random01() < 1.0 / self->numOps) {
-										Future<Void> commit = self->commitAndUpdateMemory(&tr,
-										                                                  self,
-										                                                  &cancelled,
-										                                                  readYourWritesDisabled,
-										                                                  snapshotRYWDisabled,
-										                                                  readAheadDisabled,
-										                                                  useBatchPriority,
-										                                                  &doingCommit,
-										                                                  &startTime,
-										                                                  timebombStr);
+									if (!rarelyCommit || deterministicRandom()->random01() < 1.0 / this->numOps) {
+										Future<Void> commit = commitAndUpdateMemory(&tr,
+										                                            &cancelled,
+										                                            readYourWritesDisabled,
+										                                            snapshotRYWDisabled,
+										                                            readAheadDisabled,
+										                                            useBatchPriority,
+										                                            &doingCommit,
+										                                            &startTime,
+										                                            timebombStr);
 										operations.push_back(commit);
 										commits.add(commit);
 									}
 								} else if (operationType == 4 && !disableClearRange) {
-									KeyRange range = self->getRandomRange(self->maxClearSize);
-									self->changeCount.insert(range, changeNum++);
+									KeyRange range = getRandomRange(maxClearSize);
+									changeCount.insert(range, changeNum++);
 									bool noConflict = deterministicRandom()->random01() < 0.5;
 									//TraceEvent("WDRClearRange").detail("Begin", range).detail("NoConflict", noConflict);
 									if (noConflict)
@@ -915,31 +897,27 @@ struct WriteDuringReadWorkload : TestWorkload {
 										        std::min<int>(range.begin.size(), getMaxClearKeySize(range.begin) + 1)),
 										    range.end.substr(
 										        0, std::min<int>(range.end.size(), getMaxClearKeySize(range.end) + 1)));
-										self->addedConflicts.insert(conflict, true);
+										addedConflicts.insert(conflict, true);
 									}
-									self->memoryDatabase.erase(self->memoryDatabase.lower_bound(range.begin),
-									                           self->memoryDatabase.lower_bound(range.end));
+									memoryDatabase.erase(memoryDatabase.lower_bound(range.begin),
+									                     memoryDatabase.lower_bound(range.end));
 								} else if (operationType == 5 && !disableClear) {
-									Key key = self->getRandomKey();
-									self->changeCount.insert(key, changeNum++);
+									Key key = getRandomKey();
+									changeCount.insert(key, changeNum++);
 									bool noConflict = deterministicRandom()->random01() < 0.5;
 									//TraceEvent("WDRClear").detail("Key", key).detail("NoConflict", noConflict);
 									if (noConflict)
 										tr.setOption(FDBTransactionOptions::NEXT_WRITE_NO_WRITE_CONFLICT_RANGE);
 									tr.clear(key);
 									if (!noConflict && key.size() <= getMaxClearKeySize(key)) {
-										self->addedConflicts.insert(key, true);
+										addedConflicts.insert(key, true);
 									}
-									self->memoryDatabase.erase(key);
+									memoryDatabase.erase(key);
 								} else if (operationType == 6 && !disableWatch) {
-									watches.push_back(self->watchAndCompare(&tr,
-									                                        self->getRandomKey(),
-									                                        readYourWritesDisabled,
-									                                        self,
-									                                        &doingCommit,
-									                                        &memLimit));
+									watches.push_back(watchAndCompare(
+									    &tr, getRandomKey(), readYourWritesDisabled, &doingCommit, &memLimit));
 								} else if (operationType == 7 && !disableWriteConflictRange) {
-									KeyRange range = self->getRandomRange(self->nodes);
+									KeyRange range = getRandomRange(nodes);
 									//TraceEvent("WDRAddWriteConflict").detail("Range", range);
 									tr.addWriteConflictRange(range);
 									KeyRangeRef conflict(
@@ -947,7 +925,7 @@ struct WriteDuringReadWorkload : TestWorkload {
 									        0, std::min<int>(range.begin.size(), getMaxKeySize(range.begin) + 1)),
 									    range.end.substr(
 									        0, std::min<int>(range.end.size(), getMaxKeySize(range.end) + 1)));
-									self->addedConflicts.insert(conflict, true);
+									addedConflicts.insert(conflict, true);
 								} else if (operationType == 8 && !disableDelay) {
 									double maxTime = 6.0;
 									if (timebomb > 0)
@@ -959,33 +937,33 @@ struct WriteDuringReadWorkload : TestWorkload {
 									if (deterministicRandom()->random01() < 0.001) {
 										//TraceEvent("WDRReset");
 										tr.reset();
-										self->memoryDatabase = self->lastCommittedDatabase;
-										self->addedConflicts.insert(allKeys, false);
+										memoryDatabase = lastCommittedDatabase;
+										addedConflicts.insert(allKeys, false);
 										if (readYourWritesDisabled)
 											tr.setOption(FDBTransactionOptions::READ_YOUR_WRITES_DISABLE);
 										if (snapshotRYWDisabled)
 											tr.setOption(FDBTransactionOptions::SNAPSHOT_RYW_DISABLE);
 										if (readAheadDisabled)
 											tr.setOption(FDBTransactionOptions::READ_AHEAD_DISABLE);
-										if (self->useSystemKeys)
+										if (useSystemKeys)
 											tr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
-										tr.addWriteConflictRange(self->conflictRange);
-										self->addedConflicts.insert(self->conflictRange, true);
+										tr.addWriteConflictRange(conflictRange);
+										addedConflicts.insert(conflictRange, true);
 										startTime = now();
 										tr.setOption(FDBTransactionOptions::TIMEOUT, timebombStr);
 									}
 								} else if (operationType == 10 && !disableReadConflictRange) {
-									KeyRange range = self->getRandomRange(self->maxClearSize);
+									KeyRange range = getRandomRange(maxClearSize);
 									tr.addReadConflictRange(range);
 								} else if (operationType == 11 && !disableAtomicOp) {
-									if (!self->useSystemKeys && deterministicRandom()->random01() < 0.01) {
-										Key versionStampKey = self->getRandomVersionStampKey();
-										Value value = self->getRandomValue();
+									if (!useSystemKeys && deterministicRandom()->random01() < 0.01) {
+										Key versionStampKey = getRandomVersionStampKey();
+										Value value = getRandomValue();
 										KeyRangeRef range = getVersionstampKeyRange(versionStampKey.arena(),
 										                                            versionStampKey,
 										                                            tr.getCachedReadVersion(),
 										                                            normalKeys.end);
-										self->changeCount.insert(range, changeNum++);
+										changeCount.insert(range, changeNum++);
 										//TraceEvent("WDRVersionStamp").detail("VersionStampKey", versionStampKey).detail("Range", range);
 										tr.atomicOp(versionStampKey, value, MutationRef::SetVersionstampedKey);
 										tr.clear(range);
@@ -995,12 +973,12 @@ struct WriteDuringReadWorkload : TestWorkload {
 										        std::min<int>(range.begin.size(), getMaxClearKeySize(range.begin) + 1)),
 										    range.end.substr(
 										        0, std::min<int>(range.end.size(), getMaxClearKeySize(range.end) + 1)));
-										self->addedConflicts.insert(conflict, true);
-										self->memoryDatabase.erase(self->memoryDatabase.lower_bound(range.begin),
-										                           self->memoryDatabase.lower_bound(range.end));
+										addedConflicts.insert(conflict, true);
+										memoryDatabase.erase(memoryDatabase.lower_bound(range.begin),
+										                     memoryDatabase.lower_bound(range.end));
 									} else {
-										Key key = self->getRandomKey();
-										Value value = self->getRandomValue();
+										Key key = getRandomKey();
+										Value value = getRandomValue();
 										MutationRef::Type opType;
 										switch (deterministicRandom()->randomInt(0, 8)) {
 										case 0:
@@ -1028,37 +1006,37 @@ struct WriteDuringReadWorkload : TestWorkload {
 											opType = MutationRef::ByteMax;
 											break;
 										}
-										self->changeCount.insert(key, changeNum++);
+										changeCount.insert(key, changeNum++);
 										bool noConflict = deterministicRandom()->random01() < 0.5;
 										//TraceEvent("WDRAtomicOp").detail("Key", key).detail("Value", value.size()).detail("NoConflict", noConflict);
 										if (noConflict)
 											tr.setOption(FDBTransactionOptions::NEXT_WRITE_NO_WRITE_CONFLICT_RANGE);
 										tr.atomicOp(key, value, opType);
 										//TraceEvent("WDRAtomicOpSuccess").detail("Key", key).detail("Value", value.size());
-										if (!noConflict && key.size() <= getMaxWriteKeySize(key, self->useSystemKeys)) {
-											self->addedConflicts.insert(key, true);
+										if (!noConflict && key.size() <= getMaxWriteKeySize(key, useSystemKeys)) {
+											addedConflicts.insert(key, true);
 										}
-										Optional<Value> existing = self->memoryGet(&self->memoryDatabase, key);
-										self->memoryDatabase[key] =
-										    self->applyAtomicOp(existing.present() ? Optional<StringRef>(existing.get())
-										                                           : Optional<StringRef>(),
-										                        value,
-										                        opType);
+										Optional<Value> existing = memoryGet(&memoryDatabase, key);
+										memoryDatabase[key] =
+										    applyAtomicOp(existing.present() ? Optional<StringRef>(existing.get())
+										                                     : Optional<StringRef>(),
+										                  value,
+										                  opType);
 									}
 								} else if (operationType > 11 && !disableSet) {
-									Key key = self->getRandomKey();
-									Value value = self->getRandomValue();
-									self->changeCount.insert(key, changeNum++);
+									Key key = getRandomKey();
+									Value value = getRandomValue();
+									changeCount.insert(key, changeNum++);
 									bool noConflict = deterministicRandom()->random01() < 0.5;
 									//TraceEvent("WDRSet").detail("Key", key).detail("Value", value.size()).detail("NoConflict", noConflict);
 									if (noConflict)
 										tr.setOption(FDBTransactionOptions::NEXT_WRITE_NO_WRITE_CONFLICT_RANGE);
 									tr.set(key, value);
-									if (!noConflict && key.size() <= getMaxWriteKeySize(key, self->useSystemKeys)) {
-										self->addedConflicts.insert(key, true);
+									if (!noConflict && key.size() <= getMaxWriteKeySize(key, useSystemKeys)) {
+										addedConflicts.insert(key, true);
 									}
 									//TraceEvent("WDRSetSuccess").detail("Key", key).detail("Value", value.size());
-									self->memoryDatabase[key] = value;
+									memoryDatabase[key] = value;
 								}
 							} catch (Error& e) {
 								if (e.code() == error_code_used_during_commit) {
@@ -1081,9 +1059,9 @@ struct WriteDuringReadWorkload : TestWorkload {
 					ASSERT(timebomb == 0 || 1000 * (now() - startTime) <= timebomb + 1);
 					co_await tr.debug_onIdle();
 					co_await delay(0.000001); // to ensure triggered watches have a change to register
-					self->finished.trigger();
+					finished.trigger();
 					co_await waitForAll(watches); // only for errors, should have all returned
-					self->changeCount.insert(allKeys, 0);
+					changeCount.insert(allKeys, 0);
 					break;
 				} catch (Error& e) {
 					err = e;
@@ -1092,12 +1070,12 @@ struct WriteDuringReadWorkload : TestWorkload {
 				commits.clear(false);
 				waitLocation = 0;
 				watches.clear();
-				self->changeCount.insert(allKeys, 0);
+				changeCount.insert(allKeys, 0);
 				doingCommit = false;
 				//TraceEvent("WDRError").errorUnsuppressed(e);
 				if (err.code() == error_code_database_locked) {
-					self->memoryDatabase = self->lastCommittedDatabase;
-					self->addedConflicts.insert(allKeys, false);
+					memoryDatabase = lastCommittedDatabase;
+					addedConflicts.insert(allKeys, false);
 					co_return;
 				}
 				if (err.code() == error_code_not_committed || err.code() == error_code_commit_unknown_result ||
@@ -1113,12 +1091,12 @@ struct WriteDuringReadWorkload : TestWorkload {
 					}
 					throw err;
 				}
-				self->memoryDatabase = self->lastCommittedDatabase;
-				self->addedConflicts.insert(allKeys, false);
+				memoryDatabase = lastCommittedDatabase;
+				addedConflicts.insert(allKeys, false);
 			}
 		}
-		self->memoryDatabase = self->lastCommittedDatabase;
-		self->addedConflicts.insert(allKeys, false);
+		memoryDatabase = lastCommittedDatabase;
+		addedConflicts.insert(allKeys, false);
 	}
 };
 

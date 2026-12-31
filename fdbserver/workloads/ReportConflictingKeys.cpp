@@ -66,7 +66,7 @@ struct ReportConflictingKeysWorkload : TestWorkload {
 
 	Future<Void> start(const Database& cx) override { return _start(cx->clone()); }
 
-	Future<Void> _start(Database cx) { co_await timeout(conflictingClient(cx, this), testDuration, Void()); }
+	Future<Void> _start(Database cx) { co_await timeout(conflictingClient(cx), testDuration, Void()); }
 
 	Future<bool> check(Database const& cx) override { return invalidReports.getValue() == 0; }
 
@@ -131,7 +131,7 @@ struct ReportConflictingKeysWorkload : TestWorkload {
 		ASSERT(!result.more && result.empty());
 	}
 
-	Future<Void> conflictingClient(Database cx, ReportConflictingKeysWorkload* self) {
+	Future<Void> conflictingClient(Database cx) {
 
 		auto tr1 = makeReference<ReadYourWritesTransaction>(cx);
 		auto tr2 = makeReference<ReadYourWritesTransaction>(cx);
@@ -144,7 +144,7 @@ struct ReportConflictingKeysWorkload : TestWorkload {
 				// set the flag for empty key range testing
 				tr1->setOption(FDBTransactionOptions::REPORT_CONFLICTING_KEYS);
 				// tr1 should never have conflicting keys, the result should always be empty
-				self->emptyConflictingKeysTest(tr1);
+				emptyConflictingKeysTest(tr1);
 
 				tr2->setOption(FDBTransactionOptions::REPORT_CONFLICTING_KEYS);
 				// If READ_YOUR_WRITES_DISABLE set, it behaves like native transaction object
@@ -158,26 +158,26 @@ struct ReportConflictingKeysWorkload : TestWorkload {
 				// Otherwise, there is no conflicts between tr1's writeConflictRange and tr2's readConflictRange
 				Version readVersion = co_await tr1->getReadVersion();
 				tr2->setVersion(readVersion);
-				self->addRandomReadConflictRange(tr1.getPtr(), nullptr);
-				self->addRandomWriteConflictRange(tr1.getPtr(), &writeConflictRanges);
-				++self->commits;
+				addRandomReadConflictRange(tr1.getPtr(), nullptr);
+				addRandomWriteConflictRange(tr1.getPtr(), &writeConflictRanges);
+				++commits;
 				co_await tr1->commit();
-				++self->xacts;
+				++xacts;
 				// tr1 should never have conflicting keys, test again after the commit
-				self->emptyConflictingKeysTest(tr1);
+				emptyConflictingKeysTest(tr1);
 
 				bool foundConflict = false;
 				try {
-					self->addRandomReadConflictRange(tr2.getPtr(), &readConflictRanges);
-					self->addRandomWriteConflictRange(tr2.getPtr(), nullptr);
-					++self->commits;
+					addRandomReadConflictRange(tr2.getPtr(), &readConflictRanges);
+					addRandomWriteConflictRange(tr2.getPtr(), nullptr);
+					++commits;
 					co_await tr2->commit();
-					++self->xacts;
+					++xacts;
 				} catch (Error& e) {
 					if (e.code() != error_code_not_committed)
 						throw e;
 					foundConflict = true;
-					++self->conflicts;
+					++conflicts;
 				}
 				// These two conflict sets should not be empty
 				ASSERT(!readConflictRanges.empty());
@@ -224,7 +224,7 @@ struct ReportConflictingKeysWorkload : TestWorkload {
 							    // read_conflict_range
 							    return kr.contains(rCR);
 						    })) {
-							++self->invalidReports;
+							++invalidReports;
 							std::string allReadConflictRanges = "";
 							for (int i = 0; i < readConflictRanges.size(); i++) {
 								allReadConflictRanges += "Begin:" + printable(readConflictRanges[i].begin) +
@@ -241,7 +241,7 @@ struct ReportConflictingKeysWorkload : TestWorkload {
 							               // writeConflictRange
 							               return kr.intersects(wCR);
 						               })) {
-							++self->invalidReports;
+							++invalidReports;
 							std::string allWriteConflictRanges = "";
 							for (int i = 0; i < writeConflictRanges.size(); i++) {
 								allWriteConflictRanges += "Begin:" + printable(writeConflictRanges[i].begin) +
@@ -266,7 +266,7 @@ struct ReportConflictingKeysWorkload : TestWorkload {
 							    }
 							    return result;
 						    })) {
-							++self->invalidReports;
+							++invalidReports;
 							std::string allReadConflictRanges = "";
 							for (int i = 0; i < readConflictRanges.size(); i++) {
 								allReadConflictRanges += "Begin:" + printable(readConflictRanges[i].begin) +

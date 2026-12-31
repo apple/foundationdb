@@ -71,7 +71,7 @@ struct CheckMetadataEncodingWorkload : TestWorkload {
 	Future<Void> start(Database const& cx) override {
 		if (clientId != 0)
 			return Void();
-		return _start(this, cx);
+		return _start(cx);
 	}
 
 	Future<bool> check(Database const& cx) override { return true; }
@@ -100,15 +100,15 @@ struct CheckMetadataEncodingWorkload : TestWorkload {
 		}
 	}
 
-	Future<Void> _start(CheckMetadataEncodingWorkload* self, Database cx) {
+	Future<Void> _start(Database cx) {
 		// Resolve the effective target (config-or-knob) and drive all
 		// expectations off it, so the workload validates both knob-driven and
 		// configure-driven rollback/forward.
-		self->shardEncodeExpected = co_await resolveEffectiveTarget(cx);
-		if (self->requireKnobFalse && self->shardEncodeExpected) {
+		shardEncodeExpected = co_await resolveEffectiveTarget(cx);
+		if (requireKnobFalse && shardEncodeExpected) {
 			TraceEvent(SevError, "CheckMetadataEncodingEffectiveNotOldFormat")
 			    .detail("Expected", "original")
-			    .detail("EffectiveIsNewFormat", self->shardEncodeExpected)
+			    .detail("EffectiveIsNewFormat", shardEncodeExpected)
 			    .detail("Knob", SERVER_KNOBS->SHARD_ENCODE_LOCATION_METADATA)
 			    .detail("Hint",
 			            "requireKnobFalse set but the effective shard_metadata target is still "
@@ -125,8 +125,8 @@ struct CheckMetadataEncodingWorkload : TestWorkload {
 		// Only poll when the requested terminal mode matches the knob
 		// direction; a mismatched request is a test misconfiguration and
 		// should fail loudly and immediately below.
-		const bool pollForConvergence = (self->requireRollbackComplete && !self->shardEncodeExpected) ||
-		                                (self->requireForwardComplete && self->shardEncodeExpected);
+		const bool pollForConvergence =
+		    (requireRollbackComplete && !shardEncodeExpected) || (requireForwardComplete && shardEncodeExpected);
 		// Deadline is generous: under BUGGIFY the DD rollback rewrite can be
 		// throttled hard (tiny SHARD_ENCODE_REWRITE_KS_BATCH_SIZE and
 		// KRM_GET_RANGE_LIMIT), making Phase 2/3 legitimately take a few
@@ -230,7 +230,7 @@ struct CheckMetadataEncodingWorkload : TestWorkload {
 			// when the assertion actually needs the count — the scan is
 			// otherwise wasted I/O and the trace event below distinguishes
 			// "not scanned" from "0 entries" by omitting the DataMoves detail.
-			if (self->requireRollbackComplete) {
+			if (requireRollbackComplete) {
 				while (true) {
 					Transaction tr(cx);
 					tr.setOption(FDBTransactionOptions::READ_SYSTEM_KEYS);
@@ -255,10 +255,10 @@ struct CheckMetadataEncodingWorkload : TestWorkload {
 			// Terminal condition matching the requested mode. Both may be
 			// requested in principle; require whichever are set.
 			bool terminalReached = true;
-			if (self->requireRollbackComplete) {
+			if (requireRollbackComplete) {
 				terminalReached = terminalReached && (keyServersNew == 0 && serverKeysNew == 0 && dataMovesCount == 0);
 			}
-			if (self->requireForwardComplete) {
+			if (requireForwardComplete) {
 				terminalReached = terminalReached && (keyServersOld == 0 && serverKeysOld == 0);
 			}
 			if (terminalReached) {
@@ -287,19 +287,19 @@ struct CheckMetadataEncodingWorkload : TestWorkload {
 		}
 
 		auto resultEvent = TraceEvent("CheckMetadataEncodingResult");
-		resultEvent.detail("ShardEncodeExpected", self->shardEncodeExpected)
+		resultEvent.detail("ShardEncodeExpected", shardEncodeExpected)
 		    .detail("KeyServersOld", keyServersOld)
 		    .detail("KeyServersNew", keyServersNew)
 		    .detail("ServerKeysOld", serverKeysOld)
 		    .detail("ServerKeysNew", serverKeysNew)
 		    .detail("ScanAttempts", scanAttempts)
-		    .detail("RequireForwardComplete", self->requireForwardComplete)
-		    .detail("RequireRollbackComplete", self->requireRollbackComplete);
+		    .detail("RequireForwardComplete", requireForwardComplete)
+		    .detail("RequireRollbackComplete", requireRollbackComplete);
 		if (dataMovesScanned) {
 			resultEvent.detail("DataMoves", dataMovesCount);
 		}
 
-		if (self->shardEncodeExpected) {
+		if (shardEncodeExpected) {
 			// With SHARD_ENCODE=true and moves having occurred, we expect new-format entries.
 			// There may still be old-format entries if not all shards have been moved yet.
 			if (keyServersNew == 0) {
@@ -318,13 +318,13 @@ struct CheckMetadataEncodingWorkload : TestWorkload {
 			// With SHARD_ENCODE=false on a fresh cluster, all entries should be old format.
 			// In a rollback scenario (allowMixedFormats), leftover new-format entries from
 			// the prior phase are expected and not an error.
-			if (keyServersNew > 0 && !self->allowMixedFormats) {
+			if (keyServersNew > 0 && !allowMixedFormats) {
 				TraceEvent(SevError, "CheckMetadataEncodingFailed")
 				    .detail("Reason", "Expected all old-format keyServers but found new-format entries")
 				    .detail("KeyServersOld", keyServersOld)
 				    .detail("KeyServersNew", keyServersNew);
 			}
-			if (serverKeysNew > 0 && !self->allowMixedFormats) {
+			if (serverKeysNew > 0 && !allowMixedFormats) {
 				TraceEvent(SevError, "CheckMetadataEncodingFailed")
 				    .detail("Reason", "Expected all old-format serverKeys but found new-format entries")
 				    .detail("ServerKeysOld", serverKeysOld)
@@ -338,11 +338,11 @@ struct CheckMetadataEncodingWorkload : TestWorkload {
 		// bypass the check. Mismatched-mode combinations (e.g.
 		// requireForwardComplete=true while knob is false) are treated as
 		// misconfiguration and fail loudly.
-		if (self->requireForwardComplete) {
-			if (!self->shardEncodeExpected) {
+		if (requireForwardComplete) {
+			if (!shardEncodeExpected) {
 				TraceEvent(SevError, "CheckMetadataEncodingFailed")
 				    .detail("Reason", "requireForwardComplete set but effective shard_metadata target is original")
-				    .detail("ShardEncodeExpected", self->shardEncodeExpected);
+				    .detail("ShardEncodeExpected", shardEncodeExpected);
 			} else if (keyServersOld != 0 || serverKeysOld != 0) {
 				// FORWARD COMPLETE: no old-format assigned entries remain.
 				// Same condition fdbcli's audit tool reports as
@@ -355,11 +355,11 @@ struct CheckMetadataEncodingWorkload : TestWorkload {
 				    .detail("ServerKeysNew", serverKeysNew);
 			}
 		}
-		if (self->requireRollbackComplete) {
-			if (self->shardEncodeExpected) {
+		if (requireRollbackComplete) {
+			if (shardEncodeExpected) {
 				TraceEvent(SevError, "CheckMetadataEncodingFailed")
 				    .detail("Reason", "requireRollbackComplete set but effective shard_metadata target is encoded")
-				    .detail("ShardEncodeExpected", self->shardEncodeExpected);
+				    .detail("ShardEncodeExpected", shardEncodeExpected);
 			} else if (keyServersNew != 0 || serverKeysNew != 0 || dataMovesCount != 0) {
 				// ROLLBACK COMPLETE: no new-format entries and no data
 				// moves. Same condition fdbcli's audit tool reports as

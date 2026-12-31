@@ -131,7 +131,7 @@ struct VersionStampWorkload : TestWorkload {
 
 	Future<bool> check(Database const& cx) override {
 		if (clientId == 0)
-			return _check(cx, this);
+			return _check(cx);
 		return true;
 	}
 
@@ -152,8 +152,8 @@ struct VersionStampWorkload : TestWorkload {
 		return { bigEndian64(parsedVersion), parsedVersionstamp };
 	}
 
-	Future<bool> _check(Database cx, VersionStampWorkload* self) {
-		if (self->validateExtraDB) {
+	Future<bool> _check(Database cx) {
+		if (validateExtraDB) {
 			ASSERT(fdbSimulationPolicyState().extraDatabases.size() == 1);
 			cx = Database::createSimulatedExtraDatabase(fdbSimulationPolicyState().extraDatabases[0]);
 		}
@@ -196,18 +196,18 @@ struct VersionStampWorkload : TestWorkload {
 		while (true) {
 			Error err;
 			try {
-				RangeResult result_ = co_await tr.getRange(
-				    KeyRangeRef(self->vsValuePrefix, endOfRange(self->vsValuePrefix)), self->nodeCount + 1);
+				RangeResult result_ =
+				    co_await tr.getRange(KeyRangeRef(vsValuePrefix, endOfRange(vsValuePrefix)), nodeCount + 1);
 				result = result_;
-				if (self->allowMetadataVersionKey && self->key_commit.contains(metadataVersionKey)) {
+				if (allowMetadataVersionKey && key_commit.contains(metadataVersionKey)) {
 					Optional<Value> mVal = co_await tr.get(metadataVersionKey);
 					if (mVal.present()) {
 						result.push_back_deep(result.arena(), KeyValueRef(metadataVersionKey, mVal.get()));
 					}
 				}
-				ASSERT(result.size() <= self->nodeCount);
-				if (self->failIfDataLost) {
-					ASSERT(result.size() == self->key_commit.size());
+				ASSERT(result.size() <= nodeCount);
+				if (failIfDataLost) {
+					ASSERT(result.size() == key_commit.size());
 				} else {
 					CODE_PROBE(!result.empty(), "Not all data should always be lost.");
 				}
@@ -215,19 +215,19 @@ struct VersionStampWorkload : TestWorkload {
 				//TraceEvent("VST_Check0").detail("Size", result.size()).detail("NodeCount", self->nodeCount).detail("KeyCommit", self->key_commit.size()).detail("ReadVersion", readVersion);
 				for (auto it : result) {
 					const Standalone<StringRef> key =
-					    it.key == metadataVersionKey ? metadataVersionKey : it.key.removePrefix(self->vsValuePrefix);
+					    it.key == metadataVersionKey ? metadataVersionKey : it.key.removePrefix(vsValuePrefix);
 					Version parsedVersion;
 					Standalone<StringRef> parsedVersionstamp;
 					std::tie(parsedVersion, parsedVersionstamp) = versionFromValue(it.value);
 					ASSERT(parsedVersion <= readVersion);
 
 					//TraceEvent("VST_Check0a").detail("ItKey", printable(it.key)).detail("ItValue", printable(it.value)).detail("ParsedVersion", parsedVersion);
-					const auto& all_values_iter = self->key_commit.find(key);
-					ASSERT(all_values_iter != self->key_commit.end()); // Reading a key that we didn't commit.
+					const auto& all_values_iter = key_commit.find(key);
+					ASSERT(all_values_iter != key_commit.end()); // Reading a key that we didn't commit.
 					const auto& all_values = all_values_iter->second;
 
-					if (it.key == metadataVersionKey && !self->soleOwnerOfMetadataVersionKey) {
-						if (self->failIfDataLost) {
+					if (it.key == metadataVersionKey && !soleOwnerOfMetadataVersionKey) {
+						if (failIfDataLost) {
 							for (auto& it : all_values) {
 								ASSERT(it.first <= parsedVersion);
 								if (it.first == parsedVersion) {
@@ -244,7 +244,7 @@ struct VersionStampWorkload : TestWorkload {
 						                 });
 						ASSERT(value_pair_iter !=
 						       all_values.cend()); // The key exists, but we never wrote the timestamp.
-						if (self->failIfDataLost) {
+						if (failIfDataLost) {
 							auto last_element_iter = all_values.cend();
 							last_element_iter--;
 							ASSERT(value_pair_iter == last_element_iter);
@@ -257,28 +257,27 @@ struct VersionStampWorkload : TestWorkload {
 					}
 				}
 
-				RangeResult result__ = co_await tr.getRange(
-				    KeyRangeRef(self->vsKeyPrefix, endOfRange(self->vsKeyPrefix)), self->nodeCount + 1);
+				RangeResult result__ =
+				    co_await tr.getRange(KeyRangeRef(vsKeyPrefix, endOfRange(vsKeyPrefix)), nodeCount + 1);
 				result = result__;
-				ASSERT(result.size() <= self->nodeCount);
-				if (self->failIfDataLost) {
-					ASSERT(result.size() == self->versionStampKey_commit.size());
+				ASSERT(result.size() <= nodeCount);
+				if (failIfDataLost) {
+					ASSERT(result.size() == versionStampKey_commit.size());
 				} else {
 					CODE_PROBE(!result.empty(), "Not all data should always be lost (2)");
 				}
 
 				//TraceEvent("VST_Check1").detail("Size", result.size()).detail("VsKeyCommitSize", self->versionStampKey_commit.size());
 				for (auto it : result) {
-					const Standalone<StringRef> key = it.key.removePrefix(self->vsKeyPrefix);
+					const Standalone<StringRef> key = it.key.removePrefix(vsKeyPrefix);
 					Version parsedVersion;
 					Standalone<StringRef> parsedVersionstamp;
 					std::tie(parsedVersion, parsedVersionstamp) = versionFromKey(key);
 
 					const Key vsKey = key.substr(4, 16);
 					//TraceEvent("VST_Check1a").detail("ItKey", printable(it.key)).detail("VsKey", printable(vsKey)).detail("ItValue", printable(it.value)).detail("ParsedVersion", parsedVersion);
-					const auto& all_values_iter = self->versionStampKey_commit.find(vsKey);
-					ASSERT(all_values_iter !=
-					       self->versionStampKey_commit.end()); // Reading a key that we didn't commit.
+					const auto& all_values_iter = versionStampKey_commit.find(vsKey);
+					ASSERT(all_values_iter != versionStampKey_commit.end()); // Reading a key that we didn't commit.
 					const auto& all_values = all_values_iter->second;
 
 					const auto& value_pair_iter =
@@ -288,7 +287,7 @@ struct VersionStampWorkload : TestWorkload {
 						                 return pair.first == parsedVersion;
 					                 });
 					ASSERT(value_pair_iter != all_values.cend()); // The key exists, but we never wrote the timestamp.
-					if (self->failIfDataLost) {
+					if (failIfDataLost) {
 						auto last_element_iter = all_values.cend();
 						last_element_iter--;
 						ASSERT(value_pair_iter == last_element_iter);
@@ -445,6 +444,7 @@ struct VersionStampWorkload : TestWorkload {
 						event.error(err.get());
 					}
 					event.detail("Key", printable(key)).detail("VsKey", printable(versionStampKey));
+					event.log();
 					if (err.present()) {
 						co_await tr.onError(err.get());
 					} else {

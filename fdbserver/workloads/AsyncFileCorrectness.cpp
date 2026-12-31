@@ -97,20 +97,20 @@ struct AsyncFileCorrectnessWorkload : public AsyncFileWorkload {
 
 	Future<Void> setup(Database const& cx) override {
 		if (enabled)
-			return _setup(this);
+			return _setup();
 
 		return Void();
 	}
 
-	Future<Void> _setup(AsyncFileCorrectnessWorkload* self) {
+	Future<Void> _setup() {
 		// Create the memory version of the file, the file locks, and the valid mask
-		self->memoryFile = self->allocateBuffer(self->targetFileSize);
-		self->fileLock.resize(self->targetFileSize, 0);
-		self->fileValidityMask.resize(self->targetFileSize, 0);
-		self->fileSize = 0;
+		memoryFile = allocateBuffer(targetFileSize);
+		fileLock.resize(targetFileSize, 0);
+		fileValidityMask.resize(targetFileSize, 0);
+		fileSize = 0;
 
 		// Create or open the file being used for testing
-		co_await self->openFile(self, IAsyncFile::OPEN_READWRITE | IAsyncFile::OPEN_CREATE, 0666, self->fileSize, true);
+		co_await openFile(IAsyncFile::OPEN_READWRITE | IAsyncFile::OPEN_CREATE, 0666, fileSize, true);
 	}
 
 	// Updates the memory buffer, locks, and validity mask to a new file size
@@ -136,25 +136,25 @@ struct AsyncFileCorrectnessWorkload : public AsyncFileWorkload {
 
 	Future<Void> start(Database const& cx) override {
 		if (enabled)
-			return _start(this);
+			return _start();
 
 		return Void();
 	}
 
-	Future<Void> _start(AsyncFileCorrectnessWorkload* self) {
+	Future<Void> _start() {
 		StatisticsState statState;
 		customSystemMonitor("AsyncFile Metrics", &statState);
 
-		co_await timeout(self->runCorrectnessTest(self), self->testDuration, Void());
+		co_await timeout(runCorrectnessTest(), testDuration, Void());
 
 		SystemStatistics stats = customSystemMonitor("AsyncFile Metrics", &statState);
-		self->averageCpuUtilization = stats.processCPUSeconds / stats.elapsed;
+		averageCpuUtilization = stats.processCPUSeconds / stats.elapsed;
 
 		// Try to let the IO operations finish so we can clean up after them
-		co_await timeout(waitForAll(self->operations), 10, Void());
+		co_await timeout(waitForAll(operations), 10, Void());
 	}
 
-	Future<Void> runCorrectnessTest(AsyncFileCorrectnessWorkload* self) {
+	Future<Void> runCorrectnessTest() {
 		std::vector<OperationInfo> postponedOperations;
 		int validOperations = 0;
 
@@ -162,44 +162,41 @@ struct AsyncFileCorrectnessWorkload : public AsyncFileWorkload {
 			co_await delay(0);
 
 			// Fill the operations buffer with random operations
-			while (self->operations.size() < self->numSimultaneousOperations && postponedOperations.empty()) {
-				self->operations.push_back(
-				    self->processOperation(self, self->generateOperation(self->operations.size(), false)));
+			while (operations.size() < numSimultaneousOperations && postponedOperations.empty()) {
+				operations.push_back(processOperation(generateOperation(operations.size(), false)));
 				validOperations++;
 			}
 
 			// Get the first operation that finishes
-			OperationInfo info = co_await waitForFirst(self->operations);
+			OperationInfo info = co_await waitForFirst(operations);
 
 			// If it is a read, check that it matches what our memory representation has
 			if (info.operation == READ) {
 				int start = 0;
 				bool isValid = true;
-				int length = std::min(info.length, self->fileLock.size() - info.offset);
+				int length = std::min(info.length, fileLock.size() - info.offset);
 
 				// Scan the entire read range for sections that we know (fileValidityMask > 0) and those that we don't
 				for (int i = 0; i < length; i++) {
-					bool currentValid = self->fileValidityMask[i] > 0;
+					bool currentValid = fileValidityMask[i] > 0;
 					if (start == 0)
 						isValid = currentValid;
 					else if (isValid != currentValid || i == length - 1) {
 						// If we know what data should be in a particular range, then compare the result with what we
 						// know
-						if (isValid && memcmp(&self->fileValidityMask[info.offset + start],
-						                      &info.data->buffer[start],
-						                      i - start) != 0) {
+						if (isValid &&
+						    memcmp(&fileValidityMask[info.offset + start], &info.data->buffer[start], i - start) != 0) {
 							printf("Read returned incorrect results at %" PRIu64 " of length %" PRIu64 "\n",
 							       info.offset,
 							       info.length);
 
-							self->success = false;
+							success = false;
 							co_return;
 						}
 						// Otherwise, skip the comparison and just update what we know
 						else if (!isValid) {
-							memcpy(
-							    &self->memoryFile->buffer[info.offset + start], &info.data->buffer[start], i - start);
-							memset(&self->fileValidityMask[info.offset + start], 0xFF, i - start);
+							memcpy(&memoryFile->buffer[info.offset + start], &info.data->buffer[start], i - start);
+							memset(&fileValidityMask[info.offset + start], 0xFF, i - start);
 						}
 
 						start = i;
@@ -209,46 +206,46 @@ struct AsyncFileCorrectnessWorkload : public AsyncFileWorkload {
 				}
 
 				// Decrement the read count for each byte that was read
-				int lockEnd = std::min(info.offset + info.length, (uint64_t)self->fileLock.size());
-				if (lockEnd > self->fileSize)
-					lockEnd = self->fileLock.size();
+				int lockEnd = std::min(info.offset + info.length, (uint64_t)fileLock.size());
+				if (lockEnd > fileSize)
+					lockEnd = fileLock.size();
 
 				for (int i = info.offset; i < lockEnd; i++)
-					self->fileLock[i]--;
+					fileLock[i]--;
 			}
 
 			// If it is a write, clear the write locks
 			else if (info.operation == WRITE) {
-				memset(&self->fileLock[info.offset], 0, info.length * sizeof(uint32_t));
+				memset(&fileLock[info.offset], 0, info.length * sizeof(uint32_t));
 			}
 
 			// Only generate new operations if we don't have a postponed operation in queue
 			if (postponedOperations.empty()) {
 				// Insert a new operation into the operations buffer
-				OperationInfo newOperation = self->generateOperation(info.index);
+				OperationInfo newOperation = generateOperation(info.index);
 
 				// If we need to flush existing operations, postpone this operation
 				if (newOperation.flushOperations) {
 					postponedOperations.push_back(newOperation);
 					// Otherwise, add it to our operations queue
 				} else {
-					self->operations[info.index] = self->processOperation(self, newOperation);
+					operations[info.index] = processOperation(newOperation);
 				}
 			}
 
 			// If there is a postponed operation, clear the queue so that we can run it
 			if (!postponedOperations.empty()) {
-				self->operations[info.index] = Never();
+				operations[info.index] = Never();
 				validOperations--;
 			}
 
 			// If there are no operations being processed and postponed operations are waiting, run them now
 			while (validOperations == 0 && !postponedOperations.empty()) {
-				self->operations.clear();
-				self->operations.push_back(self->processOperation(self, postponedOperations.front()));
-				OperationInfo info = co_await self->operations.front();
+				operations.clear();
+				operations.push_back(processOperation(postponedOperations.front()));
+				OperationInfo info = co_await operations.front();
 				postponedOperations.erase(postponedOperations.begin());
-				self->operations.clear();
+				operations.clear();
 			}
 		}
 	}
@@ -357,70 +354,68 @@ struct AsyncFileCorrectnessWorkload : public AsyncFileWorkload {
 	}
 
 	// Performs an operation on a file and the memory representation of that file
-	Future<OperationInfo> processOperation(AsyncFileCorrectnessWorkload* self, OperationInfo info) {
+	Future<OperationInfo> processOperation(OperationInfo info) {
 		if (info.operation == READ) {
-			info.data = self->allocateBuffer(info.length);
+			info.data = allocateBuffer(info.length);
 
 			// Perform the read.  Don't allow it to be cancelled (because the underlying IO may not be cancellable) and
 			// don't allow objects that the read uses to be deleted
-			int numRead = co_await uncancellable(
-			    holdWhile(self->fileHandle,
-			              holdWhile(info, self->fileHandle->file->read(info.data->buffer, info.length, info.offset))));
+			int numRead = co_await uncancellable(holdWhile(
+			    fileHandle, holdWhile(info, fileHandle->file->read(info.data->buffer, info.length, info.offset))));
 
-			if (numRead != std::min(info.length, self->fileSize - info.offset)) {
+			if (numRead != std::min(info.length, this->fileSize - info.offset)) {
 				printf("Read reported incorrect number of bytes at %" PRIu64 " of length %" PRIu64 "\n",
 				       info.offset,
 				       info.length);
-				self->success = false;
+				success = false;
 			}
 		} else if (info.operation == WRITE) {
-			info.data = self->allocateBuffer(info.length);
+			info.data = allocateBuffer(info.length);
 			deterministicRandom()->randomBytes(reinterpret_cast<uint8_t*>(info.data->buffer), info.length);
-			memcpy(&self->memoryFile->buffer[info.offset], info.data->buffer, info.length);
-			memset(&self->fileValidityMask[info.offset], 0xFF, info.length);
+			memcpy(&memoryFile->buffer[info.offset], info.data->buffer, info.length);
+			memset(&fileValidityMask[info.offset], 0xFF, info.length);
 
 			// Perform the write.  Don't allow it to be cancelled (because the underlying IO may not be cancellable) and
 			// don't allow objects that the write uses to be deleted
-			co_await uncancellable(
-			    holdWhile(self->fileHandle,
-			              holdWhile(info, self->fileHandle->file->write(info.data->buffer, info.length, info.offset))));
+			co_await uncancellable(holdWhile(
+			    fileHandle, holdWhile(info, fileHandle->file->write(info.data->buffer, info.length, info.offset))));
 
 			// If we wrote past the end of the file, update the size of the file
-			self->fileSize = std::max((int64_t)(info.offset + info.length), self->fileSize);
+			this->fileSize = std::max((int64_t)(info.offset + info.length), this->fileSize);
 		} else if (info.operation == SYNC) {
 			info.data = Reference<AsyncFileBuffer>(nullptr);
-			co_await self->fileHandle->file->sync();
+			co_await fileHandle->file->sync();
 		} else if (info.operation == REOPEN) {
 			// Will fail if the file does not exist
-			co_await self->openFile(self, IAsyncFile::OPEN_READWRITE, 0666, 0, false);
-			int64_t fileSize = co_await self->fileHandle->file->size();
-			int64_t fileSizeChange = fileSize - self->fileSize;
+			co_await openFile(IAsyncFile::OPEN_READWRITE, 0666, 0, false);
+			int64_t fileSize = co_await fileHandle->file->size();
+			int64_t fileSizeChange = fileSize - this->fileSize;
 			if (fileSizeChange >= _PAGE_SIZE) {
 				fmt::print("Reopened file increased in size by {0} bytes (at most {1} allowed)\n",
 				           fileSizeChange,
 				           _PAGE_SIZE - 1);
-				self->success = false;
+				success = false;
 			} else if (fileSizeChange < 0) {
 				fmt::print("Reopened file decreased in size by {} bytes\n", -fileSizeChange);
-				self->success = false;
+				success = false;
 			}
 
-			self->updateMemoryBuffer(fileSize);
+			updateMemoryBuffer(fileSize);
 		} else if (info.operation == TRUNCATE) {
 			// Perform the truncate.  Don't allow it to be cancelled (because the underlying IO may not be cancellable)
 			// and don't allow file handle to be deleted
-			co_await uncancellable(holdWhile(self->fileHandle, self->fileHandle->file->truncate(info.offset)));
+			co_await uncancellable(holdWhile(fileHandle, fileHandle->file->truncate(info.offset)));
 
-			int64_t fileSize = co_await self->fileHandle->file->size();
+			int64_t fileSize = co_await fileHandle->file->size();
 			if (fileSize != info.offset) {
 				printf("Incorrect file size reported after truncate\n");
-				self->success = false;
+				success = false;
 			}
 
-			self->updateMemoryBuffer(fileSize);
+			updateMemoryBuffer(fileSize);
 		}
 
-		++self->numOperations;
+		++numOperations;
 		co_return info;
 	}
 

@@ -59,8 +59,7 @@ struct ConsistencyCheckUrgentWorkload : TestWorkload {
 	}
 
 	Future<std::vector<std::pair<KeyRange, Value>>> getKeyLocationsForRangeList(Database cx,
-	                                                                            std::vector<KeyRange> ranges,
-	                                                                            ConsistencyCheckUrgentWorkload* self) {
+	                                                                            std::vector<KeyRange> ranges) {
 		// Get the scope of the input list of ranges
 		Key beginKeyToReadKeyServer;
 		Key endKeyToReadKeyServer;
@@ -75,8 +74,8 @@ struct ConsistencyCheckUrgentWorkload : TestWorkload {
 		TraceEvent(SevInfo, "ConsistencyCheckUrgent_TesterGetKeyLocationsForRangeList")
 		    .detail("RangeBegin", beginKeyToReadKeyServer)
 		    .detail("RangeEnd", endKeyToReadKeyServer)
-		    .detail("ClientCount", self->clientCount)
-		    .detail("ClientId", self->clientId);
+		    .detail("ClientCount", clientCount)
+		    .detail("ClientId", clientId);
 		// Read KeyServer space within the scope and add shards intersecting with the input ranges
 		std::vector<std::pair<KeyRange, Value>> res;
 		Transaction tr(cx);
@@ -116,8 +115,8 @@ struct ConsistencyCheckUrgentWorkload : TestWorkload {
 			if (err.isValid()) {
 				TraceEvent(SevInfo, "ConsistencyCheckUrgent_TesterRetryGetKeyLocationsForRangeList")
 				    .error(err)
-				    .detail("ClientCount", self->clientCount)
-				    .detail("ClientId", self->clientId);
+				    .detail("ClientCount", clientCount)
+				    .detail("ClientId", clientId);
 				co_await tr.onError(err);
 			}
 		}
@@ -141,7 +140,6 @@ struct ConsistencyCheckUrgentWorkload : TestWorkload {
 
 	Future<Void> checkDataConsistencyUrgent(Database cx,
 	                                        std::vector<KeyRange> rangesToCheck,
-	                                        ConsistencyCheckUrgentWorkload* self,
 	                                        int consistencyCheckEpoch) {
 		// Get shard locations of the input rangesToCheck
 		std::vector<std::pair<KeyRange, Value>> shardLocationPairList;
@@ -150,7 +148,7 @@ struct ConsistencyCheckUrgentWorkload : TestWorkload {
 			Error err;
 			try {
 				shardLocationPairList.clear();
-				shardLocationPairList = co_await self->getKeyLocationsForRangeList(cx, rangesToCheck, self);
+				shardLocationPairList = co_await getKeyLocationsForRangeList(cx, rangesToCheck);
 				break;
 			} catch (Error& e) {
 				err = e;
@@ -161,9 +159,9 @@ struct ConsistencyCheckUrgentWorkload : TestWorkload {
 			TraceEvent(SevWarn, "ConsistencyCheckUrgent_TesterGetKeyLocationListFailed")
 			    .error(err)
 			    .detail("RetryCount", retryCount)
-			    .detail("ConsistencyCheckerId", self->consistencyCheckerId)
-			    .detail("ClientId", self->clientId)
-			    .detail("ClientCount", self->clientCount)
+			    .detail("ConsistencyCheckerId", consistencyCheckerId)
+			    .detail("ClientId", clientId)
+			    .detail("ClientCount", clientCount)
 			    .detail("ConsistencyCheckEpoch", consistencyCheckEpoch);
 			co_await delay(5.0);
 			retryCount++;
@@ -173,11 +171,11 @@ struct ConsistencyCheckUrgentWorkload : TestWorkload {
 		}
 
 		TraceEvent(SevInfo, "ConsistencyCheckUrgent_TesterStartTask")
-		    .detail("ConsistencyCheckerId", self->consistencyCheckerId)
+		    .detail("ConsistencyCheckerId", consistencyCheckerId)
 		    .detail("RangeToCheck", rangesToCheck.size())
 		    .detail("ShardToCheck", shardLocationPairList.size())
-		    .detail("ClientCount", self->clientCount)
-		    .detail("ClientId", self->clientId)
+		    .detail("ClientCount", clientCount)
+		    .detail("ClientId", clientId)
 		    .detail("ConsistencyCheckEpoch", consistencyCheckEpoch);
 
 		// Do consistency check shard by shard
@@ -228,9 +226,9 @@ struct ConsistencyCheckUrgentWorkload : TestWorkload {
 				TraceEvent(SevWarn, "ConsistencyCheckUrgent_TesterGetUIDtoTagMapFailed")
 				    .error(err)
 				    .detail("RetryCount", retryCount)
-				    .detail("ConsistencyCheckerId", self->consistencyCheckerId)
-				    .detail("ClientId", self->clientId)
-				    .detail("ClientCount", self->clientCount)
+				    .detail("ConsistencyCheckerId", consistencyCheckerId)
+				    .detail("ClientId", clientId)
+				    .detail("ClientCount", clientCount)
 				    .detail("ShardBegin", range.begin)
 				    .detail("ShardEnd", range.end)
 				    .detail("ConsistencyCheckEpoch", consistencyCheckEpoch);
@@ -243,9 +241,9 @@ struct ConsistencyCheckUrgentWorkload : TestWorkload {
 
 			if (sourceStorageServers.empty()) {
 				TraceEvent(SevWarnAlways, "ConsistencyCheckUrgent_TesterEmptySourceServers")
-				    .detail("ConsistencyCheckerId", self->consistencyCheckerId)
-				    .detail("ClientId", self->clientId)
-				    .detail("ClientCount", self->clientCount)
+				    .detail("ConsistencyCheckerId", consistencyCheckerId)
+				    .detail("ClientId", clientId)
+				    .detail("ClientCount", clientCount)
 				    .detail("ShardBegin", range.begin)
 				    .detail("ShardEnd", range.end)
 				    .detail("ConsistencyCheckEpoch", consistencyCheckEpoch);
@@ -253,9 +251,9 @@ struct ConsistencyCheckUrgentWorkload : TestWorkload {
 				continue; // Skip to the next shard
 			} else if (sourceStorageServers.size() == 1) {
 				TraceEvent(SevWarn, "ConsistencyCheckUrgent_TesterSingleReplica")
-				    .detail("ConsistencyCheckerId", self->consistencyCheckerId)
-				    .detail("ClientId", self->clientId)
-				    .detail("ClientCount", self->clientCount)
+				    .detail("ConsistencyCheckerId", consistencyCheckerId)
+				    .detail("ClientId", clientId)
+				    .detail("ClientCount", clientCount)
 				    .detail("ShardBegin", range.begin)
 				    .detail("ShardEnd", range.end)
 				    .detail("ConsistencyCheckEpoch", consistencyCheckEpoch);
@@ -283,9 +281,9 @@ struct ConsistencyCheckUrgentWorkload : TestWorkload {
 						if (!serverListValues[s].present()) {
 							TraceEvent(SevWarn, "ConsistencyCheckUrgent_TesterGetServerInterfaceFailed")
 							    .detail("SSID", storageServers[s])
-							    .detail("ConsistencyCheckerId", self->consistencyCheckerId)
-							    .detail("ClientId", self->clientId)
-							    .detail("ClientCount", self->clientCount)
+							    .detail("ConsistencyCheckerId", consistencyCheckerId)
+							    .detail("ClientId", clientId)
+							    .detail("ClientCount", clientCount)
 							    .detail("ShardBegin", range.begin)
 							    .detail("ShardEnd", range.end)
 							    .detail("RetryCount", retryCount)
@@ -330,7 +328,7 @@ struct ConsistencyCheckUrgentWorkload : TestWorkload {
 				Error err;
 				try {
 					// Get the min version of the storage servers
-					Version version = co_await self->getVersion(cx);
+					Version version = co_await getVersion(cx);
 
 					GetKeyValuesRequest req;
 					req.begin = begin;
@@ -386,9 +384,9 @@ struct ConsistencyCheckUrgentWorkload : TestWorkload {
 						    .suppressFor(60.0)
 						    .setMaxEventLength(-1)
 						    .setMaxFieldLength(-1)
-						    .detail("ConsistencyCheckerId", self->consistencyCheckerId)
-						    .detail("ClientId", self->clientId)
-						    .detail("ClientCount", self->clientCount)
+						    .detail("ConsistencyCheckerId", consistencyCheckerId)
+						    .detail("ClientId", clientId)
+						    .detail("ClientCount", clientCount)
 						    .detail("ShardBegin", range.begin)
 						    .detail("ShardEnd", range.end)
 						    .detail("ConsistencyCheckEpoch", consistencyCheckEpoch);
@@ -531,9 +529,9 @@ struct ConsistencyCheckUrgentWorkload : TestWorkload {
 				    .suppressFor(60.0)
 				    .setMaxEventLength(-1)
 				    .setMaxFieldLength(-1)
-				    .detail("ConsistencyCheckerId", self->consistencyCheckerId)
-				    .detail("ClientId", self->clientId)
-				    .detail("ClientCount", self->clientCount)
+				    .detail("ConsistencyCheckerId", consistencyCheckerId)
+				    .detail("ClientId", clientId)
+				    .detail("ClientCount", clientCount)
 				    .detail("NumCompletedShards", numCompleteShards)
 				    .detail("NumFailedShards", numFailedShards)
 				    .detail("NumShardThisClient", numShardThisClient)
@@ -549,9 +547,9 @@ struct ConsistencyCheckUrgentWorkload : TestWorkload {
 				TraceEvent(SevInfo, "ConsistencyCheckUrgent_TesterShardComplete")
 				    .setMaxEventLength(-1)
 				    .setMaxFieldLength(-1)
-				    .detail("ConsistencyCheckerId", self->consistencyCheckerId)
-				    .detail("ClientId", self->clientId)
-				    .detail("ClientCount", self->clientCount)
+				    .detail("ConsistencyCheckerId", consistencyCheckerId)
+				    .detail("ClientId", clientId)
+				    .detail("ClientCount", clientCount)
 				    .detail("ShardBegin", range.begin)
 				    .detail("ShardEnd", range.end)
 				    .detail("ReplicaCount", storageServers.size())
@@ -579,19 +577,19 @@ struct ConsistencyCheckUrgentWorkload : TestWorkload {
 			if (consistencyCheckEpoch < CLIENT_KNOBS->CONSISTENCY_CHECK_URGENT_RETRY_DEPTH_MAX) {
 				co_await delay(60.0); // Backoff 1 min
 				TraceEvent(SevInfo, "ConsistencyCheckUrgent_TesterRetryFailedRanges")
-				    .detail("ConsistencyCheckerId", self->consistencyCheckerId)
+				    .detail("ConsistencyCheckerId", consistencyCheckerId)
 				    .detail("FailedCollectedRangeCount", failedRangesToCheck.size())
 				    .detail("ConsistencyCheckEpoch", consistencyCheckEpoch)
-				    .detail("ClientId", self->clientId)
-				    .detail("ClientCount", self->clientCount);
-				co_await self->checkDataConsistencyUrgent(cx, failedRangesToCheck, self, consistencyCheckEpoch + 1);
+				    .detail("ClientId", clientId)
+				    .detail("ClientCount", clientCount);
+				co_await checkDataConsistencyUrgent(cx, failedRangesToCheck, consistencyCheckEpoch + 1);
 			} else {
 				TraceEvent(SevWarn, "ConsistencyCheckUrgent_TesterRetryDepthMax")
-				    .detail("ConsistencyCheckerId", self->consistencyCheckerId)
+				    .detail("ConsistencyCheckerId", consistencyCheckerId)
 				    .detail("FailedCollectedRangeCount", failedRangesToCheck.size())
 				    .detail("ConsistencyCheckEpoch", consistencyCheckEpoch)
-				    .detail("ClientId", self->clientId)
-				    .detail("ClientCount", self->clientCount);
+				    .detail("ClientId", clientId)
+				    .detail("ClientCount", clientCount);
 				throw consistency_check_urgent_task_failed(); // Notify the checker that this tester is failed
 			}
 			// When we are able to persist progress, we simply give up retrying when retry too many times
@@ -599,10 +597,10 @@ struct ConsistencyCheckUrgentWorkload : TestWorkload {
 		}
 		if (consistencyCheckEpoch == 0) {
 			TraceEvent(SevInfo, "ConsistencyCheckUrgent_TesterEndTask")
-			    .detail("ConsistencyCheckerId", self->consistencyCheckerId)
+			    .detail("ConsistencyCheckerId", consistencyCheckerId)
 			    .detail("ShardCount", shardLocationPairList.size())
-			    .detail("ClientId", self->clientId)
-			    .detail("ClientCount", self->clientCount);
+			    .detail("ClientId", clientId)
+			    .detail("ClientCount", clientCount);
 		}
 	}
 
@@ -628,7 +626,6 @@ struct ConsistencyCheckUrgentWorkload : TestWorkload {
 			}
 			co_await checkDataConsistencyUrgent(cx,
 			                                    rangesToCheck,
-			                                    this,
 			                                    /*consistencyCheckEpoch=*/0);
 			TraceEvent(SevInfo, "ConsistencyCheckUrgent_TesterExit")
 			    .detail("Reason", "CompleteCheck")

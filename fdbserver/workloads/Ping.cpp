@@ -72,20 +72,20 @@ struct PingWorkload : TestWorkload {
 	Future<Void> setup(Database const& cx) override {
 		if (pingWorkers || !registerInterface)
 			return Void();
-		return persistInterface(this, cx);
+		return persistInterface(cx);
 	}
 	Future<Void> start(Database const& cx) override {
 		std::vector<Future<Void>> clients;
 		if (pingWorkers) {
-			clients.push_back(workerPinger(this));
+			clients.push_back(workerPinger());
 		} else if (broadcastTest) {
 			if (parallelBroadcast || !clientId)
-				clients.push_back(payloadSender(this, cx));
+				clients.push_back(payloadSender(cx));
 			// clients.push_back( payloadPinger( this, cx ) );
 		} else if (!broadcastTest) {
-			clients.push_back(pinger(this, cx));
+			clients.push_back(pinger(cx));
 		}
-		clients.push_back(ponger(this));
+		clients.push_back(ponger());
 		return timeout(waitForAll(clients), testDuration, Void()); // delay( testDuration );
 	}
 
@@ -97,21 +97,21 @@ struct PingWorkload : TestWorkload {
 		m.push_back(maxMessageLatency.getMetric());
 	}
 
-	Future<Void> persistInterface(PingWorkload* self, Database cx) {
+	Future<Void> persistInterface(Database cx) {
 		Transaction tr(cx);
 		BinaryWriter wr(IncludeVersion());
-		wr << self->interf;
+		wr << interf;
 		Standalone<StringRef> serializedInterface = wr.toValue();
 		while (true) {
 			Error err;
 			try {
-				Optional<Value> val = co_await tr.get(StringRef(format("Ping/Client/%d", self->clientId)));
+				Optional<Value> val = co_await tr.get(StringRef(format("Ping/Client/%d", clientId)));
 				if (val.present()) {
 					if (val.get() != serializedInterface)
 						throw operation_failed();
 					break;
 				}
-				tr.set(format("Ping/Client/%d", self->clientId), serializedInterface);
+				tr.set(format("Ping/Client/%d", clientId), serializedInterface);
 				co_await tr.commit();
 				break;
 			} catch (Error& e) {
@@ -121,13 +121,13 @@ struct PingWorkload : TestWorkload {
 		}
 	}
 
-	Future<std::vector<PingWorkloadInterface>> fetchInterfaces(PingWorkload* self, Database cx) {
+	Future<std::vector<PingWorkloadInterface>> fetchInterfaces(Database cx) {
 		Transaction tr(cx);
 		while (true) {
 			Error err;
 			try {
 				std::vector<PingWorkloadInterface> result;
-				for (int i = 0; i < self->clientCount; i++) {
+				for (int i = 0; i < clientCount; i++) {
 					Optional<Value> val = co_await tr.get(StringRef(format("Ping/Client/%d", i)));
 					if (!val.present()) {
 						throw operation_failed();
@@ -145,53 +145,53 @@ struct PingWorkload : TestWorkload {
 		}
 	}
 
-	Future<Void> pinger(PingWorkload* self, std::vector<RequestStream<LoadedPingRequest>> peers) {
+	Future<Void> pinger(std::vector<RequestStream<LoadedPingRequest>> peers) {
 		double lastTime = now();
 
 		while (true) {
-			co_await poisson(&lastTime, self->actorCount / self->operationsPerSecond);
+			co_await poisson(&lastTime, actorCount / operationsPerSecond);
 			auto& peer = deterministicRandom()->randomChoice(peers);
 			NetworkAddress addr = peer.getEndpoint().getPrimaryAddress();
 			double before = now();
 
 			LoadedPingRequest req;
 			req.id = deterministicRandom()->randomUniqueID();
-			req.payload = self->usePayload ? self->payloadOut : ""_sr;
-			req.loadReply = self->usePayload;
+			req.payload = usePayload ? payloadOut : ""_sr;
+			req.loadReply = usePayload;
 			LoadedReply rep = co_await peer.getReply(req);
 
 			double elapsed = now() - before;
-			self->totalMessageLatency += elapsed;
-			self->maxMessageLatency += std::max(0.0, elapsed * 1000.0 - self->maxMessageLatency.getValue());
-			++self->messages;
-			if (self->logging)
+			totalMessageLatency += elapsed;
+			maxMessageLatency += std::max(0.0, elapsed * 1000.0 - maxMessageLatency.getValue());
+			++messages;
+			if (logging)
 				TraceEvent("Ping").detail("Elapsed", elapsed).detail("To", addr);
 		}
 	}
 
-	Future<Void> pinger(PingWorkload* self, Database cx) {
-		std::vector<PingWorkloadInterface> testers = co_await self->fetchInterfaces(self, cx);
+	Future<Void> pinger(Database cx) {
+		std::vector<PingWorkloadInterface> testers = co_await fetchInterfaces(cx);
 		std::vector<RequestStream<LoadedPingRequest>> peers;
 		peers.reserve(testers.size());
 		for (int i = 0; i < testers.size(); i++)
 			peers.push_back(testers[i].payloadPing);
 		std::vector<Future<Void>> pingers;
-		pingers.reserve(self->actorCount);
-		for (int i = 0; i < self->actorCount; i++)
-			pingers.push_back(self->pinger(self, peers));
+		pingers.reserve(actorCount);
+		for (int i = 0; i < actorCount; i++)
+			pingers.push_back(pinger(peers));
 		co_await waitForAll(pingers);
 	}
 
-	Future<Void> workerPinger(PingWorkload* self) {
-		std::vector<WorkerDetails> workers = co_await getWorkers(self->dbInfo);
+	Future<Void> workerPinger() {
+		std::vector<WorkerDetails> workers = co_await getWorkers(dbInfo);
 		std::vector<RequestStream<LoadedPingRequest>> peers;
 		peers.reserve(workers.size());
 		for (int i = 0; i < workers.size(); i++)
 			peers.push_back(workers[i].interf.debugPing);
 		std::vector<Future<Void>> pingers;
-		pingers.reserve(self->actorCount);
-		for (int i = 0; i < self->actorCount; i++)
-			pingers.push_back(self->pinger(self, peers));
+		pingers.reserve(actorCount);
+		for (int i = 0; i < actorCount; i++)
+			pingers.push_back(pinger(peers));
 		co_await waitForAll(pingers);
 	}
 
@@ -205,18 +205,18 @@ struct PingWorkload : TestWorkload {
 	// 	return Void();
 	// }
 
-	Future<Void> payloadSender(PingWorkload* self, Database cx) {
+	Future<Void> payloadSender(Database cx) {
 		std::vector<RequestStream<LoadedPingRequest>> endpoints;
 		double lastTime = timer();
 		PromiseStream<Future<Void>> addActor;
 		Future<Void> collection = actorCollection(addActor.getFuture());
 
-		if (self->workerBroadcast) {
-			std::vector<WorkerDetails> workers = co_await getWorkers(self->dbInfo);
+		if (workerBroadcast) {
+			std::vector<WorkerDetails> workers = co_await getWorkers(dbInfo);
 			for (int i = 0; i < workers.size(); i++)
 				endpoints.push_back(workers[i].interf.debugPing);
 		} else {
-			std::vector<PingWorkloadInterface> peers = co_await self->fetchInterfaces(self, cx);
+			std::vector<PingWorkloadInterface> peers = co_await fetchInterfaces(cx);
 			for (int i = 0; i < peers.size(); i++)
 				endpoints.push_back(peers[i].payloadPing);
 		}
@@ -224,7 +224,7 @@ struct PingWorkload : TestWorkload {
 		// std::random_shuffle( peers.begin(), peers.end() );
 		while (true) {
 			co_await poisson(&lastTime, 1.0 / 6.0);
-			addActor.send(self->payloadPinger(self, cx, endpoints));
+			addActor.send(payloadPinger(cx, endpoints));
 		}
 	}
 
@@ -241,7 +241,7 @@ struct PingWorkload : TestWorkload {
 	// 	return Void();
 	// }
 
-	Future<Void> payloadPinger(PingWorkload* self, Database cx, std::vector<RequestStream<LoadedPingRequest>> peers) {
+	Future<Void> payloadPinger(Database cx, std::vector<RequestStream<LoadedPingRequest>> peers) {
 		// state std::vector<PingWorkloadInterface> peers = wait( self->fetchInterfaces( self, cx ) );
 
 		// loop {
@@ -251,7 +251,7 @@ struct PingWorkload : TestWorkload {
 		for (int i = 0; i < peers.size(); i++) {
 			LoadedPingRequest req;
 			req.id = pingId;
-			req.payload = self->payloadOut;
+			req.payload = payloadOut;
 			req.loadReply = true;
 			replies.push_back(success(peers[i].getReply(req)));
 			// replies.push_back( self->receptionLogger( self, peers[i].payloadPing.getReply( req ),
@@ -277,12 +277,12 @@ struct PingWorkload : TestWorkload {
 	// 	return Void();
 	// }
 
-	Future<Void> ponger(PingWorkload* self) {
+	Future<Void> ponger() {
 		// state PromiseStream<Future<Void>> addActor;
 		// state Future<Void> pongCollection = actorCollection( addActor.getFuture() );
 
 		while (true) {
-			LoadedPingRequest req = co_await self->interf.payloadPing.getFuture();
+			LoadedPingRequest req = co_await interf.payloadPing.getFuture();
 			// double end = timer() + (deterministicRandom()->random01() / 200);
 			// while( timer() < end )
 			// 	_mm_pause();
@@ -292,7 +292,7 @@ struct PingWorkload : TestWorkload {
 
 			LoadedReply rep;
 			rep.id = req.id;
-			rep.payload = req.loadReply ? self->payloadBack : ""_sr;
+			rep.payload = req.loadReply ? payloadBack : ""_sr;
 			req.reply.send(rep);
 
 			// addActor.send( self->packetPonger( self, req ) );

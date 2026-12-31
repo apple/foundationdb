@@ -592,6 +592,19 @@ Future<bool> S3BlobStoreEndpoint::preRetryCheck(std::string const& verb,
 	}
 }
 
+// Validate progress before publishing objects or starting recursive listings.
+static std::string nextListToken(xml_node<>* result, const std::string& previous) {
+	auto* truncated = result->first_node("IsTruncated");
+	if (!truncated || strcmp(truncated->value(), "false") == 0) {
+		return {};
+	}
+	auto* next = result->first_node("NextContinuationToken");
+	if (strcmp(truncated->value(), "true") != 0 || !next || !next->value_size() || previous == next->value()) {
+		throw http_bad_response();
+	}
+	return next->value();
+}
+
 Future<Void> listObjectsStream_impl(Reference<S3BlobStoreEndpoint> bstore,
                                     std::string bucket,
                                     PromiseStream<S3BlobStoreEndpoint::ListResult> results,
@@ -617,10 +630,9 @@ Future<Void> listObjectsStream_impl(Reference<S3BlobStoreEndpoint> bstore,
 		resource.append("&delimiter=").append(std::string(1, delimiter.get()));
 
 	std::string continuationToken;
-	bool more = true;
 	std::vector<Future<Void>> subLists;
 
-	while (more) {
+	do {
 		co_await bstore->concurrentLists.take();
 		FlowLock::Releaser listReleaser(bstore->concurrentLists, 1);
 
@@ -659,25 +671,11 @@ Future<Void> listObjectsStream_impl(Reference<S3BlobStoreEndpoint> bstore,
 			}
 
 			xml_node<>* n = result->first_node();
-			more = false;
-			continuationToken.clear();
+			continuationToken = nextListToken(result, continuationToken);
 
 			while (n != nullptr) {
 				const char* name = n->name();
-				if (strcmp(name, "IsTruncated") == 0) {
-					const char* val = n->value();
-					if (strcmp(val, "true") == 0) {
-						more = true;
-					} else if (strcmp(val, "false") == 0) {
-						more = false;
-					} else {
-						throw http_bad_response();
-					}
-				} else if (strcmp(name, "NextContinuationToken") == 0) {
-					if (n->value() != nullptr) {
-						continuationToken = n->value();
-					}
-				} else if (strcmp(name, "Contents") == 0) {
+				if (strcmp(name, "Contents") == 0) {
 					S3BlobStoreEndpoint::ObjectInfo object;
 
 					xml_node<>* key = n->first_node("Key");
@@ -724,7 +722,7 @@ Future<Void> listObjectsStream_impl(Reference<S3BlobStoreEndpoint> bstore,
 			}
 			throw http_bad_response();
 		}
-	}
+	} while (!continuationToken.empty());
 
 	co_await waitForAll(subLists);
 }
@@ -1743,6 +1741,29 @@ TEST_CASE("/backup/s3/virtual_hosting_list_resource_path") {
 	ASSERT(listResource == "/test-bucket"); // Bucket is part of path
 
 	return Void();
+}
+
+TEST_CASE("/backup/s3/listContinuation") {
+	auto next = [](std::string xml) {
+		xml_document<> doc;
+		doc.parse<0>(xml.data());
+		return nextListToken(&doc, "first");
+	};
+	ASSERT(next("<IsTruncated>false</IsTruncated>").empty());
+	const std::string more = "<IsTruncated>true</IsTruncated>";
+	ASSERT_EQ(next(more + "<NextContinuationToken>next+/=</NextContinuationToken>"), "next+/=");
+	for (auto token : { "",
+	                    "<NextMarker>first</NextMarker>",
+	                    "<NextContinuationToken/>",
+	                    "<NextContinuationToken>first</NextContinuationToken>" }) {
+		try {
+			next(more + token);
+			ASSERT(false);
+		} catch (Error& e) {
+			ASSERT_EQ(e.code(), error_code_http_bad_response);
+		}
+	}
+	co_return;
 }
 
 TEST_CASE("/backup/s3/constructResourcePath") {

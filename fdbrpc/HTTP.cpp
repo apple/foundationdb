@@ -577,11 +577,84 @@ Future<Void> read_http_response(Reference<HTTP::IncomingResponse> r, Reference<I
 
 	bool skipCheckMD5 = r->code == 206 && FLOW_KNOBS->HTTP_RESPONSE_SKIP_VERIFY_CHECKSUM_FOR_PARTIAL_CONTENT;
 
-	co_await readHTTPData(&r->data, conn, &buf, &pos, header_only, skipCheckMD5);
+	// DELETE may have a framed response body. Only a no-content status lets us stop at the
+	// headers, even when the first read contains none of the body.
+	co_await readHTTPData(
+	    &r->data, conn, &buf, &pos, header_only || r->code == HTTP_STATUS_CODE_NO_CONTENT, skipCheckMD5);
 }
 
 Future<Void> HTTP::IncomingResponse::read(Reference<IConnection> conn, bool header_only) {
 	return read_http_response(Reference<HTTP::IncomingResponse>::addRef(this), conn, header_only);
+}
+
+namespace {
+// Never combine consecutive fragments in a single read.
+class FragmentedResponse final : public IConnection, public ReferenceCounted<FragmentedResponse> {
+public:
+	explicit FragmentedResponse(std::vector<std::string> fragments) : fragments(std::move(fragments)) {}
+	void addref() override { ReferenceCounted<FragmentedResponse>::addref(); }
+	void delref() override { ReferenceCounted<FragmentedResponse>::delref(); }
+	void close() override {}
+	Future<Void> acceptHandshake() override { throw unsupported_operation(); }
+	Future<Void> connectHandshake() override { throw unsupported_operation(); }
+	Future<Void> onWritable() override { throw unsupported_operation(); }
+	Future<Void> onReadable() override { throw unsupported_operation(); }
+	int write(SendBuffer const*, int) override { throw unsupported_operation(); }
+	NetworkAddress getPeerAddress() const override { throw unsupported_operation(); }
+	bool hasTrustedPeer() const override { return false; }
+	UID getDebugID() const override { return UID(); }
+	boost::asio::ip::tcp::socket& getSocket() override { throw unsupported_operation(); }
+
+	int read(uint8_t* begin, uint8_t* end) override {
+		ASSERT(index < fragments.size());
+		auto& part = fragments[index];
+		size_t n = std::min<size_t>(end - begin, part.size() - offset);
+		memcpy(begin, part.data() + offset, n);
+		offset += n;
+		if (offset == part.size()) {
+			++index;
+			offset = 0;
+		}
+		return static_cast<int>(n);
+	}
+
+private:
+	std::vector<std::string> fragments;
+	size_t index = 0, offset = 0;
+};
+} // namespace
+
+TEST_CASE("/fdbrpc/HTTP/DeleteResponseFraming") {
+	const std::string header = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n";
+	auto conn = makeReference<FragmentedResponse>(std::vector<std::string>{
+	    header,
+	    "done",
+	    header + "next",
+	    header + "done",
+	    "HTTP/1.1 404 Not Found\r\nTransfer-Encoding: chunked\r\n\r\n",
+	    "4\r\ngone\r\n0\r\n\r\n",
+	    "HTTP/1.1 204 No Content\r\n\r\n",
+	    header,
+	});
+	OutgoingRequest request;
+	request.verb = HTTP_VERB_DELETE;
+	auto response = makeReference<IncomingResponse>();
+	co_await response->read(conn, request.isHeaderOnlyResponse());
+	ASSERT_EQ(response->data.content, "done");
+	co_await response->read(conn);
+	ASSERT_EQ(response->data.content, "next");
+	co_await response->read(conn, request.isHeaderOnlyResponse());
+	ASSERT_EQ(response->data.content, "done");
+	co_await response->read(conn, request.isHeaderOnlyResponse());
+	ASSERT_EQ(response->data.content, "gone");
+	co_await response->read(conn, request.isHeaderOnlyResponse());
+	ASSERT_EQ(response->code, HTTP_STATUS_CODE_NO_CONTENT);
+	ASSERT(response->data.content.empty());
+	request.verb = HTTP_VERB_HEAD;
+	co_await response->read(conn, request.isHeaderOnlyResponse());
+	ASSERT_EQ(response->data.contentLen, 4);
+	ASSERT(response->data.content.empty());
+	conn->close();
 }
 
 // Do a request, get a Response.
@@ -873,6 +946,7 @@ Future<Void> sendProxyConnectRequest(Reference<IConnection> conn, std::string re
 
 			// Log the delay then wait.
 			event.detail("RetryDelay", delay);
+			event.log();
 			co_await ::delay(delay);
 		} else {
 			// We can't retry, so throw something.

@@ -57,7 +57,7 @@ struct StatusWorkload : TestWorkload {
 
 	Future<Void> setup(Database const& cx) override {
 		if (enableLatencyBands) {
-			latencyBandActor = configureLatencyBands(this, cx);
+			latencyBandActor = configureLatencyBands(cx);
 		}
 
 		return Void();
@@ -66,7 +66,7 @@ struct StatusWorkload : TestWorkload {
 		if (clientId != 0)
 			return Void();
 
-		return success(timeout(fetcher(cx, this), testDuration));
+		return success(timeout(fetcher(cx), testDuration));
 	}
 	Future<bool> check(Database const& cx) override {
 		if (errors.getValue() != 0)
@@ -140,7 +140,7 @@ struct StatusWorkload : TestWorkload {
 		return result + "]";
 	}
 
-	Future<Void> configureLatencyBands(StatusWorkload* self, Database cx) {
+	Future<Void> configureLatencyBands(Database cx) {
 		while (true) {
 			Transaction tr(cx);
 			while (true) {
@@ -185,26 +185,25 @@ struct StatusWorkload : TestWorkload {
 		}
 	}
 
-	Future<Void> fetcher(Database cx, StatusWorkload* self) {
+	Future<Void> fetcher(Database cx) {
 		double lastTime = now();
 
 		while (true) {
-			co_await poisson(&lastTime, 1.0 / self->requestsPerSecond);
+			co_await poisson(&lastTime, 1.0 / requestsPerSecond);
 			try {
 				// Since we count the requests that start, we could potentially never really hear back?
-				++self->requests;
+				++requests;
 				double issued = now();
 				StatusObject result = co_await StatusClient::statusFetcher(cx);
-				++self->replies;
+				++replies;
 				BinaryWriter br(AssumeVersion(g_network->protocolVersion()));
 				save(br, result);
-				self->totalSize += br.getLength();
+				totalSize += br.getLength();
 				double latency = now() - issued;
-				self->worstLatency = std::max(self->worstLatency, latency);
+				worstLatency = std::max(worstLatency, latency);
 				TraceEvent("StatusWorkloadReply").detail("ReplySize", br.getLength()).detail("Latency", latency);
 				std::string errorStr;
-				if (self->parsedSchema.present() &&
-				    !schemaMatch(self->parsedSchema.get(), result, errorStr, SevError, true)) {
+				if (parsedSchema.present() && !schemaMatch(parsedSchema.get(), result, errorStr, SevError, true)) {
 					std::cout << errorStr << std::endl;
 					TraceEvent(SevError, "StatusWorkloadValidationFailed")
 					    .detail("JSON", json_spirit::write_string(json_spirit::mValue(result)));
@@ -212,7 +211,7 @@ struct StatusWorkload : TestWorkload {
 			} catch (Error& e) {
 				if (e.code() != error_code_actor_cancelled) {
 					TraceEvent(SevError, "StatusWorkloadError").error(e);
-					++self->errors;
+					++errors;
 				}
 				throw;
 			}

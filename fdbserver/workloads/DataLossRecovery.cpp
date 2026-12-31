@@ -93,19 +93,19 @@ struct DataLossRecoveryWorkload : TestWorkload {
 		Value newValue = "TestNewValue"_sr;
 
 		TraceEvent("DataLossRecovery").detail("Phase", "Starting");
-		co_await writeAndVerify(this, cx, key, oldValue);
+		co_await writeAndVerify(cx, key, oldValue);
 
 		TraceEvent("DataLossRecovery").detail("Phase", "InitialWrites");
 		// Move [key, endKey) to team: {address}.
-		NetworkAddress address = co_await disableDDAndMoveShard(this, cx, KeyRangeRef(key, endKey));
+		NetworkAddress address = co_await disableDDAndMoveShard(cx, KeyRangeRef(key, endKey));
 		TraceEvent("DataLossRecovery").detail("Phase", "Moved");
-		co_await readAndVerify(this, cx, key, oldValue);
+		co_await readAndVerify(cx, key, oldValue);
 		TraceEvent("DataLossRecovery").detail("Phase", "ReadAfterMove");
 
 		// Kill team {address}, and expect read to timeout.
-		killProcess(this, address);
+		killProcess(address);
 		TraceEvent("DataLossRecovery").detail("Phase", "KilledProcess");
-		co_await readAndVerify(this, cx, key, timed_out());
+		co_await readAndVerify(cx, key, timed_out());
 		TraceEvent("DataLossRecovery").detail("Phase", "VerifiedReadTimeout");
 
 		// Reenable DD and exclude address as fail, so that [key, endKey) will be dropped and moved to a new team.
@@ -113,17 +113,14 @@ struct DataLossRecoveryWorkload : TestWorkload {
 		co_await setDDMode(cx, 1);
 		co_await exclude(cx, address);
 		TraceEvent("DataLossRecovery").detail("Phase", "Excluded");
-		co_await readAndVerify(this, cx, key, Optional<Value>());
+		co_await readAndVerify(cx, key, Optional<Value>());
 		TraceEvent("DataLossRecovery").detail("Phase", "VerifiedDataDropped");
 
 		// Write will scceed.
-		co_await writeAndVerify(this, cx, key, newValue);
+		co_await writeAndVerify(cx, key, newValue);
 	}
 
-	Future<Void> readAndVerify(DataLossRecoveryWorkload* self,
-	                           Database cx,
-	                           Key key,
-	                           ErrorOr<Optional<Value>> expectedValue) {
+	Future<Void> readAndVerify(Database cx, Key key, ErrorOr<Optional<Value>> expectedValue) {
 		Transaction tr(cx);
 		double startTime = now();
 
@@ -134,7 +131,7 @@ struct DataLossRecoveryWorkload : TestWorkload {
 				Optional<Value> res = co_await timeoutError(tr.get(key), READ_TIMEOUT);
 				const bool equal = !expectedValue.isError() && res == expectedValue.get();
 				if (!equal) {
-					self->validationFailed(expectedValue, ErrorOr<Optional<Value>>(res));
+					validationFailed(expectedValue, ErrorOr<Optional<Value>>(res));
 				}
 				break;
 			} catch (Error& e) {
@@ -160,7 +157,7 @@ struct DataLossRecoveryWorkload : TestWorkload {
 		}
 	}
 
-	Future<Void> writeAndVerify(DataLossRecoveryWorkload* self, Database cx, Key key, Optional<Value> value) {
+	Future<Void> writeAndVerify(Database cx, Key key, Optional<Value> value) {
 		Transaction tr(cx);
 		while (true) {
 			Error err;
@@ -178,7 +175,7 @@ struct DataLossRecoveryWorkload : TestWorkload {
 			co_await tr.onError(err);
 		}
 
-		co_await self->readAndVerify(self, cx, key, value);
+		co_await readAndVerify(cx, key, value);
 	}
 
 	Future<Void> exclude(Database cx, NetworkAddress addr) {
@@ -207,7 +204,7 @@ struct DataLossRecoveryWorkload : TestWorkload {
 	// Move keys to a random selected team consisting of a single SS, after disabling DD, so that keys won't be
 	// kept in the new team until DD is enabled.
 	// Returns the address of the single SS of the new team.
-	Future<NetworkAddress> disableDDAndMoveShard(DataLossRecoveryWorkload* self, Database cx, KeyRange keys) {
+	Future<NetworkAddress> disableDDAndMoveShard(Database cx, KeyRange keys) {
 		// Disable DD to avoid DD undoing of our move.
 		co_await setDDMode(cx, 0);
 		TraceEvent("DataLossRecovery").detail("Phase", "DisabledDD");
@@ -274,8 +271,8 @@ struct DataLossRecoveryWorkload : TestWorkload {
 					                                          dest,
 					                                          moveKeysLock,
 					                                          Promise<Void>(),
-					                                          &self->startMoveKeysParallelismLock,
-					                                          &self->finishMoveKeysParallelismLock,
+					                                          &startMoveKeysParallelismLock,
+					                                          &finishMoveKeysParallelismLock,
 					                                          false,
 					                                          UID(), // for logging only
 					                                          &ddEnabledState,
@@ -293,8 +290,8 @@ struct DataLossRecoveryWorkload : TestWorkload {
 					                                          dest,
 					                                          moveKeysLock,
 					                                          Promise<Void>(),
-					                                          &self->startMoveKeysParallelismLock,
-					                                          &self->finishMoveKeysParallelismLock,
+					                                          &startMoveKeysParallelismLock,
+					                                          &finishMoveKeysParallelismLock,
 					                                          false,
 					                                          UID(), // for logging only
 					                                          &ddEnabledState,
@@ -347,7 +344,7 @@ struct DataLossRecoveryWorkload : TestWorkload {
 		co_return addr;
 	}
 
-	void killProcess(DataLossRecoveryWorkload* self, const NetworkAddress& addr) {
+	void killProcess(const NetworkAddress& addr) {
 		ISimulator::ProcessInfo* process = g_simulator->getProcessByAddress(addr);
 		ASSERT(process->addresses.contains(addr));
 		g_simulator->killProcess(process, ISimulator::KillType::KillInstantly);

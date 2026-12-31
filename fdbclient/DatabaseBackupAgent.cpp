@@ -2511,7 +2511,6 @@ public:
 	                                       Database cx,
 	                                       Key tagName,
 	                                       StopWhenDone stopWhenDone) {
-		std::string backTrace;
 		UID logUid = co_await backupAgent->getLogUid(cx, tagName);
 		Key statusKey = backupAgent->states.get(BinaryWriter::toValue(logUid, Unversioned()))
 		                    .pack(DatabaseBackupAgent::keyStateStatus);

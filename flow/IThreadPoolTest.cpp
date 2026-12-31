@@ -172,7 +172,7 @@ TEST_CASE("/flow/IThreadPool/ThreadReturnPromiseStream") {
 	pool->post(faultyAction);
 
 	try {
-		std::string name = co_await futs;
+		co_await futs;
 		ASSERT(false);
 	} catch (Error& e) {
 		ASSERT(e.isInjectedFault());

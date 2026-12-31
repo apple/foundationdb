@@ -51,10 +51,10 @@ struct SelectorCorrectnessWorkload : TestWorkload {
 		minShards = getOption(options, "minShards"_sr, 0);
 	}
 
-	Future<Void> setup(Database const& cx) override { return SelectorCorrectnessSetup(cx->clone(), this); }
+	Future<Void> setup(Database const& cx) override { return SelectorCorrectnessSetup(cx->clone()); }
 
 	Future<Void> start(Database const& cx) override {
-		clients.push_back(timeout(SelectorCorrectnessClient(cx->clone(), this), testDuration, Void()));
+		clients.push_back(timeout(SelectorCorrectnessClient(cx->clone()), testDuration, Void()));
 		if (clientId == 0) {
 			return waitForAll(std::vector<Future<Void>>{ delay(testDuration), checkExtremeOffsets(cx->clone()) });
 		}
@@ -399,15 +399,15 @@ struct SelectorCorrectnessWorkload : TestWorkload {
 			co_await checkExtremeOffsetsWith<ReadYourWritesTransaction>(cx, keys, LocalWriteMode::ClearEachKey);
 	}
 
-	Future<Void> SelectorCorrectnessSetup(Database cx, SelectorCorrectnessWorkload* self) {
+	Future<Void> SelectorCorrectnessSetup(Database cx) {
 		Value myValue = StringRef(format("%010d", deterministicRandom()->randomInt(0, 10000000)));
 		Transaction tr(cx);
 
-		if (!self->testReadYourWrites) {
+		if (!testReadYourWrites) {
 			while (true) {
 				Error err;
 				try {
-					for (int i = 0; i < self->maxKeySpace; i += 2)
+					for (int i = 0; i < maxKeySpace; i += 2)
 						tr.set(StringRef(format("%010d", i)), myValue);
 
 					co_await tr.commit();
@@ -421,9 +421,9 @@ struct SelectorCorrectnessWorkload : TestWorkload {
 			while (true) {
 				Error err;
 				try {
-					for (int i = 0; i < self->maxKeySpace; i += 4)
+					for (int i = 0; i < maxKeySpace; i += 4)
 						tr.set(StringRef(format("%010d", i)), myValue);
-					for (int i = 2; i < self->maxKeySpace; i += 4)
+					for (int i = 2; i < maxKeySpace; i += 4)
 						if (deterministicRandom()->random01() > 0.5)
 							tr.set(StringRef(format("%010d", i)), myValue);
 
@@ -437,7 +437,7 @@ struct SelectorCorrectnessWorkload : TestWorkload {
 		}
 	}
 
-	Future<Void> SelectorCorrectnessClient(Database cx, SelectorCorrectnessWorkload* self) {
+	Future<Void> SelectorCorrectnessClient(Database cx) {
 		int i{ 0 };
 		int j{ 0 };
 		std::string myKeyA;
@@ -450,33 +450,33 @@ struct SelectorCorrectnessWorkload : TestWorkload {
 		Standalone<StringRef> maxKey;
 		Reverse reverse = Reverse::False;
 
-		maxKey = Standalone<StringRef>(format("%010d", self->maxKeySpace + 1));
+		maxKey = Standalone<StringRef>(format("%010d", maxKeySpace + 1));
 
 		while (true) {
 
 			Transaction tr(cx);
 			ReadYourWritesTransaction trRYOW(cx);
 
-			if (self->testReadYourWrites) {
+			if (testReadYourWrites) {
 				myValue = StringRef(format("%010d", deterministicRandom()->randomInt(0, 10000000)));
-				for (int i = 2; i < self->maxKeySpace; i += 4)
+				for (int i = 2; i < maxKeySpace; i += 4)
 					trRYOW.set(StringRef(format("%010d", i)), myValue);
-				for (int i = 0; i < self->maxKeySpace; i += 4)
+				for (int i = 0; i < maxKeySpace; i += 4)
 					if (deterministicRandom()->random01() > 0.5)
 						trRYOW.set(StringRef(format("%010d", i)), myValue);
 			}
 
 			Error err;
 			try {
-				for (i = 0; i < deterministicRandom()->randomInt(self->minOperationsPerTransaction,
-				                                                 self->maxOperationsPerTransaction + 1);
+				for (i = 0;
+				     i < deterministicRandom()->randomInt(minOperationsPerTransaction, maxOperationsPerTransaction + 1);
 				     i++) {
 					j = deterministicRandom()->randomInt(0, 2);
 					if (j < 1) {
-						int searchInt = deterministicRandom()->randomInt(0, self->maxKeySpace);
+						int searchInt = deterministicRandom()->randomInt(0, maxKeySpace);
 						myKeyA = format("%010d", searchInt);
 
-						if (self->testReadYourWrites) {
+						if (testReadYourWrites) {
 							Optional<Value> getTest = co_await trRYOW.get(StringRef(myKeyA));
 							if ((searchInt % 2 == 0 && !getTest.present()) ||
 							    (searchInt % 2 == 1 && getTest.present())) {
@@ -494,8 +494,8 @@ struct SelectorCorrectnessWorkload : TestWorkload {
 							}
 						}
 					} else {
-						int a = deterministicRandom()->randomInt(2, self->maxKeySpace);
-						int b = deterministicRandom()->randomInt(2, 2 * self->maxKeySpace);
+						int a = deterministicRandom()->randomInt(2, maxKeySpace);
+						int b = deterministicRandom()->randomInt(2, 2 * maxKeySpace);
 						int abmax = std::max(a, b);
 						int abmin = std::min(a, b) - 1;
 						myKeyA = format("%010d", abmin);
@@ -503,21 +503,20 @@ struct SelectorCorrectnessWorkload : TestWorkload {
 						onEqualA = deterministicRandom()->randomInt(0, 2) != 0;
 						onEqualB = deterministicRandom()->randomInt(0, 2) != 0;
 						offsetA = 1; //-1*deterministicRandom()->randomInt( 0, self->maxOffset );
-						offsetB = deterministicRandom()->randomInt(1, self->maxOffset);
+						offsetB = deterministicRandom()->randomInt(1, maxOffset);
 						reverse.set(deterministicRandom()->coinflip());
 
 						//TraceEvent("RYOWgetRange").detail("KeyA", myKeyA).detail("KeyB", myKeyB).detail("OnEqualA",onEqualA).detail("OnEqualB",onEqualB).detail("OffsetA",offsetA).detail("OffsetB",offsetB).detail("Direction",direction);
 						int expectedSize =
-						    (std::min(abmax + 2 * offsetB - (abmax % 2 == 1 ? 1 : (onEqualB ? 0 : 2)),
-						              self->maxKeySpace) -
+						    (std::min(abmax + 2 * offsetB - (abmax % 2 == 1 ? 1 : (onEqualB ? 0 : 2)), maxKeySpace) -
 						     (std::max(abmin + 2 * offsetA - (abmin % 2 == 1 ? 1 : (onEqualA ? 0 : 2)), 0))) /
 						    2;
 
-						if (self->testReadYourWrites) {
+						if (testReadYourWrites) {
 							RangeResult getRangeTest =
 							    co_await trRYOW.getRange(KeySelectorRef(StringRef(myKeyA), onEqualA, offsetA),
 							                             KeySelectorRef(StringRef(myKeyB), onEqualB, offsetB),
-							                             2 * (self->maxKeySpace + self->maxOffset),
+							                             2 * (maxKeySpace + maxOffset),
 							                             Snapshot::False,
 							                             reverse);
 
@@ -545,7 +544,7 @@ struct SelectorCorrectnessWorkload : TestWorkload {
 							RangeResult getRangeTest =
 							    co_await tr.getRange(KeySelectorRef(StringRef(myKeyA), onEqualA, offsetA),
 							                         KeySelectorRef(StringRef(myKeyB), onEqualB, offsetB),
-							                         2 * (self->maxKeySpace + self->maxOffset),
+							                         2 * (maxKeySpace + maxOffset),
 							                         Snapshot::False,
 							                         reverse);
 
@@ -575,7 +574,7 @@ struct SelectorCorrectnessWorkload : TestWorkload {
 
 				tr.reset();
 				trRYOW.reset();
-				++self->transactions;
+				++transactions;
 			} catch (Error& e) {
 				err = e;
 			}
@@ -583,7 +582,7 @@ struct SelectorCorrectnessWorkload : TestWorkload {
 				co_await trRYOW.onError(err);
 			}
 			trRYOW.reset();
-			++self->retries;
+			++retries;
 		}
 	}
 };
