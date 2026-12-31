@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package fdbgrpc;
 
-option go_package = "github.com/apple/foundationdb/fdbgrpc";
+option go_package = "github.com/apple/foundationdb/fdbgrpc/control_service_go";
 option java_package = "com.apple.foundationdb.fdbgrpc";
 
 //------ RPCs ------
