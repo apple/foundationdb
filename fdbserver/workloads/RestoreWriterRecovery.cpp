@@ -23,6 +23,7 @@
 namespace fileBackup {
 Future<Void> testRestoreWriterRecovery(Database cx);
 Future<Void> testRestoreDispatchRecovery(Database cx);
+Future<Void> testBulkLoadRestoreAbort(Database cx);
 } // namespace fileBackup
 
 struct RestoreWriterRecoveryWorkload : TestWorkload {
@@ -54,3 +55,18 @@ struct RestoreDispatchRecoveryWorkload : TestWorkload {
 };
 
 WorkloadFactory<RestoreDispatchRecoveryWorkload> RestoreDispatchRecoveryWorkloadFactory;
+
+struct BulkLoadRestoreAbortWorkload : TestWorkload {
+	static constexpr auto NAME = "BulkLoadRestoreAbort";
+	explicit BulkLoadRestoreAbortWorkload(WorkloadContext const& wcx) : TestWorkload(wcx) {}
+
+	void disableFailureInjectionWorkloads(std::set<std::string>& out) const override { out.insert("all"); }
+	Future<Void> setup(Database const& cx) override { return Void(); }
+	Future<Void> start(Database const& cx) override {
+		return clientId == 0 ? fileBackup::testBulkLoadRestoreAbort(cx) : Void();
+	}
+	Future<bool> check(Database const& cx) override { return true; }
+	void getMetrics(std::vector<PerfMetric>& m) override {}
+};
+
+WorkloadFactory<BulkLoadRestoreAbortWorkload> BulkLoadRestoreAbortWorkloadFactory;
