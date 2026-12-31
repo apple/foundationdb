@@ -118,6 +118,10 @@ Blob store Backup URLs can have optional parameters at the end which set various
 
 Here is a complete list of valid parameters:
 
+ *provider* (or *p*) - Select ``s3``, ``gcs``, or ``azure``. The default is ``azure`` for hostnames ending in ``.blob.core.windows.net`` and ``s3`` otherwise. An explicit provider takes precedence.
+
+ *ms_sk_auth* (or *mska*) - Set 1 to use Azure Shared Key authentication instead of a bearer token.
+
  *secure_connection* (or *sc*) - Set 1 for secure connection and 0 for insecure connection. Defaults to secure connection.
 
  *connect_tries* (or *ct*) - Number of times to try to connect for each request.
@@ -185,6 +189,27 @@ Here is a complete list of valid parameters:
  *sdk_auth* (or *sa*) - Use the AWS SDK to do credentials and authentication. This supports all aws authentication types, including credential-less iam role-based authentication in aws. Experimental, and only works if FDB was compiled with BUILD_AWS_BACKUP=ON. When this parameter is set, all other credential parts of the backup url can be ignored.
  
   **Example**: The URL parameter *header=x-amz-storage-class:REDUCED_REDUNDANCY* would send the HTTP header required to use the reduced redundancy storage option in the S3 API.
+
+Azure Blob Storage
+==================
+
+Use the storage account's Blob service hostname and specify the container as ``bucket``. For example::
+
+    blobstore://@myaccount.blob.core.windows.net/daily?bucket=backups&provider=azure
+
+For a custom endpoint, specify the account before ``@`` and include ``provider=azure``. Upgrade all backup and restore tools and agents before using this provider. Older versions may treat the URL as S3. This backend uses the ``blobstore://`` backup layout, not the legacy ``azure://`` format.
+
+Supply a bearer token in a :ref:`blob credential file<blob-credential-files>` on each participating host. The entry is keyed by ``@`` followed by the hostname without the port::
+
+    {
+      "accounts": {
+        "@myaccount.blob.core.windows.net": { "token": "ACCESS_TOKEN" }
+      }
+    }
+
+Refresh the token externally before it expires. For Shared Key authentication, append ``&ms_sk_auth=1`` to the URL and replace ``token`` with ``secret`` containing the base64-encoded account key. Prefer a credential file to inline credentials because backup URLs are stored and may appear in logs.
+
+Azure uses Content-MD5 for uploads. The S3 SHA-256 option (``eoic=1``) is not supported for Azure writes. To choose an Azure encryption scope for writes, set ``BLOBSTORE_MS_ENCRYPTION_SCOPE``. A base64-encoded customer-provided AES-256 key in ``BLOBSTORE_MS_CPK_KEY`` takes precedence and must also be available for reads.
 
 Signing Protocol
 =================
