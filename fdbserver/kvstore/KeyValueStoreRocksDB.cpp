@@ -2304,55 +2304,50 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 	}
 
 	// Checks and waits for few seconds if rocskdb is overloaded.
-	Future<Void> checkRocksdbState(RocksDBKeyValueStore* self) {
+	Future<Void> canCommit() override {
 		uint64_t estPendCompactBytes{ 0 };
 		uint64_t numImmutableMemtables{ 0 };
 		int count = SERVER_KNOBS->ROCKSDB_CAN_COMMIT_DELAY_TIMES_ON_OVERLOAD;
-		self->db->GetAggregatedIntProperty(rocksdb::DB::Properties::kEstimatePendingCompactionBytes,
-		                                   &estPendCompactBytes);
-		self->db->GetAggregatedIntProperty(rocksdb::DB::Properties::kNumImmutableMemTable, &numImmutableMemtables);
+		db->GetAggregatedIntProperty(rocksdb::DB::Properties::kEstimatePendingCompactionBytes, &estPendCompactBytes);
+		db->GetAggregatedIntProperty(rocksdb::DB::Properties::kNumImmutableMemTable, &numImmutableMemtables);
 		while (count && overloaded(estPendCompactBytes, numImmutableMemtables)) {
 			co_await delay(SERVER_KNOBS->ROCKSDB_CAN_COMMIT_DELAY_ON_OVERLOAD);
-			++self->counters.commitDelayed;
+			++counters.commitDelayed;
 			count--;
 			if (deterministicRandom()->random01() < 0.001) {
-				TraceEvent(SevWarn, "RocksDBCommitsDelayed1000x", self->id)
+				TraceEvent(SevWarn, "RocksDBCommitsDelayed1000x", id)
 				    .detail("EstPendCompactBytes", estPendCompactBytes)
 				    .detail("NumImmutableMemtables", numImmutableMemtables);
 			}
-			self->db->GetAggregatedIntProperty(rocksdb::DB::Properties::kEstimatePendingCompactionBytes,
-			                                   &estPendCompactBytes);
-			self->db->GetAggregatedIntProperty(rocksdb::DB::Properties::kNumImmutableMemTable, &numImmutableMemtables);
+			db->GetAggregatedIntProperty(rocksdb::DB::Properties::kEstimatePendingCompactionBytes,
+			                             &estPendCompactBytes);
+			db->GetAggregatedIntProperty(rocksdb::DB::Properties::kNumImmutableMemTable, &numImmutableMemtables);
 		}
 	}
 
-	Future<Void> canCommit() override { return checkRocksdbState(this); }
-
-	Future<Void> commitInRocksDB(RocksDBKeyValueStore* self) {
+	Future<Void> commit(bool) override {
 		// If there is nothing to write, don't write.
-		if (self->writeBatch == nullptr) {
+		if (writeBatch == nullptr) {
 			co_return;
 		}
 		auto a = new Writer::CommitAction();
-		a->batchToCommit = std::move(self->writeBatch);
-		self->previousCommitKeysSet = std::move(self->keysSet);
-		self->maxDeletes = SERVER_KNOBS->ROCKSDB_SINGLEKEY_DELETES_MAX;
-		self->deletesPerCommitHistogram->sampleRecordCounter(self->deletesPerCommit);
-		self->deleteRangesPerCommitHistogram->sampleRecordCounter(self->deleteRangesPerCommit);
-		if (self->deletesPerCommit > 8000 || self->deleteRangesPerCommit > 1000) {
-			TraceEvent("RocksDBDeletesCount", self->id)
-			    .detail("DeletesPerCommit", self->deletesPerCommit)
-			    .detail("DeleteRangesPerCommit", self->deleteRangesPerCommit);
+		a->batchToCommit = std::move(writeBatch);
+		previousCommitKeysSet = std::move(keysSet);
+		maxDeletes = SERVER_KNOBS->ROCKSDB_SINGLEKEY_DELETES_MAX;
+		deletesPerCommitHistogram->sampleRecordCounter(deletesPerCommit);
+		deleteRangesPerCommitHistogram->sampleRecordCounter(deleteRangesPerCommit);
+		if (deletesPerCommit > 8000 || deleteRangesPerCommit > 1000) {
+			TraceEvent("RocksDBDeletesCount", id)
+			    .detail("DeletesPerCommit", deletesPerCommit)
+			    .detail("DeleteRangesPerCommit", deleteRangesPerCommit);
 		}
-		self->deletesPerCommit = 0;
-		self->deleteRangesPerCommit = 0;
+		deletesPerCommit = 0;
+		deleteRangesPerCommit = 0;
 		Future<Void> fut = a->done.getFuture();
-		self->writeThread->post(a);
+		writeThread->post(a);
 		co_await fut;
-		self->previousCommitKeysSet.clear();
+		previousCommitKeysSet.clear();
 	}
-
-	Future<Void> commit(bool) override { return commitInRocksDB(this); }
 
 	void checkWaiters(const FlowLock& semaphore, int maxWaiters) {
 		if (semaphore.waiters() > maxWaiters) {
