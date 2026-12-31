@@ -360,7 +360,7 @@ public:
 		}
 		if (it.is_unmodified_range() || (it.is_operation() && !it.is_independent())) {
 			ryw->approximateSize += 2 * key.expectedSize() + 1 + sizeof(KeyRangeRef);
-			ryw->readConflicts.insert(singleKeyRange(key, ryw->arena), true);
+			ryw->readConflicts.insert(key, true, ryw->arena);
 		}
 	}
 

@@ -255,53 +255,50 @@ void insertCoalescedRange(Map<StoredKey, Val, MapPair<StoredKey, Val>, Metric>& 
 
 // Coalesces adjacent equal-valued ranges in memory. The transaction sequencing requirements of the
 // database-backed krmSetRangeCoalescing operations do not apply to this synchronous update.
-template <class StoredKey, class Val, class Metric, class MetricFunc, class MakeKeyAfter>
+template <class StoredKey, class Val, class Metric, class MetricFunc, class MakeRange>
 void insertCoalescedKey(Map<StoredKey, Val, MapPair<StoredKey, Val>, Metric>& map,
                         const MetricFunc& mf,
                         const Key& mapEnd,
                         const KeyRef& key,
                         const Val& value,
-                        MakeKeyAfter makeKeyAfter) {
+                        MakeRange makeRange) {
 	ASSERT(key < mapEnd);
 
-	auto begin = map.lower_bound(key);
-	auto end = begin;
-	if (end->key == key)
-		++end;
+	auto end = map.upper_bound(key);
+	auto current = end;
+	current.decrementNonEnd();
+	if (current->value == value)
+		return;
 
-	bool insertEnd = false;
-	bool insertBegin = false;
-	Val endVal;
-
-	if (!equalsKeyAfter(key, end->key)) {
-		auto before_end = end;
-		before_end.decrementNonEnd();
-		if (value != before_end->value) {
-			insertEnd = true;
-			endVal = before_end->value;
+	auto begin = end;
+	bool insertBegin = true;
+	if (current->key == key) {
+		begin = current;
+		if (key != allKeys.begin) {
+			auto before = current;
+			before.decrementNonEnd();
+			insertBegin = before->value != value;
 		}
 	}
 
-	if (!insertEnd && end->value == value && end->key != mapEnd) {
+	bool insertEnd = !equalsKeyAfter(key, end->key);
+	if (!insertEnd && end->key != mapEnd && end->value == value)
 		++end;
+
+	if (!insertBegin && !insertEnd) {
+		map.erase(begin, end);
+		return;
 	}
 
-	if (key == allKeys.begin) {
-		insertBegin = true;
-	} else {
-		auto before_begin = begin;
-		before_begin.decrementNonEnd();
-		if (before_begin->value != value)
-			insertBegin = true;
-	}
-
+	auto [first, last] = makeRange(key);
+	Val endVal = current->value;
 	map.erase(begin, end);
 	if (insertEnd) {
-		MapPair<StoredKey, Val> p(makeKeyAfter(key), endVal);
+		MapPair<StoredKey, Val> p(last, endVal);
 		map.insert(p, true, mf(p));
 	}
 	if (insertBegin) {
-		MapPair<StoredKey, Val> p(key, value);
+		MapPair<StoredKey, Val> p(first, value);
 		map.insert(p, true, mf(p));
 	}
 }
@@ -315,8 +312,10 @@ void CoalescedKeyRangeMap<Val, Metric, MetricFunc>::insert(const KeyRangeRef& ke
 
 template <class Val, class Metric, class MetricFunc>
 void CoalescedKeyRangeMap<Val, Metric, MetricFunc>::insert(const KeyRef& key, const Val& value) {
-	KeyRangeMapImpl::insertCoalescedKey(
-	    this->map, this->mf, mapEnd, key, value, [](const KeyRef& key) -> Key { return keyAfter(key); });
+	KeyRangeMapImpl::insertCoalescedKey(this->map, this->mf, mapEnd, key, value, [](const KeyRef& key) {
+		auto range = singleKeyRange(key);
+		return std::pair{ Key(range.begin, range.arena()), Key(range.end, range.arena()) };
+	});
 }
 
 template <class Val, class Metric, class MetricFunc>
@@ -326,8 +325,9 @@ void CoalescedKeyRefRangeMap<Val, Metric, MetricFunc>::insert(const KeyRangeRef&
 
 template <class Val, class Metric, class MetricFunc>
 void CoalescedKeyRefRangeMap<Val, Metric, MetricFunc>::insert(const KeyRef& key, const Val& value, Arena& arena) {
-	KeyRangeMapImpl::insertCoalescedKey(this->map, this->mf, mapEnd, key, value, [&arena](const KeyRef& key) -> KeyRef {
-		return keyAfter(key, arena);
+	KeyRangeMapImpl::insertCoalescedKey(this->map, this->mf, mapEnd, key, value, [&arena](const KeyRef& key) {
+		auto range = singleKeyRange(key, arena);
+		return std::pair{ range.begin, range.end };
 	});
 }
 

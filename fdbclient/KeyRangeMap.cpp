@@ -326,7 +326,9 @@ TEST_CASE("/keyrangemap/coalesced/singleKey") {
 	};
 	auto insertAndCheck = [&](KeyRef key, int value, std::initializer_list<std::pair<KeyRef, int>> expected) {
 		owning.insert(key, value);
-		arenaBacked.insert(key, value, arena);
+		std::string buffer = key.toString();
+		arenaBacked.insert(StringRef(buffer), value, arena);
+		std::fill(buffer.begin(), buffer.end(), 'x');
 		check(owning, expected);
 		check(arenaBacked, expected);
 	};
