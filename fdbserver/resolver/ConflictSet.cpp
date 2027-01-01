@@ -22,6 +22,7 @@
 #include <memory.h>
 #include <stdio.h>
 #include <algorithm>
+#include <array>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -90,134 +91,73 @@ struct KeyInfo {
 	  : key(key), pIndex(pIndex), begin(begin), write(write), transaction(transaction) {}
 };
 
-force_inline int extra_ordering(const KeyInfo& ki) {
-	return ki.begin * 2 + (ki.write ^ ki.begin);
-}
-
-// returns true if done with string
-force_inline bool getCharacter(const KeyInfo& ki, int character, int& outputCharacter) {
-	// normal case
-	if (character < ki.key.size()) {
-		outputCharacter = 5 + ki.key.begin()[character];
-		return false;
-	}
-
-	// termination
-	if (character == ki.key.size()) {
-		outputCharacter = 0;
-		return false;
-	}
-
-	if (character == ki.key.size() + 1) {
-		// end/begin+read/write relative sorting
-		outputCharacter = extra_ordering(ki);
-		return false;
-	}
-
-	outputCharacter = 0;
-	return true;
+// Ends precede starts so adjacent ranges stay disjoint. At equal boundaries, writes enclose reads
+static inline int endpointOrder(const KeyInfo& point) {
+	return point.begin * 2 + (point.write ^ point.begin);
 }
 
 bool operator<(const KeyInfo& lhs, const KeyInfo& rhs) {
-	int i = std::min(lhs.key.size(), rhs.key.size());
-	int c = memcmp(lhs.key.begin(), rhs.key.begin(), i);
-	if (c != 0)
-		return c < 0;
-
-	// Always sort shorter keys before longer keys.
-	if (lhs.key.size() < rhs.key.size()) {
-		return true;
-	}
-	if (lhs.key.size() > rhs.key.size()) {
-		return false;
-	}
-
-	// When the keys are the same length, use the extra ordering constraint.
-	return extra_ordering(lhs) < extra_ordering(rhs);
+	int cmp = compare(lhs.key, rhs.key);
+	return cmp == 0 ? endpointOrder(lhs) < endpointOrder(rhs) : cmp < 0;
 }
 
 bool operator==(const KeyInfo& lhs, const KeyInfo& rhs) {
 	return !(lhs < rhs || rhs < lhs);
 }
 
-void swapSort(std::vector<KeyInfo>& points, int a, int b) {
-	if (points[b] < points[a]) {
-		KeyInfo temp;
-		temp = points[a];
-		points[a] = points[b];
-		points[b] = temp;
-	}
-}
-
-void smallSort(std::vector<KeyInfo>& points, int start, int N) {
-	for (int i = 1; i < N; i++)
-		for (int j = i; j > 0; j -= 2)
-			swapSort(points, start + j - 1, start + j);
-	for (int i = N - 2; i > 0; i--)
-		for (int j = i; j > 0; j -= 2)
-			swapSort(points, start + j - 1, start + j);
-}
-
-struct SortTask {
-	int begin;
-	int size;
-	int character;
-	SortTask(int begin, int size, int character) : begin(begin), size(size), character(character) {}
-};
-
 void sortPoints(std::vector<KeyInfo>& points) {
+	struct SortTask {
+		int begin;
+		int size;
+		int character;
+	};
 	std::vector<SortTask> tasks;
-	std::vector<KeyInfo> newPoints;
-	std::vector<int> counts;
-
 	tasks.reserve(points.size());
-	newPoints.reserve(points.size());
-	counts.resize(261); // 256+5 = character+sentinal
-
-	tasks.emplace_back(0, points.size(), 0);
+	tasks.push_back({ 0, static_cast<int>(points.size()), 0 });
+	std::vector<KeyInfo> scratch;
 
 	while (!tasks.empty()) {
-		SortTask st = tasks.back();
+		auto [begin, size, depth] = tasks.back();
 		tasks.pop_back();
-
-		if (st.size < 10) {
-			// smallSort(points, st.begin, st.size);
-			std::sort(points.begin() + st.begin, points.begin() + st.begin + st.size);
+		auto first = points.begin() + begin;
+		auto last = first + size;
+		if (size < 10) {
+			std::sort(first, last);
 			continue;
 		}
 
-		newPoints.resize(st.size);
-		std::fill(counts.begin(), counts.end(), 0);
-
-		// get counts
-		int c;
-		bool allDone = true;
-		for (int i = st.begin; i < st.begin + st.size; i++) {
-			allDone &= getCharacter(points[i], st.character, c);
-			counts[c]++;
+		auto prefix = first->key;
+		for (auto it = first + 1; it != last && prefix.size() > depth; ++it) {
+			auto end =
+			    std::mismatch(prefix.begin() + depth, prefix.end(), it->key.begin() + depth, it->key.end()).first;
+			prefix = prefix.substr(0, end - prefix.begin());
 		}
-		if (allDone)
-			continue;
+		int character = prefix.size();
 
-		// calculate offsets from counts and build next level of tasks
-		int total = 0;
-		for (int i = 0; i < counts.size(); i++) {
-			int temp = counts[i];
-			if (temp > 1)
-				tasks.emplace_back(st.begin + total, temp, st.character + 1);
-			counts[i] = total;
-			total += temp;
+		// Completed keys precede their extensions and need no further sorting
+		constexpr int firstByte = 4;
+		auto bucket = [character](const KeyInfo& point) {
+			return character == point.key.size() ? endpointOrder(point) : firstByte + point.key[character];
+		};
+		std::array<int, firstByte + 256> counts{};
+		for (auto it = first; it != last; ++it) {
+			++counts[bucket(*it)];
 		}
 
-		// put in their places
-		for (int i = st.begin; i < st.begin + st.size; i++) {
-			getCharacter(points[i], st.character, c);
-			newPoints[counts[c]++] = points[i];
+		int offset = 0;
+		for (int i = 0; i < firstByte + 256; ++i) {
+			int count = counts[i];
+			if (i >= firstByte && count > 1) {
+				tasks.push_back({ begin + offset, count, character + 1 });
+			}
+			counts[i] = offset;
+			offset += count;
 		}
-
-		// copy back into original points array
-		for (int i = 0; i < st.size; i++)
-			points[st.begin + i] = newPoints[i];
+		scratch.resize(size);
+		for (auto it = first; it != last; ++it) {
+			scratch[counts[bucket(*it)]++] = *it;
+		}
+		std::copy(scratch.begin(), scratch.end(), first);
 	}
 }
 
@@ -1213,6 +1153,22 @@ void skipListTest() {
 	}
 
 	printf("%d entries in version history\n", cs->versionHistory.count());
+}
+
+TEST_CASE("/fdbserver/skiplist/prefixEndpointOrder") {
+	std::vector<KeyInfo> expected;
+	for (auto key : { "a"_sr, "a\x00"_sr, "a\x00\x00"_sr, "a\x00\xff"_sr, "a\xff"_sr }) {
+		expected.emplace_back(key, /*begin=*/false, /*write=*/false, 0, nullptr);
+		expected.emplace_back(key, /*begin=*/false, /*write=*/true, 0, nullptr);
+		expected.emplace_back(key, /*begin=*/true, /*write=*/true, 0, nullptr);
+		expected.emplace_back(key, /*begin=*/true, /*write=*/false, 0, nullptr);
+	}
+
+	auto points = expected;
+	std::reverse(points.begin(), points.end());
+	sortPoints(points);
+	ASSERT(points == expected);
+	return Void();
 }
 
 TEST_CASE("/fdbserver/skiplist/miniConflictSetCompatibility") {
