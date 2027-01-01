@@ -45,6 +45,7 @@
 #include "fdbrpc/SimulatorProcessInfo.h"
 #include "fdbrpc/AsyncFileNonDurable.h"
 #include "AsyncFileChaos.h"
+#include "fdbrpc/AsyncFileCancelCheck.h"
 #include "crc32/crc32c.h"
 #include "fdbrpc/TraceFileIO.h"
 #include "flow/flow.h"
@@ -3069,6 +3070,9 @@ Future<Reference<class IAsyncFile>> Sim2FileSystem::open(const std::string& file
 			auto partFile = machineCache.find(actualFilename);
 			if (partFile != machineCache.end()) {
 				Future<Reference<IAsyncFile>> f = AsyncFileDetachable::open(partFile->second.get());
+				if (AsyncFileCancelCheck::enabled()) {
+					f = map(f, AsyncFileCancelCheck::wrap);
+				}
 				return f;
 			}
 		}
@@ -3100,9 +3104,16 @@ Future<Reference<class IAsyncFile>> Sim2FileSystem::open(const std::string& file
 		if (FLOW_KNOBS->ENABLE_CHAOS_FEATURES)
 			f = map(f,
 			        [=](Reference<IAsyncFile> r) -> Reference<IAsyncFile> { return makeReference<AsyncFileChaos>(r); });
+		if (AsyncFileCancelCheck::enabled()) {
+			f = map(f, AsyncFileCancelCheck::wrap);
+		}
 		return f;
 	} else {
-		return AsyncFileCached::open(filename, flags, mode);
+		Future<Reference<IAsyncFile>> f = AsyncFileCached::open(filename, flags, mode);
+		if (AsyncFileCancelCheck::enabled()) {
+			f = map(f, AsyncFileCancelCheck::wrap);
+		}
+		return f;
 	}
 }
 

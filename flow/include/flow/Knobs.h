@@ -302,6 +302,9 @@ public:
 	// AsyncFileNonDurable
 	double NON_DURABLE_MAX_WRITE_DELAY;
 	double MAX_PRIOR_MODIFICATION_DELAY;
+	// Simulation only. 1 reports a file read or write that its caller stopped waiting for before it finished; 2 also
+	// copies the late read into the caller's buffer as real files do, for sanitizer runs. 0 disables
+	int SIM_FILE_CANCEL_CHECK;
 
 	// AsyncFileWriteChecker
 	double ASYNC_FILE_WRITE_CHEKCER_LOGGING_INTERVAL;

@@ -210,6 +210,7 @@ void FlowKnobs::initialize(Randomize randomize, IsSimulated isSimulated) {
 	//AsyncFileNonDurable
 	init( NON_DURABLE_MAX_WRITE_DELAY,                         2.0 ); if( randomize && buggify() ) NON_DURABLE_MAX_WRITE_DELAY = 5.0;
 	init( MAX_PRIOR_MODIFICATION_DELAY,                        1.0 ); if( randomize && buggify() ) MAX_PRIOR_MODIFICATION_DELAY = 10.0;
+	init( SIM_FILE_CANCEL_CHECK,                                 0 );
 
 	//AsyncFileWriteChecker
 	init( ASYNC_FILE_WRITE_CHEKCER_LOGGING_INTERVAL,          60.0 );
