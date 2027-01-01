@@ -210,6 +210,71 @@ Future<Void> changeConfiguration(Database cx, std::vector<TesterInterface> teste
 	co_return;
 }
 
+Future<Optional<Value>> readDDMode(Database cx) {
+	Transaction tr(cx);
+	while (true) {
+		Error err;
+		try {
+			tr.setOption(FDBTransactionOptions::READ_SYSTEM_KEYS);
+			tr.setOption(FDBTransactionOptions::READ_LOCK_AWARE);
+			tr.setOption(FDBTransactionOptions::PRIORITY_SYSTEM_IMMEDIATE);
+			Optional<Value> mode = co_await tr.get(dataDistributionModeKey);
+			co_return mode;
+		} catch (Error& e) {
+			err = e;
+		}
+		co_await tr.onError(err);
+	}
+}
+
+int ddModeOrDefault(Optional<Value> const& mode) {
+	return mode.present() ? BinaryReader::fromStringRef<int>(mode.get(), Unversioned()) : 1;
+}
+
+// The consistency check and quiet database need data distribution to make progress. A test whose workloads leave the
+// mode changed, for example two workloads restoring it in the wrong order, has a bug: report it, and put the mode back
+// so those checks can't hang. Only the mode key is written, and security mode (2), which data distribution enters
+// after finding inconsistent shard metadata, is never undone
+Future<Void> restoreDDModeAfterTest(Database cx, std::string testName, Optional<Value> modeBefore) {
+	int expectedMode = ddModeOrDefault(modeBefore);
+	bool reported = false;
+	Transaction tr(cx);
+	while (true) {
+		Error err;
+		try {
+			tr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+			tr.setOption(FDBTransactionOptions::LOCK_AWARE);
+			tr.setOption(FDBTransactionOptions::PRIORITY_SYSTEM_IMMEDIATE);
+			int currentMode = ddModeOrDefault(co_await tr.get(dataDistributionModeKey));
+			if (currentMode == expectedMode || currentMode == 2) {
+				co_return;
+			}
+			// Report before restoring, so a retry after commit_unknown_result that finds the mode already restored
+			// can't hide the leak
+			if (!reported) {
+				TraceEvent(SevError, "TestChangedDDMode")
+				    .detail("TestName", testName)
+				    .detail("ModeBefore", expectedMode)
+				    .detail("ModeAfter", currentMode);
+				reported = true;
+			}
+			// Take the move keys lock like setDDMode so data distribution restarts and reads the restored mode
+			tr.set(moveKeysLockOwnerKey, BinaryWriter::toValue(dataDistributionModeLock, Unversioned()));
+			tr.set(moveKeysLockWriteKey, BinaryWriter::toValue(deterministicRandom()->randomUniqueID(), Unversioned()));
+			if (modeBefore.present()) {
+				tr.set(dataDistributionModeKey, modeBefore.get());
+			} else {
+				tr.clear(dataDistributionModeKey);
+			}
+			co_await tr.commit();
+			co_return;
+		} catch (Error& e) {
+			err = e;
+		}
+		co_await tr.onError(err);
+	}
+}
+
 Future<bool> runTest(Database cx,
                      std::vector<TesterInterface> testers,
                      TestSpec spec,
@@ -220,6 +285,11 @@ Future<bool> runTest(Database cx,
 	bool hadException = false;
 	Error caughtError;
 	std::string name = spec.title.toString();
+
+	Optional<Value> ddModeBefore;
+	if (g_network->isSimulated() && spec.useDB) {
+		ddModeBefore = co_await readDDMode(cx);
+	}
 
 	try {
 		Future<DistributedTestResults> fTestResults = runWorkload(cx, testers, spec);
@@ -277,6 +347,10 @@ Future<bool> runTest(Database cx,
 			}
 
 			co_await delay(1.0);
+		}
+
+		if (g_network->isSimulated()) {
+			co_await restoreDDModeAfterTest(cx, name, ddModeBefore);
 		}
 
 		TraceEvent("TestProgress").log("runTest: invoking checkConsistencyScanAfterTest()");
