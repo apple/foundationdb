@@ -939,7 +939,7 @@ public:
 	double CC_RECOVERY_INIT_REQ_TIMEOUT; // Base timeout (seconds) for transaction system initialization during
 	                                     // recovery. Only applies to initializing_transaction_servers phase.
 	double CC_RECOVERY_INIT_REQ_GROWTH_FACTOR; // Base of the exponential backoff calculation. The timeout is calculated
-	                                           // as: base_timeout * (growth_factor ^ (unfinished_recoveries - 1)).
+	                                           // as: base_timeout * (growth_factor ^ prior_initialization_timeouts).
 	                                           // Growth factor must be > 1 and <= 10 to prevent overflow.
 	double CC_RECOVERY_INIT_REQ_MAX_TIMEOUT; // Maximum timeout (seconds) for transaction system initialization. Only
 	                                         // applies to initializing_transaction_servers phase.

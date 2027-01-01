@@ -1184,7 +1184,8 @@ Future<Reference<LogSystem>> LogSystem::newEpoch(RecruitFromConfigurationReply c
                                                  int8_t primaryLocality,
                                                  int8_t remoteLocality,
                                                  std::vector<Tag> const& allTags,
-                                                 Reference<AsyncVar<bool>> const& recruitmentStalled) {
+                                                 Reference<AsyncVar<bool>> const& recruitmentStalled,
+                                                 std::vector<Future<TLogInterface>>& primaryTLogReplies) {
 	return newEpoch(Reference<LogSystem>::addRef(this),
 	                recr,
 	                fRemoteWorkers,
@@ -1194,7 +1195,8 @@ Future<Reference<LogSystem>> LogSystem::newEpoch(RecruitFromConfigurationReply c
 	                primaryLocality,
 	                remoteLocality,
 	                allTags,
-	                recruitmentStalled);
+	                recruitmentStalled,
+	                primaryTLogReplies);
 }
 
 LogSystemType LogSystem::getLogSystemType() const {
@@ -2638,7 +2640,8 @@ Future<Reference<LogSystem>> LogSystem::newEpoch(Reference<LogSystem> oldLogSyst
                                                  int8_t primaryLocality,
                                                  int8_t remoteLocality,
                                                  std::vector<Tag> allTags,
-                                                 Reference<AsyncVar<bool>> recruitmentStalled) {
+                                                 Reference<AsyncVar<bool>> recruitmentStalled,
+                                                 std::vector<Future<TLogInterface>>& primaryTLogReplies) {
 	double startTime = now();
 	Reference<LogSystem> logSystem(new LogSystem(oldLogSystem->getDebugID(), oldLogSystem->locality, recoveryCount));
 	logSystem->logSystemType = LogSystemType::tagPartitioned;
@@ -2838,7 +2841,6 @@ Future<Reference<LogSystem>> LogSystem::newEpoch(Reference<LogSystem> oldLogSyst
 	std::vector<Tag> localTags = LogSystem::getLocalTags(primaryLocality, allTags);
 	LogSystemConfig oldLogSystemConfig = oldLogSystem->getLogSystemConfig();
 
-	std::vector<Future<TLogInterface>> primaryTLogReplies;
 	std::vector<InitializeTLogRequest> reqs(recr.tLogs.size());
 
 	logSystem->tLogs[0]->tLogLocalities.resize(recr.tLogs.size());
