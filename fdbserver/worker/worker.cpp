@@ -998,53 +998,53 @@ TEST_CASE("/fdbserver/worker/addressIsRemoteLogRouter") {
 
 } // namespace
 
-// Returns true if the `peer` has enough measurement samples that should be checked by the health monitor.
-bool shouldCheckPeer(Reference<Peer> peer) {
+// Retain outstanding complaints across checks with insufficient samples or a change of role.
+// Silence neither refreshes a complaint nor acknowledges recovery.
+class PeerHealthHistory {
+	double lastCheck = -1;
+	std::unordered_map<NetworkAddress, double> reported;
+
+public:
+	double lastCheckTime() const { return lastCheck; }
+	bool wasReported(const NetworkAddress& address) const { return reported.contains(address); }
+
+	void record(const UpdateWorkerHealthRequest& req) {
+		lastCheck = now();
+		std::erase_if(reported, [&](const auto& entry) {
+			return lastCheck - entry.second > SERVER_KNOBS->CC_DEGRADED_LINK_EXPIRATION_INTERVAL;
+		});
+		for (const auto& address : req.disconnectedPeers) {
+			reported[address] = lastCheck;
+		}
+		for (const auto& address : req.degradedPeers) {
+			reported[address] = lastCheck;
+		}
+		for (const auto& address : req.recoveredPeers) {
+			reported.erase(address);
+		}
+	}
+};
+
+bool shouldCheckPeer(const Peer& peer, double lastCheck) {
 	TraceEvent(SevDebug, "ShouldCheckPeer")
 	    .suppressFor(0.1)
-	    .detail("ConnectFailedCount", peer->connectFailedCount)
-	    .detail("PingLatencyPopulationSize", peer->pingLatencies.getPopulationSize());
+	    .detail("ConnectFailedCount", peer.connectFailedCount)
+	    .detail("PingLatencyPopulationSize", peer.pingLatencies.getPopulationSize());
 
-	if (peer->connectFailedCount != 0) {
-		return true;
+	if (peer.failuresSinceLastPing.count >= SERVER_KNOBS->PEER_DEGRADATION_CONNECTION_FAILURE_COUNT) {
+		// A DBInfo change can wake the monitor several times between connection attempts.
+		return peer.failuresSinceLastPing.lastFailed > lastCheck;
 	}
-
-	if (peer->pingLatencies.getPopulationSize() >= SERVER_KNOBS->PEER_LATENCY_CHECK_MIN_POPULATION) {
-		// Ignore peers that don't have enough samples.
-		// TODO(zhewu): Currently, FlowTransport latency monitor clears ping latency samples on a
-		// regular basis, which may affect the measurement count. Currently,
-		// WORKER_HEALTH_MONITOR_INTERVAL is much smaller than the ping clearance interval, so it may be
-		// ok. If this ends to be a problem, we need to consider keep track of last ping latencies
-		// logged.
-		return true;
-	}
-
-	return false;
-}
-
-// Returns true if `address` is a degraded/disconnected peer in `lastReq` sent to CC.
-bool isDegradedPeer(const UpdateWorkerHealthRequest& lastReq, const NetworkAddress& address) {
-	if (std::find(lastReq.degradedPeers.begin(), lastReq.degradedPeers.end(), address) != lastReq.degradedPeers.end()) {
-		return true;
-	}
-
-	if (std::find(lastReq.disconnectedPeers.begin(), lastReq.disconnectedPeers.end(), address) !=
-	    lastReq.disconnectedPeers.end()) {
-		return true;
-	}
-
-	return false;
+	return peer.pingLatencies.getPopulationSize() >= SERVER_KNOBS->PEER_LATENCY_CHECK_MIN_POPULATION;
 }
 
 // Check if the current worker is a transaction worker, and is experiencing degraded or disconnected peers.
 UpdateWorkerHealthRequest doPeerHealthCheck(const WorkerInterface& interf,
-                                            const LocalityData& locality,
+                                            const std::unordered_map<NetworkAddress, Reference<Peer>>& allPeers,
                                             Reference<AsyncVar<ServerDBInfo> const> dbInfo,
-                                            const UpdateWorkerHealthRequest& lastReq,
+                                            const PeerHealthHistory& history,
                                             Reference<AsyncVar<bool>> enablePrimaryTxnSystemHealthCheck,
                                             Optional<PrimaryAndRemoteAddresses> storageServers) {
-	const auto& allPeers = FlowTransport::transport().getAllPeers();
-
 	// Check remote log router connectivity only when remote TLogs are recruited and in use.
 	bool checkRemoteLogRouterConnectivity = dbInfo->get().recoveryState == RecoveryState::ALL_LOGS_RECRUITED ||
 	                                        dbInfo->get().recoveryState == RecoveryState::FULLY_RECOVERED;
@@ -1080,7 +1080,7 @@ UpdateWorkerHealthRequest doPeerHealthCheck(const WorkerInterface& interf,
 	}
 
 	for (const auto& [address, peer] : allPeers) {
-		if (!shouldCheckPeer(peer)) {
+		if (!shouldCheckPeer(*peer, history.lastCheckTime())) {
 			continue;
 		}
 
@@ -1106,6 +1106,7 @@ UpdateWorkerHealthRequest doPeerHealthCheck(const WorkerInterface& interf,
 			            peer->pingLatencies.percentile(SERVER_KNOBS->PEER_LATENCY_DEGRADATION_PERCENTILE))
 			    .detail("PingCount", peer->pingLatencies.getPopulationSize())
 			    .detail("PingTimeoutCount", peer->timeoutCount)
+			    .detail("FailuresSinceLastPing", peer->failuresSinceLastPing.count)
 			    .detail("ConnectionFailureCount", peer->connectFailedCount)
 			    .detail("WorkerLocation", workerLocation)
 			    .detail("PeerInPrimaryDc", addressInDbAndPrimaryDc(address, dbInfo))
@@ -1120,7 +1121,7 @@ UpdateWorkerHealthRequest doPeerHealthCheck(const WorkerInterface& interf,
 			// systems. Note that currently we are not monitor storage servers, since lagging in storage
 			// servers today already can trigger server exclusion by data distributor.
 
-			if (peer->connectFailedCount >= SERVER_KNOBS->PEER_DEGRADATION_CONNECTION_FAILURE_COUNT) {
+			if (peer->failuresSinceLastPing.count >= SERVER_KNOBS->PEER_DEGRADATION_CONNECTION_FAILURE_COUNT) {
 				disconnectedPeer = true;
 			} else if (peer->pingLatencies.percentile(SERVER_KNOBS->PEER_LATENCY_DEGRADATION_PERCENTILE) >
 			               SERVER_KNOBS->PEER_LATENCY_DEGRADATION_THRESHOLD ||
@@ -1143,12 +1144,13 @@ UpdateWorkerHealthRequest doPeerHealthCheck(const WorkerInterface& interf,
 				            peer->pingLatencies.percentile(SERVER_KNOBS->PEER_LATENCY_DEGRADATION_PERCENTILE))
 				    .detail("PingCount", peer->pingLatencies.getPopulationSize())
 				    .detail("PingTimeoutCount", peer->timeoutCount)
+				    .detail("FailuresSinceLastPing", peer->failuresSinceLastPing.count)
 				    .detail("ConnectionFailureCount", peer->connectFailedCount);
 			}
 		} else if (workerLocation == Primary && addressInDbAndPrimarySatelliteDc(address, dbInfo)) {
 			// Monitors inter DC latencies between servers in primary and primary satellite DC. Note that
 			// TLog workers in primary satellite DC are on the critical path of serving a commit.
-			if (peer->connectFailedCount >= SERVER_KNOBS->PEER_DEGRADATION_CONNECTION_FAILURE_COUNT) {
+			if (peer->failuresSinceLastPing.count >= SERVER_KNOBS->PEER_DEGRADATION_CONNECTION_FAILURE_COUNT) {
 				disconnectedPeer = true;
 			} else if (peer->pingLatencies.percentile(SERVER_KNOBS->PEER_LATENCY_DEGRADATION_PERCENTILE_SATELLITE) >
 			               SERVER_KNOBS->PEER_LATENCY_DEGRADATION_THRESHOLD_SATELLITE ||
@@ -1173,6 +1175,7 @@ UpdateWorkerHealthRequest doPeerHealthCheck(const WorkerInterface& interf,
 				            peer->pingLatencies.percentile(SERVER_KNOBS->PEER_LATENCY_DEGRADATION_PERCENTILE_SATELLITE))
 				    .detail("PingCount", peer->pingLatencies.getPopulationSize())
 				    .detail("PingTimeoutCount", peer->timeoutCount)
+				    .detail("FailuresSinceLastPing", peer->failuresSinceLastPing.count)
 				    .detail("ConnectionFailureCount", peer->connectFailedCount);
 			}
 		} else if (checkRemoteLogRouterConnectivity && (workerLocation == Primary || workerLocation == Satellite) &&
@@ -1180,7 +1183,7 @@ UpdateWorkerHealthRequest doPeerHealthCheck(const WorkerInterface& interf,
 			// Monitor remote log router's connectivity to the primary DCs' transaction system. We ignore
 			// latency based degradation between primary region and remote region due to that remote region
 			// may be distant from primary region.
-			if (peer->connectFailedCount >= SERVER_KNOBS->PEER_DEGRADATION_CONNECTION_FAILURE_COUNT) {
+			if (peer->failuresSinceLastPing.count >= SERVER_KNOBS->PEER_DEGRADATION_CONNECTION_FAILURE_COUNT) {
 				TraceEvent("HealthMonitorDetectDegradedPeer")
 				    .detail("WorkerLocation", workerLocation)
 				    .detail("Peer", address)
@@ -1194,6 +1197,7 @@ UpdateWorkerHealthRequest doPeerHealthCheck(const WorkerInterface& interf,
 				    .detail("MedianLatency", peer->pingLatencies.median())
 				    .detail("PingCount", peer->pingLatencies.getPopulationSize())
 				    .detail("PingTimeoutCount", peer->timeoutCount)
+				    .detail("FailuresSinceLastPing", peer->failuresSinceLastPing.count)
 				    .detail("ConnectionFailureCount", peer->connectFailedCount);
 				disconnectedPeer = true;
 			}
@@ -1201,7 +1205,7 @@ UpdateWorkerHealthRequest doPeerHealthCheck(const WorkerInterface& interf,
 		           (addressInDbAndPrimaryDc(address, dbInfo) || addressInDbAndPrimarySatelliteDc(address, dbInfo))) {
 			// For force checking, we only detect connection timeout. Currently this should only be used during recovery
 			// and only used in TLogs.
-			if (peer->connectFailedCount >= SERVER_KNOBS->PEER_DEGRADATION_CONNECTION_FAILURE_COUNT) {
+			if (peer->failuresSinceLastPing.count >= SERVER_KNOBS->PEER_DEGRADATION_CONNECTION_FAILURE_COUNT) {
 				TraceEvent("HealthMonitorDetectDegradedPeer")
 				    .detail("WorkerLocation", workerLocation)
 				    .detail("Peer", address)
@@ -1215,16 +1219,20 @@ UpdateWorkerHealthRequest doPeerHealthCheck(const WorkerInterface& interf,
 				    .detail("MedianLatency", peer->pingLatencies.median())
 				    .detail("PingCount", peer->pingLatencies.getPopulationSize())
 				    .detail("PingTimeoutCount", peer->timeoutCount)
+				    .detail("FailuresSinceLastPing", peer->failuresSinceLastPing.count)
 				    .detail("ConnectionFailureCount", peer->connectFailedCount);
 				disconnectedPeer = true;
 			}
+		} else {
+			// A peer leaving the monitored roles is not a successful health check.
+			continue;
 		}
 
 		if (disconnectedPeer) {
 			req.disconnectedPeers.push_back(address);
 		} else if (degradedPeer) {
 			req.degradedPeers.push_back(address);
-		} else if (isDegradedPeer(lastReq, address)) {
+		} else if (history.wasReported(address)) {
 			TraceEvent("HealthMonitorDetectRecoveredPeer").detail("Peer", address).detail("PeerAddress", address);
 			req.recoveredPeers.push_back(address);
 		}
@@ -1238,7 +1246,7 @@ UpdateWorkerHealthRequest doPeerHealthCheck(const WorkerInterface& interf,
 		// part of the transaction sub system.
 		// Note that we don't need to calculate recovered peer in this case since all the recently closed peers are
 		// considered permanently closed peers.
-		for (const auto& address : FlowTransport::transport().getRecentClosedPeers()) {
+		for (const auto& address : FlowTransport::transport().getRecentClosedPeers(history.lastCheckTime())) {
 			if (allPeers.contains(address)) {
 				// We have checked this peer in the above for loop.
 				continue;
@@ -1262,7 +1270,7 @@ UpdateWorkerHealthRequest doPeerHealthCheck(const WorkerInterface& interf,
 		// Invariant check in simulation: for any peers that shouldn't be checked, we won't include it in the
 		// UpdateWorkerHealthRequest sent to CC.
 		for (const auto& [address, peer] : allPeers) {
-			if (!shouldCheckPeer(peer)) {
+			if (!shouldCheckPeer(*peer, history.lastCheckTime())) {
 				for (const auto& disconnectedPeer : req.disconnectedPeers) {
 					ASSERT(address != disconnectedPeer);
 				}
@@ -1326,13 +1334,71 @@ Future<Optional<PrimaryAndRemoteAddresses>> getStorageServers(Database db,
 	co_return ret;
 }
 
+TEST_CASE("/fdbserver/worker/disconnectReportFreshness") {
+	NetworkAddress address(IPAddress(0x02020202), 1);
+	WorkerInterface worker;
+	worker.initEndpoints();
+	ServerDBInfo info;
+	info.master.getCommitVersion = RequestStream<GetCommitVersionRequest>(Endpoint(worker.addresses(), UID(1, 1)));
+	TLogInterface log;
+	log.peekMessages = RequestStream<TLogPeekRequest>(Endpoint({ address }, UID(1, 2)));
+	info.logSystemConfig.tLogs.emplace_back().tLogs.emplace_back(log);
+	auto dbInfo = makeReference<AsyncVar<ServerDBInfo>>(info);
+	auto peer = makeReference<Peer>(nullptr, address);
+	std::unordered_map<NetworkAddress, Reference<Peer>> peers{ { address, peer } };
+	PeerHealthHistory history;
+	auto check = [&](bool disconnected, bool recovered) {
+		auto req = doPeerHealthCheck(worker, peers, dbInfo, history, makeReference<AsyncVar<bool>>(false), {});
+		ASSERT_EQ(std::count(req.disconnectedPeers.begin(), req.disconnectedPeers.end(), address), int(disconnected));
+		ASSERT_EQ(std::count(req.recoveredPeers.begin(), req.recoveredPeers.end(), address), int(recovered));
+		ASSERT(req.degradedPeers.empty());
+		history.record(req);
+	};
+
+	for (int i = 0; i < SERVER_KNOBS->PEER_DEGRADATION_CONNECTION_FAILURE_COUNT; ++i) {
+		peer->recordConnectFailure();
+	}
+	check(true, false);
+	check(false, false); // Another monitor pass without a new failure.
+
+	// A real retry still counts even if the transport logger has just rotated its counters.
+	peer->connectFailedCount = 0;
+	co_await delay(0.01);
+	peer->recordConnectFailure();
+	check(true, false);
+
+	for (int i = 1; i < SERVER_KNOBS->PEER_DEGRADATION_CONNECTION_FAILURE_COUNT; ++i) {
+		peer->recordConnectFailure();
+	}
+
+	// A successful ping ends the failure streak. An undersampled check must retain the
+	// complaint so the first conclusive healthy check can still clear it, exactly once.
+	if (SERVER_KNOBS->PEER_LATENCY_CHECK_MIN_POPULATION > 1) {
+		peer->recordSuccessfulPing(0.001);
+		check(false, false);
+	}
+	for (int i = 0; i < SERVER_KNOBS->PEER_LATENCY_CHECK_MIN_POPULATION; ++i) {
+		peer->recordSuccessfulPing(0.001);
+	}
+	ASSERT_EQ(peer->connectFailedCount, SERVER_KNOBS->PEER_DEGRADATION_CONNECTION_FAILURE_COUNT);
+
+	// Losing the monitored role must not acknowledge recovery either.
+	auto withoutLog = info;
+	withoutLog.logSystemConfig.tLogs.clear();
+	dbInfo = makeReference<AsyncVar<ServerDBInfo>>(withoutLog);
+	check(false, false);
+	dbInfo = makeReference<AsyncVar<ServerDBInfo>>(info);
+	check(false, true);
+	check(false, false);
+	co_return;
+}
+
 // The actor that actively monitors the health of local and peer servers, and reports anomaly to the cluster controller.
 Future<Void> healthMonitor(Reference<AsyncVar<Optional<ClusterControllerFullInterface>> const> ccInterface,
                            WorkerInterface interf,
-                           LocalityData locality,
                            Reference<AsyncVar<ServerDBInfo> const> dbInfo,
                            Reference<AsyncVar<bool>> enablePrimaryTxnSystemHealthCheck) {
-	UpdateWorkerHealthRequest req;
+	PeerHealthHistory history;
 	Optional<Database> db;
 	if (SERVER_KNOBS->GRAY_FAILURE_ALLOW_PRIMARY_SS_TO_COMPLAIN ||
 	    SERVER_KNOBS->GRAY_FAILURE_ALLOW_REMOTE_SS_TO_COMPLAIN) {
@@ -1353,8 +1419,18 @@ Future<Void> healthMonitor(Reference<AsyncVar<Optional<ClusterControllerFullInte
 			Optional<PrimaryAndRemoteAddresses> storageServers;
 			if (db.present()) {
 				storageServers = co_await getStorageServers(db.get(), dbInfo);
+				if (!ccInterface->get().present()) {
+					// Don't consume health observations while there is no controller to receive them.
+					continue;
+				}
 			}
-			req = doPeerHealthCheck(interf, locality, dbInfo, req, enablePrimaryTxnSystemHealthCheck, storageServers);
+			auto req = doPeerHealthCheck(interf,
+			                             FlowTransport::transport().getAllPeers(),
+			                             dbInfo,
+			                             history,
+			                             enablePrimaryTxnSystemHealthCheck,
+			                             storageServers);
+			history.record(req);
 
 			if (!req.disconnectedPeers.empty() || !req.degradedPeers.empty() || !req.recoveredPeers.empty()) {
 				if (g_network->isSimulated()) {
@@ -1372,9 +1448,7 @@ Future<Void> healthMonitor(Reference<AsyncVar<Optional<ClusterControllerFullInte
 
 				// Disconnected or degraded peers are reported to the cluster controller.
 				req.address = FlowTransport::transport().getLocalAddress();
-				if (ccInterface->get().present()) {
-					ccInterface->get().get().updateWorkerHealth.send(req);
-				}
+				ccInterface->get().get().updateWorkerHealth.send(req);
 			}
 		}
 		co_await race(nextHealthCheckDelay,
@@ -3315,8 +3389,7 @@ Future<Void> workerServer(Reference<IClusterConnectionRecord> connRecord,
 		                                       clusterId));
 
 		if (SERVER_KNOBS->ENABLE_WORKER_HEALTH_MONITOR) {
-			errorForwarders.add(
-			    healthMonitor(ccInterface, interf, locality, dbInfo, enablePrimaryTxnSystemHealthCheck));
+			errorForwarders.add(healthMonitor(ccInterface, interf, dbInfo, enablePrimaryTxnSystemHealthCheck));
 		}
 
 		WorkerServerCore workerServerCore(interf,

@@ -32,7 +32,7 @@ public:
 	void reportPeerClosed(const NetworkAddress& peerAddress);
 	bool tooManyConnectionsClosed(const NetworkAddress& peerAddress);
 	int closedConnectionsCount(const NetworkAddress& peerAddress);
-	std::unordered_set<NetworkAddress> getRecentClosedPeers();
+	std::unordered_set<NetworkAddress> getRecentClosedPeers(double since);
 
 private:
 	void purgeOutdatedHistory();
