@@ -1,0 +1,21 @@
+[configuration]
+generateFearless = true
+minimumRegions = 2
+processesPerMachine = 1
+machineCount = 30
+# Leave remote storage servers that do not share a process with a remote TLog
+remoteDesiredTLogCount = 3
+
+[[knobs]]
+enable_replica_consistency_check_on_data_movement = true
+datamove_consistency_check_required_replicas = 1
+# moveKeys relies on system transactions, which a very short transaction lifetime can reject repeatedly
+max_read_transaction_life_versions = 5000000
+max_write_transaction_life_versions = 5000000
+
+[[test]]
+testTitle = 'DataMoveWithLaggingRemote'
+useDB = true
+
+    [[test.workload]]
+    testName = 'DataMoveWithLaggingRemote'
