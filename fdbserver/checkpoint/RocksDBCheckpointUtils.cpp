@@ -251,7 +251,7 @@ Future<int64_t> doFetchCheckpointFile(Database cx,
 			    .detail("Attempt", attempt);
 			while (true) {
 				FetchCheckpointReply rep = co_await stream.getFuture();
-				co_await asyncFile->write(rep.data.begin(), rep.data.size(), offset);
+				co_await writeOwned(asyncFile, rep.data, offset);
 				co_await asyncFile->flush();
 				offset += rep.data.size();
 			}

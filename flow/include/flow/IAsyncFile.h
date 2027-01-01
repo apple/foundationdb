@@ -105,6 +105,15 @@ public:
 	virtual void setRateControl(Reference<IRateControl> const& rc) { throw unsupported_operation(); }
 };
 
+// Reads up to length bytes at offset into a buffer owned by the result. AsyncFileKAIO and AsyncFileEIO cannot stop a
+// read once it starts, so the read keeps the buffer and file alive until it finishes even if the caller is cancelled.
+// The buffer is 4K aligned, so this works for unbuffered files too
+Future<Standalone<StringRef>> readOwned(Reference<IAsyncFile> file, int length, int64_t offset);
+
+// Writes data at offset. The file can read data after the caller is cancelled, so the write keeps data and the file
+// alive until it finishes
+Future<Void> writeOwned(Reference<IAsyncFile> file, Standalone<StringRef> data, int64_t offset);
+
 using runCycleFuncPtr = void (*)();
 
 class IAsyncFileSystem {

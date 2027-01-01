@@ -232,10 +232,10 @@ Future<Standalone<VectorRef<KeyValueRef>>> decodeRangeFileBlock(Reference<IAsync
                                                                 int64_t offset,
                                                                 int len,
                                                                 Database cx) {
-	Standalone<StringRef> buf = makeString(len);
-	int rLen = co_await uncancellable(holdWhile(buf, file->read(mutateString(buf), len, offset)));
-	if (rLen != len)
+	Standalone<StringRef> buf = co_await readOwned(file, len, offset);
+	if (buf.size() != len) {
 		throw restore_bad_read();
+	}
 
 	simulateBlobFailure();
 
@@ -328,10 +328,10 @@ Standalone<VectorRef<KeyValueRef>> decodeMutationLogFileBlock(const Standalone<S
 Future<Standalone<VectorRef<KeyValueRef>>> decodeMutationLogFileBlock(Reference<IAsyncFile> file,
                                                                       int64_t offset,
                                                                       int len) {
-	Standalone<StringRef> buf = makeString(len);
-	int rLen = co_await file->read(mutateString(buf), len, offset);
-	if (rLen != len)
+	Standalone<StringRef> buf = co_await readOwned(file, len, offset);
+	if (buf.size() != len) {
 		throw restore_bad_read();
+	}
 
 	try {
 		co_return decodeMutationLogFileBlock(buf);

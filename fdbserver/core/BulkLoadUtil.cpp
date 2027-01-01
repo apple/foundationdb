@@ -44,19 +44,17 @@ Future<Void> readBulkFileBytes(std::string path, int64_t maxLength, std::shared_
 		// Read in chunks to avoid memory pressure
 		int64_t offset = 0;
 		int64_t remaining = fileSize;
-		auto chunk = std::make_shared<std::string>();
 		while (remaining > 0) {
 			int64_t bytesToRead = std::min(chunkSize, remaining);
-			chunk->clear();
-			chunk->resize(bytesToRead);
-			int bytesRead = co_await uncancellable(holdWhile(chunk, file->read(chunk->data(), bytesToRead, offset)));
+			Standalone<StringRef> chunk = co_await readOwned(file, bytesToRead, offset);
+			int bytesRead = chunk.size();
 			if (bytesRead != bytesToRead) {
 				TraceEvent(SevError, "ReadBulkFileBytesError")
 				    .detail("BytesRead", bytesRead)
 				    .detail("BytesExpected", bytesToRead);
 				throw io_error();
 			}
-			output->append(*chunk);
+			output->append(chunk.begin(), chunk.end());
 			offset += bytesRead;
 			remaining -= bytesRead;
 		}
@@ -505,7 +503,6 @@ Future<KeyRange> getBulkLoadJobFileManifestEntryFromJobManifestFile(
 	}
 
 	int64_t chunkSize = 64LL * 1024; // 64KB chunks
-	std::string buffer;
 	int64_t offset = 0;
 	std::string leftover;
 	bool headerProcessed = false;
@@ -513,9 +510,8 @@ Future<KeyRange> getBulkLoadJobFileManifestEntryFromJobManifestFile(
 	try {
 		while (offset < fileSize) {
 			int64_t bytesToRead = std::min(chunkSize, fileSize - offset);
-			buffer.resize(bytesToRead);
-
-			int bytesRead = co_await uncancellable(file->read(&buffer[0], bytesToRead, offset));
+			Standalone<StringRef> buffer = co_await readOwned(file, bytesToRead, offset);
+			int bytesRead = buffer.size();
 			if (bytesRead != bytesToRead) {
 				TraceEvent(SevError, "ReadFileError", logId)
 				    .detail("BytesRead", bytesRead)
@@ -524,7 +520,7 @@ Future<KeyRange> getBulkLoadJobFileManifestEntryFromJobManifestFile(
 			}
 
 			// Process the chunk line by line
-			std::string chunk = leftover + buffer;
+			std::string chunk = leftover + buffer.toString();
 			size_t pos = 0;
 			size_t lineStart = 0;
 
