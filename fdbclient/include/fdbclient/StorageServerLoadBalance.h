@@ -22,6 +22,8 @@
 
 #include "fdbclient/SimulationCapabilities.h"
 #include "fdbclient/StorageServerInterface.h"
+#include "fdbclient/TSSComparison.h"
+#include "fdbrpc/LoadBalance.h"
 #include "flow/CoroUtils.h"
 
 enum ComparisonType { TSS_COMPARISON, REPLICA_COMPARISON };
