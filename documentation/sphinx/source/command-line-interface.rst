@@ -590,9 +590,9 @@ The ``idempotencyids`` command shows the state of the idempotency IDs stored in 
 
 * ``size_bytes`` is the estimated space used by idempotency IDs.
 * ``oldest_id_version`` and ``oldest_id_age`` are the commit version and the age in seconds of the oldest stored idempotency ID. They are omitted when no IDs are stored.
-* ``expired_version`` and ``expired_age`` are the highest version whose idempotency ID may have been expired (higher versions have not been), and how many seconds ago that expiry happened. They are omitted until IDs have been expired.
+* ``expired_version`` and ``expired_age`` are the highest version whose idempotency ID may have been expired (higher versions have not been), and the age in seconds of that version. They are omitted until IDs have been expired.
 
-``idempotencyids clear <min_age_seconds>`` clears every idempotency ID that is older than ``min_age_seconds``, and prints ``Successfully cleared idempotency IDs.`` when it finishes. Because the cleared IDs can no longer be checked, this also expires all transaction versions older than that age. Use ``status`` first to see how much space the IDs use.
+``idempotencyids clear <min_age_seconds>`` clears some or all of the idempotency IDs that are older than ``min_age_seconds``, oldest first. It never clears a younger one. It may clear nothing, for example when even the oldest ID is younger than ``min_age_seconds``, and it prints ``Successfully cleared idempotency IDs.`` either way. Because the cleared IDs can no longer be checked, clearing them also expires the transaction versions up to the youngest cleared ID. Use ``status`` first to see how much space the IDs use, and afterwards to see in ``expired_version`` what was actually expired.
 
 include
 -------
