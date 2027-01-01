@@ -2324,6 +2324,10 @@ void ReadYourWritesTransaction::set(const KeyRef& key, const ValueRef& value) {
 	RYWImpl::triggerWatches(this, key, value);
 }
 
+static size_t clearSize(size_t rangeBytes, AddConflictRange addWriteConflict) {
+	return sizeof(MutationRef) + rangeBytes + (addWriteConflict ? sizeof(KeyRangeRef) + rangeBytes : 0);
+}
+
 void ReadYourWritesTransaction::clear(const KeyRangeRef& range) {
 	AddConflictRange addWriteConflict{ !options.getAndResetWriteConflictDisabled() };
 
@@ -2340,12 +2344,6 @@ void ReadYourWritesTransaction::clear(const KeyRangeRef& range) {
 	KeyRef maxKey = getMaxWriteKey();
 	if (range.begin > maxKey || range.end > maxKey)
 		throw key_outside_legal_range();
-
-	approximateSize += range.expectedSize() + sizeof(MutationRef) +
-	                   (addWriteConflict ? sizeof(KeyRangeRef) + range.expectedSize() : 0);
-	if (options.readYourWritesDisabled) {
-		return tr.clear(range, addWriteConflict);
-	}
 
 	// There aren't any keys in the database with size larger than the max key size, so if range contains large keys
 	// we can translate it to an equivalent one with smaller keys
@@ -2365,6 +2363,11 @@ void ReadYourWritesTransaction::clear(const KeyRangeRef& range) {
 
 	if (r.empty()) {
 		return;
+	}
+
+	approximateSize += clearSize(r.expectedSize(), addWriteConflict);
+	if (options.readYourWritesDisabled) {
+		return tr.clear(r, addWriteConflict);
 	}
 
 	r = KeyRangeRef(arena, r);
@@ -2393,13 +2396,12 @@ void ReadYourWritesTransaction::clear(const KeyRef& key) {
 		return;
 	}
 
+	approximateSize += clearSize(2 * key.expectedSize() + 1, addWriteConflict);
 	if (options.readYourWritesDisabled) {
 		return tr.clear(key, addWriteConflict);
 	}
 
 	KeyRangeRef r = singleKeyRange(key, arena);
-	approximateSize +=
-	    r.expectedSize() + sizeof(KeyRangeRef) + (addWriteConflict ? sizeof(KeyRangeRef) + r.expectedSize() : 0);
 
 	// SOMEDAY: add an optimized single key clear to write map
 	rywState->writes.clear(r, addWriteConflict);
@@ -2797,6 +2799,34 @@ void ReadYourWritesTransaction::debugTrace(BaseTraceEvent&& event) {
 
 void ReadYourWritesTransaction::debugPrint(std::string const& message) {
 	debugMessages.push_back(message);
+}
+
+TEST_CASE("/fdbclient/ReadYourWrites/clearApproximateSize") {
+	auto db = DatabaseContext::create(
+	    makeReference<AsyncVar<ClientDBInfo>>(), Never(), LocalityData(), EnableLocalityLoadBalance::False);
+	const std::string oversized(getMaxClearKeySize("k"_sr) + 2, 'k');
+	for (bool disableRyw : { false, true }) {
+		for (bool addConflict : { false, true }) {
+			auto checkClear = [&](const auto& keys) {
+				ReadYourWritesTransaction tr(db);
+				if (disableRyw) {
+					tr.setOption(FDBTransactionOptions::READ_YOUR_WRITES_DISABLE);
+				}
+				if (!addConflict) {
+					tr.setOption(FDBTransactionOptions::NEXT_WRITE_NO_WRITE_CONFLICT_RANGE);
+				}
+				tr.clear(keys);
+				Transaction native(db);
+				native.clear(keys, AddConflictRange{ addConflict });
+				ASSERT_EQ(tr.getApproximateSize(), int64_t(native.getSize()));
+			};
+			checkClear("k"_sr);
+			checkClear(KeyRangeRef("k"_sr, "k\x00"_sr));
+			checkClear(KeyRangeRef("a"_sr, oversized));
+			checkClear(KeyRangeRef(KeyRef(oversized).removeSuffix("k"_sr), oversized));
+		}
+	}
+	return Void();
 }
 
 TEST_CASE("/fdbclient/ReadYourWrites/versionstampOffsetBounds") {
