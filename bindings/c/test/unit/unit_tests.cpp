@@ -1956,6 +1956,43 @@ TEST_CASE("fdb_transaction_get_approximate_size") {
 	}
 }
 
+TEST_CASE("fdb_transaction_get_approximate_size counts read conflicts with read-your-writes disabled") {
+	insert_data(db, create_data({ { "foo", "bar" } }));
+	const auto k = key("foo");
+	auto approximateSize = [](fdb::Transaction& tr) {
+		auto future = tr.get_approximate_size();
+		fdb_check(wait_future(future));
+		int64_t size;
+		fdb_check(future.get(&size));
+		return size;
+	};
+
+	fdb::Transaction reference(db);
+	fdb_check(reference.add_conflict_range(k, k + '\0', FDB_CONFLICT_RANGE_TYPE_READ));
+	const auto conflictSize = approximateSize(reference);
+	REQUIRE(conflictSize > 0);
+
+	for (bool snapshot : { false, true }) {
+		fdb::Transaction tr(db);
+		while (true) {
+			fdb_check(tr.set_option(FDB_TR_OPTION_READ_YOUR_WRITES_DISABLE, nullptr, 0));
+			auto value = tr.get(k, snapshot);
+			auto err = wait_future(value);
+			if (!err) {
+				CHECK(approximateSize(tr) == (snapshot ? 0 : conflictSize));
+				auto selected =
+				    tr.get_key(FDB_KEYSEL_FIRST_GREATER_OR_EQUAL((const uint8_t*)k.data(), k.size()), snapshot);
+				err = wait_future(selected);
+			}
+			if (!err)
+				break;
+			auto retry = tr.on_error(err);
+			fdb_check(wait_future(retry));
+		}
+		CHECK(approximateSize(tr) == (snapshot ? 0 : 2 * conflictSize));
+	}
+}
+
 TEST_CASE("fdb_database_get_server_protocol") {
 	// We don't really have any expectations other than "don't crash" here
 	FDBFuture* protocolFuture = fdb_database_get_server_protocol(db, 0);
