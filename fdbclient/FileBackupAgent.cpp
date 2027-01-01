@@ -6837,6 +6837,8 @@ struct RestoreDispatchPartitionedTaskFunc : RestoreTaskFuncBase {
 StringRef RestoreDispatchPartitionedTaskFunc::name = "restore_dispatch_partitioned"_sr;
 REGISTER_TASKFUNC(RestoreDispatchPartitionedTaskFunc);
 
+static Future<Void> testClassicRestoreDispatch(Reference<ReadYourWritesTransaction> tr, Reference<Task> parent);
+
 Future<Void> testRestoreDispatchRecovery(Database cx) {
 	ASSERT(g_network->isSimulated());
 	using Dispatch = RestoreDispatchPartitionedTaskFunc;
@@ -6966,6 +6968,7 @@ Future<Void> testRestoreDispatchRecovery(Database cx) {
 			ASSERT(!(co_await batch->isSet(tr)));
 			co_await futureBucket->unpack(continuation->params[Task::reservedTaskParamKeyDone])->set(tr, taskBucket);
 			ASSERT(co_await batch->isSet(tr));
+			co_await testClassicRestoreDispatch(tr, task);
 			break;
 		} catch (Error& e) {
 			err = e;
@@ -6994,6 +6997,7 @@ struct RestoreDispatchTaskFunc : RestoreTaskFuncBase {
 		static TaskParam<std::string> beginFile() { return __FUNCTION__sr; }
 		static TaskParam<int64_t> beginBlock() { return __FUNCTION__sr; }
 		static TaskParam<int64_t> batchSize() { return __FUNCTION__sr; }
+		static TaskParam<Version> releasedSpan() { return __FUNCTION__sr; }
 		static TaskParam<int64_t> remainingInBatch() { return __FUNCTION__sr; }
 	} Params;
 
@@ -7013,31 +7017,43 @@ struct RestoreDispatchTaskFunc : RestoreTaskFuncBase {
 		co_await (store(restoreVersion, restore.restoreVersion().getOrThrow(tr)) &&
 		          checkTaskVersion(tr->getDatabase(), task, name, version));
 
-		// If not adding to an existing batch then update the apply mutations end version so the mutations from the
-		// previous batch can be applied.  Only do this once beginVersion is > 0 (it will be 0 for the initial
-		// dispatch).
+		// A sparse batch can span more than the entire lag budget. Release it immediately, but only
+		// throttle the next fetch on older work. A retry sees the advanced end, so carry the span with it.
+		Version releasedSpan = Params.releasedSpan().getOrDefault(task, 0);
 		if (!addingToExistingBatch && beginVersion > 0) {
-			// unblock apply alog to normal key space
-			// if the last file is [80, 100] and the restoreVersion is 90, we should use 90 here
-			// this call an additional call after last file
-			restore.setApplyEndVersion(tr, std::min(beginVersion, restoreVersion + 1));
+			Version applyEnd = std::min(beginVersion, restoreVersion + 1);
+			if (!Params.releasedSpan().exists(task)) {
+				Version previousEnd = co_await restore.getApplyEndVersion(tr);
+				releasedSpan = std::max<Version>(0, applyEnd - previousEnd);
+			}
+			restore.setApplyEndVersion(tr, applyEnd);
 		}
 
-		// The applyLag must be retrieved AFTER potentially updating the apply end version.
+		// Completion must include the newly released mutations even when dispatch can proceed.
 		int64_t applyLag = co_await restore.getApplyVersionLag(tr);
+		int64_t dispatchLag = std::max<int64_t>(0, applyLag - releasedSpan);
 		int64_t batchSize = Params.batchSize().get(task);
 
-		// If starting a new batch and the apply lag is too large then re-queue and wait
-		if (!addingToExistingBatch && applyLag > (buggify() ? 1 : CLIENT_KNOBS->CORE_VERSIONSPERSECOND * 300)) {
+		if (!addingToExistingBatch && dispatchLag > (buggify() ? 1 : CLIENT_KNOBS->CORE_VERSIONSPERSECOND * 300)) {
 			// Wait a small amount of time and then re-add this same task.
 			co_await delay(FLOW_KNOBS->PREVENT_FAST_SPIN_DELAY);
-			co_await RestoreDispatchTaskFunc::addTask(
-			    tr, taskBucket, task, beginVersion, "", 0, batchSize, remainingInBatch);
+			co_await RestoreDispatchTaskFunc::addTask(tr,
+			                                          taskBucket,
+			                                          task,
+			                                          beginVersion,
+			                                          "",
+			                                          0,
+			                                          batchSize,
+			                                          remainingInBatch,
+			                                          TaskCompletionKey::noSignal(),
+			                                          Reference<TaskFuture>(),
+			                                          releasedSpan);
 
 			TraceEvent("FileRestoreDispatch")
 			    .detail("RestoreUID", restore.getUid())
 			    .detail("BeginVersion", beginVersion)
 			    .detail("ApplyLag", applyLag)
+			    .detail("DispatchLag", dispatchLag)
 			    .detail("BatchSize", batchSize)
 			    .detail("Decision", "too_far_behind");
 
@@ -7337,7 +7353,8 @@ struct RestoreDispatchTaskFunc : RestoreTaskFuncBase {
 	                           int64_t batchSize,
 	                           int64_t remainingInBatch = 0,
 	                           TaskCompletionKey completionKey = TaskCompletionKey::noSignal(),
-	                           Reference<TaskFuture> waitFor = Reference<TaskFuture>()) {
+	                           Reference<TaskFuture> waitFor = Reference<TaskFuture>(),
+	                           Version releasedSpan = invalidVersion) {
 		Key doneKey = co_await completionKey.get(tr, taskBucket);
 
 		// Use high priority for dispatch tasks that have to queue more blocks for the current batch
@@ -7350,6 +7367,9 @@ struct RestoreDispatchTaskFunc : RestoreTaskFuncBase {
 		Params.beginVersion().set(task, beginVersion);
 		Params.batchSize().set(task, batchSize);
 		Params.remainingInBatch().set(task, remainingInBatch);
+		if (releasedSpan != invalidVersion) {
+			Params.releasedSpan().set(task, releasedSpan);
+		}
 		Params.beginBlock().set(task, beginBlock);
 		Params.beginFile().set(task, beginFile);
 
@@ -7376,6 +7396,62 @@ struct RestoreDispatchTaskFunc : RestoreTaskFuncBase {
 };
 StringRef RestoreDispatchTaskFunc::name = "restore_dispatch"_sr;
 REGISTER_TASKFUNC(RestoreDispatchTaskFunc);
+
+// Keep the synthetic apply cursors in the test transaction so the real applier cannot advance them.
+static Future<Void> testClassicRestoreDispatch(Reference<ReadYourWritesTransaction> tr, Reference<Task> parent) {
+	using Dispatch = RestoreDispatchTaskFunc;
+	RestoreConfig restore(parent);
+	Subspace space("classic-dispatch/"_sr.withPrefix(restore.mutationLogPrefix()));
+	auto tasks = makeReference<TaskBucket>(space.get("tasks"_sr), AccessSystemKeys::True);
+	auto futures = makeReference<FutureBucket>(space.get("futures"_sr), AccessSystemKeys::True);
+	const Version limit = 300 * CLIENT_KNOBS->CORE_VERSIONSPERSECOND;
+	const Version previousEnd = 2 * limit;
+	const Version boundary = previousEnd + 4 * limit;
+	const Version target = boundary + 4 * limit;
+	restore.restoreVersion().set(tr, target);
+	restore.fileSet().insert(tr, RestoreFile{ boundary, "next", false, 4096, 4096, boundary + 1 });
+	restore.fileSet().insert(tr, RestoreFile{ boundary + 1, "last", false, 4096, 4096, target + 1 });
+
+	for (Version backlog : { Version(0), limit + 1 }) {
+		restore.setApplyBeginVersion(tr, previousEnd - backlog);
+		restore.setApplyEndVersion(tr, previousEnd);
+		co_await Dispatch::addTask(tr, tasks, parent, boundary, "", 0, 1);
+		auto task = co_await tasks->getOne(tr);
+		ASSERT(task);
+		if (backlog > limit) {
+			// Release the batch immediately but keep throttling across retries until the older lag drains.
+			for (int i = 0; i < 2; ++i) {
+				co_await Dispatch::_finish(tr, tasks, futures, task);
+				task = co_await tasks->getOne(tr);
+				ASSERT(task);
+				ASSERT_EQ(task->params[Task::reservedTaskParamKeyType], Dispatch::name);
+				ASSERT_EQ(co_await restore.getApplyEndVersion(tr), boundary);
+			}
+			restore.setApplyBeginVersion(tr, previousEnd - limit);
+		}
+		co_await Dispatch::_finish(tr, tasks, futures, task);
+		auto next = co_await tasks->getOne(tr);
+		ASSERT(next);
+		ASSERT_EQ(next->params[Task::reservedTaskParamKeyType], RestoreLogDataTaskFunc::name);
+		ASSERT_EQ(co_await restore.getApplyEndVersion(tr), boundary);
+	}
+
+	// No files remain, but the newly released versions must still be applied before completion.
+	restore.setApplyBeginVersion(tr, boundary);
+	co_await Dispatch::addTask(tr, tasks, parent, target + 1, "", 0, 1);
+	auto finalBatch = co_await tasks->getOne(tr);
+	ASSERT(finalBatch);
+	co_await Dispatch::_finish(tr, tasks, futures, finalBatch);
+	auto pending = co_await tasks->getOne(tr);
+	ASSERT(pending);
+	ASSERT_EQ(pending->params[Task::reservedTaskParamKeyType], Dispatch::name);
+	ASSERT_EQ(co_await restore.getApplyEndVersion(tr), target + 1);
+	restore.setApplyBeginVersion(tr, target + 1);
+	co_await Dispatch::_finish(tr, tasks, futures, pending);
+	auto complete = co_await tasks->getOne(tr);
+	ASSERT(complete);
+	ASSERT_EQ(complete->params[Task::reservedTaskParamKeyType], RestoreCompleteTaskFunc::name);
+}
 
 Future<std::string> restoreStatus(Reference<ReadYourWritesTransaction> tr, Key tagName) {
 	tr->setOption(FDBTransactionOptions::PRIORITY_SYSTEM_IMMEDIATE);
