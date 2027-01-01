@@ -273,7 +273,7 @@ public:
 			ValueType val = replace ? valueUpdate : previous.apply(valueUpdate);
 			if (previous != val) {
 				kbt_debug("RANGEMAP updateRange set begin\n");
-				self.kvMap.set(tr, begin, valueUpdate);
+				self.kvMap.set(tr, begin, val);
 				previous = val;
 			}
 		}
