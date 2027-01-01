@@ -1,0 +1,61 @@
+# BulkLoad SST ingestion whose fetchKeys is cancelled while the ingestion is still queued
+#
+# The storage engine ingests the downloaded SST files on its writer thread, which can outlive the fetchKeys that
+# requested it. Holding the writer past the destination team failure injected below makes it likely that the data move
+# is cancelled with the ingestion still queued. The ingestion must still find its files, and the load must then retry
+# and finish with correct data, which BulkLoadingWorkload checks.
+
+[configuration]
+storageEngineExcludeTypes = ["ssd-sharded-rocksdb"] #FIXME: remove after allowing to do bulkloading with fetchKey and shardedrocksdb
+
+disableTss = true # TODO(BulkLoad): support TSS. finishMoveShard should wait for TSS if a data move is bulkload data move.
+
+# See BulkLoading.toml: 'triple' keeps the simulator from picking a topology where bulk-load team
+# selection cannot find a disjoint candidate team, which would stall the load rather than test it.
+config = 'triple'
+
+# SST ingestion requires RocksDB.
+storageEngineType = 4
+
+machineCount = 10
+extraStorageMachineCountPerDC = 5
+datacenters = 1
+generateFearless = false
+
+[[knobs]]
+shard_encode_location_metadata = true
+
+# Rely on RangeLock
+enable_read_lock_on_range = true
+
+# Do not support version vector
+enable_version_vector = false
+enable_version_vector_tlog_unicast = false
+enable_version_vector_reply_recovery = false
+
+min_byte_sampling_probability = 0.5
+
+cc_enforce_use_unfit_dd_in_sim = true
+
+disable_audit_storage_final_replica_check_in_sim = true
+
+max_trace_lines = 5000000
+
+bulk_load_use_sst_ingest = true
+
+# Cancel a few data moves at their first destination health poll, and keep each ingestion queued past it.
+bulkload_sim_inject_dest_team_failures = 3
+health_poll_time = 3.0
+bulkload_sim_ingest_delay = 5.0
+
+# Pin the retry budget above the injected failures so buggify cannot lower it and make the load give up.
+dd_bulkload_max_retryable_redispatch = 20
+
+
+[[test]]
+testTitle = 'BulkLoadingIngestCancelledWorkload'
+useDB = true
+waitForQuiescence = false
+
+    [[test.workload]]
+    testName = 'BulkLoadingWorkload'

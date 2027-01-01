@@ -1284,6 +1284,10 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 		};
 
 		void action(IngestSSTFilesAction& a) {
+			if (g_network->isSimulated() && SERVER_KNOBS->BULKLOAD_SIM_INGEST_DELAY > 0) {
+				CoroThreadPool::waitFor(delay(SERVER_KNOBS->BULKLOAD_SIM_INGEST_DELAY));
+			}
+
 			// Create a list of SST files to ingest
 			std::vector<std::string> sstFiles;
 			for (const auto& [range, fileSet] : *a.localFileSets) {
@@ -2235,8 +2239,10 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 			++deletesPerCommit;
 		} else {
 			++counters.deleteRangeReqs;
+			const bool overlapsIngestion = ingestionPending(keyRange);
+			CODE_PROBE(overlapsIngestion, "RocksDB clear overlaps a pending SST ingestion");
 			if (SERVER_KNOBS->ROCKSDB_SINGLEKEY_DELETES_ON_CLEARRANGE &&
-			    !SERVER_KNOBS->ROCKSDB_FORCE_DELETERANGE_FOR_CLEARRANGE && maxDeletes > 0) {
+			    !SERVER_KNOBS->ROCKSDB_FORCE_DELETERANGE_FOR_CLEARRANGE && maxDeletes > 0 && !overlapsIngestion) {
 				++counters.convertedDeleteRangeReqs;
 				rocksdb::ReadOptions readOptions = sharedState->getReadOptions();
 				// Below does a read operation for the deleteRange request, so disable rocksdb cache.
@@ -2550,7 +2556,23 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 		auto a = new Writer::IngestSSTFilesAction(localFileSets);
 		auto res = a->done.getFuture();
 		writeThread->post(a);
+		prunePendingIngestions();
+		for (const auto& [range, fileSet] : *localFileSets) {
+			pendingIngestions.emplace_back(res, range);
+		}
 		return res;
+	}
+
+	void prunePendingIngestions() {
+		std::erase_if(pendingIngestions, [](const auto& p) { return p.first.isReady(); });
+	}
+
+	// Whether a pending ingestion may write keys in range
+	bool ingestionPending(KeyRangeRef range) {
+		prunePendingIngestions();
+		return std::any_of(pendingIngestions.begin(), pendingIngestions.end(), [&](const auto& p) {
+			return p.second.intersects(range);
+		});
 	}
 
 	Future<Void> compactRange(KeyRangeRef range) override {
@@ -2581,6 +2603,10 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 	// maintain the previousCommitKeysSet until the rocksdb commit is processed and returned.
 	std::set<Key> keysSet;
 	std::set<Key> previousCommitKeysSet;
+	// Ingestions posted to the writer thread that have not finished, with the ranges they load. Read iterators cannot
+	// see their keys yet, so clear() must not convert a clear of an overlapping range into point deletes. It issues a
+	// DeleteRange instead, which the writer applies after the ingestion.
+	std::vector<std::pair<Future<Void>, KeyRange>> pendingIngestions;
 	// maximum number of single key deletes in a commit, if ROCKSDB_SINGLEKEY_DELETES_ON_CLEARRANGE is enabled.
 	int maxDeletes;
 	int deletesPerCommit;
@@ -3064,6 +3090,38 @@ TEST_CASE("noSim/fdbserver/KeyValueStoreRocksDB/IngestSSTFileVisibility") {
 	Future<Void> closed = kvStore->onClosed(); // Get future before dispose
 	kvStore->dispose();
 	co_await closed; // Wait for close completion
+	platform::eraseDirectoryRecursive(testDir);
+}
+
+TEST_CASE("noSim/fdbserver/KeyValueStoreRocksDB/ClearDuringIngestion") {
+	std::string testDir = "test_clear_during_ingestion";
+	platform::eraseDirectoryRecursive(testDir);
+	auto kvStore = new RocksDBKeyValueStore(testDir, deterministicRandom()->randomUniqueID());
+	co_await kvStore->init();
+
+	std::string sstFilename = "test.sst";
+	rocksdb::SstFileWriter sstWriter(rocksdb::EnvOptions(), kvStore->sharedState->getOptions());
+	ASSERT(sstWriter.Open(joinPath(testDir, sstFilename)).ok());
+	ASSERT(sstWriter.Put("a", "1").ok());
+	ASSERT(sstWriter.Put("b", "2").ok());
+	ASSERT(sstWriter.Finish().ok());
+
+	std::shared_ptr<BulkLoadFileSetKeyMap> fileSetMap = std::make_shared<BulkLoadFileSetKeyMap>();
+	fileSetMap->emplace_back(allKeys,
+	                         BulkLoadFileSet(testDir, "", "dummy_manifest.txt", sstFilename, "", BulkLoadChecksum()));
+
+	// The clear is issued while the ingestion is pending and must remove its keys whenever the writer thread runs it
+	const KeyRange range = KeyRangeRef("a"_sr, "c"_sr);
+	Future<Void> ingestion = kvStore->ingestSSTFiles(fileSetMap);
+	kvStore->clear(range, nullptr);
+	co_await ingestion;
+	co_await kvStore->commit(false);
+	RangeResult after = co_await kvStore->readRange(range, 10, 1000, {});
+	ASSERT(after.empty());
+
+	Future<Void> closed = kvStore->onClosed();
+	kvStore->dispose();
+	co_await closed;
 	platform::eraseDirectoryRecursive(testDir);
 }
 
