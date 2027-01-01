@@ -1185,6 +1185,11 @@ public:
 	                                      // cases
 	int MAX_STORAGE_SERVER_WATCH_BYTES;
 	int MAX_BYTE_SAMPLE_CLEAR_MAP_SIZE;
+	// A cleared range's byte sample nodes are freed in chunks of this many, yielding between chunks
+	int BYTE_SAMPLE_CLEAR_FREE_NODES_PER_YIELD;
+	// When > 0, sleep this long between chunks instead of just yielding, so the run loop polls for requests and IO
+	// completions between them rather than only once its time budget runs out
+	double BYTE_SAMPLE_CLEAR_FREE_YIELD_DELAY;
 	double LONG_BYTE_SAMPLE_RECOVERY_DELAY;
 	int BYTE_SAMPLE_LOAD_PARALLELISM;
 	double BYTE_SAMPLE_LOAD_DELAY;
