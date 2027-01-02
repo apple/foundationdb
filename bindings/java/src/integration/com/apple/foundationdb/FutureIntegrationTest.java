@@ -20,7 +20,10 @@
 package com.apple.foundationdb;
 
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 
 import org.junit.jupiter.api.Assertions;
@@ -95,6 +98,21 @@ class FutureIntegrationTest {
       });
       return null;
     });
+  }
+
+  @Test
+  public void testRejectedCallbackCompletesFuture() throws Exception {
+    RejectedExecutionException rejection = new RejectedExecutionException("callback rejected");
+    try (Database db = fdb.open()) {
+      for (int i = 0; i < 10; i++) {
+        try (Transaction tr = db.createTransaction(command -> { throw rejection; })) {
+          CompletableFuture<byte[]> result = tr.get("hello".getBytes());
+          ExecutionException e = Assertions.assertThrows(ExecutionException.class,
+                                                         () -> result.get(30, TimeUnit.SECONDS));
+          Assertions.assertSame(rejection, e.getCause());
+        }
+      }
+    }
   }
 
   private <T> void testTransaction(Function<? super Transaction, T> retryable) {

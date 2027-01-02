@@ -169,6 +169,11 @@ static void callCallback(FDBFuture* f, void* data) {
 
 	jobject callback = (jobject)data;
 	g_thread_jenv->CallVoidMethod(callback, g_IFutureCallback_call_methodID);
+	// NativeFuture reports dispatch failures on the future. A VM-level failure
+	// must not leave the network thread with a pending exception.
+	if (g_thread_jenv->ExceptionCheck()) {
+		g_thread_jenv->ExceptionDescribe();
+	}
 	g_thread_jenv->DeleteGlobalRef(callback);
 }
 
@@ -543,11 +548,11 @@ JNIEXPORT jobject JNICALL Java_com_apple_foundationdb_FutureResults_FutureResult
 	int offset = 0;
 	for (int i = 0; i < count; i++) {
 		memcpy(keyvalues_barr + offset, kvs[i].key, kvs[i].key_length);
-		length_barr[i * 2] = kvs[i].key_length;
+		length_barr[static_cast<ptrdiff_t>(i) * 2] = kvs[i].key_length;
 		offset += kvs[i].key_length;
 
 		memcpy(keyvalues_barr + offset, kvs[i].value, kvs[i].value_length);
-		length_barr[(i * 2) + 1] = kvs[i].value_length;
+		length_barr[(static_cast<ptrdiff_t>(i) * 2) + 1] = kvs[i].value_length;
 		offset += kvs[i].value_length;
 	}
 
