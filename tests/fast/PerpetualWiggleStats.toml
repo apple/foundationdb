@@ -1,3 +1,11 @@
+[configuration]
+# Require at least double redundancy. With single storage replication, a rapid
+# recovery-generation handoff during initial database bring-up can orphan the
+# sole (not-yet-durable) seed storage server via PeekPoppedTLogData, leaving the
+# database permanently without storage servers and timing out the starting
+# configuration. Extra replicas keep the database available across that handoff.
+minimumReplication = 2
+
 [[test]]
 testTitle = 'PerpetualWiggleStats'
 useDB = true
