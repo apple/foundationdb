@@ -6640,27 +6640,23 @@ Future<Void> doEagerReads(StorageServer* data, UpdateEagerReadInfo* eager) {
 			keyEnd[i] = data->storage.readNextKeyInclusive(eager->keyBegin[i], options);
 		data->counters.eagerReadsKeys += keyEnd.size();
 
-		Future<std::vector<Key>> futureKeyEnds = getAll(keyEnd);
-		std::vector<Key> keyEndVal = co_await futureKeyEnds;
-		for (const auto& key : keyEndVal) {
+		eager->keyEnd = co_await getAllAsync(std::move(keyEnd));
+		for (const auto& key : eager->keyEnd) {
 			data->counters.kvScanBytes += key.expectedSize();
 		}
-		eager->keyEnd = keyEndVal;
 	}
 
 	std::vector<Future<Optional<Value>>> value(eager->keys.size());
 	for (int i = 0; i < value.size(); i++)
 		value[i] = data->storage.readValuePrefix(eager->keys[i].first, eager->keys[i].second, options);
 
-	Future<std::vector<Optional<Value>>> futureValues = getAll(value);
-	std::vector<Optional<Value>> optionalValues = co_await futureValues;
-	for (const auto& value : optionalValues) {
+	eager->value = co_await getAllAsync(std::move(value));
+	for (const auto& value : eager->value) {
 		if (value.present()) {
 			data->counters.kvGetBytes += value.expectedSize();
 		}
 	}
 	data->counters.eagerReadsKeys += eager->keys.size();
-	eager->value = optionalValues;
 }
 
 bool changeDurableVersion(StorageServer* data, Version desiredDurableVersion) {
