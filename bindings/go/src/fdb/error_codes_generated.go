@@ -290,6 +290,8 @@ var (
 	ErrBulkloadRangeUnderBackup = Error{Code: 1256}
 	// Backup or DR range is being bulkloaded; retry once the load finishes
 	ErrBackupRangeUnderBulkload = Error{Code: 1257}
+	// Another CDC consume request holds the stream lease
+	ErrCdcConsumerBusy = Error{Code: 1258}
 	// Platform error
 	ErrPlatformError = Error{Code: 1500}
 	// Large block allocation failed

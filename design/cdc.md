@@ -809,6 +809,15 @@ the preceding server request before starting another, so a lost connection
 does not turn one consumer into two. The identity is an optional trailing RPC
 field; requests from older clients retain the strict overlap rejection.
 
+The proxy reports `cdc_consumer_busy` when a different consumer holds a request
+lease. This is not a session lock. Two handles can deliver the same mutations
+in successive requests, and both can advance the same durable watermark.
+Callers must ensure the previous reader has stopped and cancel pending futures
+before handing over a stream. Closing a handle alone leaves those futures alive.
+After a known handoff the replacement can retry `cdc_consumer_busy` with bounded
+backoff and an application deadline. Do not retry `client_invalid_operation`
+as a lease conflict. Older proxies can return that generic code for overlap.
+
 When no later version is available, `consume()` is intentionally a client-side
 long poll. Each server request has a bounded
 `CDC_PROXY_CONSUME_POLL_TIMEOUT` lease; an idle lease returns an unchanged empty

@@ -401,7 +401,11 @@ DLLEXPORT WARN_UNUSED_RESULT FDBFuture* fdb_database_resume_cdc_consumer(FDBData
 
 DLLEXPORT void fdb_cdc_consumer_destroy(FDBCdcConsumer* consumer);
 
-/* Ordered consumes report server_overloaded when a complete version exceeds a reply limit or
+/* cdc_consumer_busy means another consume request holds this stream's lease. Destroying the handle
+ * does not cancel outstanding futures. Cancel pending operations before handoff. Remote pending polls
+ * may linger after cancellation. Retry consume with a deadline only after stopping the previous reader.
+ * A lease covers one request, not a session. Serialize consumers and acknowledgements externally.
+ * Ordered consumes report server_overloaded when a complete version exceeds a reply limit or
  * unacknowledged proxy buffers block another partition's read. The durable group acknowledgement is unchanged. */
 DLLEXPORT WARN_UNUSED_RESULT FDBFuture* fdb_cdc_consumer_consume(FDBCdcConsumer* consumer);
 
