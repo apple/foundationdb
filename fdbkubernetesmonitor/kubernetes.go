@@ -186,15 +186,47 @@ func createPodClient(ctx context.Context, logger logr.Logger, enableNodeWatcher 
 		}
 	}
 
-	// Make sure the internal cache is started.
+	if err := startAndSyncCache(ctx, logger, internalCache); err != nil {
+		return nil, err
+	}
+	return podClient, nil
+}
+
+func startAndSyncCache(ctx context.Context, logger logr.Logger, internalCache cache.Cache) error {
+	// The cache must outlive the initial sync. A startup error must also unblock WaitForCacheSync.
+	syncCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	go func() {
-		_ = internalCache.Start(ctx)
+		if err := internalCache.Start(ctx); err != nil {
+			cancel(err)
+		}
 	}()
 
-	// This should be fairly quick as no informers are provided by default.
-	_ = internalCache.WaitForCacheSync(ctx)
+	started := time.Now()
+	synced := make(chan bool, 1)
+	go func() { synced <- internalCache.WaitForCacheSync(syncCtx) }()
 
-	return podClient, nil
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	delayed := false
+	for {
+		select {
+		case ready := <-synced:
+			if err := context.Cause(syncCtx); err != nil {
+				return err
+			}
+			if !ready {
+				return fmt.Errorf("failed to synchronize Kubernetes cache")
+			}
+			if delayed {
+				logger.Info("Kubernetes cache synchronized", "elapsed", time.Since(started))
+			}
+			return nil
+		case <-ticker.C:
+			delayed = true
+			logger.Info("Waiting for Kubernetes cache sync before starting fdbserver", "elapsed", time.Since(started))
+		}
+	}
 }
 
 // getPodMetadata returns a copy of the pod metadata.
