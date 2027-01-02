@@ -851,9 +851,8 @@ extern const KeyRangeRef testOnlyTxnStateStorePrefixRange;
 
 // Snapshot + Incremental Restore
 
-//	"\xff/writeRecovery" = "[[writeRecoveryKeyTrue]]"
-//	Flag used for the snapshot-restore pipeline in order to avoid
-//	anomalous behaviour with multiple recoveries.
+// "\xff/writeRecovery" holds the snapshot attempt UID as text (legacy value "1").
+// Recovery checks only for presence. The owner lets a late cleanup distinguish a newer snapshot.
 extern const KeyRef writeRecoveryKey;
 extern const ValueRef writeRecoveryKeyTrue;
 

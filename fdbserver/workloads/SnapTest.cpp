@@ -18,6 +18,7 @@
  * limitations under the License.
  */
 
+#include <algorithm>
 #include <boost/lexical_cast.hpp>
 #include "fdbclient/ManagementAPI.h"
 #include "fdbclient/NativeAPI.h"
@@ -25,6 +26,8 @@
 #include "fdbclient/SystemData.h"
 #include "fdbclient/SimpleIni.h"
 #include "fdbserver/core/Knobs.h"
+#include "fdbserver/core/ServerDBInfo.h"
+#include "fdbserver/core/TLogInterface.h"
 #include "fdbserver/core/TesterInterface.h"
 #include "fdbserver/core/WorkerInterface.h"
 #include "fdbserver/core/FDBSimulationPolicy.h"
@@ -86,7 +89,7 @@ public: // workload functions
 		if (clientId != 0) {
 			return true;
 		}
-		if (testID == 1) {
+		if (testID == 1 || testID == 5) {
 			return snapSucceeded;
 		}
 		return true;
@@ -105,6 +108,132 @@ public: // workload functions
 		// but note that the absence of machines is not considered an error from snapshot request point of view.
 		// Since snapshot restart tests rely on snapshot data, attrition fault injection is disabled for this workload.
 		out.insert("Attrition");
+	}
+
+	enum class CleanupCase { DisableFailure, Timeout, ReplacedMarker };
+
+	enum class MarkerAction { Read, Replace, ClearIfOwned };
+
+	Future<Optional<Value>> recoveryMarker(Database cx, MarkerAction action, Optional<Value> replacement = {}) {
+		ReadYourWritesTransaction tr(cx);
+		while (true) {
+			Error err;
+			try {
+				tr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
+				tr.setOption(FDBTransactionOptions::LOCK_AWARE);
+				auto owner = co_await tr.get(writeRecoveryKey);
+				if (action == MarkerAction::Replace && owner.present()) {
+					tr.set(writeRecoveryKey, replacement.get());
+					co_await tr.commit();
+				} else if (action == MarkerAction::ClearIfOwned && owner == replacement) {
+					tr.clear(writeRecoveryKey);
+					co_await tr.commit();
+				}
+				co_return owner;
+			} catch (Error& e) {
+				err = e;
+			}
+			co_await tr.onError(err);
+		}
+	}
+
+	Future<bool> checkSnapshotCleanup(Database cx, CleanupCase scenario) {
+		while (dbInfo->get().recoveryState < RecoveryState::FULLY_RECOVERED || !dbInfo->get().distributor.present()) {
+			co_await dbInfo->onChange();
+		}
+		ServerDBInfo info = dbInfo->get();
+		auto tlogs = info.logSystemConfig.allLocalLogs(false);
+		ASSERT(tlogs.size() >= 2);
+		UID uid = deterministicRandom()->randomUniqueID();
+		Optional<Value> replacement;
+		bool observedFailure;
+		if (scenario == CleanupCase::DisableFailure) {
+			// Another attempt with the same client UID already holds the first TLog.
+			auto blocked = co_await tlogs.front().disablePopRequest.tryGetReply(TLogDisablePopRequest(uid));
+			if (blocked.isError()) {
+				co_return false;
+			}
+			auto result = co_await errorOr(snapCreate(cx, "/bin/snap_create.sh"_sr, uid));
+			auto released = co_await tlogs.front().enablePopRequest.tryGetReply(TLogEnablePopRequest(uid));
+			if (!result.isError() || result.getError().code() != error_code_snap_disable_tlog_pop_failed) {
+				co_return false;
+			}
+			if (released.isError()) {
+				ASSERT_NE(released.getError().code(), error_code_operation_failed);
+				co_return false;
+			}
+			tlogs.erase(tlogs.begin());
+			observedFailure = true;
+		} else {
+			// Block a required storage snapshot without disrupting DD's access to TLogs or the recovery marker.
+			auto dd = info.distributor.get().address().ip;
+			std::set<IPAddress> avoid{ dd, info.clusterInterface.address().ip, info.master.address().ip };
+			auto connection = cx->getConnectionRecord()->getConnectionString();
+			auto coordinators = co_await connection.tryResolveHostnames();
+			for (const auto& coord : coordinators) {
+				avoid.insert(coord.ip);
+			}
+			for (const auto& resolver : info.resolvers) {
+				avoid.insert(resolver.address().ip);
+			}
+			for (const auto& log : tlogs) {
+				avoid.insert(log.address().ip);
+			}
+			for (const auto& proxy : info.client.commitProxies) {
+				avoid.insert(proxy.address().ip);
+			}
+			for (const auto& proxy : info.client.grvProxies) {
+				avoid.insert(proxy.address().ip);
+			}
+			auto servers = co_await getStorageServers(cx);
+			auto target = std::find_if(
+			    servers.begin(), servers.end(), [&](const auto& ss) { return !avoid.contains(ss.address().ip); });
+			if (target == servers.end()) {
+				co_return false;
+			}
+			auto storage = target->address().ip;
+			g_simulator->clogPair(dd, storage, SERVER_KNOBS->SNAP_CREATE_MAX_TIMEOUT + 10.0);
+			auto result = errorOr(snapCreate(cx, "/bin/snap_create.sh"_sr, uid));
+			if (scenario == CleanupCase::ReplacedMarker) {
+				replacement = Value(deterministicRandom()->randomUniqueID().toString());
+			}
+			auto action = replacement.present() ? MarkerAction::Replace : MarkerAction::Read;
+			bool sawMarker = false;
+			while (!result.isReady() && !sawMarker) {
+				sawMarker = (co_await recoveryMarker(cx, action, replacement)).present();
+				if (!sawMarker) {
+					co_await race(success(result), delay(0.1));
+				}
+			}
+			auto reply = co_await result;
+			g_simulator->unclogPair(dd, storage);
+			observedFailure = sawMarker && reply.isError() && reply.getError().code() == error_code_timed_out;
+		}
+
+		auto remaining = co_await recoveryMarker(cx, MarkerAction::Read);
+		// Remove only our synthetic marker, even if a recovery interrupted the attempt.
+		if (replacement.present() && remaining == replacement) {
+			co_await recoveryMarker(cx, MarkerAction::ClearIfOwned, replacement);
+		}
+		// Recovery itself consumes the marker, so only count attempts within a single epoch.
+		if (!observedFailure || dbInfo->get().recoveryCount != info.recoveryCount) {
+			co_return false;
+		}
+		ASSERT(remaining == replacement);
+		// A second disable fails if cleanup leaked a suspension. Probe before TLogs automatically resume pops.
+		UID probe = deterministicRandom()->randomUniqueID();
+		for (const auto& log : tlogs) {
+			auto disabled = co_await log.disablePopRequest.tryGetReply(TLogDisablePopRequest(probe));
+			if (disabled.isError()) {
+				ASSERT_NE(disabled.getError().code(), error_code_operation_failed);
+				co_return false;
+			}
+			auto enabled = co_await log.enablePopRequest.tryGetReply(TLogEnablePopRequest(probe));
+			if (enabled.isError()) {
+				co_return false;
+			}
+		}
+		co_return true;
 	}
 
 	Future<Void> _create_keys(Database cx, std::string prefix, bool even = true) {
@@ -291,6 +420,14 @@ public: // workload functions
 				}
 			}
 			ASSERT(testedFailure || snapFailed);
+		} else if (testID == 5) {
+			// Run together because consistency checks disable simulated network faults between workloads.
+			for (auto scenario : { CleanupCase::DisableFailure, CleanupCase::Timeout, CleanupCase::ReplacedMarker }) {
+				while (!(co_await checkSnapshotCleanup(cx, scenario))) {
+					co_await delay(SERVER_KNOBS->SNAP_MINIMUM_TIME_GAP);
+				}
+			}
+			snapSucceeded = true;
 		}
 		co_await delay(0.0);
 	}
