@@ -1460,16 +1460,15 @@ public:
 	}
 
 	static Optional<RestorableFileSet> getRestoreSetFromLogs(const std::vector<LogFile>& logs,
-	                                                         Version targetVersion,
 	                                                         RestorableFileSet restorable) {
-		Version end = logs.begin()->beginVersion;
-		computeRestoreEndVersion(logs, &restorable.logs, &end, targetVersion);
-		if (end > targetVersion) {
-			restorable.continuousBeginVersion = logs.begin()->beginVersion;
-			restorable.continuousEndVersion = end;
-			return Optional<RestorableFileSet>(restorable);
+		Version end = logs.front().beginVersion;
+		computeRestoreEndVersion(logs, &restorable.logs, &end, restorable.targetVersion);
+		if (end <= restorable.targetVersion) {
+			return {};
 		}
-		return Optional<RestorableFileSet>();
+		restorable.continuousBeginVersion = logs.front().beginVersion;
+		restorable.continuousEndVersion = end;
+		return restorable;
 	}
 
 	// Get a set of files that can restore the given "keyRangesFilter" to the "targetVersion".
@@ -1495,14 +1494,14 @@ public:
 			if (beginVersion != invalidVersion && beginVersion > targetVersion) {
 				co_return Optional<RestorableFileSet>();
 			}
-			RestorableFileSet restorableSet;
+			RestorableFileSet restorableSet{};
 			restorableSet.targetVersion = targetVersion;
 			Version begin = beginVersion == invalidVersion ? 0 : beginVersion;
 			auto logFiles = co_await bc->listLogFiles(begin, targetVersion, MutationLogType::DEFAULT);
 			std::sort(logFiles.begin(), logFiles.end());
 			if (!logFiles.empty() &&
 			    (beginVersion == invalidVersion || logFiles.front().beginVersion <= beginVersion)) {
-				auto result = getRestoreSetFromLogs(logFiles, targetVersion, restorableSet);
+				auto result = getRestoreSetFromLogs(logFiles, restorableSet);
 				if (result.present() || beginVersion == invalidVersion) {
 					co_return result;
 				}
@@ -1526,7 +1525,7 @@ public:
 				continue;
 			}
 
-			RestorableFileSet restorable;
+			RestorableFileSet restorable{};
 			Version minKeyRangeVersion = MAX_VERSION;
 			Version maxKeyRangeVersion = -1;
 
@@ -1647,7 +1646,7 @@ public:
 					best = std::move(restorable);
 					continue;
 				}
-				co_return Optional<RestorableFileSet>(restorable);
+				co_return restorable;
 			}
 
 			// FIXME: check if there are tagged logs. for each tag, there is no version gap.
@@ -1678,7 +1677,7 @@ public:
 			// If there are logs and the first one starts at or before the keyrange's snapshot begin version, then
 			// it is valid restore set and proceed
 			if (!logs.empty() && logs.front().beginVersion <= minKeyRangeVersion) {
-				auto result = getRestoreSetFromLogs(logs, restorable.targetVersion, restorable);
+				auto result = getRestoreSetFromLogs(logs, std::move(restorable));
 				if (!useBulkDump || result.present()) {
 					if (latestBulkDump) {
 						best = std::move(result);
