@@ -1344,6 +1344,7 @@ void removeFailedWorker(WorkerInterface const& worker, ClusterControllerData* cl
 	    .detail("Address", worker.address());
 	cluster->removedDBInfoEndpoints.insert(worker.updateServerDBInfo.getEndpoint());
 	cluster->id_worker.erase(workerInfo);
+	cluster->updateDBInfo.trigger();
 	// Currently, only CC_ONLY_CONSIDER_INTRA_DC_LATENCY feature relies on addr_locality mapping. In the
 	// future, if needed, we can populate the mapping unconditionally.
 	if (SERVER_KNOBS->CC_ONLY_CONSIDER_INTRA_DC_LATENCY) {
@@ -4271,6 +4272,49 @@ TEST_CASE("/fdbserver/clustercontroller/recheckDeferredSingletonWorkerIdentity")
 	ASSERT(halt.requesterID == data.id);
 	halt.reply.send(Void());
 	return Void();
+}
+
+TEST_CASE("/fdbserver/clustercontroller/retryDBInfoAfterRelayRemoval") {
+	ClusterControllerData data(ClusterControllerFullInterface(),
+	                           LocalityData(),
+	                           ServerCoordinators(Reference<IClusterConnectionRecord>(
+	                               new ClusterConnectionMemoryRecord(ClusterConnectionString()))),
+	                           makeReference<AsyncVar<Optional<UID>>>());
+
+	// One more endpoint than the fanout gives the last relay a single child.
+	const int fanout = SERVER_KNOBS->DBINFO_SEND_AMOUNT;
+	std::vector<WorkerInterface> workers;
+	workers.reserve(fanout + 1);
+	for (int i = 0; i <= fanout; ++i) {
+		LocalityData locality;
+		locality.set(LocalityData::keyProcessId, Standalone<StringRef>(format("worker-%08d", i)));
+		auto& worker = workers.emplace_back(locality);
+		worker.initEndpoints();
+		data.id_worker[locality.processId()].details.interf = worker;
+	}
+
+	Future<Void> updater = dbInfoUpdater(&data);
+	data.db.serverInfo->trigger();
+	ASSERT(!updater.isReady());
+	auto& relay = workers[fanout - 1];
+	auto& child = workers.back().updateServerDBInfo;
+	auto deadline = delay(1.0);
+	for (int i = 0; i < fanout - 1; ++i) {
+		auto request = co_await race(workers[i].updateServerDBInfo.getFuture(), deadline);
+		ASSERT(request.index() == 0);
+		std::get<0>(request).reply.send(std::vector<Endpoint>{});
+	}
+	auto result = co_await race(relay.updateServerDBInfo.getFuture(), deadline);
+	ASSERT(result.index() == 0);
+	auto& pending = std::get<0>(result);
+	ASSERT(pending.broadcastInfo.size() == 1 && pending.broadcastInfo.front() == child.getEndpoint());
+	ASSERT(!child.getFuture().isReady());
+
+	// The relay never forwards or replies. Its child must receive the same generation directly.
+	removeFailedWorker(relay, &data);
+	auto delivery = co_await race(child.getFuture(), delay(SERVER_KNOBS->DBINFO_BATCH_DELAY + 1.0));
+	ASSERT(delivery.index() == 0);
+	ASSERT(std::get<0>(delivery).serializedDbInfo == pending.serializedDbInfo);
 }
 
 TEST_CASE("/fdbserver/clustercontroller/staleWatcherCannotRemoveReplacement") {
