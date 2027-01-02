@@ -233,11 +233,8 @@ class XMLParser(LogParser):
         self.write("/>\n")
 
     def process_line(self, line, linenr):
-        if linenr < 3:
-            # the first two lines don't need to be parsed
-            return None
-        if line.startswith("</"):
-            # don't parse the closing element
+        # Skip the XML wrapper without assuming a fixed line number for the first event.
+        if line.startswith(("<?xml ", "<Trace>", "</")) or line.isspace():
             return None
         handler = XMLParser.XMLHandler()
         error_handler = XMLParser.XMLErrorHandler()
