@@ -443,7 +443,7 @@ public:
 		}
 	}
 
-	void detectConflicts(ReadConflictRange* ranges, int count, bool* transactionConflictStatus) {
+	void detectConflicts(ReadConflictRange* ranges, int count, uint8_t* transactionConflictStatus) {
 		const int M = 16;
 		int nextJob[M];
 		CheckMax inProgress[M];
@@ -629,7 +629,7 @@ private:
 	struct CheckMax {
 		Finger start, end;
 		Version version;
-		bool* result;
+		uint8_t* result;
 		int state;
 		int indexInTx;
 		VectorRef<int>* conflictingKeyRange; // nullptr if report_conflicting_keys is not enabled.
@@ -637,7 +637,7 @@ private:
 
 		void init(const ReadConflictRange& r,
 		          Node* header,
-		          bool* tCS,
+		          uint8_t* tCS,
 		          int indexInTx,
 		          VectorRef<int>* cKR,
 		          Arena* cKRArena) {
@@ -653,7 +653,7 @@ private:
 
 		bool noConflict() const { return true; }
 		bool conflict() {
-			*result = true;
+			*result = ConflictBatchStatus::TransactionConflict;
 			if (conflictingKeyRange != nullptr)
 				conflictingKeyRange->push_back(*cKRArena, indexInTx);
 			return true;
@@ -770,9 +770,10 @@ void destroyConflictSet(ConflictSet* cs) {
 }
 
 ConflictBatch::ConflictBatch(ConflictSet* cs,
+                             VectorRef<uint8_t> status,
                              std::map<int, VectorRef<int>>* conflictingKeyRangeMap,
                              Arena* resolveBatchReplyArena)
-  : cs(cs), transactionCount(0), conflictingKeyRangeMap(conflictingKeyRangeMap),
+  : cs(cs), status(status), conflictingKeyRangeMap(conflictingKeyRangeMap),
     resolveBatchReplyArena(resolveBatchReplyArena) {}
 
 ConflictBatch::~ConflictBatch() = default;
@@ -780,7 +781,6 @@ ConflictBatch::~ConflictBatch() = default;
 struct TransactionInfo {
 	VectorRef<std::pair<int, int>> readRanges;
 	VectorRef<std::pair<int, int>> writeRanges;
-	bool tooOld;
 	bool reportConflictingKeys;
 };
 
@@ -797,7 +797,8 @@ bool ConflictBatch::ignoreWriteSet() const {
 }
 
 void ConflictBatch::addTransaction(const CommitTransactionRef& tr, Version newOldestVersion) {
-	const int t = transactionCount++;
+	const int t = transactionInfo.size();
+	ASSERT(t < status.size());
 
 	Arena& arena = transactionInfo.arena();
 	auto* info = new (arena) TransactionInfo;
@@ -808,10 +809,8 @@ void ConflictBatch::addTransaction(const CommitTransactionRef& tr, Version newOl
 		tooOld = false;
 	}
 
-	if (tooOld) {
-		info->tooOld = true;
-	} else {
-		info->tooOld = false;
+	status[t] = tooOld ? TransactionTooOld : TransactionCommitted;
+	if (!tooOld) {
 		if (!ignoreReadSet()) {
 			info->readRanges.resize(arena, tr.read_conflict_ranges.size());
 		} else {
@@ -918,43 +917,28 @@ void ConflictBatch::checkIntraBatchConflicts() {
 	MiniConflictSet mcs(index);
 	for (int t = 0; t < transactionInfo.size(); t++) {
 		const TransactionInfo& tr = *transactionInfo[t];
-		if (transactionConflictStatus[t])
+		if (status[t] != TransactionCommitted)
 			continue;
-		bool conflict = tr.tooOld;
 		for (int i = 0; i < tr.readRanges.size(); i++) {
 			if (mcs.any(tr.readRanges[i].first, tr.readRanges[i].second)) {
 				if (tr.reportConflictingKeys) {
 					(*conflictingKeyRangeMap)[t].push_back(*resolveBatchReplyArena, i);
 				}
-				conflict = true;
+				status[t] = TransactionConflict;
 				break;
 			}
 		}
-		transactionConflictStatus[t] = conflict;
-		if (!conflict)
+		if (status[t] == TransactionCommitted)
 			for (int i = 0; i < tr.writeRanges.size(); i++)
 				mcs.set(tr.writeRanges[i].first, tr.writeRanges[i].second);
 	}
 }
 
-void ConflictBatch::GetTooOldTransactions(std::vector<int>& tooOldTransactions) {
-	for (int i = 0; i < transactionInfo.size(); i++) {
-		if (transactionInfo[i]->tooOld) {
-			tooOldTransactions.push_back(i);
-		}
-	}
-}
-
-void ConflictBatch::detectConflicts(Version now,
-                                    Version newOldestVersion,
-                                    std::vector<int>& nonConflicting,
-                                    std::vector<int>* tooOldTransactions) {
+void ConflictBatch::detectConflicts(Version now, Version newOldestVersion) {
+	ASSERT(status.size() == transactionInfo.size());
 	double t = timer();
 	sortPoints(points);
 	g_sort += timer() - t;
-
-	transactionConflictStatus = new bool[transactionCount];
-	memset(transactionConflictStatus, 0, transactionCount * sizeof(bool));
 
 	t = timer();
 	checkReadConflictRanges();
@@ -971,16 +955,6 @@ void ConflictBatch::detectConflicts(Version now,
 	t = timer();
 	mergeWriteConflictRanges(now);
 	g_merge += timer() - t;
-
-	for (int i = 0; i < transactionCount; i++) {
-		if (tooOldTransactions && transactionInfo[i]->tooOld) {
-			tooOldTransactions->push_back(i);
-		} else if (!transactionConflictStatus[i]) {
-			nonConflicting.push_back(i);
-		}
-	}
-
-	delete[] transactionConflictStatus;
 
 	t = timer();
 	if (newOldestVersion > cs->oldestVersion) {
@@ -999,7 +973,7 @@ void ConflictBatch::checkReadConflictRanges() {
 		return;
 
 	cs->versionHistory.detectConflicts(
-	    &combinedReadConflictRanges[0], combinedReadConflictRanges.size(), transactionConflictStatus);
+	    &combinedReadConflictRanges[0], combinedReadConflictRanges.size(), status.begin());
 }
 
 void ConflictBatch::addConflictRanges(Version now,
@@ -1035,7 +1009,7 @@ void ConflictBatch::mergeWriteConflictRanges(Version now) {
 void ConflictBatch::combineWriteConflictRanges() {
 	int activeWriteCount = 0;
 	for (const KeyInfo& point : points) {
-		if (point.write && !transactionConflictStatus[point.transaction]) {
+		if (point.write && status[point.transaction] == TransactionCommitted) {
 			if (point.begin) {
 				activeWriteCount++;
 				if (activeWriteCount == 1)
@@ -1156,7 +1130,6 @@ void skipListTest() {
 	int cranges = 0, tcount = 0;
 
 	start = timer();
-	std::vector<std::vector<int>> nonConflict(batches);
 	Version version = 0;
 	for (const auto& data : testData) {
 		Arena buf;
@@ -1180,14 +1153,16 @@ void skipListTest() {
 		g_buildTest += timer() - t;
 
 		t = timer();
-		ConflictBatch batch(cs);
+		VectorRef<uint8_t> status;
+		status.resize(buf, trs.size());
+		ConflictBatch batch(cs, status);
 		for (const auto& tr : trs) {
 			batch.addTransaction(tr, version);
 		}
 		g_add += timer() - t;
 
 		t = timer();
-		batch.detectConflicts(version + 50, version, nonConflict[version]);
+		batch.detectConflicts(version + 50, version);
 		g_detectConflicts += timer() - t;
 
 		version++;
@@ -1510,5 +1485,42 @@ TEST_CASE("/fdbserver/skiplist/miniConflictSetCompatibility") {
 		testCase(largeSize, setOps, queries);
 	}
 
+	return Void();
+}
+
+TEST_CASE("/fdbserver/skiplist/transactionStatus") {
+	ConflictSet history;
+	Arena arena;
+	const KeyRangeRef a("a"_sr, "b"_sr);
+	const KeyRangeRef b("b"_sr, "c"_sr);
+	CommitTransactionRef writer;
+	writer.write_conflict_ranges.push_back(arena, a);
+	CommitTransactionRef reader;
+	reader.read_conflict_ranges.push_back(arena, a);
+	reader.write_conflict_ranges.push_back(arena, b);
+	CommitTransactionRef unaffected;
+	unaffected.read_snapshot = 1;
+	unaffected.read_conflict_ranges.push_back(arena, b);
+
+	uint8_t status[4];
+	ConflictBatch batch(&history, { status, 4 });
+	batch.addTransaction(writer, 1);
+	batch.addTransaction(reader, 1);
+	reader.read_snapshot = 1;
+	batch.addTransaction(reader, 1);
+	batch.addTransaction(unaffected, 1);
+	batch.detectConflicts(2, 1);
+	ASSERT(status[0] == ConflictBatchStatus::TransactionCommitted);
+	ASSERT(status[1] == ConflictBatchStatus::TransactionTooOld);
+	ASSERT(status[2] == ConflictBatchStatus::TransactionConflict);
+	ASSERT(status[3] == ConflictBatchStatus::TransactionCommitted);
+
+	uint8_t nextStatus[2];
+	ConflictBatch next(&history, { nextStatus, 2 });
+	next.addTransaction(reader, 1);
+	next.addTransaction(unaffected, 1);
+	next.detectConflicts(3, 1);
+	ASSERT(nextStatus[0] == ConflictBatchStatus::TransactionConflict);
+	ASSERT(nextStatus[1] == ConflictBatchStatus::TransactionCommitted);
 	return Void();
 }
