@@ -56,7 +56,6 @@ type model struct {
 	filterMachineSelectMode bool     // In machine selection popup
 	filterMachineInput      textinput.Model // For fuzzy search in machine popup
 	filterMachineDCs        map[string]bool // Selected DCs (map[dcID]selected)
-	filterMachineScroll     int // Scroll offset in machine popup (deprecated, using columns now)
 	filterMachineSelected   int // Currently highlighted item in machine popup
 	filterMachineColumn     int // Current column in machine popup (for ctrl+f/ctrl+b navigation)
 	// Category 3: Time range filter
@@ -159,7 +158,6 @@ func newModel(traceData *TraceData) model {
 		filterMachineSelectMode: false,
 		filterMachineInput:     machineInput,
 		filterMachineDCs:       make(map[string]bool),
-		filterMachineScroll:    0,
 		filterMachineSelected:  0,
 		filterMachineColumn:    0,
 		filterTimeEnabled:      false,
@@ -1279,6 +1277,38 @@ func formatTraceEvent(event *TraceEvent, isCurrent bool, searchPattern string) s
 	return line
 }
 
+func (m model) machineColumns() [][]SelectableItem {
+	items := m.getMachineSelectionItems()
+	maxDisplayLines := m.height - 12 // Title, search, help, padding and border
+	var columns [][]SelectableItem
+	start, height := 0, 0
+	for i, item := range items {
+		lines := 1
+		if item.Type == "machine" && item.Worker != nil {
+			lines += len(item.Worker.Roles)
+		}
+		if height+lines > maxDisplayLines && i > start {
+			columns = append(columns, items[start:i])
+			start, height = i, 0
+		}
+		height += lines
+	}
+	if start < len(items) {
+		columns = append(columns, items[start:])
+	}
+	return columns
+}
+
+func (m *model) currentMachineColumn() ([]SelectableItem, int) {
+	columns := m.machineColumns()
+	m.filterMachineColumn = min(m.filterMachineColumn, len(columns)-1)
+	if len(columns) == 0 {
+		return nil, 0
+	}
+	m.filterMachineColumn = max(m.filterMachineColumn, 0)
+	return columns[m.filterMachineColumn], len(columns)
+}
+
 // handleMachineSelectionPopup handles keys in the machine selection popup
 func (m model) handleMachineSelectionPopup(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
@@ -1286,62 +1316,14 @@ func (m model) handleMachineSelectionPopup(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
 		switch msg.String() {
-		case "esc", "ctrl+c", "q":
-			// Exit machine selection
-			m.filterMachineSelectMode = false
-			m.filterMachineInput.Reset()
-			m.filterMachineInput.Blur()
-			return m, nil
-
-		case "enter":
-			// Confirm selection and return to filter view
+		case "esc", "ctrl+c", "q", "enter":
 			m.filterMachineSelectMode = false
 			m.filterMachineInput.Reset()
 			m.filterMachineInput.Blur()
 			return m, nil
 
 		case "ctrl+n":
-			// Move down in current column
-			// We need to recalculate columns to know the size
-			items := m.getMachineSelectionItems()
-			maxDisplayLines := m.height - 12
-			var columns [][]SelectableItem
-			currentColumn := []SelectableItem{}
-			currentHeight := 0
-
-			for i := 0; i < len(items); i++ {
-				item := items[i]
-				itemLines := 1
-				if item.Type == "machine" && item.Worker != nil {
-					itemLines += len(item.Worker.Roles)
-				}
-				if currentHeight+itemLines > maxDisplayLines && len(currentColumn) > 0 {
-					columns = append(columns, currentColumn)
-					currentColumn = []SelectableItem{}
-					currentHeight = 0
-				}
-				currentColumn = append(currentColumn, item)
-				currentHeight += itemLines
-			}
-			if len(currentColumn) > 0 {
-				columns = append(columns, currentColumn)
-			}
-
-			// Clamp column index
-			if m.filterMachineColumn >= len(columns) {
-				m.filterMachineColumn = len(columns) - 1
-			}
-			if m.filterMachineColumn < 0 && len(columns) > 0 {
-				m.filterMachineColumn = 0
-			}
-
-			// Get current column
-			var displayItems []SelectableItem
-			if m.filterMachineColumn >= 0 && m.filterMachineColumn < len(columns) {
-				displayItems = columns[m.filterMachineColumn]
-			}
-
-			// Increment selection within current column
+			displayItems, _ := m.currentMachineColumn()
 			if len(displayItems) > 0 {
 				m.filterMachineSelected++
 				if m.filterMachineSelected >= len(displayItems) {
@@ -1351,47 +1333,7 @@ func (m model) handleMachineSelectionPopup(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 
 		case "ctrl+p":
-			// Move up in current column
-			// We need to recalculate columns to know the size
-			items := m.getMachineSelectionItems()
-			maxDisplayLines := m.height - 12
-			var columns [][]SelectableItem
-			currentColumn := []SelectableItem{}
-			currentHeight := 0
-
-			for i := 0; i < len(items); i++ {
-				item := items[i]
-				itemLines := 1
-				if item.Type == "machine" && item.Worker != nil {
-					itemLines += len(item.Worker.Roles)
-				}
-				if currentHeight+itemLines > maxDisplayLines && len(currentColumn) > 0 {
-					columns = append(columns, currentColumn)
-					currentColumn = []SelectableItem{}
-					currentHeight = 0
-				}
-				currentColumn = append(currentColumn, item)
-				currentHeight += itemLines
-			}
-			if len(currentColumn) > 0 {
-				columns = append(columns, currentColumn)
-			}
-
-			// Clamp column index
-			if m.filterMachineColumn >= len(columns) {
-				m.filterMachineColumn = len(columns) - 1
-			}
-			if m.filterMachineColumn < 0 && len(columns) > 0 {
-				m.filterMachineColumn = 0
-			}
-
-			// Get current column
-			var displayItems []SelectableItem
-			if m.filterMachineColumn >= 0 && m.filterMachineColumn < len(columns) {
-				displayItems = columns[m.filterMachineColumn]
-			}
-
-			// Decrement selection within current column
+			displayItems, _ := m.currentMachineColumn()
 			if len(displayItems) > 0 {
 				m.filterMachineSelected--
 				if m.filterMachineSelected < 0 {
@@ -1401,120 +1343,29 @@ func (m model) handleMachineSelectionPopup(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 
 		case "ctrl+f":
-			// Move to next column (forward)
-			items := m.getMachineSelectionItems()
-			maxDisplayLines := m.height - 12
-			var columns [][]SelectableItem
-			currentColumn := []SelectableItem{}
-			currentHeight := 0
-
-			for i := 0; i < len(items); i++ {
-				item := items[i]
-				itemLines := 1
-				if item.Type == "machine" && item.Worker != nil {
-					itemLines += len(item.Worker.Roles)
-				}
-				if currentHeight+itemLines > maxDisplayLines && len(currentColumn) > 0 {
-					columns = append(columns, currentColumn)
-					currentColumn = []SelectableItem{}
-					currentHeight = 0
-				}
-				currentColumn = append(currentColumn, item)
-				currentHeight += itemLines
-			}
-			if len(currentColumn) > 0 {
-				columns = append(columns, currentColumn)
-			}
-
-			// Move to next column
+			columns := m.machineColumns()
 			if len(columns) > 0 {
 				m.filterMachineColumn++
 				if m.filterMachineColumn >= len(columns) {
 					m.filterMachineColumn = 0 // Wrap to first column
 				}
-				// Reset selection to first item in new column
 				m.filterMachineSelected = 0
 			}
 			return m, nil
 
 		case "ctrl+b":
-			// Move to previous column (backward)
-			items := m.getMachineSelectionItems()
-			maxDisplayLines := m.height - 12
-			var columns [][]SelectableItem
-			currentColumn := []SelectableItem{}
-			currentHeight := 0
-
-			for i := 0; i < len(items); i++ {
-				item := items[i]
-				itemLines := 1
-				if item.Type == "machine" && item.Worker != nil {
-					itemLines += len(item.Worker.Roles)
-				}
-				if currentHeight+itemLines > maxDisplayLines && len(currentColumn) > 0 {
-					columns = append(columns, currentColumn)
-					currentColumn = []SelectableItem{}
-					currentHeight = 0
-				}
-				currentColumn = append(currentColumn, item)
-				currentHeight += itemLines
-			}
-			if len(currentColumn) > 0 {
-				columns = append(columns, currentColumn)
-			}
-
-			// Move to previous column
+			columns := m.machineColumns()
 			if len(columns) > 0 {
 				m.filterMachineColumn--
 				if m.filterMachineColumn < 0 {
 					m.filterMachineColumn = len(columns) - 1 // Wrap to last column
 				}
-				// Reset selection to first item in new column
 				m.filterMachineSelected = 0
 			}
 			return m, nil
 
 		case " ", "space":
-			// Toggle selection of current item in current column
-			// Recalculate columns to get current item
-			items := m.getMachineSelectionItems()
-			maxDisplayLines := m.height - 12
-			var columns [][]SelectableItem
-			currentColumn := []SelectableItem{}
-			currentHeight := 0
-
-			for i := 0; i < len(items); i++ {
-				item := items[i]
-				itemLines := 1
-				if item.Type == "machine" && item.Worker != nil {
-					itemLines += len(item.Worker.Roles)
-				}
-				if currentHeight+itemLines > maxDisplayLines && len(currentColumn) > 0 {
-					columns = append(columns, currentColumn)
-					currentColumn = []SelectableItem{}
-					currentHeight = 0
-				}
-				currentColumn = append(currentColumn, item)
-				currentHeight += itemLines
-			}
-			if len(currentColumn) > 0 {
-				columns = append(columns, currentColumn)
-			}
-
-			// Clamp column index
-			if m.filterMachineColumn >= len(columns) {
-				m.filterMachineColumn = len(columns) - 1
-			}
-			if m.filterMachineColumn < 0 && len(columns) > 0 {
-				m.filterMachineColumn = 0
-			}
-
-			// Get current column and item
-			var displayItems []SelectableItem
-			if m.filterMachineColumn >= 0 && m.filterMachineColumn < len(columns) {
-				displayItems = columns[m.filterMachineColumn]
-			}
-
+			displayItems, _ := m.currentMachineColumn()
 			if m.filterMachineSelected >= 0 && m.filterMachineSelected < len(displayItems) {
 				item := displayItems[m.filterMachineSelected]
 
@@ -1715,42 +1566,6 @@ func (m model) handleTypeSearchPopup(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 	return m, nil
-}
-
-// getFilteredMachineList returns lists of DCs and machines filtered by search input
-func (m model) getFilteredMachineList() ([]string, []string) {
-	searchTerm := strings.ToLower(m.filterMachineInput.Value())
-
-	// Collect all unique machines and DCs from trace data
-	machineSet := make(map[string]bool)
-	dcSet := make(map[string]bool)
-
-	for _, event := range m.traceData.Events {
-		if event.Machine != "" {
-			machineSet[event.Machine] = true
-			// Extract DC from machine address
-			if dc := extractDCFromAddress(event.Machine); dc != "" {
-				dcSet[dc] = true
-			}
-		}
-	}
-
-	// Convert to sorted slices
-	var machines []string
-	for machine := range machineSet {
-		if searchTerm == "" || strings.Contains(strings.ToLower(machine), searchTerm) {
-			machines = append(machines, machine)
-		}
-	}
-	sort.Strings(machines)
-
-	var dcs []string
-	for dc := range dcSet {
-		dcs = append(dcs, dc)
-	}
-	sort.Strings(dcs)
-
-	return machines, dcs
 }
 
 // extractDCFromAddress extracts DC ID from machine address
@@ -3195,64 +3010,13 @@ func (m model) renderMachineSelectionPopup(baseView string) string {
 	content.WriteString(m.filterMachineInput.View())
 	content.WriteString("\n\n")
 
-	// Get items using helper function
-	items := m.getMachineSelectionItems()
-
-	// Calculate available height for content
-	maxDisplayLines := m.height - 12 // Account for title, search, help, padding, border
-
-	// Pack items into columns (keep DCs with their machines)
-	var columns [][]SelectableItem
-	currentColumn := []SelectableItem{}
-	currentHeight := 0
-
-	for i := 0; i < len(items); i++ {
-		item := items[i]
-
-		// Calculate how many lines this item will take
-		itemLines := 1 // DC header or machine line
-		if item.Type == "machine" && item.Worker != nil {
-			itemLines += len(item.Worker.Roles) // Roles under machine
-		}
-
-		// If adding this item would overflow, start new column
-		if currentHeight+itemLines > maxDisplayLines && len(currentColumn) > 0 {
-			columns = append(columns, currentColumn)
-			currentColumn = []SelectableItem{}
-			currentHeight = 0
-		}
-
-		currentColumn = append(currentColumn, item)
-		currentHeight += itemLines
-	}
-
-	// Add last column
-	if len(currentColumn) > 0 {
-		columns = append(columns, currentColumn)
-	}
-
-	// Clamp column index
-	if m.filterMachineColumn >= len(columns) {
-		m.filterMachineColumn = len(columns) - 1
-	}
-	if m.filterMachineColumn < 0 && len(columns) > 0 {
-		m.filterMachineColumn = 0
-	}
-
-	// Display only current column
-	if len(columns) == 0 {
+	displayItems, count := m.currentMachineColumn()
+	if count == 0 {
 		content.WriteString(normalStyle.Render("  (no matches)"))
 		content.WriteString("\n")
 	} else {
-		// Get current column items
-		var displayItems []SelectableItem
-		if m.filterMachineColumn >= 0 && m.filterMachineColumn < len(columns) {
-			displayItems = columns[m.filterMachineColumn]
-		}
-
-		// Show column indicator if multiple columns exist
-		if len(columns) > 1 {
-			columnIndicator := fmt.Sprintf("Column %d/%d (Ctrl+F/B to navigate)", m.filterMachineColumn+1, len(columns))
+		if count > 1 {
+			columnIndicator := fmt.Sprintf("Column %d/%d (Ctrl+F/B to navigate)", m.filterMachineColumn+1, count)
 			content.WriteString(normalStyle.Render("  " + columnIndicator))
 			content.WriteString("\n\n")
 		}
