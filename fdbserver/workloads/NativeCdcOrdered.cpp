@@ -487,6 +487,11 @@ class NativeCdcOrderedWorkload : public TestWorkload {
 		const CDCCursor checkpoint = consumer->position();
 		const Keyspace checkpointView = view;
 		co_await verifyCommonMinimum(cx, partitions, checkpoint.lastConsumedVersion + 1);
+		phase("DuplicateAcknowledgement");
+		co_await consumer->acknowledge();
+		ASSERT_EQ(consumer->position().streamId, checkpoint.streamId);
+		ASSERT_EQ(consumer->position().lastConsumedVersion, checkpoint.lastConsumedVersion);
+		co_await verifyCommonMinimum(cx, partitions, checkpoint.lastConsumedVersion + 1);
 		phase("Status");
 		co_await verifyStatus(cx, streamId, partitions, checkpoint.lastConsumedVersion + 1);
 

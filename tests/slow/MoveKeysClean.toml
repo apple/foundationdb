@@ -1,3 +1,7 @@
+[configuration]
+injectTargetedSSRestart = true
+injectSSDelay = true
+
 [[test]]
 testTitle = 'MoveKeysNew'
 
